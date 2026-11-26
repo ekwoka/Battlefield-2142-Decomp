@@ -7789,6 +7789,8 @@ int runGame(Options& options, Session& session)
 				remoteHud->mapOrigin[1] = ground->originZ();
 				remoteHud->mapSize[0] = ground->worldWidth();
 				remoteHud->mapSize[1] = ground->worldDepth();
+				remoteHud->setTerrainExtent(ground->originX(), ground->originZ(),
+					std::min(ground->worldWidth(), ground->worldDepth()));
 			}
 			// The vehicles' turrets as their ghosts turn them, for the seated
 			// players' mounts and hands (GameWorld::animateRemoteSeated).
