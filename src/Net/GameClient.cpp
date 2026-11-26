@@ -6,6 +6,7 @@
 #include "PlayerAuth.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <random>
 
 namespace dice::hfe::net {
@@ -24,9 +25,12 @@ bool GameClient::connect(const std::string& host, uint16_t port, const GameClien
 	m_playerInfoSent = false;
 	m_moves.clear();
 	m_moveIndex = 0;
+	m_look[0] = m_look[1] = 0;
+	m_kitSent = -1000;
 	m_levelsAnswered = 0;
 	m_levelsLoaded = 0;
 	m_replay = false;
+	resetJoin();
 	ConnectRequest request;
 	request.password = options.password;
 	if (!m_connection.start(host, port, request)) {
@@ -34,7 +38,88 @@ bool GameClient::connect(const std::string& host, uint16_t port, const GameClien
 		return false;
 	}
 	m_state = State::Connecting;
+	reach(JoinStage::ConnectSent, host + ":" + std::to_string(port));
 	return true;
+}
+
+const char* GameClient::joinStageName(JoinStage stage)
+{
+	switch (stage) {
+	case JoinStage::ConnectSent: return "connect sent";
+	case JoinStage::Accepted: return "accepted";
+	case JoinStage::FirstData: return "the server's first data";
+	case JoinStage::Challenge: return "CD-key challenge received";
+	case JoinStage::ChallengeAnswered: return "challenge response queued";
+	case JoinStage::Settings: return "server settings (data block 0)";
+	case JoinStage::PlayerInfoSent: return "player info queued (data block 1)";
+	case JoinStage::Level: return "level (data block 2)";
+	case JoinStage::OurPlayer: return "our player made (CreatePlayer)";
+	}
+	return "?";
+}
+
+std::string GameClient::waitingFor() const
+{
+	// CreatePlayer comes before the level block, so past our player info
+	// the level is still what a stalled join waits for until it comes.
+	if (m_joinStage >= JoinStage::PlayerInfoSent && m_state == State::Connected && !m_world.hasLevel()) {
+		return m_joinStage == JoinStage::OurPlayer ? "the level (data block 2), after our player" : "the level (data block 2)";
+	}
+	switch (m_joinStage) {
+	case JoinStage::ConnectSent: return "the server's accept (type 2)";
+	case JoinStage::Accepted: return "the server's first data packet: its CD-key challenge (event 1)";
+	case JoinStage::FirstData: return "the CD-key challenge (event 1)";
+	case JoinStage::Challenge: return "our challenge response to go out";
+	case JoinStage::ChallengeAnswered: return "the server's settings (data block 0), after its CD-key check";
+	case JoinStage::Settings: return "our player info to go out (data block 1)";
+	case JoinStage::PlayerInfoSent: return "the level (data block 2)";
+	case JoinStage::Level: return "our player (CreatePlayer)";
+	case JoinStage::OurPlayer: return "nothing: joined";
+	}
+	return "?";
+}
+
+std::string GameClient::joinFailure(bool silent) const
+{
+	if (m_state != State::Connected || m_world.hasLevel()) {
+		return {};
+	}
+	char text[384];
+	std::snprintf(text, sizeof text, "%s from the server after the accept in %.1f s%s; stopped at \"%s\", waiting for %s",
+		m_packetsReceived == 0 ? "no data" : "no level", joinElapsed() / 1000.0,
+		silent ? " (nothing at all for 10 s: the connection timed out)" : "", joinStageName(m_joinStage),
+		waitingFor().c_str());
+	return text;
+}
+
+uint32_t GameClient::joinElapsed() const
+{
+	return static_cast<uint32_t>(
+		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - m_joinStart).count());
+}
+
+void GameClient::resetJoin()
+{
+	m_joinStage = JoinStage::ConnectSent;
+	m_stagesReached = 0;
+	m_joinStart = std::chrono::steady_clock::now();
+	m_lastData = m_joinStart;
+	m_lastDataSequence = 0;
+}
+
+void GameClient::reach(JoinStage stage, const std::string& detail)
+{
+	const uint32_t bit = 1u << static_cast<unsigned>(stage);
+	if (m_stagesReached & bit) {
+		return;
+	}
+	m_stagesReached |= bit;
+	if (stage > m_joinStage) {
+		m_joinStage = stage;
+	}
+	if (onJoinStage) {
+		onJoinStage(stage, joinElapsed(), detail);
+	}
 }
 
 GameClient::~GameClient()
@@ -45,7 +130,12 @@ GameClient::~GameClient()
 void GameClient::disconnect()
 {
 	if (m_state == State::Connected || m_state == State::Connecting) {
-		m_connection.disconnect();
+		// 0x004b3890: the game client leaving sends reason 0xd (three times,
+		// 0x0068e520). Not 0: a retail server hands a disconnect's reason
+		// to its game as the connection's event code (0x00689a50 ->
+		// 0x006896c0), and code 0 is "data arrived", with no data behind it
+		// (0x006a9d80 then leaves the packet's pointer and length unset).
+		m_connection.disconnect(kLeaveReason);
 		m_state = State::Disconnected;
 	}
 }
@@ -59,6 +149,10 @@ void GameClient::playCapture(std::vector<CaptureRecord> records, bool paced, con
 	m_playerInfoSent = false;
 	m_moves.clear();
 	m_moveIndex = 0;
+	m_look[0] = m_look[1] = 0;
+	m_kitSent = -1000;
+	m_replayMoveNext = 0;
+	m_replayHeldSince.reset();
 	m_levelsAnswered = 0;
 	m_levelsLoaded = 0;
 	m_replayRecords = std::move(records);
@@ -68,6 +162,8 @@ void GameClient::playCapture(std::vector<CaptureRecord> records, bool paced, con
 	m_replayStart = std::chrono::steady_clock::now();
 	m_connection.beginReplay();
 	m_state = State::Connecting;
+	resetJoin();
+	reach(JoinStage::ConnectSent, "replay");
 }
 
 void GameClient::setDiagnostics(NetDiagnostics* diagnostics)
@@ -117,20 +213,42 @@ bool GameClient::update()
 		const auto elapsed = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 			std::chrono::steady_clock::now() - m_replayStart).count());
 		bool handed = false;
-		while (m_replayNext < m_replayRecords.size()) {
+		// The recorded client's LoadComplete waits for ours: the server's
+		// data after it answered that client's loaded level, and a slower
+		// load here would otherwise get it all at once. The clock stops
+		// meanwhile.
+		const auto now = std::chrono::steady_clock::now();
+		const bool loading = answerLoadAfterLevel && m_levelsLoaded < m_world.levelsReceived();
+		if (m_replayHeldSince && !loading) {
+			m_replayStart += now - *m_replayHeldSince;
+			m_replayHeldSince.reset();
+		}
+		while (m_replayNext < m_replayRecords.size() && !m_replayHeldSince) {
 			const CaptureRecord& r = m_replayRecords[m_replayNext];
 			if (!r.outgoing && (m_replayPaced ? r.milliseconds - first > elapsed : handed)) {
+				break;
+			}
+			if (r.outgoing && loading && carriesLoadComplete(r.datagram)) {
+				m_replayHeldSince = now;
 				break;
 			}
 			++m_replayNext;
 			if (!r.outgoing) {
 				handed = true;
 				m_connection.inject(r.datagram, onData);
+			} else {
+				replayMoves(r.datagram);
 			}
 		}
-		if (m_replayNext >= m_replayRecords.size()) {
+		// Paced, the session lasts as long as it was recorded (a server gone
+		// silent stays silent until the recording's end).
+		if (m_replayNext >= m_replayRecords.size() && !holdCaptureEnd
+			&& (!m_replayPaced || m_replayRecords.empty() || elapsed >= m_replayRecords.back().milliseconds - first)) {
 			m_replay = false;
-			m_state = State::Disconnected;
+			// A recording that ends with the server's refusal ends refused.
+			m_state = m_state == State::Connecting && m_connection.result().outcome == ConnectResult::Outcome::Refused
+				? State::Refused
+				: State::Disconnected;
 			return false;
 		}
 	}
@@ -144,6 +262,9 @@ bool GameClient::update()
 		}
 		m_state = State::Connected;
 		m_lastTick = m_lastPing = std::chrono::steady_clock::now();
+		reach(JoinStage::Accepted, "connection " + std::to_string(m_connection.result().connection) + ", server clock "
+			+ std::to_string(m_connection.result().serverClock) + ", connect request " + std::to_string(m_connection.attempts())
+			+ " of 3");
 		// 0x004b4d10 runs 0x004b48a0 as soon as the connection is made: the
 		// connection type goes first, before the challenge comes.
 		m_events.queue(makeConnectionType(m_options.connectionType));
@@ -194,6 +315,9 @@ void GameClient::simulatedTick()
 void GameClient::onPacket(const ConnectedPacket& packet)
 {
 	++m_packetsReceived;
+	m_lastData = std::chrono::steady_clock::now();
+	m_lastDataSequence = packet.sequence;
+	reach(JoinStage::FirstData, "sequence " + std::to_string(packet.sequence));
 	if (packet.payload.size() < 2) {
 		return;
 	}
@@ -241,11 +365,23 @@ void GameClient::deliver(const GameEvent& event)
 		// (the connection type went when the connection was made).
 		static std::mt19937 random {std::random_device {}()};
 		const std::string challenge = event.text(0).substr(0, event.text(0).find('\0'));
+		reach(JoinStage::Challenge, "\"" + challenge + "\"");
 		const std::string response = cdKeyResponse(m_options.cdKey, challenge, static_cast<uint32_t>(random()));
 		m_events.queue(makeChallengeResponse(response, static_cast<uint32_t>(random()), kBuild, m_options.profileId));
+		reach(JoinStage::ChallengeAnswered,
+			"profile " + (m_options.profileId == 0xffffffff ? std::string("-1 (no login)") : std::to_string(m_options.profileId)));
 		return;
 	}
 	m_world.apply(event);
+	if (m_world.dataBlocks().count(0)) {
+		reach(JoinStage::Settings);
+	}
+	if (m_world.levelsReceived() > 0) {
+		reach(JoinStage::Level, m_world.level().path() + " " + m_world.level().gameMode);
+	}
+	if (m_world.localPlayer() >= 0) {
+		reach(JoinStage::OurPlayer, "player " + std::to_string(m_world.localPlayer()));
+	}
 	sendPlayerInfo();
 	if (!m_nameSent && !m_options.playerName.empty() && m_world.localPlayer() >= 0) {
 		m_nameSent = true;
@@ -285,6 +421,7 @@ void GameClient::sendPlayerInfo()
 	for (size_t at = 0; at < data.size(); at += 63) {
 		m_events.queue(makeDataBlockChunk(data.substr(at, 63)));
 	}
+	reach(JoinStage::PlayerInfoSent, "\"" + info.name + "\"" + (info.auth.empty() ? ", no login ticket" : ", with a login ticket"));
 }
 
 void GameClient::levelLoaded()
@@ -318,7 +455,7 @@ void GameClient::answerLevels()
 		if (!m_options.contentRoot.empty() && m_world.settings().contentCheck) {
 			const RemoteWorld::LevelInfo& level = m_world.level();
 			m_events.queue(makeContentCheck(computeContentDigests(m_options.contentRoot, m_options.modDirectory,
-				level.levelDirectory, level.seed)));
+				level.path(), level.seed))); // the loaded level: the directory + the map name
 		}
 	}
 }
@@ -342,6 +479,72 @@ void GameClient::answerMessage(const GameEvent& event)
 	}
 }
 
+namespace {
+
+// A data packet's payload (after its 16-bit length), empty when the
+// datagram isn't one.
+std::vector<uint8_t> dataPayload(const std::vector<uint8_t>& datagram)
+{
+	ConnectedPacket packet;
+	BitReader type(datagram.data(), datagram.size());
+	if (datagram.empty() || type.read(4) != 15 || !readConnectedPacket(datagram, packet) || packet.payload.size() < 2) {
+		return {};
+	}
+	return std::vector<uint8_t>(packet.payload.begin() + 2, packet.payload.end());
+}
+
+} // namespace
+
+bool GameClient::carriesLoadComplete(const std::vector<uint8_t>& datagram)
+{
+	const std::vector<uint8_t> payload = dataPayload(datagram);
+	GamePayload decoded;
+	if (payload.empty()) {
+		return false;
+	}
+	readGamePayload(payload, decoded);
+	for (const GameEvent& e : decoded.events.events) {
+		PostRemoteInfo info;
+		if (parsePostRemote(e, info) && info.category == kMsgNetworkCategory && info.id == kNeLoadComplete) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void GameClient::setInput(const PlayerInput& input)
+{
+	m_world.setInput(input);
+	if (m_replay) {
+		return; // the recording's moves turn the soldier, not ours
+	}
+	m_look[0] += input.get(kPIMouseLookX);
+	m_look[1] += input.get(kPIMouseLookY);
+}
+
+void GameClient::replayMoves(const std::vector<uint8_t>& datagram)
+{
+	const std::vector<uint8_t> payload = dataPayload(datagram);
+	if (payload.empty()) {
+		return;
+	}
+	BitReader in(payload.data(), payload.size());
+	InputBlock block;
+	if (!readInputBlock(in, block) || !block.present) {
+		return;
+	}
+	for (const PlayerMove& move : block.moves) {
+		if (move.index < m_replayMoveNext) {
+			continue;
+		}
+		m_replayMoveNext = move.index + 1;
+		m_moveIndex = m_replayMoveNext;
+		if (onMoveSent) {
+			onMoveSent(move);
+		}
+	}
+}
+
 void GameClient::sendTick(bool newMove)
 {
 	// The input: this frame's move and the two before (0x00590450). Only
@@ -351,17 +554,25 @@ void GameClient::sendTick(bool newMove)
 	// makes its move whether a packet goes or not (0x00590c00 steps the
 	// player, then 0x004b2750 adds the move to his list and to these
 	// three), so a held packet's move goes in the next one.
-	if (m_world.localPlayer() >= 0 && (newMove || m_moves.empty())) {
-		m_moves.push_back(m_world.input().toMove(m_moveIndex++));
-		m_world.moveSent(&m_moves.back());
+	if (m_world.localPlayer() < 0) {
+		m_look[0] = m_look[1] = 0; // no player to turn yet
+	} else if (m_replay) {
+		// A replay's moves are the recording's (replayMoves).
+	} else if (newMove || m_moves.empty()) {
+		// The look's movement since the last move (setInput), what the
+		// quantisation leaves kept for the next.
+		PlayerInput input = m_world.input();
+		input.set(kPIMouseLookX, m_look[0]);
+		input.set(kPIMouseLookY, m_look[1]);
+		m_moves.push_back(input.toMove(m_moveIndex++));
+		m_look[0] -= m_moves.back().axis(kPIMouseLookX);
+		m_look[1] -= m_moves.back().axis(kPIMouseLookY);
 		if (onMoveSent) {
 			onMoveSent(m_moves.back());
 		}
 		while (m_moves.size() > 3) {
 			m_moves.pop_front();
 		}
-	} else if (m_world.localPlayer() < 0) {
-		m_world.moveSent(nullptr); // no player yet: the look so far goes nowhere
 	}
 	// 0x006aa140 holds a packet more than 30 ahead of the server's last
 	// acknowledgement; nothing is taken from the queues meanwhile.
@@ -406,6 +617,11 @@ void GameClient::selectSpawnGroup(int group)
 
 void GameClient::selectKit(int kit, const std::array<int32_t, 4>& unlocks)
 {
+	if (kit == m_kitSent && unlocks == m_unlocksSent) {
+		return;
+	}
+	m_kitSent = kit;
+	m_unlocksSent = unlocks;
 	sendEvent(makeSelectKit(kit, unlocks));
 }
 

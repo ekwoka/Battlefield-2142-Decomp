@@ -33,6 +33,15 @@ namespace dice::main {
 	// (dead: 0x00754f29; alive: 0x00754e49..0x00754e65). Opening it
 	// calls setDone(false) and, while dead, clears the submitted group.
 	// From squad states 18/19 Enter selects state 1 first; it does not close.
+	// The level's HUD under the menu: --menu over a level with no soldier
+	// of ours (playTeam 0) draws none, but a game joined from the menu has
+	// playTeam 0 too (its soldier is the server's) and its HUD all the same
+	// (live R4: a menu join of a retail server had no HUD and no spawn screen).
+	constexpr bool levelHudShown(bool menuLoaded, int playTeam, bool joined)
+	{
+		return !menuLoaded || playTeam != 0 || joined;
+	}
+
 	constexpr bool deploymentConfirmPressed(bool doneButton, bool enterPressed, bool screenShown, bool squadTab = false)
 	{
 		return doneButton || (enterPressed && screenShown && !squadTab);
@@ -47,10 +56,12 @@ namespace dice::main {
 
 	// The centred killed lines (KilledState, HudElementsKilled.con) of a dead or downed local player: shown
 	// while the spawn screen is closed (it has its own timer bar, SpawnInfoString).
-	// A player who never died (the initial deployment) has no timer.
-	constexpr bool killedInfoShown(bool manDown, float respawnIn, bool open, bool hiddenWhileDead)
+	// A player who never spawned (the initial deployment) has none: no death set them (0x007518d0's event 8,
+	// 0x007516c0 / 0x007517c0), though a retail server has a joining player wait out a spawn time all the same
+	// (T5: the player's spawn tick 14 s ahead of the server's on joining).
+	constexpr bool killedInfoShown(bool manDown, float respawnIn, bool open, bool hiddenWhileDead, bool neverSpawned = false)
 	{
-		return (manDown || respawnIn > 0.0f) && !deploymentScreenShown(false, open, hiddenWhileDead);
+		return !neverSpawned && (manDown || respawnIn > 0.0f) && !deploymentScreenShown(false, open, hiddenWhileDead);
 	}
 
 	// A press that began on the spawn screen or a menu stays theirs until released: the DONE

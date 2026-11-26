@@ -11,8 +11,12 @@
 #include "Main/DisplayModes.h"
 #include "Main/MenuBindings.h"
 #include "Main/MenuGameState.h"
+#include "Main/MenuSignIn.h"
+#include "Main/MenuSingleplayBots.h"
 #include "Main/SettingsObjects.h"
 #include "Net/Demo.h"
+#include "Net/OnlineConfig.h"
+#include "Net/OpenSpyEmulator.h"
 #include "TestMain.h"
 #include "UI/Player/Player.h"
 
@@ -46,6 +50,29 @@ struct Fake {
 	{
 		menu::MenuServices s;
 		s.checkOnline = [this] { return reachable; };
+		// CREATE NEW ACCOUNT's connection, terms and countries: there.
+		s.prepareAccount = [] {
+			menu::AccountReply reply;
+			reply.termsOfService = "The terms.";
+			return reply;
+		};
+		// RETRIEVE DETAILS: mailed for the tester, else not found.
+		s.retrieveAccountName = [](const std::string& email) {
+			menu::AccountReply reply;
+			if (email != "tester@example.invalid") {
+				reply.error = 21;
+				reply.failedRequest = "SendAccountName";
+			}
+			return reply;
+		};
+		s.retrievePassword = [](const std::string& name) {
+			menu::AccountReply reply;
+			if (name != "tester") {
+				reply.error = 21;
+				reply.failedRequest = "SendPassword";
+			}
+			return reply;
+		};
 		s.loginAccount = [this](const std::string& name, const std::string& password) {
 			++logins;
 			menu::AccountReply r;
@@ -100,6 +127,31 @@ TEST(MenuBindings_ErrorCodes)
 	CHECK(std::string(menu::profileErrorKey(8)) == "LOCERROR_passwordwrong");
 	CHECK(std::string(menu::profileErrorKey(15)) == "LOCERROR_accountnotfound");
 	CHECK(std::string(menu::profileErrorKey(39)) == "LOCERROR_unhandled");
+}
+
+// A login made on the command line before the menu (--login with --menu):
+// the menu starts logged in to the account as that soldier, its login (the
+// profile, the name checksum and the ticket) the one a join shows the
+// server. T3 (--online --login --menu) logged in and quit before the menu.
+TEST(MenuBindings_CommandLineLoginCarriesIntoTheMenu)
+{
+	Fake fake;
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, fake.services());
+	avm1::Interpreter vm;
+	menu::AccountReply login;
+	login.profileId = 4242;
+	login.nameChecksum = 0x1234abcd;
+	login.loginTicket = "ticket";
+	bindings.adoptLogin("tester", {"Viper", "Cobra"}, "Cobra", login);
+	CHECK(bindings.loggedIn() && bindings.accountName() == "tester" && bindings.soldierName() == "Cobra");
+	CHECK(vm.toNumber(call(vm, natives, "dice.bf2.Profile", "getLoginStatus")) == 2);
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Profile", "isConnected")));
+	CHECK(vm.toString(call(vm, natives, "dice.bf2.Profile", "getActivePlayer")) == "Cobra");
+	CHECK(natives.listRows("soldiers").size() == 2);
+	CHECK(bindings.soldierLogin().profileId == 4242 && bindings.soldierLogin().nameChecksum == 0x1234abcd
+		&& bindings.soldierLogin().loginTicket == "ticket");
+	CHECK(fake.logins == 0); // nothing logged in again
 }
 
 // The natives' states without a movie: the polling protocols the pages use.
@@ -202,8 +254,282 @@ TEST(MenuBindings_JoinFails)
 	bindings.finishJobs();
 	CHECK(vm.toNumber(call(vm, natives, "dice.MessageHandler", "getNumMessages")) == 1);
 	CHECK(vm.toNumber(call(vm, natives, "dice.MessageHandler", "getLastType")) == 3);
-	CHECK(vm.toString(call(vm, natives, "dice.MessageHandler", "getLastText")) == "serverfull");
-	CHECK(bindings.joinOutcome() == "refused: server full");
+	// 0x1e -> 0x004b4d10's 3 -> activate reason 0xc, which mainMenu shows
+	// as LOCERROR_invalidsrvpassword (the reserved slots' password).
+	CHECK(vm.toString(call(vm, natives, "dice.MessageHandler", "getLastText")) == "invalidsrvpassword");
+	CHECK(bindings.joinOutcome().rfind("refused: server full", 0) == 0);
+}
+
+// The original's messages for a failed join (0x004b4d10 -> 0x00404780's
+// activate reason -> mainMenu's checkForMessages).
+TEST(MenuBindings_JoinFailureKeys)
+{
+	const auto refused = [](uint32_t reason) {
+		net::ConnectResult r;
+		r.outcome = net::ConnectResult::Outcome::Refused;
+		r.reason = reason;
+		return std::string(menu::MenuBindings::joinFailureKey(r));
+	};
+	CHECK(refused(0x1f) == "srvpunkbuster");
+	CHECK(refused(0x11) == "invalidsrvpassword");
+	CHECK(refused(0x16) == "banned");
+	CHECK(refused(2) == "serverfull");
+	CHECK(refused(0x17) == "olderversion" && refused(0x18) == "newerversion");
+	CHECK(refused(9) == "connectionfailed");
+	CHECK(std::string(menu::MenuBindings::joinFailureKey(net::ConnectResult {})) == "connectionfailed");
+	CHECK(std::string(net::refusalReason(0x1f)) == "PunkBuster required");
+}
+
+// With a game to make the connection (onJoin), the menu makes none of its
+// own (the original connects once, 0x00404780); the game reports a
+// failure with joinFailed.
+TEST(MenuBindings_JoinMakesOneConnection)
+{
+	Fake fake;
+	menu::MenuServices services = fake.services();
+	int probes = 0;
+	services.connectServer = [&probes](const std::string&, uint16_t) {
+		++probes;
+		return net::ConnectResult {};
+	};
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, services);
+	std::vector<std::string> lines;
+	bindings.onLog = [&lines](const std::string& line) { lines.push_back(line); };
+	int joins = 0;
+	bindings.onJoin = [&joins](const std::string&, uint16_t) { ++joins; };
+	avm1::Interpreter vm;
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Multiplay", "joinServer", {avm1::Value("10.0.0.9 17567 29900")})));
+	bindings.finishJobs();
+	CHECK(joins == 1 && probes == 0);
+	CHECK(vm.toNumber(call(vm, natives, "dice.MessageHandler", "getNumMessages")) == 0);
+	bindings.joinFailed("connection", 0, "no data from the server after the accept");
+	CHECK(vm.toNumber(call(vm, natives, "dice.MessageHandler", "getNumMessages")) == 1);
+	CHECK(vm.toString(call(vm, natives, "dice.MessageHandler", "getLastText")) == "connection");
+	CHECK(!lines.empty() && lines.back() == "10.0.0.9:17567: no data from the server after the accept");
+}
+
+namespace {
+
+// The configured services pointed at a local emulator for a test's
+// length (MenuServices::openSpy() reads them).
+struct EmulatorServices {
+	net::OpenSpyEmulator emulator;
+	net::OnlineConfig saved = net::onlineConfig();
+	bool started = false;
+	explicit EmulatorServices(const std::vector<net::EmulatorAccount>& accounts = {})
+	{
+		net::OpenSpyEmulatorOptions options;
+		options.accounts = accounts;
+		std::string error;
+		started = emulator.start(options, &error);
+		net::OnlineConfig config = saved;
+		config.online = false;
+		config.endpoints = emulator.endpoints();
+		net::setOnlineConfig(config);
+	}
+	~EmulatorServices() { net::setOnlineConfig(saved); }
+};
+
+double thisYear()
+{
+	const std::time_t now = std::time(nullptr);
+	return std::localtime(&now)->tm_year + 1900;
+}
+
+} // namespace
+
+// The account pages' natives (0x1004a020, 0x1004b5d0, 0x1004b970,
+// 0x1004baa0) through MenuServices::openSpy() against the local
+// emulator: the checks made before sending, the service's refusals as
+// the game's errors, a new account logged in, soldiers made and removed.
+TEST(MenuBindings_AccountPagesNatives)
+{
+	EmulatorServices online({net::OpenSpyEmulator::account("tester:secret@Tester")});
+	CHECK(online.started);
+	NativeRegistry natives;
+	natives.setLocalizer([](const std::string& key) {
+		return key == "LOCERROR_underage" ? std::string("At least #MIN_AGE#.") : key;
+	});
+	menu::MenuBindings bindings(natives, menu::MenuServices::openSpy());
+	std::vector<std::string> log;
+	bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+	avm1::Interpreter vm;
+	const auto profile = [&](const char* member, std::vector<avm1::Value> args = {}) {
+		return call(vm, natives, "dice.bf2.Profile", member, std::move(args));
+	};
+	const auto complete = [&] {
+		bindings.finishJobs();
+		return avm1::toBoolean(profile("isTransactionComplete"));
+	};
+	const auto lastError = [&] { return vm.toNumber(profile("getLastError")); };
+
+	CHECK(!avm1::toBoolean(call(vm, natives, "dice.bf2.Logic", "useEreg2")));
+	profile("prepareCreateMasterAccount");
+	CHECK(complete() && lastError() == 0);
+	CHECK(vm.toString(profile("getTermsOfService")).find("LOCAL OPENSPY EMULATOR") == 0);
+
+	// (name, password, again, remember, email, year, month, day, zip,
+	// country, parental email, EA mail, third-party mail)
+	const auto create = [&](const std::string& name, const std::string& password, const std::string& again, double year, double month,
+							double day, double country, const std::string& parental = "") {
+		profile("createMasterAccount",
+			{avm1::Value(name), avm1::Value(password), avm1::Value(again), avm1::Value(true), avm1::Value(name + "@example.invalid"),
+				avm1::Value(year), avm1::Value(month), avm1::Value(day), avm1::Value("12345"), avm1::Value(country),
+				avm1::Value(parental), avm1::Value(false), avm1::Value(true)});
+		return complete() ? lastError() : -1;
+	};
+	const double adult = thisYear() - 30;
+	CHECK(create("newbie", "password", "password", adult, 5, 6, 0) == 13);
+	CHECK(create("newbie", "secret1", "secret2", adult, 5, 6, 0) == 9);
+	CHECK(create("newbie", "secret1", "secret1", adult, 5, 6, -1) == 28);
+	CHECK(create("newbie", "secret1", "secret1", adult, 2, 30, 0) == 27);
+	CHECK(create("newbie", "secret1", "secret1", 1999, 2, 29, 0) == 27);
+	CHECK(create("kid", "secret1", "secret1", thisYear() - 10, 1, 1, 0) == 5);
+	CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_tooyoungtoregister");
+	CHECK(create("teen", "secret1", "secret1", thisYear() - 15, 1, 1, 0) == 5);
+	CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_parentalemailrequired");
+	// The service's: a name in use.
+	CHECK(create("tester", "secret1", "secret1", adult, 1, 1, 0) == 14);
+	CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_accountnameexists");
+	CHECK(!avm1::toBoolean(profile("isConnected")));
+
+	// Accounts: one born on a leap day, then another on the same
+	// connection (logged in as the last).
+	CHECK(create("newbie", "secret1", "secret1", 2000, 2, 29, 0) == 0);
+	CHECK(bindings.accountName() == "newbie");
+	CHECK(create("rookie", "secret1", "secret1", adult, 1, 1, 2) == 0);
+	CHECK(avm1::toBoolean(profile("isConnected")) && avm1::toBoolean(profile("isOnline")));
+	CHECK(vm.toNumber(profile("getLoginStatus")) == 2 && bindings.accountName() == "rookie");
+	CHECK(natives.listRows("soldiers").empty());
+	CHECK(vm.toString(profile("getLastOnlineUser")) == "rookie");
+
+	// Soldiers: one in use elsewhere, then four, then no more.
+	profile("createSubAccount", {avm1::Value("Tester")});
+	CHECK(complete() && lastError() == 34);
+	CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_soldiernameexists");
+	for (const char* soldier : {"Alpha", "Bravo", "Charlie", "Delta"}) {
+		profile("createSubAccount", {avm1::Value(soldier)});
+		CHECK(complete() && lastError() == 0);
+		CHECK(bindings.soldierName() == soldier && vm.toString(profile("getActivePlayer")) == soldier);
+	}
+	CHECK(natives.listRows("soldiers").size() == 4 && bindings.soldierLogin().loginTicket.size() == 24);
+	profile("createSubAccount", {avm1::Value("Echo")});
+	CHECK(complete() && lastError() == 32);
+	CHECK(vm.toString(profile("getLastErrorString")) == "TEXT_youcantcreateanymoresoldiers");
+
+	// One removed: the list follows.
+	profile("disableSubAccount", {avm1::Value("Bravo")});
+	CHECK(complete() && lastError() == 0);
+	const auto rows = natives.listRows("soldiers");
+	CHECK(rows.size() == 3 && rows[0][0] == "Alpha" && rows[1][0] == "Charlie");
+	profile("disableSubAccount", {avm1::Value("Nobody")});
+	CHECK(complete() && lastError() == 15);
+	CHECK(natives.listRows("soldiers").size() == 3);
+
+	const auto accounts = online.emulator.accounts();
+	CHECK(accounts.size() == 3 && accounts.back().name == "rookie" && accounts.back().countryCode == "GB"
+		&& accounts.back().soldiers.size() == 3);
+	for (const std::string& line : log) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
+	profile("logout");
+	bindings.finishJobs();
+}
+
+// RETRIEVE DETAILS' natives (0x1004bec0, 0x1004bf40) through
+// MenuServices::openSpy() against the local emulator: the account found
+// (the mail recorded) or not, with 0x004a1d70's errors (23 for the
+// address, 15 for the name), then the codes the cases 0x11 and 0x12 take
+// apart and the timeout, from fakes.
+TEST(MenuBindings_RetrieveDetailsNatives)
+{
+	{
+		EmulatorServices online({net::OpenSpyEmulator::account("tester:secret@Tester")});
+		CHECK(online.started);
+		NativeRegistry natives;
+		menu::MenuBindings bindings(natives, menu::MenuServices::openSpy());
+		std::vector<std::string> log;
+		bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+		avm1::Interpreter vm;
+		const auto profile = [&](const char* member, std::vector<avm1::Value> args = {}) {
+			return call(vm, natives, "dice.bf2.Profile", member, std::move(args));
+		};
+		const auto retrieve = [&](const char* native, const std::string& value) {
+			CHECK(profile(native, {avm1::Value(value)}).isUndefined());
+			bindings.finishJobs();
+			return avm1::toBoolean(profile("isTransactionComplete")) ? vm.toNumber(profile("getLastError")) : -1;
+		};
+		CHECK(retrieve("retrieveAccountName", "TESTER@example.invalid") == 0);
+		CHECK(retrieve("retrieveAccountName", "nobody@example.invalid") == 23);
+		CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_emailnotfound");
+		CHECK(retrieve("retrievePassword", "tester") == 0);
+		CHECK(retrieve("retrievePassword", "nobody") == 15);
+		CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_accountnotfound");
+		const auto mails = online.emulator.mails();
+		CHECK(mails.size() == 2 && mails[0].account == "tester" && !mails[0].password && mails[1].password);
+		// Not logged in by it.
+		CHECK(!bindings.loggedIn() && vm.toNumber(profile("getLoginStatus")) == 0);
+		for (const std::string& line : log) {
+			CHECK(line.find("nobody@") == std::string::npos);
+			std::fprintf(stderr, "  %s\n", line.c_str());
+		}
+	}
+
+	// The fakes: 142 is the address's too; another code goes through
+	// 0x004a1730 (101 -> 15, 99 -> 38); no reply in time is 3.
+	long code = 0;
+	menu::MenuServices services;
+	for (const bool password : {false, true}) {
+		(password ? services.retrievePassword : services.retrieveAccountName) = [&code, password](const std::string&) {
+			menu::AccountReply r;
+			r.error = code;
+			r.failedRequest = code ? (password ? "SendPassword" : "SendAccountName") : "";
+			return r;
+		};
+	}
+	NativeRegistry natives;
+	natives.setLocalizer([](const std::string& key) { return key; });
+	menu::MenuBindings bindings(natives, services);
+	avm1::Interpreter vm;
+	const auto retrieve = [&](const char* native, long answer) {
+		code = answer;
+		call(vm, natives, "dice.bf2.Profile", native, {avm1::Value("x")});
+		bindings.finishJobs();
+		CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Profile", "isTransactionComplete")));
+		return vm.toNumber(call(vm, natives, "dice.bf2.Profile", "getLastError"));
+	};
+	CHECK(retrieve("retrieveAccountName", 142) == 23 && retrieve("retrieveAccountName", 21) == 23);
+	CHECK(retrieve("retrievePassword", 142) == 39 && retrieve("retrievePassword", 21) == 15);
+	CHECK(retrieve("retrieveAccountName", 101) == 15 && retrieve("retrievePassword", 99) == 38);
+	CHECK(retrieve("retrieveAccountName", -0x66) == 3);
+	CHECK(vm.toString(call(vm, natives, "dice.bf2.Profile", "getLastErrorString")) == "LOCERROR_servertimeout");
+	CHECK(retrieve("retrievePassword", 0) == 0);
+}
+
+// Without --online the sign-in's "unreachable" says why: a public host is
+// refused (nothing is contacted), the local emulator isn't running.
+TEST(MenuBindings_UnreachableSaysOnline)
+{
+	const net::OnlineConfig saved = net::onlineConfig();
+	net::OnlineConfig config = saved;
+	config.online = false;
+	config.endpoints.fesl = {"fesl.openspy.net", 18301};
+	net::setOnlineConfig(config);
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, menu::MenuServices::openSpy());
+	std::vector<std::string> log;
+	bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+	avm1::Interpreter vm;
+	call(vm, natives, "dice.bf2.Profile", "checkOnlineStatus", {avm1::Value(true)});
+	bindings.finishJobs();
+	CHECK(!avm1::toBoolean(call(vm, natives, "dice.bf2.Profile", "isOnline")));
+	CHECK(log.size() == 1 && log[0].find("account service unreachable: fesl.openspy.net") == 0
+		&& log[0].find("needs --online") != std::string::npos);
+	net::setOnlineConfig(saved);
+	for (const std::string& line : log) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
 }
 
 namespace {
@@ -370,6 +696,311 @@ TEST(MenuBindings_MainMenu)
 	CHECK(menu.player.scriptErrors().empty());
 }
 
+// The login page's CREATE NEW ACCOUNT (the terms page) and RETRIEVE DETAILS,
+// each left by its DECLINE/BACK button: the clip goes back to its "online"
+// frame, where the login page's buttons come back where they were, with
+// their labels, and work. (The terms page's ACCEPT and the retrieve page's
+// two buttons are the login page's button symbol at the login page's
+// depths; the backward goto has to place them anew, as SwiffPlayer does.)
+TEST(MenuBindings_LoginPageSubpagesAndBack)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Fake fake;
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), fake.services());
+	CHECK(menu.load(gameDir));
+	menu.run(3);
+
+	using Layout = std::map<std::string, std::string>;
+	const auto layout = [&menu] {
+		Layout out;
+		for (const auto& c : menu.player.clickables()) {
+			if (c.target.find(".login.") != std::string::npos) {
+				char where[64];
+				std::snprintf(where, sizeof(where), "%.0f,%.0f %.0fx%.0f", c.x, c.y, c.width, c.height);
+				out[c.target] = where;
+			}
+		}
+		return out;
+	};
+	const auto labels = [&menu] {
+		return menu.text("login.btnLogin.label") + "|" + menu.text("login.btnCreateAccount.label") + "|" +
+			menu.text("login.BUTTON_retrievedetails.label");
+	};
+	const Layout loginPage = layout();
+	const std::string loginLabels = labels();
+	const std::string frame = menu.text("login._currentframe");
+	CHECK(loginPage.count("_level0.login.btnCreateAccount") == 1);
+	CHECK(loginPage.count("_level0.login.BUTTON_retrievedetails") == 1);
+
+	// The terms page, declined.
+	CHECK(menu.click("login.btnCreateAccount"));
+	menu.run(0.5);
+	bindings.finishJobs(); // prepareCreateMasterAccount's answer
+	menu.run(3);
+	CHECK(layout().count("_level0.login.btnAccept") == 1);
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(menu.text("login._currentframe") == frame);
+	CHECK(layout() == loginPage);
+	CHECK(labels() == loginLabels);
+	CHECK(menu.player.evaluate("login.btnAccept").isUndefined());
+
+	// The retrieve page, left by its BACK.
+	CHECK(menu.click("login.BUTTON_retrievedetails"));
+	menu.run(3);
+	CHECK(layout().count("_level0.login.btnRetrieveAccountName") == 1);
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(menu.text("login._currentframe") == frame);
+	CHECK(layout() == loginPage);
+	CHECK(labels() == loginLabels);
+	CHECK(menu.player.evaluate("login.btnRetrieveAccountName").isUndefined());
+	CHECK(menu.player.evaluate("login.HEADER_retrieveaccount").isUndefined());
+
+	// Both again, then the page still logs in: the soldier list.
+	CHECK(menu.click("login.btnCreateAccount"));
+	menu.run(0.5);
+	bindings.finishJobs(); // prepareCreateMasterAccount's answer
+	menu.run(3);
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(menu.click("login.BUTTON_retrievedetails"));
+	menu.run(3);
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(layout() == loginPage);
+	CHECK(menu.click("login.mcAccountName.mcInput.inputField"));
+	menu.type("tester");
+	CHECK(menu.click("login.mcPassword.mcInput.inputField"));
+	menu.type("secret");
+	CHECK(menu.click("login.btnLogin"));
+	menu.run(0.5);
+	bindings.finishJobs();
+	menu.run(3);
+	CHECK(bindings.loggedIn() && bindings.accountName() == "tester");
+	CHECK(menu.text("login.ScrollTainer.m_mcContainer.contents.holder_list.holder_list.row0.cell0.text") == "Ghost");
+	for (const std::string& e : menu.player.scriptErrors()) {
+		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
+	}
+	CHECK(menu.player.scriptErrors().empty());
+}
+
+// The shipped menu with a command-line login (--login with --menu): once it
+// shows its login page, it goes on to the main page as that soldier, as
+// after its own soldier login, the account connected.
+TEST(MenuBindings_AdoptedLoginOpensTheMainPage)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Fake fake;
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), fake.services());
+	menu::AccountReply login;
+	login.profileId = 4242;
+	bindings.adoptLogin("tester", {"Ghost", "Viper"}, "Ghost", login);
+	CHECK(menu.load(gameDir));
+	bool left = false;
+	for (int i = 0; i < 90 && !left; ++i) {
+		menu.run(1 / 30.0);
+		const bool onLogin = avm1::toBoolean(menu.player.evaluate("login._visible"));
+		bindings.showAdoptedLogin(menu.player);
+		left = onLogin;
+	}
+	CHECK(left);
+	menu.run(3);
+	bindings.showAdoptedLogin(menu.player); // once only
+	CHECK(menu.text("start._visible") == "true" && menu.text("login._visible") != "true");
+	CHECK(menu.text("bIsConnected") == "true" && bindings.soldierName() == "Ghost" && fake.logins == 0);
+}
+
+// The shipped menu's account pages against the local emulator (through
+// MenuServices::openSpy()): CREATE NEW EA ACCOUNT on the login page, the
+// terms, the form with a country from GetCountryList, then the soldier
+// page with CREATE NEW SOLDIER enabled, a soldier made, and the main page
+// as that soldier.
+TEST(MenuBindings_CreateAccountPages)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	EmulatorServices online;
+	CHECK(online.started);
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), menu::MenuServices::openSpy());
+	std::vector<std::string> log;
+	bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+	CHECK(menu.load(gameDir));
+	// The pages poll the workers from their update manager.
+	const auto settle = [&](double seconds) {
+		menu.run(0.3);
+		bindings.finishJobs();
+		menu.run(seconds);
+	};
+	const auto field = [&](const std::string& name, const std::string& text) {
+		CHECK(menu.click("login." + name + ".mcInput.inputField"));
+		for (const char ch : text) {
+			// '.' by its own key (46, its code, is Delete).
+			const int key = ch == '.' ? 0xbe : std::toupper(static_cast<unsigned char>(ch));
+			menu.player.keyDown(key, static_cast<uint8_t>(ch));
+			menu.player.keyUp(key);
+		}
+		menu.run(0.1);
+	};
+	settle(3);
+
+	// The terms (GetTos's, made text) and ACCEPT.
+	CHECK(menu.click("login.btnCreateAccount"));
+	settle(2);
+	const std::string terms = menu.text("login.mcTosScroll.m_mcContainer.contents.mcTerms.m_mcLabel.labelTextField.text");
+	std::fprintf(stderr, "terms shown: %s\n", terms.c_str());
+	CHECK(terms.find("LOCAL OPENSPY EMULATOR") != std::string::npos);
+	CHECK(menu.click("login.btnAccept"));
+	settle(2);
+
+	// The form: the third country (GetCountryList's United Kingdom).
+	CHECK(menu.click("login.mcCountry.mcSelectBox"));
+	settle(1);
+	const std::string countries = "login.mcCountry.m_mcContainer.contents.holder_list.holder_list.";
+	CHECK(menu.text(countries + "row0.cell0.text") == "United States");
+	CHECK(menu.click(countries + "row2"));
+	settle(0.5);
+	field("mcAccountName", "newbie");
+	field("mcPassword", "secret1");
+	field("mcPasswordRetype", "secret1");
+	field("mcEmail", "newbie@example.invalid");
+	field("mcBirthYear", "1990");
+	field("mcBirthMonth", "5");
+	field("mcBirthDay", "17");
+	field("mcZip", "12345");
+	CHECK(menu.click("login.btnCreate"));
+	settle(3);
+
+	// The soldier page of the new account: no soldiers, CREATE NEW
+	// SOLDIER enabled (the page enables it when _root.bIsOnline, which the
+	// form's success sets, and Profile.isOnline() hold).
+	CHECK(bindings.loggedIn() && bindings.accountName() == "newbie");
+	CHECK(menu.text("bIsOnline") == "true");
+	CHECK(menu.text("login.btnCreateSoldier.isEnabled") == "true");
+	CHECK(menu.player.natives().listRows("soldiers").empty());
+	const auto accounts = online.emulator.accounts();
+	CHECK(accounts.size() == 1);
+	if (accounts.size() == 1) {
+		CHECK(accounts[0].name == "newbie" && accounts[0].password == "secret1" && accounts[0].countryCode == "GB");
+		CHECK(accounts[0].dobYear == 1990 && accounts[0].dobMonth == 5 && accounts[0].dobDay == 17);
+		CHECK(accounts[0].email == "newbie@example.invalid" && accounts[0].zipCode == "12345");
+	}
+
+	// A soldier: made, logged in, and the main page.
+	CHECK(menu.click("login.btnCreateSoldier"));
+	settle(2);
+	field("mcSoldier", "Rookie");
+	CHECK(menu.click("login.btnCreateSoldier"));
+	settle(5);
+	CHECK(bindings.soldierName() == "Rookie" && bindings.soldierLogin().loginTicket.size() == 24);
+	CHECK(menu.text("start._visible") == "true");
+	CHECK(online.emulator.accounts().at(0).soldiers.size() == 1 && online.emulator.gpLogins() == 1);
+	for (const std::string& line : log) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
+	for (const std::string& e : menu.player.scriptErrors()) {
+		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
+	}
+	CHECK(menu.player.scriptErrors().empty());
+}
+
+// The shipped menu's RETRIEVE DETAILS against the local emulator: the
+// login page's button, an address typed and RETRIEVE ACCOUNT NAME (the
+// "contacting" popup, then ACCOUNT INFORMATION SENT), an unknown account
+// name and RETRIEVE ACCOUNT PASSWORD (RETRIEVE ACCOUNT ERROR with
+// LOCERROR_accountnotfound), each popup closed by OK, then BACK to a
+// login page that logs in.
+TEST(MenuBindings_RetrieveDetailsPages)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	EmulatorServices online({net::OpenSpyEmulator::account("tester:secret@Tester")});
+	CHECK(online.started);
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), menu::MenuServices::openSpy());
+	std::vector<std::string> log;
+	bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+	CHECK(menu.load(gameDir));
+	const auto settle = [&](double seconds) {
+		menu.run(0.3);
+		bindings.finishJobs();
+		menu.run(seconds);
+	};
+	const auto field = [&](const std::string& name, const std::string& text) {
+		CHECK(menu.click("login." + name + ".mcInput.inputField"));
+		for (const char ch : text) {
+			const int key = ch == '.' ? 0xbe : std::toupper(static_cast<unsigned char>(ch));
+			menu.player.keyDown(key, static_cast<uint8_t>(ch));
+			menu.player.keyUp(key);
+		}
+		menu.run(0.1);
+	};
+	settle(3);
+	const std::string frame = menu.text("login._currentframe");
+
+	CHECK(menu.click("login.BUTTON_retrievedetails"));
+	menu.run(3);
+	CHECK(!menu.player.evaluate("login.btnRetrieveAccountName").isUndefined());
+	CHECK(!menu.player.evaluate("login.btnRetrieveAccountPassword").isUndefined());
+
+	// The address: sent, the popup says so.
+	field("mcEmail", "tester@example.invalid");
+	CHECK(menu.click("login.btnRetrieveAccountName"));
+	settle(2);
+	CHECK(menu.text("sErrorLocTextHeader") == "HEADER_accountretrieved");
+	CHECK(menu.text("sErrorLocText") == "TEXT_accountretrieved");
+	const auto mails = online.emulator.mails();
+	CHECK(mails.size() == 1 && mails[0].to == "tester@example.invalid" && mails[0].account == "tester" && !mails[0].password);
+	CHECK(menu.click("MessageHandler.btnOk"));
+	menu.run(1);
+
+	// An account nobody has: the error popup with the game's text.
+	field("mcAccountName", "nobody");
+	CHECK(menu.click("login.btnRetrieveAccountPassword"));
+	settle(2);
+	CHECK(menu.text("sErrorLocTextHeader") == "HEADER_retrieveaccounterror");
+	CHECK(menu.text("sErrorLocText") == menu.strings.text("LOCERROR_accountnotfound"));
+	CHECK(online.emulator.mails().size() == 1);
+	CHECK(menu.click("MessageHandler.btnOk"));
+	menu.run(1);
+
+	// BACK: the login page, which still logs in.
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(menu.text("login._currentframe") == frame);
+	CHECK(menu.player.evaluate("login.btnRetrieveAccountName").isUndefined());
+	CHECK(menu.click("login.mcAccountName.mcInput.inputField"));
+	menu.type("tester");
+	CHECK(menu.click("login.mcPassword.mcInput.inputField"));
+	menu.type("secret");
+	CHECK(menu.click("login.btnLogin"));
+	settle(3);
+	CHECK(bindings.loggedIn() && bindings.accountName() == "tester");
+	CHECK(menu.text("login.ScrollTainer.m_mcContainer.contents.holder_list.holder_list.row0.cell0.text") == "Tester");
+	for (const std::string& line : log) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
+	for (const std::string& e : menu.player.scriptErrors()) {
+		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
+	}
+	CHECK(menu.player.scriptErrors().empty());
+	call(*menu.player.interpreter(), menu.player.natives(), "dice.bf2.Profile", "logout");
+	bindings.finishJobs();
+}
+
 TEST(MenuBindings_StartGame)
 {
 	Fake fake;
@@ -417,6 +1048,153 @@ TEST(MenuBindings_StartGame)
 		CHECK(started->maps[0].level == "Camp_Gibraltar_Coop" && started->maps[0].gameMode == "gpm_sp"
 			&& started->maps[0].size == 32);
 		CHECK(started->ticketRatio == 200 && started->bots == 8 && started->botSkill == 0.75f);
+	}
+}
+
+// enhanced.singleplayAllModes: the singleplayer page lists every mode and
+// size, each row naming its mode, and a chosen map starts in its own mode.
+// Off (or on another page's filter) the page keeps to gpm_sp, as retail.
+TEST(MenuBindings_SingleplayAllModes)
+{
+	Fake fake;
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, fake.services());
+	std::optional<menu::GameSetup> started;
+	bindings.onStartGame = [&started](const menu::GameSetup& setup) { started = setup; };
+	bool allModes = false;
+	bindings.singleplayAllModes = [&allModes] { return allModes; };
+	bindings.setMaps({{"Suez_Canal", "gpm_ti", 48}, {"Suez_Canal", "gpm_sp", 32}, {"Minsk", "gpm_cq", 16}});
+	avm1::Interpreter vm;
+	const auto& available = natives.listRows("mapListAvailable");
+	const auto image = [&](const char* id) {
+		return vm.toString(call(vm, natives, "dice.bf2.Multiplay", "getMapImage", {avm1::Value(id)}));
+	};
+
+	call(vm, natives, "dice.bf2.Multiplay", "setFilterGameMode", {avm1::Value("gpm_sp")});
+	CHECK(available.size() == 1 && available[0][0] == "Suez Canal - 32");
+
+	allModes = true;
+	call(vm, natives, "dice.bf2.Multiplay", "setFilterGameMode", {avm1::Value("gpm_sp")});
+	CHECK(available.size() == 3);
+	CHECK(available.size() == 3 && available[0][0] == "Minsk - 16 - gpm_cq");
+	CHECK(available.size() == 3 && available[1][0] == "Suez Canal - 32 - gpm_sp");
+	CHECK(available.size() == 3 && available[2][0] == "Suez Canal - 48 - gpm_ti");
+	CHECK(image("Suez_Canal 32") == "/Levels/Suez_Canal/Info/gpm_sp_32_preview.png");
+	CHECK(image("Suez_Canal 48") == "/Levels/Suez_Canal/Info/gpm_ti_48_preview.png");
+
+	call(vm, natives, "dice.bf2.Multiplay", "addMapIndexToMapList", {avm1::Value(2)});
+	CHECK(natives.listRows("mapListChosen").size() == 1 && natives.listRows("mapListChosen")[0][0] == "Suez Canal - 48 - gpm_ti");
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Multiplay", "createServer")));
+	CHECK(started && started->maps.size() == 1);
+	if (started && !started->maps.empty()) {
+		CHECK(started->maps[0].level == "Suez_Canal" && started->maps[0].gameMode == "gpm_ti" && started->maps[0].size == 48);
+	}
+
+	// Another page's filter is left as it was.
+	call(vm, natives, "dice.bf2.Multiplay", "setFilterGameMode", {avm1::Value("gpm_cq")});
+	CHECK(available.size() == 1 && available[0][0] == "Minsk - 16");
+}
+
+// enhanced.singleplayBotCount's rule (playersForMap): min(target, the
+// map's size) players with you counted, so one bot less; per map. Without
+// a target, retail's MaxBots less you on every map.
+TEST(MenuBindings_SingleplayBotCountRule)
+{
+	menu::GameSetup setup;
+	const auto bots = [&setup](int size) { return menu::playersForMap(setup, size).bots; };
+	const auto maxPlayers = [&setup](int size) { return menu::playersForMap(setup, size).maxPlayers; };
+
+	// Retail (no target): the page's 16 with you, 16 players, every size.
+	setup.bots = 16;
+	setup.maxPlayers = 16;
+	setup.botsIncludeHumans = true;
+	for (int size : {16, 32, 64}) {
+		CHECK(bots(size) == 15 && maxPlayers(size) == 16);
+	}
+	setup.botsIncludeHumans = false;
+	CHECK(bots(64) == 16 && maxPlayers(64) == 16);
+	setup.botsIncludeHumans = true;
+
+	// A target above every size: each map full.
+	setup.playerTarget = 64;
+	CHECK(bots(16) == 15 && maxPlayers(16) == 16);
+	CHECK(bots(32) == 31 && maxPlayers(32) == 32);
+	CHECK(bots(64) == 63 && maxPlayers(64) == 64);
+	// Below: the target, whatever the size.
+	setup.playerTarget = 24;
+	CHECK(bots(16) == 15);
+	CHECK(bots(32) == 23 && maxPlayers(32) == 24);
+	CHECK(bots(64) == 23 && maxPlayers(64) == 24);
+	// The page's maximum is only raised, never lowered.
+	setup.maxPlayers = 64;
+	CHECK(bots(32) == 23 && maxPlayers(32) == 64);
+	setup.maxPlayers = 16;
+	// Just you: no bots.
+	setup.playerTarget = 1;
+	CHECK(bots(16) == 0 && bots(64) == 0 && maxPlayers(64) == 16);
+	// An unknown size caps nothing.
+	setup.playerTarget = 40;
+	CHECK(bots(0) == 39);
+
+	// Without MaxBotsIncludeHumans the target counts the bots alone, still
+	// with room for you on the map.
+	setup.botsIncludeHumans = false;
+	setup.playerTarget = 24;
+	CHECK(bots(16) == 15 && bots(32) == 24 && bots(64) == 24);
+	CHECK(maxPlayers(32) == 25);
+	setup.playerTarget = 64;
+	CHECK(bots(64) == 63 && maxPlayers(64) == 64);
+	CHECK(bots(0) == 64);
+}
+
+// The target's setter and getter (1..64, saved by name) and the setup it
+// feeds: only with the option on and only for the singleplayer page's
+// startServer (setSingleplayStarting); otherwise retail's.
+TEST(MenuBindings_SingleplayBotCountSetup)
+{
+	Fake fake;
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, fake.services());
+	bindings.setMaps({{"Belgrade", "gpm_sp", 16}, {"Camp_Gibraltar_Coop", "gpm_sp", 32}});
+	avm1::Interpreter vm;
+	std::optional<menu::GameSetup> started;
+	bindings.onStartGame = [&started](const menu::GameSetup& setup) { started = setup; };
+
+	CHECK(bindings.singleplayPlayers() == menu::MenuBindings::kSingleplayPlayersDefault);
+	bindings.setSingleplayPlayers(24);
+	CHECK(bindings.singleplayPlayers() == 24);
+	CHECK(bindings.setting("GeneralSettings.SingleplayBotCount", 0) == 24);
+	bindings.setSingleplayPlayers(0);
+	CHECK(bindings.singleplayPlayers() == 1);
+	bindings.setSingleplayPlayers(200);
+	CHECK(bindings.singleplayPlayers() == 64);
+	bindings.setSingleplayPlayers(24);
+
+	// The page's own settings at startServer.
+	call(vm, natives, "dice.bf2.GeneralSettings", "setMaxBots", {avm1::Value(16)});
+	call(vm, natives, "dice.bf2.ServerSettings", "setMaxPlayers", {avm1::Value(16)});
+	call(vm, natives, "dice.bf2.Multiplay", "setFilterGameMode", {avm1::Value("gpm_sp")});
+	call(vm, natives, "dice.bf2.Multiplay", "addMapIndexToMapList", {avm1::Value(1)});
+	call(vm, natives, "dice.bf2.Multiplay", "addMapIndexToMapList", {avm1::Value(0)});
+
+	// Off (unset): retail.
+	bindings.setSingleplayStarting(true);
+	CHECK(bindings.gameSetup().playerTarget == 0);
+	bool on = false;
+	bindings.singleplayBotCount = [&on] { return on; };
+	CHECK(bindings.gameSetup().playerTarget == 0);
+	// On, but not the singleplayer page's start (the create-server page).
+	on = true;
+	bindings.setSingleplayStarting(false);
+	CHECK(bindings.gameSetup().playerTarget == 0);
+	// On, from the page: the target, each map's count from its own size.
+	bindings.setSingleplayStarting(true);
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Multiplay", "createServer")));
+	bindings.setSingleplayStarting(false);
+	CHECK(started && started->playerTarget == 24 && started->bots == 16 && started->maps.size() == 2);
+	if (started && started->maps.size() == 2) {
+		CHECK(menu::playersForMap(*started, started->maps[0].size).bots == 23); // the 32
+		CHECK(menu::playersForMap(*started, started->maps[1].size).bots == 15); // the 16
 	}
 }
 
@@ -611,6 +1389,226 @@ TEST(MenuBindings_InstantAction)
 	menu.run(1);
 	CHECK(menu.click("singleplay.mc_singleplayer.btnInstantAction"));
 	CHECK(!menu.click("singleplay.mc_singleplayer.btnDisconnect2"));
+	for (const std::string& e : menu.player.scriptErrors()) {
+		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
+	}
+	CHECK(menu.player.scriptErrors().empty());
+}
+
+// --menu with +level: startLevel starts the installed spelling of the
+// level in its mode at the nearest size, the profile's settings with the
+// command line's bots, skill and time limit over them; a level or a mode
+// that isn't installed starts nothing.
+TEST(MenuBindings_StartLevel)
+{
+	Fake fake;
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, fake.services());
+	std::optional<menu::GameSetup> started;
+	bindings.onStartGame = [&started](const menu::GameSetup& setup) { started = setup; };
+	bindings.setMaps({{"Cerbere_Landing", "gpm_sp", 16}, {"Cerbere_Landing", "gpm_sp", 32}, {"Cerbere_Landing", "gpm_cq", 64},
+		{"Minsk", "gpm_ti", 48}});
+	avm1::Interpreter vm;
+	call(vm, natives, "dice.bf2.GeneralSettings", "setMaxBots", {avm1::Value(8)});
+	call(vm, natives, "dice.bf2.GeneralSettings", "setBotSkill", {avm1::Value(0.25)});
+	call(vm, natives, "dice.bf2.ServerSettings", "setTicketRatio", {avm1::Value(150)});
+
+	menu::MenuBindings::LevelStart start;
+	start.map = {"nowhere", "gpm_cq", 16};
+	CHECK(!bindings.startLevel(start));
+	start.map = {"cerbere_landing", "gpm_ti", 16};
+	CHECK(!bindings.startLevel(start));
+	CHECK(!started);
+
+	// The profile's settings: MaxBots counts the player.
+	start.map = {"cerbere_landing", "GPM_SP", 20};
+	CHECK(bindings.startLevel(start));
+	CHECK(started && started->maps.size() == 1);
+	if (started && started->maps.size() == 1) {
+		CHECK(started->maps[0].level == "Cerbere_Landing" && started->maps[0].gameMode == "gpm_sp" && started->maps[0].size == 16);
+		CHECK(started->bots == 8 && started->botsIncludeHumans && started->botSkill == 0.25f && started->ticketRatio == 150);
+		CHECK(menu::playersForMap(*started, 16).bots == 7);
+	}
+
+	// The command line's: that many bots, its skill and time limit.
+	started.reset();
+	start.map = {"Cerbere_Landing", "gpm_sp", 28};
+	start.bots = 40;
+	start.botSkill = 0.75f;
+	start.timeLimit = 600;
+	CHECK(bindings.startLevel(start));
+	if (started && started->maps.size() == 1) {
+		CHECK(started->maps[0].size == 32);
+		const menu::MapPlayers players = menu::playersForMap(*started, 32);
+		CHECK(players.bots == 40 && players.maxPlayers >= 41);
+		CHECK(started->botSkill == 0.75f && started->timeLimit == 600);
+	}
+	start.bots = 0;
+	CHECK(bindings.startLevel(start));
+	CHECK(started && menu::playersForMap(*started, 32).bots == 0);
+}
+
+// The shipped menu for a direct start: the game logs in on the login page
+// (offline, the account's first soldier), opens the singleplayer page, and
+// the level it starts is the menu's game: DISCONNECT where instant action
+// was, and leaving the game gives the page back.
+TEST(MenuBindings_DirectStartSignIn)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Fake fake;
+	fake.reachable = false;
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), fake.services());
+	bindings.setMaps({{"Belgrade", "gpm_sp", 16}, {"Cerbere_Landing", "gpm_sp", 16}});
+	std::optional<menu::GameSetup> started;
+	bindings.onStartGame = [&started](const menu::GameSetup& setup) { started = setup; };
+	CHECK(menu.load(gameDir));
+	CHECK(bindings.defaultLoginName().empty());
+	CHECK(menu::signInForDirectStart(menu.player, bindings, "Tester"));
+	CHECK(bindings.loggedIn() && bindings.offlineMode() && bindings.soldierName() == "Tester");
+	CHECK(bindings.defaultLoginName() == "Tester");
+	CHECK(menu::showSingleplayPage(menu.player));
+
+	menu::MenuBindings::LevelStart start;
+	start.map = {"cerbere_landing", "gpm_sp", 16};
+	start.bots = 5;
+	CHECK(bindings.startLevel(start));
+	CHECK(started && !started->maps.empty() && started->maps[0].level == "Cerbere_Landing");
+	menu::updateMenuGameState(menu.player, bindings, true);
+	menu.run(1);
+	CHECK(!menu.click("singleplay.mc_singleplayer.btnInstantAction"));
+	bool disconnected = false;
+	bindings.onDisconnect = [&] { disconnected = true; };
+	CHECK(menu.click("singleplay.mc_singleplayer.btnDisconnect"));
+	menu.run(1);
+	CHECK(disconnected);
+	menu::updateMenuGameState(menu.player, bindings, false);
+	menu.run(1);
+	CHECK(menu.click("singleplay.mc_singleplayer.btnInstantAction"));
+	for (const std::string& e : menu.player.scriptErrors()) {
+		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
+	}
+	CHECK(menu.player.scriptErrors().empty());
+}
+
+// enhanced.singleplayBotCount on the shipped singleplayer page: off, the
+// page is retail's (no slider, 16 players); on, a MAX PLAYERS slider
+// beside the bot skill, dragged with the mouse, whose target the playlist
+// and instant action start with; off again, the page is retail's again.
+TEST(MenuBindings_SingleplayBotCountPage)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Fake fake;
+	fake.reachable = false;
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), fake.services());
+	bindings.setMaps({{"Belgrade", "gpm_sp", 16}, {"Suez_Canal", "gpm_sp", 32}});
+	std::optional<menu::GameSetup> started;
+	bindings.onStartGame = [&started](const menu::GameSetup& setup) { started = setup; };
+	bool on = false;
+	bindings.singleplayBotCount = [&on] { return on; };
+	menu.player.setTickHook([&bindings](Player& player) { menu::updateSingleplayBotCount(player, bindings); });
+	CHECK(menu.load(gameDir));
+	menu.run(3);
+	CHECK(menu.click("login.mcAccountName.mcInput.inputField"));
+	menu.type("tester");
+	CHECK(menu.click("login.btnLogin"));
+	menu.run(0.5);
+	bindings.finishJobs();
+	menu.run(2);
+	CHECK(menu.click("MessageHandler.btnOk"));
+	menu.run(2);
+	CHECK(menu.click("login.ScrollTainer.m_mcContainer.contents.holder_list.holder_list.row0"));
+	CHECK(menu.click("login.btnLogin"));
+	menu.run(5);
+	CHECK(menu.click("FlashMenu.btnSingleplay"));
+	menu.run(3);
+	const std::string page = "singleplay.mc_singleplayer";
+	const auto shown = [&] { return menu.player.evaluate(page + ".mcBotCount").isObject(); };
+	const auto thumb = [&]() -> std::optional<Player::Clickable> {
+		for (const auto& c : menu.player.clickables()) {
+			if (c.target == "_level0." + page + ".mcBotCount.mcSliderContainer.mcSlider") {
+				return c;
+			}
+		}
+		return std::nullopt;
+	};
+	avm1::Interpreter& vm = *menu.player.interpreter();
+	CHECK(!shown());
+	CHECK(!thumb());
+
+	on = true;
+	menu.run(0.1);
+	CHECK(shown());
+	CHECK(menu.text(page + ".mcBotCountNumber.m_mcLabel.labelTextField.text") == "16");
+	// Beside the bot skill: on its slider's line, right of it.
+	std::optional<Player::Clickable> skill;
+	for (const auto& c : menu.player.clickables()) {
+		if (c.target == "_level0." + page + ".mcBotSkill.mcSliderContainer.mcSlider") {
+			skill = c;
+		}
+	}
+	const std::optional<Player::Clickable> before = thumb();
+	CHECK(skill && before && std::fabs(before->y - skill->y) < 1 && before->x > skill->x + 150);
+
+	// Dragged to the right end with the mouse: 64 players.
+	if (before) {
+		const float x = before->x + before->width / 2, y = before->y + before->height / 2;
+		menu.player.mouseMove(x, y);
+		menu.player.mouseDown();
+		for (int k = 1; k <= 8; ++k) {
+			menu.run(0.05);
+			menu.player.mouseMove(x + k * 40, y);
+		}
+		menu.run(1);
+		menu.player.mouseUp();
+		menu.run(0.1);
+	}
+	CHECK(bindings.singleplayPlayers() == 64);
+	CHECK(menu.text(page + ".mcBotCountNumber.m_mcLabel.labelTextField.text") == "64");
+	// Set as the page sets its sliders: 24.
+	const avm1::Value slider = menu.player.evaluate(page + ".mcBotCount");
+	vm.callMember(slider, "setPercent", {avm1::Value(23.0 / 63.0)});
+	vm.callMember(menu.player.evaluate(page), "adjustBotCount", {});
+	CHECK(bindings.singleplayPlayers() == 24);
+	CHECK(menu.text(page + ".mcBotCountNumber.m_mcLabel.labelTextField.text") == "24");
+
+	// START PLAYLIST with the 32 map: the target goes with the game.
+	vm.callMember(menu.player.evaluate(page), "addMap", {avm1::Value(1)});
+	menu.run(0.5);
+	CHECK(menu.click(page + ".btnStartPlaylist"));
+	menu.run(1);
+	CHECK(started && started->playerTarget == 24 && !started->maps.empty());
+	if (started && !started->maps.empty()) {
+		CHECK(started->maps[0].level == "Suez_Canal" && menu::playersForMap(*started, started->maps[0].size).bots == 23);
+	}
+	// The create-server page's createServer, outside the page's start: retail.
+	CHECK(bindings.gameSetup().playerTarget == 0);
+	// Instant action (through the page's startServer too).
+	started.reset();
+	CHECK(menu.click(page + ".btnInstantAction"));
+	menu.run(1);
+	CHECK(menu.click("MessageHandler.btnOk"));
+	menu.run(1);
+	CHECK(started && started->playerTarget == 24);
+
+	// Off again: the slider goes and the page starts as retail's.
+	on = false;
+	menu.run(0.1);
+	CHECK(!shown());
+	CHECK(!thumb());
+	started.reset();
+	vm.callMember(menu.player.evaluate(page), "addMap", {avm1::Value(1)});
+	menu.run(0.5);
+	CHECK(menu.click(page + ".btnStartPlaylist"));
+	menu.run(1);
+	CHECK(started && started->playerTarget == 0 && started->bots == 16 && started->maxPlayers == 16);
 	for (const std::string& e : menu.player.scriptErrors()) {
 		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
 	}
@@ -1225,7 +2223,7 @@ const NativeKind kUnboundNatives[] = {
 	// sponsors, demo and logo downloads.
 	{"online", "dice.General", {"getHostVersion", "cacheExtendedServerInfo", "setEquipmentIndex", "getHttpFile",
 		"getHttpFileAsync", "isDownloading", "getDownloadedContent"}},
-	{"online", "dice.bf2.Logic", {"getEANews", "getNextNewsTicker", "getBFWebsiteUrl", "useEreg2", "launchEreg2"}},
+	{"online", "dice.bf2.Logic", {"getEANews", "getNextNewsTicker", "getBFWebsiteUrl", "launchEreg2"}},
 	{"online", "dice.bf2.Multiplay", {"setBrowser", "getBrowser", "setFilter", "sort",
 		"updateFilter", "setHighestPing", "getSponsorText", "getSponsorLogoUrl", "isDownloadingDemo", "getDownloadingHostname",
 		"getDownloadingUrl", "getDownloadingDate", "getDownloadingProgress", "downloadDemo", "stopDownloadDemo",
@@ -1233,8 +2231,7 @@ const NativeKind kUnboundNatives[] = {
 	{"online", "dice.bf2.Profile", {"createOnlineAccount", "loginOnlineAccount", "loginOnlineAccountWithEmail",
 		"loginOnlineAccountWithNick", "searchUniquePlayer", "searchPlayer", "setComparePlayer", "clearComparePlayer",
 		"setStatPlayer", "getStatPlayer", "getStatPlayerName", "isMyProfile", "setActivePlayer", "newGamespyProfile",
-		"getFirstCountry", "prepareCreateMasterAccount", "getTermsOfService", "createMasterAccount", "createSubAccount",
-		"disableSubAccount", "retrieveAccountName", "retrievePassword", "getAccountInfo", "getAccountInfoEmail",
+		"getAccountInfo", "getAccountInfoEmail",
 		"getAccountBirthDate", "getAccountInfoParentalEmail", "getAccountInfoCountryIndex", "getAccountInfoAllowEAEmail",
 		"getAccountInfoAllowThirdPartyEmail", "updateAccountInfo", "updatePassword", "hasRetailerWeapon",
 		"hasRetailerRankup"}},

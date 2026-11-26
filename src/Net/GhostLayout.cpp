@@ -1,6 +1,7 @@
 #include "GhostLayout.h"
 
 #include "World/ObjectTemplateManager.h"
+#include "World/TemplateFiles.h"
 
 #include <algorithm>
 #include <cctype>
@@ -269,34 +270,6 @@ int engineTypeOf(const std::string& text)
 	return std::atoi(text.c_str());
 }
 
-// ObjectTemplate.physicsType (template +0xf4; 0x006bf540 / 0x006bf5d0
-// take None 0, Point 1, RotationalPoint 2, Mesh 3, MechLegs 4 or a digit;
-// 0 by default, 0x005f7d90). hasPointPhysics, hasRotationalPointPhysics and
-// hasResponsePhysics set it too (0x005f6e20: 1, 2, 3).
-int physicsTypeOf(const world::ObjectTemplate& t)
-{
-	const std::string type = lower(setting(t, "physicsType"));
-	if (!type.empty()) {
-		static const char* const kNames[] = {"none", "point", "rotationalpoint", "mesh", "mechlegs"};
-		for (int i = 0; i < 5; ++i) {
-			if (type == kNames[i]) {
-				return i;
-			}
-		}
-		return std::atoi(type.c_str());
-	}
-	if (std::atoi(setting(t, "hasResponsePhysics").c_str()) != 0) {
-		return 3;
-	}
-	if (std::atoi(setting(t, "hasRotationalPointPhysics").c_str()) != 0) {
-		return 2;
-	}
-	if (std::atoi(setting(t, "hasPointPhysics").c_str()) != 0) {
-		return 1;
-	}
-	return 0;
-}
-
 bool contains(const std::vector<std::string>& list, const std::string& name)
 {
 	const std::string l = lower(name);
@@ -432,7 +405,7 @@ NetworkableHints networkableHintsFrom(const world::ObjectTemplateManager& templa
 	};
 	const bool mobilePhysics = flag("hasMobilePhysics", typeName == "engine" || typeName == "dynamicbundle"); // +0xf1 bit 2
 	const bool collisionPhysics = flag("hasCollisionPhysics", typeName == "dynamicbundle"); // template +0xf1 bit 4
-	const int physicsType = physicsTypeOf(t);
+	const int physicsType = world::physicsTypeOf(t);
 	h.kind = networkableKindForTemplateType(t.typeName(), hasParent, mobilePhysics);
 	// The physics node (object +0x50, made by template slot 29, 0x005f6ba0):
 	// with collision and mobile physics, Point / RotationalPoint / Mesh give
@@ -530,11 +503,10 @@ NetworkableHints networkableHintsFrom(const world::ObjectTemplateManager& templa
 
 bool firearmSendsHeat(const world::ObjectTemplate& firearm)
 {
-	// The template's +0x2c8 is ObjectTemplate.maxResetSpeed's (0x00521fab:
-	// the setter 0x005220a3 -> 0x00522125, the only writer), whatever the
-	// class: 0x005c1360 tests its y.
-	const std::string key = !setting(firearm, "maxResetSpeed").empty() ? "maxResetSpeed" : "setMaxResetSpeed";
-	return vec3Setting(firearm, key.c_str()).y > 0;
+	// 0x005c1360 tests the firearm template's +0x2cc: GenericFireArm's
+	// heatAddWhenFire (0x004e15c8; RotationalBundle's maxResetSpeed y sits
+	// at the same offset of another class).
+	return std::atof(setting(firearm, "heatAddWhenFire").c_str()) > 0;
 }
 
 GhostTemplateNode ghostTemplateFrom(const world::ObjectTemplateManager& templates, const world::ObjectTemplate& t,

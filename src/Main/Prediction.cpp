@@ -31,6 +31,7 @@ void SoldierPrediction::start(const world::ObjectTemplate* soldier, int32_t last
 	m_control = {};
 	m_body = {};
 	m_battery = -1;
+	m_dead = false;
 	// As GameWorld::stepSoldier sets a spawned soldier up: the stamina from
 	// the template (0x00645790) and the jump's loss, the static objects'
 	// soldier collision; a client runs no segment test (game logic slot
@@ -96,13 +97,26 @@ void SoldierPrediction::apply(const net::NetworkableState& s, const net::Vec3f& 
 	if (m & 0x40000) {
 		m_battery = s.battery;
 	}
+	// Its health (mask 0x40): a dead or downed soldier lies where the server
+	// has him, his moves turning and moving nothing (T4: the server's body
+	// still at 0 m/s for the 8 s before the revive while ours, stepped,
+	// slid and was put back a metre each record).
+	if ((m & 0x40) && s.hasHealth) {
+		m_dead = s.health <= 0;
+	}
+	// The pose (mask 0x20, +0x268): T4's revive left the server's soldier
+	// lying (pose 2) for the next 10 s, crawling at 0.8 m/s while ours ran
+	// at 3.8 and was put back up to 0.4 m each record.
+	if ((m & 0x20) && s.soldierValues[0] >= 0 && s.soldierValues[0] <= static_cast<int>(game::SoldierPose::Swim)) {
+		m_control.takePose(static_cast<game::SoldierPose>(s.soldierValues[0]));
+	}
 }
 
 void SoldierPrediction::tick(const net::PlayerMove& move)
 {
 	m_input.stance.prone = m_control.pose() == game::SoldierPose::Prone; // a refused press is spent
 	game::SoldierInput input = net::soldierInputFromMove(move, m_input);
-	if (!m_round.ground().height) {
+	if (!m_round.ground().height || m_dead) {
 		return;
 	}
 	// GameWorld::stepSoldier's pose rules: swimming (the response's +0xfa)
@@ -157,12 +171,24 @@ void SoldierPrediction::reconcile(int32_t lastMove, const net::NetworkableState&
 		m_history.pop_front();
 	}
 	const bool known = !m_history.empty() && m_history.front().move == lastMove;
+	m_stats.lastErrorKnown = false;
 	if (known && m_history.front().stepped) {
 		// The state that move left, corrected by the server's. It stays
 		// remembered. (The server writes one record a move taken,
 		// 0x00582cd0's +0x20e8; the ticks it steps the last move again
 		// with none waiting come in the next move's record.)
 		const Snapshot& at = m_history.front();
+		const net::Vec3f server = (state.mask & 1) && state.hasPosition ? state.position : feet;
+		m_stats.lastErrorKnown = true;
+		m_stats.lastErrorPosition = {server.x - at.body.position.x, server.y - (at.body.position.y - 1.0f),
+			server.z - at.body.position.z};
+		m_stats.lastErrorVelocity = (state.mask & 0x100)
+			? net::Vec3f {state.velocity.x - at.body.velocity.x, state.velocity.y - at.body.velocity.y,
+				  state.velocity.z - at.body.velocity.z}
+			: net::Vec3f {};
+		m_stats.lastErrorYaw = (state.mask & 2) ? std::remainder(state.yaw - at.body.yawDegrees, 360.0f) : 0.0f;
+		m_stats.lastErrorTwist = (state.mask & 4) ? state.pitch - at.control.twist() : 0.0f;
+		m_stats.lastErrorPitch = (state.mask & 0x10) ? state.aimPitch - at.inputState.pitch : 0.0f;
 		m_control = at.control;
 		m_body = at.body;
 		m_input = at.inputState;

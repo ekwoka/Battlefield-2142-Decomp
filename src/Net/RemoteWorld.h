@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -182,6 +183,13 @@ struct RemotePlayer {
 	// set by a c_PIReload press: 0x004bda00 -> 0x0059b330): each is a
 	// reload seen (the client's 0x00590e10: soldier input message 10).
 	uint32_t reloads = 0;
+	// The rounds in each group's magazine as last sent (the fire state's,
+	// which carries them only while firing or with mask 0x10000) and the
+	// soldier's selected weapon then (RemoteObject::weapon; -1 none): a
+	// followed player's HUD (enhanced.followFirstPerson) shows them while
+	// he holds that weapon. -1 unknown.
+	std::array<int, 3> knownRounds {-1, -1, -1};
+	std::array<int, 3> knownRoundsWeapon {-1, -1, -1};
 	// The time outside the combat area (player +0x294, the networkable's
 	// mask 0x800: whole seconds, 0 inside or after a respawn), the HUD's
 	// countdown (0x0044c7b0 through slot 0xf0).
@@ -234,6 +242,16 @@ public:
 	}
 	// The layout used for a template (nullptr without setGhostTemplates).
 	const std::vector<GhostPartLayout>* ghostLayout(uint32_t templateId);
+	// Whether the control object's active weapon of a group sends its heat
+	// in the player's own state (PlayerOwnStateHints::weaponHeatOf: the
+	// firearm's heatAddWhenFire, 0x005c1360), asked as the record is read:
+	// the record's ghost (a soldier or a seat), the record's groups decoded
+	// so far (a soldier's weapon in hand, mask 0x2000), the group and the
+	// weapon's index in the control object's list. Without it no group
+	// sends heat (a walker's or a tank's driver's record then reads short).
+	using OwnStateHeat = std::function<bool(uint16_t ghost, const std::vector<NetworkableState>& groups, int group,
+		int index)>;
+	void setOwnStateHeat(OwnStateHeat heat) { m_ownStateHeat = std::move(heat); }
 	// Each disagreement with the server's records (NetDiagnostics.h): an
 	// object of a template we don't have, an update of a ghost never made,
 	// a ghost state or control-object record we can't decode or whose
@@ -266,16 +284,25 @@ public:
 	int fieldUnlockCredits() const { return m_fieldUnlockCredits; }
 	double squadOrderPoints() const { return m_squadOrderPoints; }
 	double squadOrderMax() const { return m_squadOrderMax; }
+	bool squadOrderBar() const { return m_squadOrderBar; }
 	const std::array<uint8_t, 56>& ownedUnlockMasks() const { return m_ownedUnlockMasks; }
 	const std::array<uint8_t, 56>& fieldUnlockMasks() const { return m_fieldUnlockMasks; }
 	int localPlayer() const { return m_localPlayer; }
 	// Our own soldier or vehicle as the last control-object record had it.
 	bool hasControlObject() const { return m_hasControl; }
 	const ControlObjectRecord& controlObject() const { return m_control; }
+	// The record's place as our objects stand: its `position` is the wire's
+	// (a soldier's physics origin, kSoldierOriginHeight over the feet), this
+	// the feet when the record's object is a soldier.
+	Vec3f controlPlace() const;
 	// The last record's prediction state (mode 3, GhostLayout.h's
 	// ControlState), nullptr when that record's couldn't be decoded (no
 	// ghost layout for its ghost, or a server that sent none).
 	const ControlState* controlState() const { return m_controlStateValid ? &m_controlState : nullptr; }
+	// The same, but kept over the ghost blocks without a record that came
+	// after it (controlState() goes with the last block): a frame that took
+	// a record and then a block without one still has the record's state.
+	const ControlState* lastRecordState() const { return m_recordStateValid ? &m_controlState : nullptr; }
 	// Whether the last ghost block carried a record (the server sends one
 	// while we have a living soldier).
 	bool controlInLastBlock() const { return m_controlInLastBlock; }
@@ -284,7 +311,18 @@ public:
 	uint32_t controlStates() const { return m_controlStates; }
 	// Of them, those written against a history slot (relative records).
 	uint32_t relativeControlStates() const { return m_relativeStates; }
+	// Out-of-scope removals (kind 3) whose object stayed: our control
+	// object's vehicle or soldier, a seat, a seated or dead player's
+	// soldier (0x0057fce0 hides none of them).
+	uint32_t keptOutOfScope() const { return m_keptOutOfScope; }
+	// Updates of a ghost a DestroyObject of the same packet had taken (T5:
+	// ghost 1548, a vehicle destroyed and still updated after its event):
+	// 0x0057fce0 finds no ghost (0x00678670) and skips the bits; so do we,
+	// with no problem reported.
+	uint32_t staleUpdates() const { return m_staleUpdates; }
 	uint32_t serverTick() const { return m_tick; }
+	// The tick of the ghost block that carried the last record.
+	uint32_t controlTick() const { return m_controlTick; }
 
 	// The game status (PostRemote category 0, id 1; game logic +0x40,
 	// 0x004ba2a0): 1 playing, 2 end of game, 3 before the start, 4 paused;
@@ -416,6 +454,13 @@ public:
 		int32_t maxPlayers = 0;
 		bool commander = false;
 		int32_t seed = 0;
+		// The level's folder: the directory (a server's GSLevelDirectory,
+		// "Levels/" by default, 0x00407e60) and the map name, as the client
+		// loads them. A directory that already ends with the map's folder
+		// (older recordings of the rewrite's host) is taken as it is.
+		std::string path() const;
+		// The level's folder name (the map, as installed folders are named).
+		std::string name() const;
 	};
 	bool hasLevel() const { return m_levels > 0; }
 	const LevelInfo& level() const { return m_level; }
@@ -492,8 +537,23 @@ public:
 	// bit's values as last sent; tickets(team) -1 before the server sent them.
 	const TeamNetState& teamState() const { return m_teamState; }
 	int tickets(int team) const { return m_teamState.tickets(team); }
-	// The spawn groups the server offers (CreateSpawnGroup / RemoveSpawnGroup), by id.
+	// The spawn groups the server offers (CreateSpawnGroup / RemoveSpawnGroup), by id,
+	// as their networkables (ghost updates of `ghost`) last set them.
 	const std::map<int, SpawnGroupInfo>& spawnGroups() const { return m_spawnGroups; }
+	// A group a player of this team can spawn at now (--play on a server): the
+	// lowest id of the team's groups with points (a squad's has none until
+	// its leader lives), -1 none. The server spawns only at a group it has
+	// for the player's team (0x004bef90: the id looked up, its team checked);
+	// any other id, -1 included, never spawns him and isn't answered.
+	int spawnGroupFor(int team) const
+	{
+		for (const auto& [id, group] : m_spawnGroups) {
+			if (group.team == team && group.hasPoints && id > 0) {
+				return id;
+			}
+		}
+		return -1;
+	}
 	// The squads' requests to their commander (IssueSquadOrder with store 2,
 	// kept one a kind per squad as the squad's record does, 0x004c3f20;
 	// SetAcceptOrder for store 2 takes one off). team 0: every team's.
@@ -540,6 +600,8 @@ public:
 	void clear();
 
 private:
+	// The spawn group whose networkable is this ghost (none for a created object's).
+	SpawnGroupInfo* spawnGroupByGhost(uint16_t ghost);
 	RemotePlayer& playerSlot(int id);
 	void applyStringBlock(const DataBlockChunk& chunk);
 	void applyDataBlock(const DataBlockChunk& chunk);
@@ -547,6 +609,7 @@ private:
 
 	std::function<std::string(uint32_t)> m_resolver;
 	std::function<NetworkableHints(uint32_t)> m_hints;
+	OwnStateHeat m_ownStateHeat;
 	std::function<GhostTemplateNode(uint32_t)> m_ghostTemplates;
 	std::map<uint32_t, std::shared_ptr<const std::vector<GhostPartLayout>>> m_layouts;
 	// A ghost's layout: its template's ghosts and which of them it is.
@@ -567,15 +630,24 @@ private:
 	bool m_hasControl = false;
 	ControlObjectRecord m_control;
 	void decodeControl();
+	bool hiddenOutOfScope(const RemoteObject& object) const;
+	uint32_t m_keptOutOfScope = 0;
+	// Ghosts a DestroyObject took since the last ghost block, and the
+	// updates of them that came after (staleUpdates).
+	std::set<uint16_t> m_destroyedSinceBlock;
+	uint32_t m_staleUpdates = 0;
 	ControlState m_controlState;
 	std::array<std::vector<MotionHistory>, 8> m_historySlots; // the ghost manager's +0x20f4
 	uint32_t m_relativeStates = 0;
 	bool m_controlStateValid = false;
+	bool m_recordStateValid = false; // lastRecordState()
 	bool m_controlInLastBlock = false;
 	uint32_t m_controlRecords = 0, m_controlStates = 0;
 	uint32_t m_tick = 0;
+	uint32_t m_controlTick = 0;
 	int m_fieldUnlockCredits = 0;
 	double m_squadOrderPoints = 0, m_squadOrderMax = 0;
+	bool m_squadOrderBar = false; // the HUD's +0x302: a max message over -1 (0x007a2100 case 0x56)
 	std::array<uint8_t, 56> m_ownedUnlockMasks {}, m_fieldUnlockMasks {}, m_previousUnlockMasks {};
 	uint32_t m_gameState = 0;
 	bool m_roundStarted = false;

@@ -55,6 +55,15 @@ inline PlayerInput playerInputFrom(const game::SoldierInput& in, float previousA
 	return out;
 }
 
+// The pitch a joined client's view looks at on foot (degrees, up
+// positive): the predicted soldier's (the server's +0x270 with our moves
+// on top), and the PIMouseLookY not yet in a move (`pendingY`, units: down
+// positive), held to the soldier's limit as 0x005890a0 clamps it.
+inline float predictedViewPitch(float soldierPitch, float pendingY)
+{
+	return std::clamp(soldierPitch - pendingY * kDegreesPerMouseLookUnit, -game::kSoldierLookPitchLimit, game::kSoldierLookPitchLimit);
+}
+
 // What one move asks of a soldier, as the server takes it: 0x005838d0
 // copies the move into the player's PlayerInput, and the soldier's input
 // handler (0x0058a6d0) turns it 5 degrees a PIMouseLook unit, the throttle

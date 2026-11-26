@@ -18,6 +18,7 @@
 #include "Net/ServerQuery.h"
 #include "Net/Socket.h"
 #include "UI/Player/Natives.h"
+#include "UI/Player/Player.h"
 
 #include <algorithm>
 #include <atomic>
@@ -173,6 +174,42 @@ const char* profileErrorKey(int error)
 	return error >= 0 && error < static_cast<int>(sizeof(keys) / sizeof(keys[0])) ? keys[error] : "LOCERROR_unhandled";
 }
 
+std::string profileFieldErrorKey(const std::string& field, long code)
+{
+	// 0x004a0fe0.
+	if (field == "Account.BirthDate" && code == 15) {
+		return "LOCERROR_underage";
+	}
+	std::string key = "LOCERROR_";
+	if (field == "Account.ScreenName") {
+		key += "accountname";
+	} else if (field == "Account.Password" || field == "Password") {
+		key += "password";
+	} else if (field == "Account.EmailAddress") {
+		key += "email";
+	} else if (field == "Account.Address.Zip") {
+		key += "zip";
+	} else if (field == "Account.Address.Country") {
+		key += "country";
+	} else if (field == "Account.BirthDate") {
+		key += "birthdate";
+	} else if (field == "Account.ParentalEmailAddress") {
+		key += "parentalemail";
+	}
+	switch (code) {
+	case 0:
+	case 6:
+	case 8: return key + "invalid";
+	case 2: return key + "tooshort";
+	case 3: return key + "toolong";
+	case 4: return key + "mustbeginwithletter";
+	case 5: return key + "required";
+	case 7: return key + "containsdisallowedtext";
+	case 12: return key + "exists";
+	default: return key;
+	}
+}
+
 // --- Background jobs
 
 // One blocking call on its own thread; the menu polls `done`. The thread
@@ -250,6 +287,96 @@ MenuServices MenuServices::openSpy()
 		session->keepAlive();
 		return out;
 	};
+	services.unreachableReason = []() -> std::string {
+		const net::OnlineConfig& config = net::onlineConfig();
+		const net::ServiceEndpoint fesl = config.endpoints.fesl;
+		if (!net::hostAllowed(fesl.host)) {
+			return net::hostRefusal(fesl.host) + " (the real account service needs --online)";
+		}
+		if (!config.online) {
+			return "nothing answers at " + fesl.text() + "; without --online the menu signs in to the local emulator (bf2142 "
+				   "--openspy-emulator), and the real account service needs --online";
+		}
+		return {};
+	};
+	// The account pages: what failed and its field errors go back with
+	// FESL's error code.
+	const auto failure = [](AccountReply& out, const net::FeslFailure& f, const std::string& error) {
+		// No reply in time: the code retail's SDK completes the transaction
+		// with (-0x66, 0x00833450), LOCERROR_servertimeout by 0x004a1730.
+		out.reached = f.code != 0 || f.timedOut;
+		out.error = f.code != 0 ? f.code : f.timedOut ? -0x66 : 99;
+		out.failedRequest = f.txn;
+		out.fieldErrors = f.fields;
+		// FESL's own refusals and silences are in its log already.
+		if (f.code == 0 && !f.timedOut) {
+			std::printf("online: %s\n", error.c_str());
+		}
+	};
+	services.prepareAccount = [session, failure]() {
+		AccountReply out;
+		std::string error;
+		net::FeslFailure f;
+		if (!session->prepareAccountCreation(&error, &f)) {
+			failure(out, f, error);
+			return out;
+		}
+		out.termsOfService = session->termsOfService();
+		out.countries = session->countries();
+		return out;
+	};
+	services.createAccount = [session, failure](const net::FeslNewAccount& account) {
+		AccountReply out;
+		std::string error;
+		net::FeslFailure f;
+		if (!session->createAccount(account, &error, &f)) {
+			failure(out, f, error);
+			return out;
+		}
+		out.soldiers = session->account().soldiers;
+		return out;
+	};
+	services.createSoldier = [session, failure](const std::string& soldier) {
+		AccountReply out;
+		std::string error;
+		net::FeslFailure f;
+		const bool made = session->createSoldier(soldier, &error, &f);
+		out.soldiers = session->account().soldiers;
+		if (!made) {
+			failure(out, f, error);
+			return out;
+		}
+		const net::OnlineIdentity identity = session->identity();
+		out.profileId = identity.profileId;
+		out.nameChecksum = identity.nameChecksum;
+		out.loginTicket = identity.loginTicket;
+		session->keepAlive();
+		return out;
+	};
+	services.disableSoldier = [session, failure](const std::string& soldier) {
+		AccountReply out;
+		std::string error;
+		net::FeslFailure f;
+		const bool removed = session->disableSoldier(soldier, &error, &f);
+		out.soldiers = session->account().soldiers;
+		if (!removed) {
+			failure(out, f, error);
+		}
+		return out;
+	};
+	for (const bool password : {false, true}) {
+		(password ? services.retrievePassword : services.retrieveAccountName) = [session, failure, password](
+			const std::string& value) {
+			AccountReply out;
+			std::string error;
+			net::FeslFailure f;
+			const bool sent = password ? session->retrievePassword(value, &error, &f) : session->retrieveAccountName(value, &error, &f);
+			if (!sent) {
+				failure(out, f, error);
+			}
+			return out;
+		};
+	}
 	services.logoutAccount = [session]() { session->logout(); };
 	services.fetchServers = [](std::string* error) {
 		// The fields the game's browser asks for.
@@ -269,7 +396,7 @@ MenuServices MenuServices::openSpy()
 		}
 		net::ConnectResult result = connection.connect(host, port, {}, 6000);
 		if (result.outcome == net::ConnectResult::Outcome::Accepted) {
-			connection.disconnect();
+			connection.disconnect(net::kLeaveReason); // as the game leaves (0x004b3890)
 		}
 		return result;
 	};
@@ -343,16 +470,34 @@ void MenuBindings::pollJoin()
 	if (r.outcome == net::ConnectResult::Outcome::Accepted) {
 		return;
 	}
-	const char* key = "connectionfailed";
-	if (r.outcome == net::ConnectResult::Outcome::Refused) {
-		switch (r.reason) {
-		case 0x11: key = "invalidsrvpassword"; break;
-		case 0x16: key = "banned"; break;
-		case 0x1e: key = "serverfull"; break;
-		default: break;
-		}
+	raiseMessage(3, joinFailureKey(r), static_cast<int>(r.reason));
+}
+
+const char* MenuBindings::joinFailureKey(const net::ConnectResult& result)
+{
+	if (result.outcome != net::ConnectResult::Outcome::Refused) {
+		return "connectionfailed"; // no answer: 0x0068ea90's 4, which 0x004b4d10 makes 0
 	}
-	raiseMessage(3, key, static_cast<int>(r.reason));
+	// The refusal's reason -> 0x004b4d10's result -> 0x00404780's activate
+	// reason (SwiffHost 0xd8) -> mainMenu's checkForMessages key.
+	switch (result.reason) {
+	case 0x11: return "invalidsrvpassword"; // 2 -> 0xb
+	case 0x1e: return "invalidsrvpassword"; // 3 -> 0xc (the reserved slots' password)
+	case 0x17: return "olderversion";       // 4 -> 8
+	case 0x18: return "newerversion";       // 5 -> 9
+	case 2: return "serverfull";            // 6 -> 0xd
+	case 0x1f: return "srvpunkbuster";      // 7 -> 0xe
+	case 0x16: return "banned";             // 9 -> 2
+	case 0x25: return "toohighrank";        // 10 -> 0x1f
+	default: return "connectionfailed";     // 0 -> 0xf (0x24, the mod switch, is not handled here)
+	}
+}
+
+void MenuBindings::joinFailed(const std::string& key, int code, const std::string& why)
+{
+	m_joinReported = true;
+	log(m_joinHost + ":" + std::to_string(m_joinPort) + ": " + why);
+	raiseMessage(3, key, code);
 }
 
 void MenuBindings::raiseMessage(int type, const std::string& text, int code)
@@ -638,6 +783,7 @@ std::vector<std::vector<std::string>> MenuBindings::statsRows(int category)
 void MenuBindings::bindProfile()
 {
 	bindProfileStats();
+	bindAccountPages();
 	ui::NativeRegistry& n = m_natives;
 	// 0x1004b430: (true) starts the check, (false) tells whether it is
 	// over (the result is isOnline()).
@@ -652,14 +798,18 @@ void MenuBindings::bindProfile()
 		if (Job::running(m_onlineCheck)) {
 			return Value(false);
 		}
-		if (m_onlineCheck) {
-			m_online = m_onlineCheck->flag;
-			m_onlineCheck.reset();
-			log(std::string("account service ") + (m_online ? "reachable" : "unreachable"));
-		}
+		takeOnlineCheck();
 		return Value(true);
 	});
-	n.setFunction(kProfile, "isOnline", [this](Interpreter&, const Args&) { return Value(online()); });
+	// 0x10049ab0: the last check's answer (ProfileManager slot 0x40 with
+	// false), so a check started and not asked about again counts once over
+	// (the account page starts one and never polls it).
+	n.setFunction(kProfile, "isOnline", [this](Interpreter&, const Args&) {
+		if (!Job::running(m_onlineCheck)) {
+			takeOnlineCheck();
+		}
+		return Value(online());
+	});
 	n.setFunction(kProfile, "isConnected", [this](Interpreter&, const Args&) { return Value(m_account.connected); });
 	// 0x1004d7d0: 2 logged in to EA Online, 1 to a local profile, 0 none.
 	n.setFunction(kProfile, "getLoginStatus", [this](Interpreter&, const Args&) {
@@ -735,6 +885,8 @@ void MenuBindings::bindProfile()
 			finishAccountLogin();
 		} else if (m_transactionKind == Transaction::Soldier) {
 			finishSoldierLogin();
+		} else if (m_transactionKind != Transaction::None) {
+			finishAccountPage(m_transactionKind);
 		}
 		return Value(true);
 	});
@@ -745,6 +897,16 @@ void MenuBindings::bindProfile()
 	});
 	n.setFunction(kProfile, "getLastError", [this](Interpreter&, const Args&) { return Value(m_lastError); });
 	n.setFunction(kProfile, "getLastErrorString", [this](Interpreter&, const Args&) {
+		// 0x004a0980: error 5 with field errors shows the first (the
+		// youngest age allowed in LOCERROR_underage's #MIN_AGE#).
+		if (m_lastError == kProfileErrorInvalidParameter && !m_fieldErrors.empty()) {
+			std::string text = m_natives.localize(m_fieldErrors.front());
+			const size_t at = text.find("#MIN_AGE#");
+			if (m_fieldErrors.front() == "LOCERROR_underage" && at != std::string::npos) {
+				text.replace(at, 9, std::to_string(std::atoi(m_minimumAge.c_str())));
+			}
+			return Value(text);
+		}
 		std::string text = m_natives.localize(profileErrorKey(m_lastError));
 		const size_t at = text.find("#ERR#");
 		if (at != std::string::npos) {
@@ -888,6 +1050,11 @@ void MenuBindings::finishAccountLogin()
 		log("login to " + m_transactionName + " failed: " + profileErrorKey(m_lastError) + " (" + std::to_string(reply.error) + ")");
 		return;
 	}
+	accountLoggedIn(reply);
+}
+
+void MenuBindings::accountLoggedIn(const AccountReply& reply)
+{
 	m_offline = false;
 	m_online = true;
 	m_account = {};
@@ -917,6 +1084,41 @@ void MenuBindings::finishAccountLogin()
 	log("logged in to account " + m_account.name + "; soldiers:" + soldiers);
 }
 
+void MenuBindings::adoptLogin(const std::string& account, const std::vector<std::string>& soldiers,
+	const std::string& soldier, const AccountReply& login)
+{
+	// accountLoggedIn's state, the remembered password left as it was.
+	const LocalAccount* before = localAccount(account);
+	const std::string remembered = before ? before->remembered : std::string();
+	m_transactionName = account;
+	m_transactionRemember = false;
+	AccountReply reply = login;
+	reply.soldiers = soldiers;
+	accountLoggedIn(reply);
+	if (LocalAccount* local = localAccount(account)) {
+		local->remembered = remembered;
+		saveProfiles();
+	}
+	// finishSoldierLogin's.
+	m_transactionName = soldier;
+	m_soldier = soldier;
+	m_soldierLogin = reply;
+	log("playing as " + m_soldier + " (the command line's login)");
+	takeProfile(m_account.name, m_soldier);
+	m_adoptedLoginPending = true;
+}
+
+void MenuBindings::showAdoptedLogin(ui::Player& player)
+{
+	avm1::Interpreter* vm = player.interpreter();
+	if (!m_adoptedLoginPending || !vm || !avm1::toBoolean(player.evaluate("login._visible"))) {
+		return;
+	}
+	m_adoptedLoginPending = false;
+	avm1::Value result;
+	vm->callMethod(player.root(), "gotoPage", {avm1::Value("start"), avm1::Value("")}, &result);
+}
+
 void MenuBindings::finishSoldierLogin()
 {
 	m_transactionKind = Transaction::None;
@@ -938,6 +1140,320 @@ void MenuBindings::finishSoldierLogin()
 	if (m_account.connected) {
 		takeProfile(m_account.name, m_soldier);
 	}
+}
+
+void MenuBindings::takeOnlineCheck()
+{
+	if (!m_onlineCheck || Job::running(m_onlineCheck)) {
+		return;
+	}
+	m_online = m_onlineCheck->flag;
+	m_onlineCheck.reset();
+	if (m_online) {
+		log("account service reachable");
+		return;
+	}
+	const std::string reason = m_services.unreachableReason ? m_services.unreachableReason() : std::string();
+	log("account service unreachable" + (reason.empty() ? std::string() : ": " + reason));
+}
+
+// --- The account pages (sprite 1075's create1 / create2 / soldier /
+// createSoldier frames, sprite 1104's deletesoldier)
+
+void MenuBindings::startTransaction(Transaction kind, const std::string& name, std::function<AccountReply()> work)
+{
+	m_lastError = kProfileErrorNone;
+	m_lastFeslError = 0;
+	m_fieldErrors.clear();
+	m_transactionKind = kind;
+	m_transactionName = name;
+	m_transaction = Job::start([work = std::move(work)](Job& job) {
+		if (work) {
+			job.account = work();
+		} else {
+			job.account.reached = false;
+		}
+	});
+}
+
+std::optional<AccountReply> MenuBindings::takeTransaction()
+{
+	const Transaction kind = m_transactionKind;
+	m_transactionKind = Transaction::None;
+	if (!m_transaction) {
+		return std::nullopt;
+	}
+	AccountReply reply = m_transaction->account;
+	m_transaction.reset();
+	m_lastFeslError = reply.error;
+	m_fieldErrors.clear();
+	if (!reply.reached) {
+		m_lastError = kProfileErrorNoConnection;
+		return reply;
+	}
+	// 0x004a1d70's error cases: AddAccount's and AddSubAccount's invalid
+	// fields (21, each made a key by 0x004a0fe0) and names in use (160:
+	// 14 for an account, 34 for a soldier); the rest 0x004a1730's.
+	const bool adding = reply.failedRequest == "AddAccount" || reply.failedRequest == "AddSubAccount";
+	if (adding && reply.error == 21) {
+		m_lastError = kProfileErrorInvalidParameter;
+		for (const auto& [field, code] : reply.fieldErrors) {
+			m_fieldErrors.push_back(profileFieldErrorKey(field, code));
+			if (m_fieldErrors.back() == "LOCERROR_underage" && m_newAccountCountry >= 0
+				&& m_newAccountCountry < static_cast<int>(m_countries.size())) {
+				m_minimumAge = std::to_string(m_countries[static_cast<size_t>(m_newAccountCountry)].registrationAgeLimit);
+			}
+		}
+	} else if (adding && reply.error == 160) {
+		m_lastError = kind == Transaction::CreateAccount ? kProfileErrorAccountNameExists : kProfileErrorSoldierNameExists;
+	} else if (reply.failedRequest == "SendAccountName" && (reply.error == 21 || reply.error == 142)) {
+		// Case 0x11: no field errors read, error 0x17.
+		m_lastError = kProfileErrorEmailNotFound;
+	} else if (reply.failedRequest == "SendPassword" && reply.error == 21) {
+		// Case 0x12: as case 0xc, error 0xf.
+		m_lastError = kProfileErrorAccountNotFound;
+	} else {
+		m_lastError = profileErrorFromFesl(reply.error);
+	}
+	return reply;
+}
+
+void MenuBindings::finishAccountPage(Transaction kind)
+{
+	const std::optional<AccountReply> taken = takeTransaction();
+	const std::string name = m_transactionName;
+	if (kind == Transaction::DisableSoldier) {
+		// 0x1004ba10, whatever the answer: the soldier's local profiles go.
+		if (m_profiles) {
+			for (bool removed = true; removed;) {
+				removed = false;
+				const auto entries = m_profiles->list();
+				for (size_t i = 0; i < entries.size() && !removed; ++i) {
+					if (entries[i].sub == name) {
+						removed = m_profiles->remove(static_cast<int>(i));
+					}
+				}
+			}
+		}
+	}
+	if (!taken) {
+		return;
+	}
+	const AccountReply& reply = *taken;
+	const char* what = kind == Transaction::Prepare        ? "account creation"
+					   : kind == Transaction::CreateAccount ? "new account"
+					   : kind == Transaction::CreateSoldier ? "new soldier"
+					   : kind == Transaction::RetrieveAccountName ? "account name retrieval"
+					   : kind == Transaction::RetrievePassword    ? "password retrieval"
+																   : "soldier removal";
+	if (m_lastError != kProfileErrorNone) {
+		std::string detail = profileErrorKey(m_lastError);
+		for (const std::string& key : m_fieldErrors) {
+			detail += " " + key;
+		}
+		log(std::string(what) + (name.empty() ? "" : " " + name) + " failed: " + detail + " (" + (reply.failedRequest.empty() ? "" : reply.failedRequest + " ")
+			+ std::to_string(reply.error) + ")");
+		// A soldier made before a later step failed is listed.
+		if (kind == Transaction::CreateSoldier && reply.soldiers.size() > m_account.soldiers.size()) {
+			m_account.soldiers = reply.soldiers;
+			setSoldierRows(m_account.soldiers);
+		}
+		return;
+	}
+	switch (kind) {
+	case Transaction::Prepare:
+		// 0x004a1d70 cases 1 and 2: the terms (0x004a0360) and the countries.
+		if (!reply.termsOfService.empty()) {
+			m_termsOfService = reply.termsOfService;
+		}
+		if (!reply.countries.empty()) {
+			m_countries = reply.countries;
+		}
+		log("account creation: " + std::to_string(m_countries.size()) + " countries, terms of " +
+			std::to_string(m_termsOfService.size()) + " characters");
+		break;
+	case Transaction::CreateAccount:
+		// Case 3: the account's country kept; then the login's callback
+		// (0x1004b4d0, as 0x1004bb20).
+		m_accountCountry = m_newAccountCountry;
+		accountLoggedIn(reply);
+		log("account " + name + " created");
+		break;
+	case Transaction::CreateSoldier:
+		// 0x1004b8e0: the new soldier played (ProfileManager slot 0x10).
+		m_account.soldiers = reply.soldiers;
+		setSoldierRows(m_account.soldiers);
+		if (LocalAccount* local = localAccount(m_account.name)) {
+			local->soldiers = reply.soldiers;
+			saveProfiles();
+		}
+		m_soldier = name;
+		m_soldierLogin = reply;
+		log("soldier " + name + " created; playing as " + name);
+		takeProfile(m_account.name, name);
+		break;
+	case Transaction::DisableSoldier:
+		m_account.soldiers = reply.soldiers;
+		setSoldierRows(m_account.soldiers);
+		if (LocalAccount* local = localAccount(m_account.name)) {
+			local->soldiers = reply.soldiers;
+			saveProfiles();
+		}
+		if (m_soldier == name) {
+			m_soldier.clear();
+		}
+		log("soldier " + name + " removed");
+		break;
+	case Transaction::RetrieveAccountName:
+	case Transaction::RetrievePassword:
+		// Nothing kept (0x004a1d70 has no success case for 0x11 or 0x12).
+		log(std::string(what) + ": the service mails the details");
+		break;
+	default: break;
+	}
+}
+
+void MenuBindings::bindAccountPages()
+{
+	ui::NativeRegistry& n = m_natives;
+	// 0x1003ba30: the external registration only for the Chinese,
+	// Japanese and Korean versions.
+	n.setFunction(kLogic, "useEreg2", [](Interpreter&, const Args&) {
+		const std::string& language = hud::language();
+		return Value(language == "Chinese_Simplified" || language == "Chinese_Traditional" || language == "Japanese"
+			|| language == "Korean");
+	});
+	// 0x1004c650: COUNTRY_US's text.
+	n.setFunction(kProfile, "getFirstCountry", [this](Interpreter&, const Args&) {
+		return Value(m_natives.localize("COUNTRY_US"));
+	});
+	// 0x1004a020 -> 0x00488380 -> 0x004a3ff0: the connection, the terms
+	// and the countries (each unless there already); the page polls
+	// isTransactionComplete.
+	n.setFunction(kProfile, "prepareCreateMasterAccount", [this](Interpreter&, const Args&) {
+		m_newAccountCountry = -1;
+		log("preparing account creation");
+		startTransaction(Transaction::Prepare, "", m_services.prepareAccount);
+		return Value();
+	});
+	// 0x1004a060 -> slot 0x9c (0x004884e0): the terms as the menu shows them.
+	n.setFunction(kProfile, "getTermsOfService", [this](Interpreter&, const Args&) { return Value(m_termsOfService); });
+	// 0x1004b5d0: (name, password, password again, remember, email, year,
+	// month, day, zip, country index, parental email, EA mail, third-party
+	// mail) -> slot 0x74 -> 0x004a3870, which checks before it sends.
+	n.setFunction(kProfile, "createMasterAccount", [this](Interpreter& vm, const Args& args) {
+		const auto text = [&](size_t i) { return vm.toString(arg(args, i)); };
+		const auto number = [&](size_t i) { return static_cast<int>(std::lround(vm.toNumber(arg(args, i)))); };
+		net::FeslNewAccount account;
+		account.name = text(0);
+		account.password = text(1);
+		const std::string again = text(2);
+		const bool remember = avm1::toBoolean(arg(args, 3));
+		account.email = text(4);
+		account.dobYear = number(5);
+		account.dobMonth = number(6);
+		account.dobDay = number(7);
+		account.zipCode = text(8);
+		const int country = number(9);
+		account.parentalEmail = text(10);
+		account.eaMailFlag = avm1::toBoolean(arg(args, 11));
+		account.thirdPartyMailFlag = avm1::toBoolean(arg(args, 12));
+		m_transaction.reset();
+		m_transactionKind = Transaction::None;
+		m_fieldErrors.clear();
+		m_lastFeslError = 0;
+		const auto refuse = [&](int error, const char* field = nullptr) {
+			m_lastError = error;
+			if (field) {
+				m_fieldErrors.push_back(field);
+			}
+			log("new account " + account.name + " refused: " + (field ? field : profileErrorKey(error)));
+			return Value();
+		};
+		if (account.password == "password") {
+			return refuse(kProfileErrorPasswordInvalid);
+		}
+		if (account.password != again) {
+			return refuse(kProfileErrorPasswordsNotIdentical);
+		}
+		if (country < 0 || country >= static_cast<int>(m_countries.size())) {
+			return refuse(kProfileErrorCountryRequired);
+		}
+		// 0x0049fca0: day 1..days of the month (29 in a leap February).
+		static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+		const int year = account.dobYear, month = account.dobMonth, day = account.dobDay;
+		const bool leap = year % 4 == 0 && (year % 400 == 0 || year % 100 != 0);
+		if (month < 1 || month > 12 || day < 1 || day > days[month - 1] + (month == 2 && leap ? 1 : 0)) {
+			return refuse(kProfileErrorBirthDateInvalid);
+		}
+		const net::FeslCountry& c = m_countries[static_cast<size_t>(country)];
+		if (account.parentalEmail.empty()) {
+			// The age in years by the year alone.
+			const std::time_t now = std::time(nullptr);
+			const std::tm* local = std::localtime(&now);
+			const int age = local ? local->tm_year + 1900 - year : 0;
+			if (age < c.registrationAgeLimit) {
+				return refuse(kProfileErrorInvalidParameter, "LOCERROR_tooyoungtoregister");
+			}
+			if (age < c.parentalControlAgeLimit) {
+				return refuse(kProfileErrorInvalidParameter, "LOCERROR_parentalemailrequired");
+			}
+		}
+		account.countryCode = c.isoCode;
+		m_newAccountCountry = country;
+		log("creating account " + account.name + " (" + c.isoCode + ")");
+		const auto create = m_services.createAccount;
+		startTransaction(Transaction::CreateAccount, account.name,
+			create ? std::function<AccountReply()>([create, account] { return create(account); }) : nullptr);
+		// For the login that follows (accountLoggedIn: "remember me").
+		m_transactionPassword = account.password;
+		m_transactionRemember = remember;
+		return Value(true);
+	});
+	// 0x1004b970 -> slot 0x78 -> 0x004a3c00: four soldiers at most (error
+	// 32), then the account service.
+	n.setFunction(kProfile, "createSubAccount", [this](Interpreter& vm, const Args& args) {
+		const std::string soldier = vm.toString(arg(args, 0));
+		if (m_account.soldiers.size() > 3) {
+			m_transaction.reset();
+			m_transactionKind = Transaction::None;
+			m_fieldErrors.clear();
+			m_lastError = kProfileErrorNoMoreSoldiers;
+			log("new soldier " + soldier + " refused: " + profileErrorKey(m_lastError));
+			return Value(true);
+		}
+		log("creating soldier " + soldier);
+		const auto create = m_services.createSoldier;
+		startTransaction(Transaction::CreateSoldier, soldier,
+			create ? std::function<AccountReply()>([create, soldier] { return create(soldier); }) : nullptr);
+		return Value(true);
+	});
+	// The retrieve page's buttons: 0x1004bec0 (mcEmail's text) -> slot 0x8c
+	// (0x00488460) -> 0x004a36f0, and 0x1004bf40 (mcAccountName's) -> slot
+	// 0x90 (0x00488480) -> 0x004a37b0. No checks: the connection unless
+	// there is one, then the request. Nothing is returned; the page polls
+	// isTransactionComplete (checkRetrieveTransaction).
+	for (const bool password : {false, true}) {
+		n.setFunction(kProfile, password ? "retrievePassword" : "retrieveAccountName", [this, password](Interpreter& vm, const Args& args) {
+			const std::string value = vm.toString(arg(args, 0));
+			// The address shown as the FESL log shows it.
+			const std::string shown = password ? value : net::feslLogValue("email", value);
+			log(std::string(password ? "asking for the password of " : "asking for the account name of ") + shown);
+			const auto retrieve = password ? m_services.retrievePassword : m_services.retrieveAccountName;
+			startTransaction(password ? Transaction::RetrievePassword : Transaction::RetrieveAccountName, shown,
+				retrieve ? std::function<AccountReply()>([retrieve, value] { return retrieve(value); }) : nullptr);
+			return Value();
+		});
+	}
+	// 0x1004baa0 -> slot 0x7c -> 0x004a3620.
+	n.setFunction(kProfile, "disableSubAccount", [this](Interpreter& vm, const Args& args) {
+		const std::string soldier = vm.toString(arg(args, 0));
+		log("removing soldier " + soldier);
+		const auto disable = m_services.disableSoldier;
+		startTransaction(Transaction::DisableSoldier, soldier,
+			disable ? std::function<AccountReply()>([disable, soldier] { return disable(soldier); }) : nullptr);
+		return Value();
+	});
 }
 
 void MenuBindings::takeProfile(const std::string& account, const std::string& soldier)
@@ -1522,6 +2038,18 @@ void MenuBindings::bindLists()
 					{m_natives.localize("TEXT_vehicles")}, {m_natives.localize("TEXT_maps")}});
 		} else if (list.listId == "stats") {
 			m_natives.setListRows(list.listId, statsRows(list.args.empty() ? 0 : std::atoi(list.args[0].c_str())));
+		} else if (list.listId.compare(0, 9, "selectBox") == 0 && !list.args.empty() && list.args[0] == "countries") {
+			// The account page's countries (0x100653f0 makes 0x10063770;
+			// 0x10063800 / 0x10063890): GetCountryList's descriptions, the
+			// account's country chosen once logged in (0x100637a0), none
+			// before; +0x18 set.
+			ui::NativeRegistry::Rows rows;
+			for (const net::FeslCountry& c : m_countries) {
+				rows.push_back({c.description});
+			}
+			m_natives.setListRows("countries", rows);
+			list.selectedIndex = m_account.connected ? m_accountCountry : -1;
+			list.releasePending = true;
 		} else if (list.listId.compare(0, 9, "selectBox") == 0 && !list.args.empty() && list.args[0] == "botSkill") {
 			// SwiffPlayer.dll's select box of the bot skills (0x100653f0 makes
 			// 0x10061310): Easy, Normal, Hard, Normal chosen (+0x28 = 1).
@@ -1564,13 +2092,7 @@ void MenuBindings::bindLists()
 				rows.push_back({m_natives.localize("HEADER_all")});
 			}
 			for (const std::string& mode : modes) {
-				const std::string key = "TEXT_" + mode;
-				std::string text = m_natives.localize(key);
-				if (text == key) {
-					const std::string name = gameModeName ? gameModeName(mode) : std::string("N/A");
-					text = name == "N/A" ? mode : name;
-				}
-				rows.push_back({text});
+				rows.push_back({gameModeText(mode)});
 			}
 			m_natives.setListRows("gameModes", rows);
 			list.selectedIndex = 0;
@@ -1624,6 +2146,11 @@ void MenuBindings::bindLists()
 			auto object = vm.newObject();
 			vm.setMember(Value(object), "rowIndex", Value(index));
 			vm.setMember(Value(object), "rowValue", Value(list.rows()[static_cast<size_t>(index)].at(0)));
+			// A country's row (0x10063ad0) has its parentalAge (the
+			// country's parentalControlAgeLimit; the page's checkParentalAge).
+			if (!list.args.empty() && list.args[0] == "countries" && index < static_cast<int>(m_countries.size())) {
+				vm.setMember(Value(object), "parentalAge", Value(m_countries[static_cast<size_t>(index)].parentalControlAgeLimit));
+			}
 			return Value(object);
 		}
 		if (list.listId == "localProfiles" && m_profiles) {
@@ -1697,18 +2224,39 @@ bool MenuBindings::joinServer(const std::string& host, int port)
 	// The map the browser listed for it (the level to load).
 	m_joinMap = {};
 	int maxPlayers = 0;
+	const net::ServerEntry* listed = nullptr;
 	for (const auto* servers : {&m_servers, &m_lanServers, &m_favouriteServers}) {
 		for (const Server& server : *servers) {
 			if (server.entry.ip == host && server.gamePort == m_joinPort && m_joinMap.level.empty()) {
 				m_joinMap = {field(server.entry, "mapname"), field(server.entry, "gametype"), fieldNumber(server.entry, "mapsize")};
 				maxPlayers = fieldNumber(server.entry, "maxplayers");
+				listed = &server.entry;
 			}
 		}
 	}
 	setCurrentGame(m_joinMap, maxPlayers);
 	log("joining " + host + ":" + std::to_string(port));
+	// What kind of server it is, as the browser has it (for the log).
+	if (listed) {
+		const auto flag = [listed](const char* name) {
+			const std::string v = field(*listed, name);
+			return v.empty() ? std::string("?") : v == "0" ? std::string("no") : std::string("yes");
+		};
+		log("joining: \"" + field(*listed, "hostname") + "\", " + field(*listed, "mapname") + " "
+			+ field(*listed, "gametype") + ", " + field(*listed, "numplayers") + "/" + field(*listed, "maxplayers")
+			+ " players, version " + field(*listed, "gamever") + ", ranked " + flag("bf2142_ranked") + ", pure "
+			+ flag("bf2142_pure") + ", PunkBuster " + flag("bf2142_anticheat") + ", password " + flag("password")
+			+ ", reserved slots " + field(*listed, "bf2142_reservedslots"));
+	} else {
+		log("joining: not in the browser's lists (no server info)");
+	}
+	m_joinReported = false;
 	if (onJoin) {
+		// The game makes the one connection (as the original does: no
+		// probe of our own beside it) and reports a failure with joinFailed.
+		m_joinProbe.reset();
 		onJoin(m_joinHost, m_joinPort);
+		return true;
 	}
 	if (m_services.connectServer) {
 		const auto connect = m_services.connectServer;
@@ -1730,7 +2278,8 @@ bool MenuBindings::createServer()
 		return false;
 	}
 	log("create server: " + setup.maps.front().level + " " + setup.maps.front().gameMode + " "
-		+ std::to_string(setup.maps.front().size) + ", " + std::to_string(setup.bots) + " bots");
+		+ std::to_string(setup.maps.front().size) + ", " + std::to_string(setup.bots) + " bots"
+		+ (setup.playerTarget > 0 ? ", " + std::to_string(setup.playerTarget) + " players at most (enhanced)" : std::string()));
 	setCurrentGame(setup.maps.front(), setup.maxPlayers);
 	if (onStartGame) {
 		onStartGame(setup);
@@ -1811,7 +2360,26 @@ void MenuBindings::bindMultiplay()
 		std::istringstream words(vm.toString(arg(args, 0)));
 		std::string level, size;
 		words >> level >> size;
-		return Value("/Levels/" + level + "/Info/" + m_filterGameMode + "_" + size + "_preview.png");
+		// With enhanced.singleplayAllModes a level and size may have no
+		// gpm_sp layout: the picture of the first mode that has one.
+		std::string mode = m_filterGameMode;
+		if (listsAllModes()) {
+			const int players = std::atoi(size.c_str());
+			const auto has = [&](const std::string& m) {
+				return std::any_of(m_maps.begin(), m_maps.end(), [&](const MenuMap& map) {
+					return map.level == level && map.gameMode == m && map.size == players;
+				});
+			};
+			if (!has(mode)) {
+				for (const MenuMap& map : m_maps) {
+					if (map.level == level && map.size == players) {
+						mode = map.gameMode;
+						break;
+					}
+				}
+			}
+		}
+		return Value("/Levels/" + level + "/Info/" + mode + "_" + size + "_preview.png");
 	});
 	n.setFunction(kMultiplay, "getMapMovie", [](Interpreter&, const Args&) { return Value(""); });
 	n.setFunction(kMultiplay, "isMovieComplete", [](Interpreter&, const Args&) { return Value(true); });
@@ -2610,6 +3178,13 @@ void MenuBindings::setMaps(std::vector<MenuMap> maps)
 	showMapLists();
 }
 
+// enhanced.singleplayAllModes: only the singleplayer page's filter (the
+// create-server page's modes leave gpm_sp out, setGameModeIndex).
+bool MenuBindings::listsAllModes() const
+{
+	return m_filterGameMode == "gpm_sp" && singleplayAllModes && singleplayAllModes();
+}
+
 // SwiffHost's filter (slot 0x170, 0x00479e80): every level record's mode
 // named as the filter, one map per maptype size, from the level's .desc
 // (0x00462750) whatever its server.zip holds. A level with no readable
@@ -2617,6 +3192,9 @@ void MenuBindings::setMaps(std::vector<MenuMap> maps)
 // maps, as allGameModes keeps its modes.
 std::vector<MenuMap> MenuBindings::availableMaps() const
 {
+	if (listsAllModes()) {
+		return m_maps; // sorted by level, mode, then size (setMaps)
+	}
 	std::vector<MenuMap> maps;
 	for (size_t i = 0; i < m_maps.size(); ++i) {
 		const std::string& level = m_maps[i].level;
@@ -2640,15 +3218,33 @@ std::vector<MenuMap> MenuBindings::availableMaps() const
 	return maps;
 }
 
+std::string MenuBindings::gameModeText(const std::string& mode) const
+{
+	const std::string key = "TEXT_" + mode;
+	std::string text = m_natives.localize(key);
+	if (text == key) {
+		const std::string name = gameModeName ? gameModeName(mode) : std::string("N/A");
+		text = name == "N/A" ? mode : name;
+	}
+	return text;
+}
+
 // 0x100723c0 / 0x10072a70: "Level Name - size" (underscores as spaces).
+// With enhanced.singleplayAllModes the rows also name their mode, as the
+// list then holds a level's every mode.
 void MenuBindings::showMapLists()
 {
-	const auto rows = [](const std::vector<MenuMap>& maps) {
+	const bool allModes = listsAllModes();
+	const auto rows = [this, allModes](const std::vector<MenuMap>& maps) {
 		ui::NativeRegistry::Rows rows;
 		for (const MenuMap& map : maps) {
 			std::string name = map.level;
 			std::replace(name.begin(), name.end(), '_', ' ');
-			rows.push_back({name + " - " + std::to_string(map.size)});
+			std::string row = name + " - " + std::to_string(map.size);
+			if (allModes) {
+				row += " - " + gameModeText(map.gameMode);
+			}
+			rows.push_back({row});
 		}
 		return rows;
 	};
@@ -2680,7 +3276,96 @@ GameSetup MenuBindings::gameSetup() const
 			*field = it->second.asString();
 		}
 	}
+	if (m_singleplayStarting && singleplayBotCount && singleplayBotCount()) {
+		setup.playerTarget = singleplayPlayers();
+	}
 	return setup;
+}
+
+bool MenuBindings::startLevel(const LevelStart& start)
+{
+	const auto same = [](const std::string& a, const std::string& b) {
+		return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+			return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+		});
+	};
+	// The installed layouts of that level in that mode; the size asked
+	// for, else the nearest (the larger on a tie).
+	const MenuMap* chosen = nullptr;
+	bool levelFound = false;
+	for (const MenuMap& map : m_maps) {
+		if (!same(map.level, start.map.level)) {
+			continue;
+		}
+		levelFound = true;
+		if (!same(map.gameMode, start.map.gameMode)) {
+			continue;
+		}
+		const auto distance = [&start](const MenuMap& m) { return std::abs(m.size - start.map.size); };
+		if (!chosen || distance(map) < distance(*chosen) || (distance(map) == distance(*chosen) && map.size > chosen->size)) {
+			chosen = &map;
+		}
+	}
+	if (!chosen) {
+		log("start level: " + start.map.level + (levelFound ? " has no " + start.map.gameMode + " layout" : " is not installed"));
+		return false;
+	}
+	// The singleplayer page's start: its players target too, when
+	// enhanced.singleplayBotCount has one (gameSetup).
+	const bool starting = m_singleplayStarting;
+	m_singleplayStarting = true;
+	GameSetup setup = gameSetup();
+	m_singleplayStarting = starting;
+	setup.maps = {*chosen};
+	if (start.bots >= 0) {
+		// The command line's count: that many bots on every map.
+		setup.bots = start.bots;
+		setup.botsIncludeHumans = false;
+		setup.playerTarget = 0;
+		setup.maxPlayers = std::max(setup.maxPlayers, start.bots + 1);
+	}
+	if (start.botSkill >= 0) {
+		setup.botSkill = std::clamp(start.botSkill, 0.0f, 1.0f);
+	}
+	if (start.timeLimit >= 0) {
+		setup.timeLimit = start.timeLimit;
+	}
+	log("start level: " + chosen->level + " " + chosen->gameMode + " " + std::to_string(chosen->size) + ", "
+		+ std::to_string(playersForMap(setup, chosen->size).bots) + " bots");
+	setCurrentGame(*chosen, setup.maxPlayers);
+	if (onStartGame) {
+		onStartGame(setup);
+	}
+	return true;
+}
+
+int MenuBindings::singleplayPlayers() const
+{
+	const double players = setting("GeneralSettings.SingleplayBotCount", kSingleplayPlayersDefault);
+	return std::clamp(static_cast<int>(std::lround(players)), kSingleplayPlayersMin, kSingleplayPlayersMax);
+}
+
+void MenuBindings::setSingleplayPlayers(int players)
+{
+	players = std::clamp(players, kSingleplayPlayersMin, kSingleplayPlayersMax);
+	if (players != singleplayPlayers() || !m_appliedSettings.count("GeneralSettings.SingleplayBotCount")) {
+		storeSetting("GeneralSettings.SingleplayBotCount", Value(players));
+	}
+}
+
+MapPlayers playersForMap(const GameSetup& setup, int mapSize)
+{
+	MapPlayers out;
+	out.maxPlayers = setup.maxPlayers;
+	if (setup.playerTarget <= 0) {
+		out.bots = std::max(0, setup.bots - (setup.botsIncludeHumans ? 1 : 0));
+		return out;
+	}
+	const int room = mapSize > 0 ? mapSize : setup.playerTarget + 1; // with the player
+	out.bots = setup.botsIncludeHumans ? std::min(setup.playerTarget, room) - 1 : std::min(setup.playerTarget, room - 1);
+	out.bots = std::max(0, out.bots);
+	out.maxPlayers = std::max(setup.maxPlayers, out.bots + 1);
+	return out;
 }
 
 // --- SwiffHost and MenuTeamManager (the menu scripts' console objects)

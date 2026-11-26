@@ -8,6 +8,7 @@
 #include "Console/ConsoleBinding.h"
 #include "Console/Vars.h"
 #include "Game/GameLogic.h"
+#include "Game/TickProf.h"
 #include "Net/BitStream.h"
 #include "Net/GameClient.h"
 #include "Net/GameProtocol.h"
@@ -385,6 +386,7 @@ void HostedGame::changeLevel(game::GameWorld& round, game::GameLogic& logic, wor
 	m_reloadsSeen.clear();
 	m_stateCache.clear();
 	m_nextGhost = kFirstGhost;
+	m_ghostIndexSize = ~size_t {0}; // ghostOf's index anew
 	m_spawnGroups.clear();
 	m_squadSpawnGroups.clear();
 	m_vehicleSpawnGroups.clear();
@@ -447,7 +449,7 @@ void HostedGame::sendLevel(int id)
 	block(5, net::RemoteWorld::encodeMapList(maps, current));
 	net::RemoteWorld::LevelInfo level;
 	level.gameMode = m_setup.gameMode;
-	level.levelDirectory = "levels/" + m_setup.level + "/";
+	level.levelDirectory = "Levels/"; // GSLevelDirectory (0x00407e60); the client adds the map name
 	level.mapName = m_setup.level;
 	level.maxPlayers = m_setup.mapSize;
 	level.commander = true;
@@ -784,13 +786,52 @@ bool HostedGame::recordDemo(const std::string& path, const std::string& cameraPa
 		onLog("recording demo " + path);
 	}
 	// 0x005172f0: with a local player, the camera too (0x005171f0).
-	net::CameraKeyframe probe;
-	if (!cameraPath.empty() && localCamera && localCamera(probe)) {
-		m_cameraPath = cameraPath;
-		m_cameraRecorder.restart();
-		m_recordingCamera = true;
-	}
+	startCamera(cameraPath);
 	return true;
+}
+
+bool HostedGame::startCamera(const std::string& cameraPath)
+{
+	net::CameraKeyframe probe;
+	if (cameraPath.empty() || !localCamera || !localCamera(probe)) {
+		return false; // no local player
+	}
+	m_cameraPath = cameraPath;
+	m_cameraRecorder.restart();
+	m_cameraWritten = 0;
+	m_recordingCamera = m_cameraFile.open(cameraPath);
+	if (!m_recordingCamera && onLog) {
+		onLog("cannot write " + cameraPath);
+	}
+	return m_recordingCamera;
+}
+
+void HostedGame::prime()
+{
+	m_stateCache.clear();
+	trackObjects();
+	trackProjectiles();
+	trackPlayers();
+	trackSpawnGroups();
+	trackRequests();
+	trackOrders();
+	trackCommanderOffers();
+}
+
+bool HostedGame::idle() const
+{
+	// sv.autoRecord's demo starts as the round turns to playing (tick).
+	const bool autoPending = m_setup.settings && m_setup.settings->autoRecord && m_autoDemo.empty()
+		&& m_lastRoundState != 3 && !m_logic->ended();
+	return !m_demo.isOpen() && !autoPending;
+}
+
+net::DemoRates HostedGame::demoRatesNow() const
+{
+	if (enhancedDemo()) {
+		return net::EnhancedDemoRates();
+	}
+	return net::demoRates(m_setup.settings ? m_setup.settings->demoQuality : 1);
 }
 
 // The AutoRecorder's file name (0x00585620): strftime("%Y-%m-%d %H:%M:%S")
@@ -823,8 +864,17 @@ void HostedGame::startAutoDemo()
 	const std::string path = autoDemoPath(m_setup.modDirectory, std::time(nullptr));
 	std::error_code ignored;
 	std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ignored);
-	if (recordDemo(path)) {
+	// 0x00585860 records through demo.recordDemo's 0x00432cc0, which with
+	// a local player keeps <file>-def.bf2142cam too (the name has its
+	// extension, so beside it as given).
+	if (recordDemo(path, demoCameraPath(path))) {
 		m_autoDemo = path;
+		// The rewrite's local player joins after the round's first tick
+		// (retail's exists from the level's load): its camera starts when
+		// it is there.
+		if (!m_recordingCamera) {
+			m_autoCameraPending = demoCameraPath(path);
+		}
 	}
 }
 
@@ -911,11 +961,10 @@ void HostedGame::stopDemo()
 		return;
 	}
 	m_demo.close(static_cast<int32_t>(m_tick));
+	m_autoCameraPending.clear();
 	if (m_recordingCamera) {
 		m_recordingCamera = false;
-		if (!net::writeCameraFile(m_cameraPath, m_cameraRecorder.frames()) && onLog) {
-			onLog("cannot write " + m_cameraPath);
-		}
+		m_cameraFile.close(); // its frames went in as they came
 	}
 	m_clients.erase(kDemoClient);
 	m_demoEvents.clear();
@@ -928,6 +977,10 @@ void HostedGame::flushDemo(int32_t time, bool ghosts)
 {
 	// 0x004b02a0's demo branch: the payload goes to the file, not the
 	// socket, and counts as delivered at once (0x0057ab30): no resends.
+	// enhanced.demoQuality: more ghost payloads of the same time while the
+	// last one was full (net::EnhancedDemoRates).
+	const net::DemoRates rates = demoRatesNow();
+	int ghostPayloads = ghosts ? (enhancedDemo() ? net::EnhancedDemoRates().packetsPerSend : 1) : 0;
 	for (int guard = 0; guard < 64; ++guard) {
 		net::GamePayload payload;
 		const std::optional<net::ReliableEventBlock> block = m_demoEvents.next();
@@ -938,12 +991,20 @@ void HostedGame::flushDemo(int32_t time, bool ghosts)
 			m_demoEvents.sent(m_demoSequence, block->sequence);
 			m_demoEvents.acknowledge(m_demoSequence, 1);
 		}
-		if (ghosts) {
-			const net::DemoRates rates = net::demoRates(m_setup.settings ? m_setup.settings->demoQuality : 1);
+		bool full = false;
+		if (ghostPayloads > 0) {
+			--ghostPayloads;
 			const size_t used = net::writeGamePayload(payload).size() * 8;
 			const size_t cap = static_cast<size_t>(rates.packetBytes) * 8;
 			const size_t demoBits = cap > used ? cap - used : 0;
 			payload.ghosts = ghostsFor(kDemoClient, demoBits);
+			if (ghostPayloads > 0) {
+				// Full: at the update count, or nearly out of room.
+				net::BitWriter w;
+				net::writeGhostBlock(w, payload.ghosts, net::kDemoGhostStateLengthBits);
+				full = payload.ghosts.updates.size() >= static_cast<size_t>(rates.maxUpdates)
+					|| w.bits() + net::kGhostMinimumBitsLeft + 256 > demoBits;
+			}
 		}
 		if (!block && !ghosts) {
 			return;
@@ -952,7 +1013,7 @@ void HostedGame::flushDemo(int32_t time, bool ghosts)
 		if (!bytes.empty()) { // 0x00516950 writes no empty payload
 			m_demo.write(time, bytes);
 		}
-		if (ghosts || m_demoEvents.idle()) {
+		if (ghosts ? !(full && ghostPayloads > 0) : m_demoEvents.idle()) {
 			return;
 		}
 	}
@@ -2497,6 +2558,12 @@ void HostedGame::trackPlayers()
 			// Spawned: the kit and the soldier it holds (HandlePickup, 0x0050bfd0).
 			sendToPlaying(eventOf(net::kEvHandlePickup, {static_cast<uint32_t>(p.id) & 0xff, ghostOfObject(p.kit),
 				ghostOfObject(p.soldier), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+			// And to everyone, as the server game logic's spawn does (0x004bef90:
+			// 0x00509990(6, 9, the player's id) sent by slot 0x94):
+			// PlayerSpawned with the id.
+			if (!s.alive || s.soldier != p.soldier) {
+				sendToPlaying(net::makePostRemote(net::kMsgNetworkCategory, net::kNePlayerSpawned, net::int32Payload(p.id)));
+			}
 		}
 		const uint32_t vehicle = p.alive ? p.vehicle : 0;
 		if (vehicle != s.vehicle || (vehicle && p.seat != s.seat)) {
@@ -2539,6 +2606,12 @@ net::NetworkableState HostedGame::soldierState(uint32_t soldier, const world::Ob
 	if (known && h.soldierItemSlots >= 0 && info.inHandSlot >= 0 && info.inHandSlot <= h.soldierItemSlots) {
 		s.mask |= 0x2000;
 		s.weapon = info.inHandSlot; // the item index in hand (+0x218)
+	}
+	if (known) {
+		// The weapon's zoom level (its DefaultZoomComp +0xc, 0x005fc1a0's
+		// always-sent field), which a client's third person and a demo's
+		// follow (enhanced.followFirstPerson) read.
+		s.weaponZoom = info.zoomLevel;
 	}
 	const game::SoldierControl* control = known ? m_round->soldierControl(player) : nullptr;
 	const physics::SoldierBody* body = known ? m_round->soldierBody(player) : nullptr;
@@ -2868,8 +2941,10 @@ const HostedGame::GhostNow* HostedGame::ghostNow(uint16_t ghost)
 		now.team = true;
 		now.teamState = teamStateOf();
 	} else {
+		size_t objectPart = 0;
+		const Ghost* object = ghostOf(ghost, objectPart); // an object's part (the players' ids are apart)
 		for (const auto& [player, seen] : m_players) {
-			if (seen.ghost == ghost) {
+			if (!object && seen.ghost == ghost) {
 				now.player = player;
 			}
 		}
@@ -2972,7 +3047,7 @@ void HostedGame::snapshotGhosts()
 	m_snapshot = std::move(snapshot);
 }
 
-net::PlayerOwnState HostedGame::ownState(int player) const
+net::PlayerOwnState HostedGame::ownState(int player, net::PlayerOwnStateHints* hints) const
 {
 	// What the player's vtable 0x1c8 (0x00594cc0) writes from the player.
 	net::PlayerOwnState s;
@@ -3019,6 +3094,9 @@ net::PlayerOwnState HostedGame::ownState(int player) const
 			net::PlayerOwnState::Weapon& w = s.weapons[0];
 			w.active = true;
 			w.index = static_cast<int>(i);
+			if (const world::ObjectTemplate* gun = hints ? m_round->templates().find(info.carried[i].second) : nullptr) {
+				hints->weaponHeat[0] = net::firearmSendsHeat(*gun);
+			}
 			for (const game::GameWorld::WeaponAmmo& ammo : m_round->weaponAmmo(player)) {
 				if (ammo.weapon == info.carried[i].second) {
 					w.ammo = ammo.inMag >= 0 ? ammo.inMag : ammo.rounds;
@@ -3028,8 +3106,11 @@ net::PlayerOwnState HostedGame::ownState(int player) const
 			break;
 		}
 	}
-	// In a seat, the seat's three groups (0x005a98b0's group indices: each
-	// group's active weapon's place in the group's list, 0x005cc5e0's order).
+	// In a seat, the seat's three groups, each with its active weapon
+	// (+0x1e0 + g: every group that has one; T6's walker driver sends all
+	// three) by its place in the seat's whole list (0x005a98b0 searches the
+	// PCO's slot 0x74 list, 0x005cc5e0's order: T6's rockets, alone in
+	// PIAltFire, are 1), with the heat of a firearm that has one.
 	if (info.alive && info.vehicle && !ownWeapon) {
 		if (info.seat >= 0 && static_cast<size_t>(info.seat) < seats.size()) {
 			const auto& weapons = seats[static_cast<size_t>(info.seat)].weapons;
@@ -3038,13 +3119,13 @@ net::PlayerOwnState HostedGame::ownState(int player) const
 				if (active < 0 || static_cast<size_t>(active) >= weapons.size()) {
 					continue;
 				}
-				int place = 0;
-				for (int i = 0; i < active; ++i) {
-					place += weapons[static_cast<size_t>(i)].group == g ? 1 : 0;
-				}
 				net::PlayerOwnState::Weapon& w = s.weapons[g];
-				w.active = g == 0;
-				w.index = place;
+				w.active = true;
+				w.index = active;
+				const world::ObjectTemplate* gun = m_round->templates().find(weapons[static_cast<size_t>(active)].weapon);
+				if (hints && gun) {
+					hints->weaponHeat[g] = net::firearmSendsHeat(*gun);
+				}
 				if (const game::FireArm* arm = m_round->seatFireArm(info.vehicle, info.seat, active)) {
 					w.ammo = arm->roundsInMag();
 					w.magazines = arm->magsLeft();
@@ -3057,10 +3138,24 @@ net::PlayerOwnState HostedGame::ownState(int player) const
 
 const HostedGame::Ghost* HostedGame::ghostOf(uint16_t id, size_t& part) const
 {
-	for (const auto& [object, ghost] : m_ghosts) {
-		if (id >= ghost.first && id < ghost.first + ghost.layout->size()) {
-			part = id - ghost.first;
-			return &ghost;
+	// By the ghosts' first ids (rebuilt when a ghost came or went: each
+	// new one moves m_nextGhost on; changeLevel forces it). The live
+	// ghosts' ids don't overlap, so the one holding `id` is the last first
+	// id at or under it.
+	if (m_ghostIndexSize != m_ghosts.size() || m_ghostIndexNext != m_nextGhost) {
+		m_ghostIndex.clear();
+		for (const auto& [object, ghost] : m_ghosts) {
+			m_ghostIndex[ghost.first] = object;
+		}
+		m_ghostIndexSize = m_ghosts.size();
+		m_ghostIndexNext = m_nextGhost;
+	}
+	if (auto at = m_ghostIndex.upper_bound(id); at != m_ghostIndex.begin()) {
+		--at;
+		const auto found = m_ghosts.find(at->second);
+		if (found != m_ghosts.end() && id >= found->second.first && id < found->second.first + found->second.layout->size()) {
+			part = id - found->second.first;
+			return &found->second;
 		}
 	}
 	return nullptr;
@@ -3392,11 +3487,14 @@ net::GhostBlock HostedGame::ghostsFor(int id, size_t budgetBits)
 		control.lastMove = recordMove;
 		const world::Object* body = m_round->objects().find(me.vehicle ? me.vehicle : me.soldier);
 		if (body) {
-			control.position = {body->position().x, body->position().y, body->position().z};
+			// A soldier's is its physics origin, as its networkable's (net::kSoldierOriginHeight).
+			control.position = {body->position().x, body->position().y + (me.vehicle ? 0.0f : net::kSoldierOriginHeight),
+				body->position().z};
 		}
 		control.ghost = me.vehicle ? ghostOfObject(me.vehicle, me.seat) : ghostOfObject(me.soldier);
+		// The soldier's kit (0x00580830: the soldier's, seated or not).
+		control.kit = ghostOfObject(me.kit);
 		if (me.vehicle) {
-			control.vehicle = ghostOfObject(me.vehicle);
 			first.push_back(ghostOfObject(me.vehicle));
 		}
 		first.push_back(ghostOfObject(me.soldier));
@@ -3446,10 +3544,11 @@ net::GhostBlock HostedGame::ghostsFor(int id, size_t budgetBits)
 				++client.relativeRecords;
 			}
 			state.hasOwn = true;
-			state.own = ownState(client.player);
+			net::PlayerOwnStateHints ownHints;
+			state.own = ownState(client.player, &ownHints);
 			net::BitWriter rest;
 			net::encodeControlState(rest, (*ghost->layout)[part], vehicle ? &(*vehicle->layout)[rootPart] : nullptr,
-				&control.position, net::PlayerOwnStateHints {}, state, against);
+				&control.position, ownHints, state, against);
 			control.rest = rest.data();
 			control.restBits = rest.bits();
 		}
@@ -3458,15 +3557,16 @@ net::GhostBlock HostedGame::ghostsFor(int id, size_t budgetBits)
 	const bool demo = id == kDemoClient;
 	const unsigned lengthBits = demo ? net::kDemoGhostStateLengthBits : net::kGhostStateLengthBits;
 	const size_t maxUpdates = demo
-		? static_cast<size_t>(net::demoRates(m_setup.settings ? m_setup.settings->demoQuality : 1).maxUpdates)
+		? static_cast<size_t>(demoRatesNow().maxUpdates)
 		: net::kGhostEntriesPerPacket;
 	// The rescore (connection +0x20: at most every 0.1 s).
 	if (client.rescoreIn <= 0) {
+		TP("host.rescore");
 		rescore(client);
 		client.rescoreIn = net::kGhostRescoreSeconds;
 	}
 	// What changed this frame, into every client's masks.
-	snapshotGhosts();
+	{ TP("host.snapshot"); snapshotGhosts(); }
 	// What the block has used: the header and the record.
 	size_t used = kGhostHeaderBits;
 	if (block.control) {
@@ -3771,9 +3871,12 @@ void HostedGame::syncFieldUnlocks(int id, Client& client, int kit, int branch)
 {
 	game::GameWorld::PlayerInfo player;
 	if (!m_round->playerInfo(client.player, player)) return;
-	if (player.squadOrderMax != client.squadOrderMax) {
-		client.squadOrderMax = player.squadOrderMax;
-		sendTo(id, net::makeSquadOrderPoints(false, player.squadOrderMax));
+	// The maximum goes out once a set-max has run (0x004c4ea0's event 0x56),
+	// else -1, which a client's HUD takes as no bar (0x007a2100).
+	const double maximum = player.squadOrderBar ? player.squadOrderMax : -1;
+	if (maximum != client.squadOrderMax) {
+		client.squadOrderMax = maximum;
+		sendTo(id, net::makeSquadOrderPoints(false, maximum));
 	}
 	if (player.squadOrderPoints != client.squadOrderPoints) {
 		client.squadOrderPoints = player.squadOrderPoints;
@@ -3786,7 +3889,7 @@ void HostedGame::syncFieldUnlocks(int id, Client& client, int kit, int branch)
 		client.fieldUnlocks = temporary;
 		auto names = permanent;
 		names.insert(names.end(), temporary.begin(), temporary.end());
-		const auto masks = game::kitUnlockMasks(*m_templates, *m_logic, names, m_round->unlockAllByDefault);
+		const auto masks = game::kitUnlockMasks(*m_templates, *m_logic, names, true);
 		net::GameEvent owned = eventOf(net::kEvUnlock, {2, static_cast<uint32_t>(client.player)});
 		owned.values.insert(owned.values.end(), masks.begin(), masks.end());
 		sendTo(id, owned);
@@ -3873,15 +3976,15 @@ void HostedGame::tick()
 			static_cast<uint32_t>(a.index) & 0xff, ghost, bits(a.offset.x), bits(a.offset.y), bits(a.offset.z)}));
 	}
 	applyMoves();
-	trackObjects();
-	trackProjectiles();
+	{ TP("host.trackObjects"); trackObjects(); }
+	{ TP("host.trackProjectiles"); trackProjectiles(); }
 	for (auto& [id, client] : m_clients) {
 		if (client.stage == Client::Stage::Playing) syncFieldUnlocks(id, client);
 	}
 	sendBattlefieldReports();
 	sendRadioSpots();
-	trackPlayers();
-	trackSpawnGroups();
+	{ TP("host.trackPlayers"); trackPlayers(); }
+	{ TP("host.trackSpawnGroups"); trackSpawnGroups(); }
 	trackRequests();
 	trackCommanderOffers();
 	trackOrders();
@@ -3932,6 +4035,9 @@ void HostedGame::tick()
 		client.rescoreIn -= kTickSeconds;
 	}
 	m_server.sendPaced([this](int client, size_t bits) { return ghostsFor(client, bits); }, kTickSeconds);
+	if (!m_autoCameraPending.empty() && m_demo.isOpen() && !m_recordingCamera && startCamera(m_autoCameraPending)) {
+		m_autoCameraPending.clear();
+	}
 	if (m_recordingCamera) {
 		// 0x00432680 -> 0x00516b20 -> 0x005f9630, a frame each tick.
 		net::CameraKeyframe frame;
@@ -3941,14 +4047,23 @@ void HostedGame::tick()
 			frame.position[1] = 100;
 		}
 		m_cameraRecorder.record(1, m_tick, frame);
+		// Into the file as it goes (0x005f8d30), a sync point each second.
+		const std::vector<net::CameraKeyframe>& frames = m_cameraRecorder.frames();
+		for (; m_cameraWritten < frames.size(); ++m_cameraWritten) {
+			m_cameraFile.write(frames[m_cameraWritten]);
+		}
+		if (m_tick % 30 == 0) {
+			m_cameraFile.flush();
+		}
 	}
 	if (m_demo.isOpen()) {
 		// The demo connection is paced by sv.demoQuality's rate too
 		// (0x004b02a0 adds 1 / its packets a second).
 		m_demoSendIn -= kTickSeconds;
 		if (m_demoSendIn <= 0) {
-			const net::DemoRates rates = net::demoRates(m_setup.settings ? m_setup.settings->demoQuality : 1);
+			const net::DemoRates rates = demoRatesNow();
 			m_demoSendIn += 1.0f / static_cast<float>(rates.packetsPerSecond);
+			TP("host.flushDemo");
 			flushDemo(static_cast<int32_t>(m_tick), true);
 		}
 	}

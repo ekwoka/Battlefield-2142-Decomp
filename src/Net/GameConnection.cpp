@@ -21,14 +21,25 @@ BitWriter header(PacketType type, uint8_t connection)
 
 const char* refusalReason(uint32_t code)
 {
+	// 0x00689d30 returns 4, 7, 9, 0x11, 0x16, 0x1e, 0x1f and 0x24; the
+	// others are named by the message the client shows for them
+	// (0x004b4d10 -> the menu's activate reason, joinFailureKey in
+	// Main/MenuBindings.h).
 	switch (code) {
+	case 2: return "server full";
 	case 4: return "single-player server";
 	case 7: return "no free connection";
 	case 9: return "bad request";
 	case 0x11: return "wrong password";
 	case 0x16: return "banned";
-	case 0x1e: return "server full";
+	case 0x17: return "our version is older than the server's";
+	case 0x18: return "our version is newer than the server's";
+	case 0x1e: return "server full (the free slots are reserved: the password takes one)";
+	// The server runs PunkBuster (0x008c72a0, its PB server is on) and our
+	// connect's anti-cheat bit is 0 (no PunkBuster client).
+	case 0x1f: return "PunkBuster required";
 	case 0x24: return "different mod";
+	case 0x25: return "rank too high";
 	default: return "refused";
 	}
 }
@@ -38,8 +49,15 @@ const char* disconnectReason(uint32_t code)
 	switch (code) {
 	case 0: return "the connection was closed";
 	case kDisconnectTimedOut: return "no word from the server for 30 s";
+	case 0xd: return "left"; // what a client leaving says (0x004b3890); a ranked server's kick of a player without a profile id (0x004ae6a0)
 	case 0x16: return "banned";
-	case 0x1b: return "no content check"; // 0x004af710's refusal of a client without one
+	// 0x004aec40's kick of a client whose content fingerprint differs, and
+	// 0x004af710's of one still unchecked (the menu: activate reason 6,
+	// LOCERROR_modifiedcontent).
+	case 0x1b: return "content check failed (modified or missing content)";
+	// 0x004ae6a0: the player info's name checksum (0x00579410) is not the
+	// name's; a refusal 0x24 is a different mod.
+	case 0x24: return "the player info's name checksum is wrong (no soldier login?)";
 	default: return refusalReason(code);
 	}
 }
@@ -192,6 +210,13 @@ bool GameConnection::receive(std::vector<uint8_t>& datagram, int milliseconds)
 	return got;
 }
 
+uint32_t GameConnection::sinceHeard() const
+{
+	const auto heard = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(m_lastHeard.load()));
+	return static_cast<uint32_t>(
+		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - heard).count());
+}
+
 void GameConnection::beginKeepAlive()
 {
 	if (m_replay || !m_connected || m_keepAliveRunning) {
@@ -236,10 +261,12 @@ void GameConnection::beginReplay()
 	m_connecting = true;
 	m_attempts = 1;
 	m_lastAttempt = std::chrono::steady_clock::now();
+	m_lastHeard = m_lastAttempt.time_since_epoch().count();
 }
 
 bool GameConnection::inject(const std::vector<uint8_t>& datagram, const std::function<void(const ConnectedPacket&)>& onData)
 {
+	m_lastHeard = std::chrono::steady_clock::now().time_since_epoch().count();
 	if (onDatagram) {
 		onDatagram(false, datagram);
 	}
@@ -356,6 +383,7 @@ bool GameConnection::start(const std::string& host, uint16_t port, const Connect
 	m_connectPacket = connectPacket(request);
 	m_attempts = 1;
 	m_lastAttempt = std::chrono::steady_clock::now();
+	m_lastHeard = m_lastAttempt.time_since_epoch().count();
 	m_connecting = send(m_connectPacket);
 	return m_connecting;
 }

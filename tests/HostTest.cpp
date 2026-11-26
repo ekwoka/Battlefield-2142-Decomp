@@ -113,8 +113,10 @@ TEST(NetHost_ServerHandshakeEventsAndMoves)
 		ordered = ordered && moves[i].index == moves[i - 1].index + 1;
 	}
 	CHECK(ordered && moves.back().axis(net::kPIThrottle) == 1);
-	// The ghost block reaches the client.
-	CHECK(pumpUntil(step, [&] { return client.world().hasControlObject(); }));
+	// The ghost block reaches the client (a record for a ghost it has no
+	// object for: no control object of ours, RemoteWorld::hasControlObject).
+	CHECK(pumpUntil(step, [&] { return client.world().controlRecords() > 0; }));
+	CHECK(!client.world().hasControlObject());
 	CHECK(client.world().serverTick() == 77 && client.world().controlObject().position.z == 3);
 	// Kicked.
 	server.kick(joined, 3);
@@ -272,28 +274,32 @@ TEST(NetHost_FieldUpgradeCreditSpendAndEquip)
 	CHECK(pumpUntil(step, [&] { return client.world().roundStarted() && client.world().localPlayer() >= 0; }));
 	const int me = client.world().localPlayer();
 	CHECK(round.joinSquad(me, 1));
+	round.setSquadOrderGate(true); // a ranked server's squads (0x00430a00)
 	round.setSquadOrderMax(me, 10);
 	round.addSquadOrderPoints(me, 3.5);
+	// A human owns every unlock: the owned masks are full (One level 0, Two
+	// level 1), a field upgrade credit isn't given (nothing to pick) and a
+	// spend request changes nothing.
 	round.giveFieldUnlock(me);
 	CHECK(pumpUntil(step, [&] {
-		return client.world().fieldUnlockCredits() == 1 && client.world().squadOrderPoints() == 3.5
-			&& client.world().squadOrderMax() == 10;
+		return client.world().fieldUnlockCredits() == 0 && client.world().squadOrderPoints() == 3.5
+			&& client.world().squadOrderMax() == 10 && client.world().squadOrderBar()
+			&& client.world().ownedUnlockMasks()[0] == 3;
 	}));
+	CHECK(round.fieldUnlocks(me) == 0 && round.ownsKitUnlock(me, "One") && round.ownsKitUnlock(me, "Two"));
 	client.sendEvent(net::makeFieldUnlock(me, 0, 0, 0));
-	CHECK(pumpUntil(step, [&] {
-		return client.world().fieldUnlockCredits() == 0 && client.world().fieldUnlockMasks()[0] == 1;
-	}));
-	CHECK(round.ownsKitUnlock(me, "One") && !round.ownsKitUnlock(me, "Two"));
+	pumpUntil(step, [] { return false; }, 200);
+	CHECK(client.world().fieldUnlockCredits() == 0 && client.world().fieldUnlockMasks()[0] == 0);
+	CHECK(round.fieldUnlockItems(me).empty());
+	// The selection (SelectKit's masks) is what applies, of everything owned.
 	client.selectKit(0, {3, -1, -1, -1});
-	CHECK(pumpUntil(step, [&] { return round.unlocksOf(me, false) == std::vector<std::string> {"One"}; }));
-	client.sendEvent(net::makeFieldUnlock(me, 0, 0, 0));
+	CHECK(pumpUntil(step, [&] { return round.unlocksOf(me, false) == std::vector<std::string> {"One", "Two"}; }));
 	client.selectKit(0, {2, -1, -1, -1});
-	CHECK(pumpUntil(step, [&] { return round.unlocksOf(me, false).empty(); }));
-	CHECK(!round.ownsKitUnlock(me, "Two"));
+	CHECK(pumpUntil(step, [&] { return round.unlocksOf(me, false) == std::vector<std::string> {"Two"}; }));
 	round.resetRound();
 	CHECK(pumpUntil(step, [&] {
-		return client.world().squadOrderMax() == 0 && client.world().fieldUnlockMasks()[0] == 0
-			&& client.world().ownedUnlockMasks()[0] == 0;
+		return !client.world().squadOrderBar() && client.world().fieldUnlockMasks()[0] == 0
+			&& client.world().ownedUnlockMasks()[0] == 3;
 	}));
 }
 
@@ -824,6 +830,54 @@ TEST(NetHost_PredictionFeelIsBeforeTheStep)
 	CHECK(up.getUp == 0 && up.onGround);
 	CHECK(prediction.control().getUpTime() > 0);
 	CHECK(prediction.step(net::PlayerMove {}).getUp > 0);
+}
+
+// A record's health and pose (mask 0x40, 0x20) hold for the moves on top
+// of it: a soldier with no health left lies where the server has him, his
+// moves moving nothing (T4: ours slid and was put back each record of the
+// 8 s down), and a revived one is down as the server's (pose 2) until his
+// stance changes it (T4's: crawling at 0.8 m/s while ours ran at 3.8).
+TEST(NetHost_PredictionTakesTheRecordsHealthAndPose)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState standing;
+	standing.mask = 0x40;
+	standing.hasHealth = true;
+	standing.health = 1;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, standing, {0, 0, 0});
+	net::PlayerInput run;
+	run.set(net::kPIThrottle, 1);
+	for (int i = 1; i <= 10; ++i) {
+		prediction.step(run.toMove(i));
+	}
+	const net::Vec3f ran = prediction.feet();
+	const float running = std::hypot(prediction.velocity().x, prediction.velocity().z);
+	CHECK(running > 2.0f); // alive, he runs
+
+	net::NetworkableState dead = standing;
+	dead.health = 0;
+	dead.mask |= 1;
+	dead.hasPosition = true;
+	dead.position = ran;
+	prediction.reconcile(10, dead, ran);
+	for (int i = 11; i <= 20; ++i) {
+		prediction.step(run.toMove(i));
+	}
+	const net::Vec3f lay = prediction.feet();
+	CHECK(std::fabs(lay.x - ran.x) < 1e-4f && std::fabs(lay.z - ran.z) < 1e-4f);
+
+	net::NetworkableState revived = dead;
+	revived.health = 0.5f;
+	revived.mask |= 0x20;
+	revived.soldierValues[0] = static_cast<int>(dice::hfe::game::SoldierPose::Prone);
+	prediction.reconcile(20, revived, lay);
+	for (int i = 21; i <= 50; ++i) {
+		prediction.step(run.toMove(i));
+	}
+	CHECK(prediction.control().pose() == dice::hfe::game::SoldierPose::Prone);
+	const float crawling = std::hypot(prediction.velocity().x, prediction.velocity().z);
+	CHECK(crawling > 0.1f && crawling < 0.4f * running); // a crawl, not a run
 }
 
 // The control-object record's mode-3 state end to end: a client predicts
@@ -2696,6 +2750,18 @@ TEST(NetHost_JoinedAbilityBar)
 	}, 6000));
 	CHECK(hud.abilityBar(bar) && bar.healFlag && !bar.repairFlag && !bar.ammoFlag);
 	CHECK(bar.sinceHeal < 0); // no ticks come: the vehicle branch stays off
+	{
+		// A block without a record after it (a retail server's, when none of
+		// our moves came; T5): the last block's state is gone, the record's
+		// kept (RemoteWorld::lastRecordState) for a frame that took both.
+		net::GhostBlock none;
+		none.present = true;
+		none.tick = client.world().serverTick();
+		net::RemoteWorld copy = client.world();
+		copy.apply(none);
+		CHECK(!copy.controlState() && copy.lastRecordState() && copy.lastRecordState()->hasOwn
+			&& copy.lastRecordState()->own.flag168 && !copy.controlInLastBlock());
+	}
 	CHECK(bar.replenishingType == 0 && bar.active && bar.targets.size() == 1);
 	const float health = round.hitPoints(mine.soldier) / 100.0f;
 	std::fprintf(stderr, "  joined bar: target %.3f (host %.3f), battery %.3f (host %.3f)\n",
@@ -3569,4 +3635,112 @@ TEST(Host_RemoteSeatGunsStrayByTheClientsDeviation)
 	for (const game::Projectile& p : straight.projectiles()) {
 		CHECK(!p.alive || (std::fabs(p.velocity.x) < 1e-3f && std::fabs(p.velocity.y) < 1e-3f));
 	}
+}
+
+// A retail server's control point spawn group names its place only in its
+// map bytes (its ghost is the group's own networkable, 0x00632e50 sends
+// its netId): the joined spawn screen's point takes the group whose bytes
+// are the point's, so clicking it asks for that group (6/6), not 1000 +
+// the point's ghost, which no server spawns at.
+TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
+{
+	using namespace dice::hfe;
+	net::RemoteWorld world;
+	world.setNetworkableHints([](uint32_t templateId) {
+		net::NetworkableHints h;
+		h.kind = templateId == 77 ? net::NetworkableKind::ControlPoint : net::NetworkableKind::Unknown;
+		return h;
+	});
+	net::CreateObjectInfo point;
+	point.templateId = 77;
+	point.ghost = 1530;
+	point.team = 2;
+	point.hasPosition = true;
+	point.position = {100, 10, -200};
+	world.apply(net::makeCreateObject(point));
+	const auto group = [&world](int id, int team, int x, int z, uint16_t ghost) {
+		net::SpawnGroupInfo g;
+		g.id = id;
+		g.team = team;
+		g.hasPoints = true;
+		g.mapX = x;
+		g.mapZ = z;
+		g.ghost = ghost;
+		world.apply(net::makeCreateSpawnGroup(g));
+	};
+	// Map origin -512, size 1024: x 100 -> 152.4, z -200 -> 77.7.
+	group(1, 2, 54, 131, 0x203);
+	group(3, 2, 153, 78, 0x205);
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	game::GameWorld round(templates, objects);
+	std::map<uint16_t, uint32_t> ghostObjects;
+	host::RemoteHudWorld hud(world, round, ghostObjects);
+	auto points = hud.controlPointList();
+	CHECK(points.size() == 1 && points[0].id == 1000 + 1530); // no map yet: unmatched
+	hud.mapOrigin[0] = hud.mapOrigin[1] = -512;
+	hud.mapSize[0] = hud.mapSize[1] = 1024;
+	points = hud.controlPointList();
+	CHECK(points.size() == 1 && points[0].id == 3);
+}
+
+// A joined client's round has no players: the ghosts' soldiers and kits
+// are objects with no body of their own. Neither is a static: T1's own
+// soldier at its spawn point stood inside its kit's weapons (57 contacts,
+// 0.47 m deep, eight solve passes and squashed each tick), and every
+// soldier left a post where it was first seen.
+TEST(Host_JoinedRoundTakesNoSoldierOrKitAsStatic)
+{
+	using namespace dice::hfe;
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	world::ObjectTemplate* kit = templates.create("Kit", "EU_Assault");
+	world::ObjectTemplate* soldier = templates.create("Soldier", "eu_soldier");
+	world::ObjectTemplate* crate = templates.create("SimpleObject", "crate01_stack02_a");
+	game::GameWorld round(templates, objects);
+	io::FileManager files;
+	physics::CollisionTemplateManager collisionTemplates;
+	round.enablePhysics(files, collisionTemplates,
+		{[](float, float) { return 0.0f; }, [](float, float, physics::Vec3& normal) {
+			 normal = {0, 1, 0};
+			 return 0.0f;
+		 }});
+	round.startRound();
+	const uint32_t kitId = objects.create(kit, {24, 20, -130})->id();
+	const uint32_t soldierId = objects.create(soldier, {24, 20, -130})->id();
+	const uint32_t crateId = objects.create(crate, {27, 20, -129})->id();
+	round.tick(1.0f / 30.0f);
+	CHECK(round.takenAsStatic(crateId));
+	CHECK(!round.takenAsStatic(kitId) && !round.takenAsStatic(soldierId));
+}
+
+// A soldier's place on the wire is its physics origin, a metre over its
+// feet (0x005fcdb0 sets the record's place as the object's and its node's
+// matrix; R1's soldiers on flat 50 m terrain are at 51.00). The codec
+// takes it off as it reads and puts it on as it writes.
+TEST(Host_SoldierPlaceIsItsOrigin)
+{
+	using namespace dice::hfe;
+	net::NetworkableHints hints;
+	hints.kind = net::NetworkableKind::Soldier;
+	net::NetworkableState feet;
+	feet.kind = net::NetworkableKind::Soldier;
+	feet.mask = 1;
+	feet.hasPosition = true;
+	feet.position = {10, 50, 20};
+	// The delta goes against the stream's reference (the record's place):
+	// read against a reference a metre lower, the feet come out a metre
+	// lower, so the wire carried 51.
+	const net::Vec3f origin {10, 51, 20}, lower {10, 50, 20};
+	net::BitWriter out;
+	net::encodeNetworkable(out, hints, &origin, feet);
+	const std::vector<uint8_t> bytes = out.data();
+	net::BitReader in(bytes.data(), bytes.size());
+	net::NetworkableState read;
+	CHECK(net::decodeNetworkable(in, hints, origin, read));
+	CHECK(read.hasPosition && std::abs(read.position.y - 50) < 0.002f && std::abs(read.position.x - 10) < 0.002f);
+	net::BitReader again(bytes.data(), bytes.size());
+	net::NetworkableState shifted;
+	CHECK(net::decodeNetworkable(again, hints, lower, shifted));
+	CHECK(shifted.hasPosition && std::abs(shifted.position.y - 49) < 0.002f);
 }

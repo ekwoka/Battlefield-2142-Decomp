@@ -1264,6 +1264,80 @@ GameEvent makeRemoveSpawnGroup(int id, uint16_t ghost)
 	return e;
 }
 
+// 0x00633270 reads (0x00632ca0 writes) in this order.
+bool readSpawnGroupState(BitReader& in, SpawnGroupState& out)
+{
+	out = {};
+	out.mask = in.read(6);
+	if (out.mask & 0x10) {
+		out.hasPoints = in.read(1) == 1;
+	}
+	if (out.mask & 0x02) {
+		out.team = static_cast<int>(in.read(4));
+	}
+	if (out.mask & 0x04) {
+		out.unused14 = in.read(1) == 1;
+	}
+	if (out.mask & 0x08) {
+		out.pointFlag = in.read(1) == 1;
+	}
+	if (out.mask & 0x01) {
+		out.mapX = static_cast<int>(in.read(8));
+		out.mapZ = static_cast<int>(in.read(8));
+	}
+	if (out.mask & 0x20) {
+		out.value4c = static_cast<int>(in.read(8)) - 1;
+	}
+	return !in.bad();
+}
+
+void writeSpawnGroupState(BitWriter& out, const SpawnGroupState& state)
+{
+	out.write(state.mask & 0x3f, 6);
+	if (state.mask & 0x10) {
+		out.write(state.hasPoints ? 1 : 0, 1);
+	}
+	if (state.mask & 0x02) {
+		out.write(static_cast<uint32_t>(state.team) & 0xf, 4);
+	}
+	if (state.mask & 0x04) {
+		out.write(state.unused14 ? 1 : 0, 1);
+	}
+	if (state.mask & 0x08) {
+		out.write(state.pointFlag ? 1 : 0, 1);
+	}
+	if (state.mask & 0x01) {
+		out.write(static_cast<uint32_t>(state.mapX) & 0xff, 8);
+		out.write(static_cast<uint32_t>(state.mapZ) & 0xff, 8);
+	}
+	if (state.mask & 0x20) {
+		out.write(static_cast<uint32_t>(state.value4c + 1) & 0xff, 8);
+	}
+}
+
+void applySpawnGroupState(const SpawnGroupState& state, SpawnGroupInfo& group)
+{
+	if (state.mask & 0x10) {
+		group.hasPoints = state.hasPoints;
+	}
+	if (state.mask & 0x02) {
+		group.team = state.team;
+	}
+	if (state.mask & 0x04) {
+		group.unused14 = state.unused14;
+	}
+	if (state.mask & 0x08) {
+		group.pointFlag = state.pointFlag;
+	}
+	if (state.mask & 0x01) {
+		group.mapX = state.mapX;
+		group.mapZ = state.mapZ;
+	}
+	if (state.mask & 0x20) {
+		group.value4c = state.value4c;
+	}
+}
+
 GameEvent makeSquadOrderPoints(bool progress, double value)
 {
 	std::string payload(12, '\0');
@@ -1277,7 +1351,9 @@ bool parseSquadOrderPoints(const PostRemoteInfo& info, bool& progress, double& v
 	if (info.category != 2 || info.id != 0x56 || info.payload.size() != 12) return false;
 	progress = info.payload[0] != 0;
 	std::memcpy(&value, info.payload.data() + 4, sizeof(value));
-	return std::isfinite(value) && value >= 0;
+	// Any finite value: points go below 0, and a maximum of -1 or less hides
+	// the bar (0x007a2100 case 0x56).
+	return std::isfinite(value);
 }
 
 GameEvent makeFieldUnlock(int player, int credits, int kit, int branch)
@@ -1589,7 +1665,7 @@ bool readGhostBlock(BitReader& in, GhostBlock& block, unsigned lengthBits)
 			record.second = static_cast<uint16_t>(in.read(16));
 		}
 		if (in.read(1) == 1 && in.read(1) == 1) {
-			record.vehicle = static_cast<uint16_t>(in.read(16));
+			record.kit = static_cast<uint16_t>(in.read(16));
 		}
 		const size_t used = in.position() - start;
 		if (in.bad() || used > length) {
@@ -1638,10 +1714,10 @@ void writeGhostBlock(BitWriter& out, const GhostBlock& block, unsigned lengthBit
 		if (r.second) {
 			body.write(r.second, 16);
 		}
-		body.write(r.vehicle ? 1 : 0, 1);
-		if (r.vehicle) {
+		body.write(r.kit ? 1 : 0, 1);
+		if (r.kit) {
 			body.write(1, 1);
-			body.write(r.vehicle, 16);
+			body.write(r.kit, 16);
 		}
 		writeBits(body, r.rest, r.restBits);
 		out.write(static_cast<uint32_t>(body.bits()), 12);

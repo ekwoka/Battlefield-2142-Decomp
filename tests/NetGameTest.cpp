@@ -238,7 +238,7 @@ TEST(NetGame_GhostBlockRoundTrip)
 	control.lastMove = 55;
 	control.position = {100, 50, -25};
 	control.ghost = 12;
-	control.vehicle = 40;
+	control.kit = 40; // the soldier's kit (0x00580830)
 	control.rest = {0xab, 0x01};
 	control.restBits = 9;
 	ghosts.control = control;
@@ -260,7 +260,7 @@ TEST(NetGame_GhostBlockRoundTrip)
 	net::GhostBlock back;
 	CHECK(net::readGhostBlock(in, back) && back.present && back.tick == 9000 && back.control);
 	if (back.control) {
-		CHECK(back.control->lastMove == 55 && back.control->ghost == 12 && back.control->vehicle == 40);
+		CHECK(back.control->lastMove == 55 && back.control->ghost == 12 && back.control->kit == 40);
 		CHECK(back.control->position.x == 100 && back.control->restBits == 9 && back.control->rest[0] == 0xab);
 	}
 	CHECK(back.updates.size() == 2);
@@ -379,10 +379,12 @@ TEST(NetGame_RemoteWorldFromEvents)
 	ghosts.control = control;
 	net::GhostUpdate removal;
 	removal.kind = 3;
-	removal.ghost = 101;
+	removal.ghost = 100;
+	ghosts.updates.push_back(removal);
+	removal.ghost = 101; // a part of its tree: it has a parent (0x0057fce0 leaves it)
 	ghosts.updates.push_back(removal);
 	world.apply(ghosts);
-	CHECK(world.object(40)->position.x == 9 && !world.object(101) && world.serverTick() == 30);
+	CHECK(world.object(40)->position.x == 9 && !world.object(100) && world.object(101) && world.serverTick() == 30);
 
 	world.apply(net::makePostRemote(0, 1, net::int32Payload(1)));
 	CHECK(world.gameState() == 1);
@@ -878,6 +880,117 @@ TEST(NetGame_LoopbackSession)
 	CHECK(client.state() == net::GameClient::State::Disconnected && !client.update());
 }
 
+// The look's mouse movement adds up until a move takes it, as retail's
+// PlayerInput per tick (0x00677b70: the mouse device hands each tick the
+// movement over its time): a frame with no tick keeps its turn, a frame of
+// several ticks sends it once, and what the x 100 truncation leaves goes in
+// the next move. Before, each tick's move took the last frame's turn: a
+// 144 Hz window lost most of it, T1's 330 ms frame sent one 55-degree turn
+// in nine moves (985-995, all at 36398-36401 ms). The SelectKit goes only
+// when the kit or unlocks change (0x004c1e30).
+// The joined view's pitch on foot is the predicted soldier's with the look
+// not yet sent on top: the window's own sum knew neither the server's
+// recoil nor its clamp (T6: 4.6 degrees after one burst, 30 after several).
+TEST(NetGame_ViewPitchIsThePredictedSoldiers)
+{
+	net::MoveInputState state;
+	state.pitch = -9.3f; // a record's: looking down 9.3 degrees, the server's kicks in it
+	net::PlayerInput up;
+	up.set(net::kPIMouseLookY, -0.5f); // a move looking up 2.5 degrees
+	CHECK(std::fabs(net::soldierInputFromMove(up.toMove(1), state).aimPitch - -6.8f) < 1e-4f);
+	CHECK(std::fabs(net::predictedViewPitch(state.pitch, 0) - -6.8f) < 1e-4f);
+	// The mouse moved down 1.5 degrees since (0.3 units held for the next move).
+	CHECK(std::fabs(net::predictedViewPitch(state.pitch, 0.3f) - -8.3f) < 1e-4f);
+	// The soldier's limit (0x005890a0).
+	CHECK(net::predictedViewPitch(84, -1) == dice::hfe::game::kSoldierLookPitchLimit);
+	CHECK(net::predictedViewPitch(-84, 1) == -dice::hfe::game::kSoldierLookPitchLimit);
+}
+
+TEST(NetGame_MouseLookAddsUpUntilAMove)
+{
+	LoopbackServer server;
+	CHECK(server.start());
+	net::GameClient client;
+	CHECK(client.connect("127.0.0.1", server.port(), {}));
+	CHECK(runUntil(client, server, [&] { return countType(server.received, net::kEvConnectionType) == 1; }));
+	net::CreatePlayerInfo me;
+	me.id = 3;
+	me.team = 1;
+	me.name = "Tester";
+	server.send({net::makeCreatePlayer(me)});
+	CHECK(runUntil(client, server, [&] { return client.world().localPlayer() == 3; }));
+	client.sendOnTicks = true;
+	std::vector<net::PlayerMove> sent;
+	client.onMoveSent = [&sent](const net::PlayerMove& m) { sent.push_back(m); };
+
+	net::PlayerInput frame;
+	frame.set(net::kPIThrottle, 1.0f);
+	frame.set(net::kPIMouseLookX, 1.0f);
+	frame.set(net::kPIMouseLookY, -0.5f);
+	for (int i = 0; i < 3; ++i) {
+		client.setInput(frame); // three frames, no tick
+	}
+	// What the next move will turn (the view adds it to the predicted look).
+	CHECK(std::fabs(client.pendingLook(0) - 3.0f) < 1e-5f && std::fabs(client.pendingLook(1) + 1.5f) < 1e-5f);
+	client.simulatedTick();
+	client.simulatedTick(); // a second tick in the same frame
+	CHECK(sent.size() == 2);
+	if (sent.size() == 2) {
+		CHECK(sent[0].axes[net::kPIMouseLookX] == 300 && sent[0].axes[net::kPIMouseLookY] == -150);
+		CHECK(sent[0].axes[net::kPIThrottle] == 100 && sent[1].axes[net::kPIThrottle] == 100); // held keys stay
+		CHECK(sent[1].axes[net::kPIMouseLookX] == 0 && sent[1].axes[net::kPIMouseLookY] == 0);
+	}
+	// 0.375 a frame truncates to 37, the 0.005 left goes with the next.
+	sent.clear();
+	frame.set(net::kPIMouseLookY, 0);
+	frame.set(net::kPIMouseLookX, 0.375f);
+	client.setInput(frame);
+	client.simulatedTick();
+	client.setInput(frame);
+	client.simulatedTick();
+	CHECK(sent.size() == 2 && sent[0].axes[net::kPIMouseLookX] == 37 && sent[1].axes[net::kPIMouseLookX] == 38);
+	CHECK(std::fabs(client.pendingLook(0)) < 1e-4f); // 0.75 sent in all
+
+	client.selectKit(2, {1, 0, 0, 0});
+	client.selectKit(2, {1, 0, 0, 0}); // the same again: nothing
+	client.selectKit(2, {1, 0, 2, 0}); // another unlock
+	CHECK(runUntil(client, server, [&] {
+		server.send({});
+		return countType(server.received, net::kEvSelectKit) >= 2;
+	}));
+	CHECK(countType(server.received, net::kEvSelectKit) == 2);
+}
+
+// PlayerSpawned and PlayerDead (6/9, 6/10) name their player (0x004b6630
+// cases 9 and 10): a retail server tells everyone of each bot's spawn, and
+// they must not make our own player alive (T2: the living HUD, no spawn
+// screen, while the bots spawned).
+TEST(NetGame_PlayerSpawnedNamesItsPlayer)
+{
+	net::RemoteWorld world;
+	net::CreatePlayerInfo me;
+	me.id = 1;
+	me.team = 2;
+	me.name = "Me";
+	world.apply(net::makeCreatePlayer(me));
+	net::CreatePlayerInfo bot;
+	bot.id = 255;
+	bot.team = 2;
+	bot.remote = true;
+	bot.name = "Bot";
+	world.apply(net::makeCreatePlayer(bot));
+	CHECK(world.localPlayer() == 1);
+	world.apply(net::makePostRemote(6, net::kNePlayerSpawned, net::int32Payload(255)));
+	CHECK(world.player(255) && world.player(255)->alive);
+	CHECK(world.player(1) && !world.player(1)->alive);
+	world.apply(net::makePostRemote(6, net::kNePlayerSpawned, net::int32Payload(1)));
+	CHECK(world.player(1)->alive);
+	std::string dead = net::int32Payload(1);
+	dead.append(4, '\0');
+	world.apply(net::makePostRemote(6, net::kNePlayerDead, dead));
+	CHECK(!world.player(1)->alive && world.player(255)->alive);
+}
+
 TEST(NetGame_NoServerAnswer)
 {
 	// A bound port that never answers: three tries, then NoAnswer.
@@ -891,6 +1004,237 @@ TEST(NetGame_NoServerAnswer)
 	}
 	CHECK(client.state() == net::GameClient::State::Failed);
 	CHECK(client.connectResult().outcome == net::ConnectResult::Outcome::NoAnswer);
+}
+
+namespace {
+
+// A server that accepts the connect and then sends nothing more (as two
+// community servers did after our menu's second connection), or only
+// answers pings with pongs.
+struct MuteServer {
+	net::UdpServerSocket socket;
+	net::UdpServerSocket::Address client;
+	bool accepted = false;
+	bool pongs = false;
+	uint32_t leaveReason = 0xffffffff; // the client's disconnect (type 5)
+	size_t pings = 0;
+
+	void pump(int milliseconds)
+	{
+		std::vector<uint8_t> datagram;
+		net::UdpServerSocket::Address from;
+		if (socket.receiveFrom(datagram, from, milliseconds) <= 0 || datagram.empty()) {
+			return;
+		}
+		net::BitReader in(datagram.data(), datagram.size());
+		const uint32_t type = in.read(4);
+		in.read(8);
+		if (type == 1 && !accepted) {
+			accepted = true;
+			client = from;
+			net::BitWriter accept;
+			accept.write(2, 4);
+			accept.write(0, 8);
+			accept.write(1, 8); // connection 1
+			accept.write(12345, 32);
+			accept.write(0, 1);
+			socket.sendTo(from, accept.data());
+		} else if (type == 5) {
+			leaveReason = in.read(32);
+		} else if (type == 7) {
+			++pings;
+			net::ConnectedPacket ping;
+			if (pongs && net::readConnectedPacket(datagram, ping)) {
+				socket.sendTo(from, net::pongPacket(0, net::NotifyState {}, ping.time, 1000));
+			}
+		}
+	}
+};
+
+} // namespace
+
+// Accepted, then nothing: the client says where the join stopped and
+// times out once nothing came for its silence limit (the original's 10 s,
+// 0x0068f280 -> event 10), never taking a level from anywhere else.
+TEST(NetGame_JoinStallsAfterAccept)
+{
+	MuteServer server;
+	CHECK(server.socket.bind(0));
+	net::GameClient client;
+	client.silenceLimitMs = 500;
+	std::vector<net::GameClient::JoinStage> stages;
+	client.onJoinStage = [&stages](net::GameClient::JoinStage stage, uint32_t, const std::string&) { stages.push_back(stage); };
+	CHECK(client.connect("127.0.0.1", server.socket.port()));
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+	while (std::chrono::steady_clock::now() < deadline && !client.silent()) {
+		client.update();
+		server.pump(5);
+	}
+	CHECK(server.accepted && client.state() == net::GameClient::State::Connected);
+	CHECK(client.silent());
+	CHECK(client.joinStage() == net::GameClient::JoinStage::Accepted);
+	CHECK(client.packetsReceived() == 0 && !client.world().hasLevel() && client.world().mapList().empty());
+	CHECK(client.waitingFor().find("challenge") != std::string::npos);
+	CHECK(stages.size() == 2 && stages[0] == net::GameClient::JoinStage::ConnectSent
+		&& stages[1] == net::GameClient::JoinStage::Accepted);
+	// Leaving says 0xd, as the game does (0x004b3890): a retail server
+	// takes a disconnect's reason as its game's event code, and 0 is data.
+	client.disconnect();
+	for (int i = 0; i < 20 && server.leaveReason == 0xffffffff; ++i) {
+		server.pump(20);
+	}
+	CHECK(server.leaveReason == net::kLeaveReason);
+}
+
+// Accepted, then only pongs: the connection is alive (no time-out) but
+// the join never gets past the accept.
+TEST(NetGame_JoinOnlyPongs)
+{
+	MuteServer server;
+	server.pongs = true;
+	CHECK(server.socket.bind(0));
+	net::GameClient client;
+	client.silenceLimitMs = 500;
+	CHECK(client.connect("127.0.0.1", server.socket.port()));
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+	bool everSilent = false;
+	while (std::chrono::steady_clock::now() < deadline) {
+		client.update();
+		server.pump(5);
+		everSilent = everSilent || client.silent();
+	}
+	CHECK(server.accepted && server.pings > 3);
+	CHECK(!everSilent && client.state() == net::GameClient::State::Connected);
+	CHECK(client.joinStage() == net::GameClient::JoinStage::Accepted && client.packetsReceived() == 0);
+	CHECK(!client.world().hasLevel());
+}
+
+// The server's settings, its map list and our player, then no level block
+// (live: a community server's join from the menu, L2): the join is a
+// failure that names the level as what it waited for, not a reason to
+// load the map list's map.
+TEST(NetGame_JoinWithMapListButNoLevelFails)
+{
+	LoopbackServer server;
+	CHECK(server.start());
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.cdKey = "TEST-KEY";
+	options.profileId = 1234;
+	CHECK(client.connect("127.0.0.1", server.port(), options));
+	CHECK(runUntil(client, server, [&] { return countType(server.received, net::kEvChallengeResponse) == 1; }));
+	CHECK(client.joinFailure(false).find("waiting for") != std::string::npos);
+	const char rawSettings[] = "\x0b\0Test Server\x01\0\0\0";
+	const std::string settings(rawSettings, sizeof(rawSettings) - 1);
+	const char rawMaps[] = "\x01\0\0\0\x0a\0suez_canal\x08\0gpm_coop\x10\0";
+	const std::string maps(rawMaps, sizeof(rawMaps) - 1);
+	net::CreatePlayerInfo me;
+	me.id = 0;
+	me.team = 2;
+	me.name = "Tester";
+	server.send({net::makeDataBlockStart(0, static_cast<uint32_t>(settings.size())), net::makeDataBlockChunk(settings),
+		net::makeDataBlockStart(5, static_cast<uint32_t>(maps.size())), net::makeDataBlockChunk(maps),
+		net::makeCreatePlayer(me)});
+	CHECK(runUntil(client, server, [&] { return client.world().localPlayer() == 0 && !client.world().mapList().empty(); }));
+	CHECK(client.world().serverName() == "Test Server" && !client.world().hasLevel());
+	const std::string failure = client.joinFailure(true);
+	CHECK(failure.find("no level") == 0);
+	CHECK(failure.find("timed out") != std::string::npos);
+	CHECK(failure.find("waiting for the level (data block 2)") != std::string::npos);
+	// The level block ends the wait: no failure.
+	net::RemoteWorld::LevelInfo level;
+	level.gameMode = "gpm_coop";
+	level.levelDirectory = "Levels/";
+	level.mapName = "suez_canal";
+	const std::string levelBlock = net::RemoteWorld::encodeLevel(level);
+	server.send({net::makeDataBlockStart(2, static_cast<uint32_t>(levelBlock.size())), net::makeDataBlockChunk(levelBlock)});
+	CHECK(runUntil(client, server, [&] { return client.world().hasLevel(); }));
+	CHECK(client.joinFailure(true).empty());
+}
+
+// A spawn group's own networkable (0x00633270): CreateSpawnGroup's ghost
+// (0x202 + n, here 515 as a retail server's first group) gets 37-bit
+// updates of its team, flags and map place, never a CreateObject.
+TEST(NetGame_SpawnGroupGhostState)
+{
+	net::SpawnGroupState full;
+	full.mask = 0x3f;
+	full.hasPoints = true;
+	full.team = 2;
+	full.unused14 = true;
+	full.pointFlag = false;
+	full.mapX = 54;
+	full.mapZ = 131;
+	full.value4c = 3;
+	net::BitWriter w;
+	net::writeSpawnGroupState(w, full);
+	CHECK(w.bits() == 37);
+	net::BitReader r(w.data().data(), w.data().size());
+	r.limit(w.bits());
+	net::SpawnGroupState back;
+	CHECK(net::readSpawnGroupState(r, back) && r.position() == 37);
+	CHECK(back.team == 2 && back.mapX == 54 && back.mapZ == 131 && back.value4c == 3 && back.hasPoints && back.unused14);
+
+	net::RemoteWorld world;
+	std::vector<std::string> problems;
+	world.onProblem = [&problems](const std::string& category, const std::string& text) {
+		problems.push_back(category + ": " + text);
+	};
+	net::SpawnGroupInfo group;
+	group.id = 1;
+	group.team = 1;
+	group.mapX = 10;
+	group.mapZ = 20;
+	group.ghost = 515;
+	world.apply(net::makeCreateSpawnGroup(group));
+	// Only the team and the place changed.
+	net::SpawnGroupState change;
+	change.mask = 0x02 | 0x01;
+	change.team = 2;
+	change.mapX = 54;
+	change.mapZ = 131;
+	net::BitWriter cw;
+	net::writeSpawnGroupState(cw, change);
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 10;
+	net::GhostUpdate update;
+	update.kind = 1;
+	update.ghost = 515;
+	update.state = cw.data();
+	update.stateBits = cw.bits();
+	ghosts.updates.push_back(update);
+	world.apply(ghosts);
+	CHECK(problems.empty());
+	const auto& groups = world.spawnGroups();
+	CHECK(groups.count(1) == 1);
+	if (groups.count(1)) {
+		const net::SpawnGroupInfo& g = groups.at(1);
+		CHECK(g.team == 2 && g.mapX == 54 && g.mapZ == 131 && g.ghost == 515);
+	}
+	CHECK(world.object(515) == nullptr);
+}
+
+// Data block 2's level: the directory (GSLevelDirectory, "Levels/") and
+// the map name make the folder (0x00515650; the client loads levelDir +
+// mapName), as a retail server sends it.
+TEST(NetGame_LevelPath)
+{
+	net::RemoteWorld::LevelInfo level;
+	level.levelDirectory = "Levels/";
+	level.mapName = "Suez_Canal";
+	CHECK(level.path() == "Levels/Suez_Canal/" && level.name() == "Suez_Canal");
+	level.levelDirectory = "levels/suez_canal/"; // an older recording of the rewrite's host
+	CHECK(level.path() == "levels/suez_canal/" && level.name() == "suez_canal");
+	// The signed 32s are a sign and 31 bits (0x0050a460): E2's block from a
+	// retail server, "20 00 00 00 11 00 00 00 00" after the strings, is 16
+	// players, commanders and ordinal 4.
+	net::RemoteWorld::LevelInfo decoded;
+	const std::string retail = std::string("\x08\x00gpm_coop\x07\x00Levels/\x0a\x00Suez_Canal", 31)
+		+ std::string("\x20\x00\x00\x00\x11\x00\x00\x00\x00", 9);
+	CHECK(net::RemoteWorld::decodeLevel(retail, decoded));
+	CHECK(decoded.mapName == "Suez_Canal" && decoded.maxPlayers == 16 && decoded.commander && decoded.seed == 4);
+	CHECK(decoded.path() == "Levels/Suez_Canal/");
 }
 
 // --- Ghost networkable state (Networkables.h)
@@ -1134,6 +1478,47 @@ TEST(NetGame_NetworkableRoundTrips)
 	// 0x005bf200: hasMobilePhysics turns a DestroyableObject into a SimpleObject.
 	CHECK(net::networkableKindForTemplateType("DestroyableObject") == net::NetworkableKind::DestroyableObject);
 	CHECK(net::networkableKindForTemplateType("DestroyableObject", false, true) == net::NetworkableKind::SimpleObject);
+}
+
+// A soldier's aim pitch on the wire is the soldier's +0x270 itself, down
+// positive: 0x0058a6d0 adds PIMouseLookY x 5 to it, a mouse moved down
+// being positive (T6: the first look's moves summed +11.45 degrees of
+// PIMouseLookY, the view looking down, and the record said +11.45). The
+// game's aimPitch is up positive, so looking 11.45 degrees down goes up
+// as the twist's +11.45 does (the same 12-bit field of +-90 degrees).
+TEST(NetGame_SoldierAimPitchIsDownPositiveOnTheWire)
+{
+	const net::Vec3f ref {0, 0, 0};
+	net::NetworkableHints h;
+	h.kind = net::NetworkableKind::Soldier;
+	h.soldierItemSlots = 6;
+	const auto encoded = [&](uint32_t mask, float twist, float aimPitch) {
+		net::NetworkableState s;
+		s.mask = mask;
+		s.pitch = twist;
+		s.aimPitch = aimPitch;
+		net::BitWriter out;
+		net::encodeNetworkable(out, h, &ref, s);
+		return out;
+	};
+	const net::BitWriter twist = encoded(0x4, 11.45f, 0), down = encoded(0x10, 0, -11.45f), up = encoded(0x10, 0, 11.45f);
+	CHECK(twist.bits() == down.bits() && twist.bits() == up.bits());
+	if (twist.bits() != down.bits() || twist.bits() != up.bits()) {
+		return;
+	}
+	const auto differing = [](const net::BitWriter& a, const net::BitWriter& b) {
+		net::BitReader ra(a.data().data(), a.data().size()), rb(b.data().data(), b.data().size());
+		int n = 0;
+		for (size_t i = 0; i < a.bits(); ++i) {
+			n += ra.read(1) != rb.read(1);
+		}
+		return n;
+	};
+	CHECK(differing(twist, down) == 2); // only the mask's two bits: the field is the same +11.45
+	CHECK(differing(twist, up) > 2);
+	net::BitReader in(down.data().data(), down.data().size());
+	net::NetworkableState back;
+	CHECK(net::decodeNetworkable(in, h, ref, back) && near(back.aimPitch, -11.45f, 0.05f));
 }
 
 TEST(NetGame_RemoteWorldMovesGhosts)
@@ -1784,6 +2169,211 @@ TEST(NetGame_RemoteWorldVehicleGhosts)
 	CHECK(!world.object(300) && !world.object(301));
 }
 
+// A retail server sends EnterVehicle at every spawn for the soldier itself
+// (T4: player, the soldier's ghost, bit 1; then HandlePickup names that
+// ghost the soldier): the player is on foot, not seated in his soldier.
+// Taken for a seat, every soldier on foot was drawn as seated in a seat
+// with no animation system: hidden.
+TEST(NetGame_RemoteWorldEnterOwnSoldier)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	world.setNetworkableHints([](uint32_t id) {
+		net::NetworkableHints h;
+		h.kind = id == 7 ? net::NetworkableKind::Soldier : net::NetworkableKind::Unknown;
+		return h;
+	});
+	net::CreatePlayerInfo me;
+	me.id = 3;
+	me.name = "Walker";
+	world.apply(net::makeCreatePlayer(me));
+	net::CreateObjectInfo soldier;
+	soldier.templateId = 7;
+	soldier.ghost = 897;
+	world.apply(net::makeCreateObject(soldier));
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 300;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	CHECK(world.object(897) && world.object(897)->kind == net::NetworkableKind::Soldier);
+	net::GameEvent enter;
+	enter.type = net::kEvEnterVehicle;
+	enter.values = {3, 897, 1}; // the spawn's
+	world.apply(enter);
+	CHECK(world.player(3)->vehicleGhost == 0 && world.object(897)->occupant == -1);
+	// A seat, then the soldier again (its kind alone tells, whatever the bit).
+	enter.values = {3, 301, 0};
+	world.apply(enter);
+	CHECK(world.player(3)->vehicleGhost == 301 && world.object(301)->occupant == 3);
+	enter.values = {3, 897, 0};
+	world.apply(enter);
+	CHECK(world.player(3)->vehicleGhost == 0 && world.object(301)->occupant == -1 && world.object(897)->occupant == -1);
+	// An object we hold no kind for: the bit says it is the soldier.
+	enter.values = {3, 950, 1};
+	world.apply(enter);
+	CHECK(world.player(3)->vehicleGhost == 0);
+}
+
+// A retail server takes the vehicle we enter out of the ghost updates (T6:
+// kind 3 for the walker's ghost 1058 in the block of the first record
+// naming it; the record carries its state from then on). 0x0057fce0 hides
+// no object that is the root of the local player's control object, nor
+// one with a parent (a seat, a seated soldier) or whose owning player is
+// dead; the others go out of sight as before. We hid the walker we drove:
+// no vehicle HUD, no seat camera, our soldier left standing unposed.
+TEST(NetGame_RemoteWorldKeepsOurVehicleOutOfScope)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	world.setNetworkableHints([](uint32_t id) {
+		net::NetworkableHints h;
+		h.kind = id == 7 ? net::NetworkableKind::Soldier : net::NetworkableKind::Unknown;
+		return h;
+	});
+	net::CreatePlayerInfo me;
+	me.id = 3;
+	me.name = "Walker";
+	world.apply(net::makeCreatePlayer(me));
+	net::CreatePlayerInfo other;
+	other.id = 4;
+	other.name = "Other";
+	other.remote = true;
+	world.apply(net::makeCreatePlayer(other));
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 300;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	car.ghost = 310; // another car, out of our scope
+	world.apply(net::makeCreateObject(car));
+	net::CreateObjectInfo soldier;
+	soldier.templateId = 7;
+	soldier.ghost = 897;
+	world.apply(net::makeCreateObject(soldier));
+	soldier.ghost = 898; // his
+	world.apply(net::makeCreateObject(soldier));
+	net::GameEvent pickup; // the spawns' (player, kit, soldier): alive
+	pickup.type = net::kEvHandlePickup;
+	pickup.values = {3, 0, 897};
+	world.apply(pickup);
+	pickup.values = {4, 0, 898};
+	world.apply(pickup);
+	CHECK(world.player(4)->alive && world.player(4)->soldierGhost == 898);
+	net::GameEvent enter;
+	enter.type = net::kEvEnterVehicle;
+	enter.values = {3, 300, 0}; // we drive the first car
+	world.apply(enter);
+	enter.values = {4, 311, 0}; // he sits in the other's gunner seat
+	world.apply(enter);
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 30;
+	net::ControlObjectRecord control;
+	control.ghost = 300;
+	control.position = {9, 8, 7};
+	ghosts.control = control;
+	for (const uint16_t ghost : {300, 301, 310, 311, 898}) {
+		net::GhostUpdate removal;
+		removal.kind = 3;
+		removal.ghost = ghost;
+		ghosts.updates.push_back(removal);
+	}
+	world.apply(ghosts);
+	CHECK(world.controlObject().vehicle == 300);
+	CHECK(world.object(300) && world.object(301)); // ours and its seat
+	CHECK(!world.object(310));                     // another vehicle goes
+	CHECK(world.object(311) && world.object(898)); // a seat, a seated soldier: their parents
+	CHECK(world.keptOutOfScope() == 4);
+	// On foot again, his soldier goes out of sight as any other.
+	net::GameEvent exit;
+	exit.type = net::kEvExitVehicle;
+	exit.values = {4, 0};
+	world.apply(exit);
+	ghosts.updates.resize(1);
+	ghosts.updates[0].ghost = 898;
+	world.apply(ghosts);
+	CHECK(!world.object(898));
+}
+
+// T5 #3472: DestroyObject 1548 (a vehicle) in a packet whose ghost block
+// still updates ghost 1548. 0x0057fce0 finds no ghost for it (0x00678670)
+// and skips the update's bits; we took it for a ghost never created (a
+// strict problem) and made a stub object of it.
+TEST(NetGame_RemoteWorldUpdateAfterItsDestroy)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	int problems = 0;
+	world.onProblem = [&problems](const std::string&, const std::string&) { ++problems; };
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 1548;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	net::GameEvent destroy;
+	destroy.type = net::kEvDestroyObject;
+	destroy.values = {1548, 1};
+	world.apply(destroy);
+	world.apply(destroy); // T5's packet has it twice
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 1970;
+	net::GhostUpdate update;
+	update.kind = 1;
+	update.ghost = 1548;
+	update.state = {0xff, 0xff, 0xff};
+	update.stateBits = 20;
+	ghosts.updates.push_back(update);
+	world.apply(ghosts);
+	CHECK(problems == 0 && !world.object(1548) && world.staleUpdates() == 1);
+	// A later block's update of a ghost never made is still one.
+	update.ghost = 1600;
+	ghosts.updates = {update};
+	world.apply(ghosts);
+	CHECK(problems == 1);
+}
+
+// The player's own state sends a firearm's heat (8 bits) only for one with
+// heatAddWhenFire (0x005c1360 reads the template's +0x2cc); the weapon's
+// index is its place in the control object's whole list (0x005a98b0). T6's
+// walker driver (minigun, rockets, active defence: 0, 1, 2) sends 185 bits,
+// read as 97 without the heat.
+TEST(NetGame_OwnStateHeatByWeapon)
+{
+	net::PlayerOwnState own;
+	for (int g = 0; g < 3; ++g) {
+		own.weapons[g].active = true;
+		own.weapons[g].index = g;
+		own.weapons[g].ammo = g == 0 ? 900 : g == 1 ? 80 : 1;
+		own.weapons[g].magazines = 1;
+		own.weapons[g].heat = g == 1 ? 3 : 0;
+	}
+	own.hasCharge = true;
+	own.spawnTick = 7040;
+	own.health = 1;
+	std::vector<std::pair<int, int>> asked;
+	net::PlayerOwnStateHints hints;
+	hints.weaponHeatOf = [&asked](int group, int index) {
+		asked.push_back({group, index});
+		return index != 2; // the active defence has no heat
+	};
+	net::BitWriter out;
+	net::encodePlayerOwnState(out, hints, own);
+	CHECK(out.bits() == 185);
+	net::BitReader in(out.data().data(), out.data().size());
+	net::PlayerOwnState back;
+	asked.clear();
+	CHECK(net::decodePlayerOwnState(in, hints, back) && in.position() == 185);
+	CHECK(asked.size() == 3 && asked[1] == std::make_pair(1, 1) && asked[2] == std::make_pair(2, 2));
+	CHECK(back.weapons[0].ammo == 900 && back.weapons[1].ammo == 80 && back.weapons[2].ammo == 1 && back.weapons[1].heat == 3);
+	// Without the hints the record reads short (the soldier's layout).
+	net::BitReader again(out.data().data(), out.data().size());
+	net::PlayerOwnState wrong;
+	net::decodePlayerOwnState(again, net::PlayerOwnStateHints {}, wrong);
+	CHECK(again.position() != 185);
+}
+
 // The level, map list, settings and round flow (data blocks 2, 5, 0;
 // BeginRound, EndOfRound, the game status) and a map change.
 TEST(NetGame_RoundFlowAndLevel)
@@ -2361,4 +2951,66 @@ TEST(NetGame_RemoteWorldSquadReportsEndWithTheLevel)
 	CHECK(world.squadReportedPlayers() == std::vector<int>({6}));
 	world.clear();
 	CHECK(world.squadReportedPlayers().empty());
+}
+
+// A dead (never spawned) player's control-object record is for a camera
+// or a ghost we have no object for (live: a retail co-op server's ghost
+// 257 at a fixed place while we waited to spawn): he stays dead, so his
+// spawn screen shows. A soldier's record makes him alive.
+TEST(NetGame_ControlRecordOfNoBodyLeavesThePlayerDead)
+{
+	net::RemoteWorld world;
+	net::CreatePlayerInfo me;
+	me.id = 0;
+	me.team = 2;
+	me.name = "Tester";
+	world.apply(net::makeCreatePlayer(me));
+	CHECK(world.localPlayer() == 0 && world.player(0) && !world.player(0)->alive);
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 10;
+	net::ControlObjectRecord control;
+	control.ghost = 257;
+	control.position = {-455, 66, -55};
+	ghosts.control = control;
+	world.apply(ghosts);
+	CHECK(world.player(0) && !world.player(0)->alive && world.player(0)->soldierGhost == 0);
+	net::CreateObjectInfo soldier;
+	soldier.templateId = 11;
+	soldier.ghost = 300;
+	soldier.team = 2;
+	soldier.hasPosition = true;
+	world.apply(net::makeCreateObject(soldier));
+	ghosts.tick = 11;
+	ghosts.control->ghost = 300;
+	ghosts.control->kit = 673; // the soldier's kit (live: HandlePickup's), not a vehicle
+	world.apply(ghosts);
+	CHECK(world.player(0) && world.player(0)->alive && world.player(0)->soldierGhost == 300);
+	CHECK(world.controlObject().kit == 673 && world.controlObject().vehicle == 0);
+}
+
+// --play's spawn group: one the server offers our team with points (as
+// L1's co-op server listed them: control points 1-5, squads' from 192
+// without points), never -1, which a retail server never spawns at
+// (0x004bef90 looks the id up and checks its team).
+TEST(NetGame_SpawnGroupForTeam)
+{
+	net::RemoteWorld world;
+	CHECK(world.spawnGroupFor(2) == -1);
+	const auto group = [&world](int id, int team, bool points) {
+		net::SpawnGroupInfo g;
+		g.id = id;
+		g.team = team;
+		g.hasPoints = points;
+		g.ghost = static_cast<uint16_t>(500 + id);
+		world.apply(net::makeCreateSpawnGroup(g));
+	};
+	group(192, 1, false);
+	group(193, 2, false);
+	CHECK(world.spawnGroupFor(1) == -1 && world.spawnGroupFor(2) == -1);
+	group(2, 0, true);
+	group(4, 1, true);
+	group(5, 2, true);
+	group(1, 2, true);
+	CHECK(world.spawnGroupFor(2) == 1 && world.spawnGroupFor(1) == 4 && world.spawnGroupFor(0) == 2);
 }

@@ -175,10 +175,10 @@ NetworkableInfoTable& networkableInfos();
 // from its settings (hasMobilePhysics, armor.*, maxSpeed, engineType...),
 // and its children (ObjectTemplate.addTemplate), recursively.
 // The player's own state's per-group 0..6 (PlayerOwnStateHints::weaponHeat)
-// for a firearm of this template: its ObjectTemplate.maxResetSpeed's y over
-// 0 (0x005c1360 reads the template's +0x2c8, which only that setting writes:
-// 0x00522125). No shipped firearm sets it (only eu_sentrygun's
-// RotationalBundle EU_Sentrygun_gun has 0/5000/0), so the value never goes.
+// for a firearm of this template: its heatAddWhenFire over 0 (0x005c1360
+// reads the firearm template's +0x2cc, GenericFireArm's heatAddWhenFire,
+// template_properties 0x004e15c8). T6: the walker driver's minigun and
+// rockets send it, its active defence doesn't.
 bool firearmSendsHeat(const world::ObjectTemplate& firearm);
 GhostTemplateNode ghostTemplateFrom(const world::ObjectTemplateManager& templates, const world::ObjectTemplate& t,
 	const NetworkableInfoTable& infos = networkableInfos());

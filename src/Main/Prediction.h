@@ -120,6 +120,14 @@ public:
 		float maxCorrection = 0;
 		double sumCorrection = 0;
 		uint32_t corrections = 0;  // records that moved it over 1 cm
+		// The last record against what we had predicted for its own move
+		// (the server's minus ours; set when that move was stepped):
+		// the feet, the velocity and the body's yaw.
+		bool lastErrorKnown = false;
+		net::Vec3f lastErrorPosition, lastErrorVelocity;
+		float lastErrorYaw = 0;
+		float lastErrorTwist = 0; // the look's twist (+0x278), the server's minus ours
+		float lastErrorPitch = 0; // the aim.s pitch (+0x270), the server.s minus ours
 	};
 	const Stats& stats() const { return m_stats; }
 
@@ -145,6 +153,7 @@ private:
 	net::MoveInputState m_input;
 	float m_battery = -1;
 	float m_batteryRate = 0;
+	bool m_dead = false; // the last record's soldier had no health left
 	std::deque<Snapshot> m_history; // the moves after the last record's, oldest first
 	int32_t m_lastMove = -1;
 	Stats m_stats;

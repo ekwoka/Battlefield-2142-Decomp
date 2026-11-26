@@ -354,8 +354,15 @@ bool GameWorld::openParachute(Player& player)
 		return false;
 	}
 	// The round keeps its own velocity 0: a soldier opening his parachute is
-	// stopped dead and then glides down (reported against retail; unlike the
-	// pods, it takes nothing from its holder).
+	// stopped dead and then glides down. The launch (0x005f31d0) works out
+	// the speed plus the holder's root velocity, capped at *0x00a71d1c, but
+	// 0x005f2bb0 gives it only to a round answering 0x94c1 (a projectile:
+	// physics node +0x50, slot 0x5c). The Parachute (class 0xc5a8, the
+	// PlayerControlObject's QueryInterface 0x005cc940: no 0x94c1) takes the
+	// 0xc4c5 branch, which never reads that argument (0x005f2f29 reuses it);
+	// it is made at rest (0x005f18f0: the server's create, slot 0x120, with
+	// no velocity) and entering it only turns it (0x005cfaf0). The pods are
+	// projectiles and do take it.
 	body->body.velocity = {};
 	wake(*body);
 	Parachute chute;
@@ -377,6 +384,25 @@ bool GameWorld::openParachute(Player& player)
 	return true;
 }
 
+GameWorld::SeatLayout GameWorld::parachuteSeat(const world::ObjectTemplate& t) const
+{
+	SeatLayout seat;
+	if (const std::string* info = setting(t, "seatInformation")) {
+		char name[128] = {}, position[64] = {}, rotation[64] = {};
+		std::sscanf(info->c_str(), "%127s %63s %63s", name, position, rotation);
+		seat.position = vec3Of(position);
+		seat.rotation = vec3Of(rotation);
+		// "Parachute": the parachute itself (0x005cd4f0's search by
+		// template name), so he is shown under it.
+		seat.seatParent = name;
+		seat.seatShown = sameName(seat.seatParent, t.name());
+	}
+	if (const std::string* system = setting(t, "seatAnimationSystem")) {
+		seat.animationSystem = *system;
+	}
+	return seat;
+}
+
 // The rider: his input steers the canopy (the parachute's PIThrottle wing,
 // its PIYaw turn), he hangs at the seat, posed by the seat's system.
 void GameWorld::rideParachute(Player& player, world::Object& soldier, Body& body, float seconds)
@@ -387,22 +413,7 @@ void GameWorld::rideParachute(Player& player, world::Object& soldier, Body& body
 		body.canopy->setInput(driverInput(player.input, 1.0f, player.lastLookPitch));
 	}
 	player.lastLookPitch = player.input.aimPitch;
-	SeatLayout seat;
-	if (t) {
-		if (const std::string* info = setting(*t, "seatInformation")) {
-			char name[128] = {}, position[64] = {}, rotation[64] = {};
-			std::sscanf(info->c_str(), "%127s %63s %63s", name, position, rotation);
-			seat.position = vec3Of(position);
-			seat.rotation = vec3Of(rotation);
-			// "Parachute": the parachute itself (0x005cd4f0's search by
-			// template name), so he is shown under it.
-			seat.seatParent = name;
-			seat.seatShown = sameName(seat.seatParent, t->name());
-		}
-		if (const std::string* system = setting(*t, "seatAnimationSystem")) {
-			seat.animationSystem = *system;
-		}
-	}
+	const SeatLayout seat = t ? parachuteSeat(*t) : SeatLayout {};
 	const physics::Vec3 at = body.body.position + body.body.rotation.transform(seat.position);
 	player.body.position = at + physics::Vec3 {0, 1, 0};
 	player.body.velocity = body.body.velocity;
@@ -452,6 +463,7 @@ void GameWorld::parachuteCollision(uint32_t self, uint32_t other, const physics:
 		pod->landingNormal = other ? normal : physics::Vec3 {0, 1, 0};
 		const Body* surface = other ? findBody(other) : nullptr;
 		pod->landingSurfaceVelocity = surface ? surface->body.velocity : physics::Vec3 {};
+		pod->landingOnTitan = other != 0 && titanByObject(other) != nullptr;
 	}
 	*landing = kLandingTime;
 }

@@ -7,8 +7,10 @@
 //
 // Connecting (types):
 //   1 client -> server: 32 bits 0x1002 (the protocol), 32 bits the build
-//     (0x1a007000 for 1.51, 0x00423320), 1 bit (the anti-cheat's, always 0
-//     here: the rewrite has none), a 4-byte key,
+//     (0x1a007000 for 1.51, 0x00423320), 1 bit (the anti-cheat's: the
+//     game passes its GSClPunkBuster setting, 0x00404780 -> 0x004b4d10;
+//     always 0 here: the rewrite has none), a 4-byte key (0x004b4d10
+//     passes "" to the connection's slot 5: four zero bytes, as ours),
 //     the password (32 bytes) and the mod directory (32 bytes,
 //     "mods/bf2142") (0x0068dd00; checked by 0x00689d30)
 //   2 server -> client: the connection id (8 bits), the server's clock
@@ -55,6 +57,8 @@ const char* refusalReason(uint32_t code);
 const char* disconnectReason(uint32_t code);
 // Ours, not a code a server sends: the server went silent (poll()).
 constexpr uint32_t kDisconnectTimedOut = 0xffffffffu;
+// The reason a client leaving gives (0x004b3890 -> 0x0068e520(0xd)).
+constexpr uint32_t kLeaveReason = 0xd;
 
 struct ConnectRequest {
 	std::string key;      // 4 bytes
@@ -155,6 +159,13 @@ public:
 	std::chrono::milliseconds silenceLimit {std::chrono::seconds(30)};
 	// Our clock (ms since the connection object was made).
 	uint32_t now() const;
+	// How long since anything came from the peer (ms; from start() before
+	// the reply). The original's client drops a connection silent for 10 s
+	// (0x0068f280: the connection's last receipt +0x7c plus +0xac, 10000
+	// from 0x0068d730, then event 10).
+	uint32_t sinceHeard() const;
+	// Connect requests sent so far (start() and poll()'s resends).
+	int attempts() const { return m_attempts; }
 	// Round trip to the server from its pongs to our pings (ms), 0 before one.
 	uint32_t roundTrip() const { return m_roundTrip; }
 	// Sends a ping (type 7) carrying our clock; the server's pong gives the round trip.

@@ -38,17 +38,19 @@ void RemoteWorld::clear()
 {
 	m_objects.clear();
 	m_hidden.clear();
+	m_destroyedSinceBlock.clear();
 	m_stuck.clear();
 	m_players.clear();
 	m_objectHints.clear();
 	m_playerGhosts.clear();
 	m_localPlayer = -1;
 	m_hasControl = false;
-	m_controlInLastBlock = m_controlStateValid = false;
+	m_controlInLastBlock = m_controlStateValid = m_recordStateValid = false;
 	m_ghostParts.clear();
 	m_gameState = 0;
 	m_fieldUnlockCredits = 0;
 	m_squadOrderPoints = m_squadOrderMax = 0;
+	m_squadOrderBar = false;
 	m_ownedUnlockMasks = m_fieldUnlockMasks = m_previousUnlockMasks = {};
 	m_roundStarted = false;
 	m_round = {};
@@ -345,6 +347,9 @@ bool RemoteWorld::apply(const GameEvent& event)
 			gone.insert(gone.end(), it->second.seats.begin(), it->second.seats.end());
 		}
 		for (uint16_t g : gone) {
+			if (m_objects.count(g) || m_hidden.count(g)) {
+				m_destroyedSinceBlock.insert(g);
+			}
 			m_objects.erase(g);
 			m_hidden.erase(g);
 			m_stuck.erase(g);
@@ -353,17 +358,27 @@ bool RemoteWorld::apply(const GameEvent& event)
 		}
 		return true;
 	}
-	case kEvEnterVehicle: // 0x0050b850: the player, the ghost of the seat (a PlayerControlObject) taken
+	case kEvEnterVehicle: { // 0x0050b850: the player, the ghost of the control object taken, a bit
+		// A retail server sends one at every spawn for the soldier itself
+		// (the soldier is the player's control object on foot; T4: 48 with
+		// the bit 1, each the ghost HandlePickup then names the soldier, the
+		// seats' 10 with 0). That is no seat: the player is on foot.
+		const uint16_t ghost = static_cast<uint16_t>(event.u(1));
+		const auto entered = m_objects.find(ghost);
+		const bool onFoot = (entered != m_objects.end() && entered->second.kind == NetworkableKind::Soldier)
+			|| event.u(2) == 1;
 		if (auto it = m_players.find(event.i(0)); it != m_players.end()) {
 			if (auto old = m_objects.find(it->second.vehicleGhost); old != m_objects.end() && old->second.occupant == event.i(0)) {
 				old->second.occupant = -1;
+				old->second.hasOccupantState = false;
 			}
-			it->second.vehicleGhost = static_cast<uint16_t>(event.u(1));
+			it->second.vehicleGhost = onFoot ? 0 : ghost;
 		}
-		if (auto it = m_objects.find(static_cast<uint16_t>(event.u(1))); it != m_objects.end()) {
-			it->second.occupant = event.i(0);
+		if (!onFoot && entered != m_objects.end()) {
+			entered->second.occupant = event.i(0);
 		}
 		return true;
+	}
 	case kEvExitVehicle:
 		if (auto it = m_players.find(event.i(0)); it != m_players.end()) {
 			if (auto seat = m_objects.find(it->second.vehicleGhost); seat != m_objects.end() && seat->second.occupant == event.i(0)) {
@@ -415,16 +430,29 @@ bool RemoteWorld::apply(const GameEvent& event)
 		bool progress = false;
 		double points = 0;
 		if (parseSquadOrderPoints(info, progress, points)) {
-			(progress ? m_squadOrderPoints : m_squadOrderMax) = points;
+			// 0x007a2100 case 0x56: points (flag 1) are kept; a maximum of
+			// -1 or less hides the bar, any other shows it and is kept.
+			if (progress) {
+				m_squadOrderPoints = points;
+			} else if (points <= -1) {
+				m_squadOrderBar = false;
+			} else {
+				m_squadOrderBar = true;
+				m_squadOrderMax = points;
+			}
 		}
 		if (info.category == kMsgGameCategory && info.id == 1) {
 			m_gameState = static_cast<uint32_t>(info.payloadInt());
 		}
-		if (info.category == kMsgNetworkCategory && info.id == kNePlayerSpawned && m_localPlayer >= 0) {
-			m_players[m_localPlayer].alive = true;
-		}
-		if (info.category == kMsgNetworkCategory && info.id == kNePlayerDead && m_localPlayer >= 0) {
-			m_players[m_localPlayer].alive = false;
+		// PlayerSpawned / PlayerDead name their player (0x004b6630 cases 9
+		// and 10: the payload's first int is the id the player manager's
+		// slot 0x20 looks up; 9 sets that player's slot 0x70(1)): a server
+		// tells every client of every spawn, the bots' included.
+		if (info.category == kMsgNetworkCategory && (info.id == kNePlayerSpawned || info.id == kNePlayerDead)
+			&& info.payload.size() >= 4) {
+			if (auto it = m_players.find(info.payloadInt()); it != m_players.end()) {
+				it->second.alive = info.id == kNePlayerSpawned;
+			}
 		}
 		// A radio spot (the minimap node's case 0x2e, 0x00791faa): the
 		// spotted object, when not our team's, is listed for 12 s (the map's
@@ -505,6 +533,7 @@ bool RemoteWorld::apply(const GameEvent& event)
 		if (m_roundEnded) {
 			m_fieldUnlockCredits = 0;
 			m_squadOrderPoints = m_squadOrderMax = 0;
+			m_squadOrderBar = false;
 			for (size_t i = 0; i < m_ownedUnlockMasks.size(); ++i) {
 				m_ownedUnlockMasks[i] &= ~m_fieldUnlockMasks[i];
 			}
@@ -658,6 +687,53 @@ std::string describeBits(size_t decoded, size_t length)
 
 } // namespace
 
+SpawnGroupInfo* RemoteWorld::spawnGroupByGhost(uint16_t ghost)
+{
+	// A ghost the server made an object of is that object's (our own host
+	// names a group by the ghost of the object it is at).
+	if (ghost == 0 || m_objects.count(ghost) || m_hidden.count(ghost)) {
+		return nullptr;
+	}
+	for (auto& [id, group] : m_spawnGroups) {
+		if (group.ghost == ghost) {
+			return &group;
+		}
+	}
+	return nullptr;
+}
+
+// 0x0057fce0's kind 3: the object is hidden (0x0057bb10) only when it has
+// no parent (+0x34) and, with an owning player (its networkable's +0x18),
+// that player is alive (slot 0x60); without one, unless it is the root of
+// the local player's control object (slot 0x4c, 0x006f1d70). Either way
+// the ghost goes (0x0067a010). A retail server takes our control object out
+// of the updates as we enter it (T6: the walker's ghost 1058, kind 3 in the
+// block of the first record naming it), which hid the walker we drove.
+bool RemoteWorld::hiddenOutOfScope(const RemoteObject& o) const
+{
+	if (o.part > 0) {
+		return false; // a seat: the vehicle is its parent
+	}
+	if (o.kind == NetworkableKind::Soldier) {
+		for (const auto& [id, p] : m_players) {
+			if (p.soldierGhost == o.ghost) {
+				// Seated, the soldier's parent is the seat (0x0058a6d0).
+				return p.alive && p.vehicleGhost == 0;
+			}
+		}
+	}
+	if (m_hasControl && m_localPlayer >= 0) {
+		const auto control = m_objects.find(m_control.ghost);
+		const uint16_t root = control == m_objects.end() ? m_control.ghost
+			: control->second.rootGhost                  ? control->second.rootGhost
+														 : m_control.ghost;
+		if (root == o.ghost) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void RemoteWorld::apply(const GhostBlock& ghosts)
 {
 	if (!ghosts.present) {
@@ -669,15 +745,37 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 		m_controlStateValid = false;
 	}
 	if (ghosts.control) {
-		m_hasControl = true;
 		m_control = *ghosts.control;
+		m_controlTick = ghosts.tick;
+		// In a vehicle the record's ghost is the seat's (0x00580830 writes
+		// the control object's ghost): its object's root is the vehicle.
+		// The soldier's own ghost (or one we have no object for) is on foot.
+		m_control.vehicle = 0;
+		if (auto seat = m_objects.find(m_control.ghost);
+			seat != m_objects.end() && seat->second.kind != NetworkableKind::Soldier && seat->second.kind != NetworkableKind::Unknown
+			&& seat->second.kind != NetworkableKind::FreeCamera && seat->second.kind != NetworkableKind::OverheadCamera) {
+			m_control.vehicle = seat->second.rootGhost ? seat->second.rootGhost : m_control.ghost;
+		}
 		++m_controlRecords;
+		decodeControl(); // first: its state tells a soldier's record (controlPlace)
 		if (auto it = m_objects.find(m_control.ghost); it != m_objects.end()) {
-			it->second.position = m_control.position;
+			it->second.position = controlPlace();
 			it->second.hasPosition = true;
 		}
-		decodeControl();
-		if (m_localPlayer >= 0) {
+		// The record is for whatever the player controls: a soldier or a
+		// seat makes him alive, but a dead (or never spawned) player's is a
+		// camera, or a ghost we have no object for (live: a retail co-op
+		// server's ghost 257, never created, at a fixed place while we
+		// waited to spawn), and he stays dead: his spawn screen shows.
+		const auto body = m_objects.find(m_control.ghost);
+		const bool controlsBody = body != m_objects.end() && body->second.kind != NetworkableKind::FreeCamera
+			&& body->second.kind != NetworkableKind::OverheadCamera;
+		// Only such a record is a control object of ours: a retail server keeps
+		// sending one for the waiting player's camera (T2: ghost 258, never
+		// created, at 63/23/-42 the whole run), and while it does the spawn
+		// screen has the pointer and its clicks choose the spawn point.
+		m_hasControl = controlsBody;
+		if (m_localPlayer >= 0 && controlsBody) {
 			RemotePlayer& p = m_players[m_localPlayer];
 			if (p.soldierGhost == 0) {
 				p.soldierGhost = m_control.ghost;
@@ -692,6 +790,11 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 		if (u.kind == 3) {
 			// Out of the client's scope: hidden, kept for its return.
 			if (auto it = m_objects.find(u.ghost); it != m_objects.end()) {
+				if (!hiddenOutOfScope(it->second)) {
+					// Only the ghost goes (0x0067a010); the object stays.
+					++m_keptOutOfScope;
+					continue;
+				}
 				m_hidden[u.ghost] = std::move(it->second);
 				m_objects.erase(it);
 			}
@@ -703,6 +806,22 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 		if (auto it = m_hidden.find(u.ghost); it != m_hidden.end()) {
 			m_objects[u.ghost] = std::move(it->second);
 			m_hidden.erase(it);
+		}
+		if (SpawnGroupInfo* group = spawnGroupByGhost(u.ghost)) {
+			// A spawn group's own networkable (0x00633270): the ghost its
+			// CreateSpawnGroup named, never a CreateObject's.
+			BitReader in(u.state.data(), (u.stateBits + 7) / 8);
+			in.limit(u.stateBits);
+			SpawnGroupState state;
+			const bool decoded = readSpawnGroupState(in, state);
+			if (onProblem && (!decoded || in.position() != u.stateBits)) {
+				onProblem("ghost length", "spawn group " + std::to_string(group->id) + " (ghost " + std::to_string(u.ghost)
+					+ "): " + describeBits(in.position(), u.stateBits) + (decoded ? "" : ", not decoded"));
+			}
+			if (decoded) {
+				applySpawnGroupState(state, *group);
+			}
+			continue;
 		}
 		if (u.ghost == kTeamStateGhost) {
 			// The teams' networkable (0x00560ff0), registered by 0x0042b8b0
@@ -781,6 +900,11 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 				for (size_t g = 0; g < 3; ++g) {
 					if (n.fireMask & slots[g]) {
 						p.fire[g] = n.fire[g];
+						if (n.fire[g].rounds >= 0) {
+							const RemoteObject* soldier = p.soldierGhost ? object(p.soldierGhost) : nullptr;
+							p.knownRounds[g] = n.fire[g].rounds;
+							p.knownRoundsWeapon[g] = soldier ? soldier->weapon : -1;
+						}
 					}
 				}
 				if (n.firePresses >= 0) {
@@ -794,6 +918,10 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 					++p.reloads;
 				}
 			}
+			continue;
+		}
+		if (!m_objects.count(u.ghost) && m_destroyedSinceBlock.count(u.ghost)) {
+			++m_staleUpdates; // destroyed by this packet's events: no ghost to take it
 			continue;
 		}
 		if (onProblem && !m_objects.count(u.ghost)) {
@@ -848,13 +976,14 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			}
 		}
 	}
+	m_destroyedSinceBlock.clear();
 }
 
 void RemoteWorld::decodeControl()
 {
 	// 0x00580cd0: only with the record's ghost (0x00678d70) is the rest
 	// read; without it the 12-bit length skips it.
-	m_controlStateValid = false;
+	m_controlStateValid = m_recordStateValid = false;
 	const auto part = m_ghostParts.find(m_control.ghost);
 	if (part == m_ghostParts.end() || !part->second.first || m_control.restBits == 0) {
 		return;
@@ -872,6 +1001,12 @@ void RemoteWorld::decodeControl()
 	in.limit(m_control.restBits);
 	ControlState state;
 	PlayerOwnStateHints hints;
+	if (m_ownStateHeat) {
+		// Read after the record's groups (decodeControlState fills them first).
+		hints.weaponHeatOf = [this, &state](int group, int index) {
+			return m_ownStateHeat(m_control.ghost, state.groups, group, index);
+		};
+	}
 	const bool decoded = decodeControlState(in, layout, second, m_control.position, hints, state, &m_historySlots);
 	if (onProblem && (!decoded || in.position() != m_control.restBits)) {
 		onProblem(decoded ? "control length" : "control undecoded",
@@ -895,7 +1030,7 @@ void RemoteWorld::decodeControl()
 		++m_relativeStates;
 	}
 	m_controlState = std::move(state);
-	m_controlStateValid = true;
+	m_controlStateValid = m_recordStateValid = true;
 	++m_controlStates;
 	// The state also brings the ghost's object up to date (as the mode-3
 	// reader applies it, 0x0057f720 with 1). A soldier's mode-3 pitch and
@@ -1210,6 +1345,21 @@ const StickyProjectileInfo* RemoteWorld::stuckProjectile(uint16_t ghost) const
 {
 	const auto it = m_stuck.find(ghost);
 	return it != m_stuck.end() ? &it->second : nullptr;
+}
+
+Vec3f RemoteWorld::controlPlace() const
+{
+	bool soldier = false;
+	if (m_controlStateValid && !m_controlState.groups.empty()) {
+		soldier = m_controlState.groups.front().kind == NetworkableKind::Soldier;
+	} else if (const auto it = m_objects.find(m_control.ghost); it != m_objects.end()) {
+		soldier = it->second.kind == NetworkableKind::Soldier;
+	}
+	Vec3f at = m_control.position;
+	if (soldier) {
+		at.y -= kSoldierOriginHeight;
+	}
+	return at;
 }
 
 const RemoteObject* RemoteWorld::object(uint16_t ghost) const
@@ -1569,6 +1719,43 @@ std::string RemoteWorld::serverName() const
 	return readString(in, name) ? name : std::string();
 }
 
+namespace {
+
+std::string trimSlashes(std::string text)
+{
+	while (!text.empty() && (text.back() == '/' || text.back() == '\\')) {
+		text.pop_back();
+	}
+	return text;
+}
+
+std::string lastComponent(const std::string& path)
+{
+	const std::string trimmed = trimSlashes(path);
+	const size_t slash = trimmed.find_last_of("/\\");
+	return slash == std::string::npos ? trimmed : trimmed.substr(slash + 1);
+}
+
+bool sameNoCase(const std::string& a, const std::string& b)
+{
+	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+		return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+	});
+}
+
+} // namespace
+
+std::string RemoteWorld::LevelInfo::path() const
+{
+	if (mapName.empty() || sameNoCase(lastComponent(levelDirectory), mapName)) {
+		return trimSlashes(levelDirectory) + "/";
+	}
+	const std::string directory = trimSlashes(levelDirectory);
+	return (directory.empty() ? std::string() : directory + "/") + mapName + "/";
+}
+
+std::string RemoteWorld::LevelInfo::name() const { return lastComponent(path()); }
+
 bool RemoteWorld::decodeLevel(const std::string& data, LevelInfo& level)
 {
 	level = {};
@@ -1612,6 +1799,7 @@ void RemoteWorld::onLevel(const std::string& data)
 		m_roundEnded = false;
 		m_fieldUnlockCredits = 0;
 		m_squadOrderPoints = m_squadOrderMax = 0;
+		m_squadOrderBar = false;
 		m_ownedUnlockMasks = m_fieldUnlockMasks = m_previousUnlockMasks = {};
 		// The old level's reports and spots, timed by its server ticks.
 		m_radar.clear();
@@ -1621,7 +1809,7 @@ void RemoteWorld::onLevel(const std::string& data)
 			p.alive = false;
 			p.soldierGhost = p.vehicleGhost = p.kitGhost = 0;
 		}
-		m_controlInLastBlock = m_controlStateValid = false;
+		m_controlInLastBlock = m_controlStateValid = m_recordStateValid = false;
 	}
 	++m_levels;
 	m_level = level;

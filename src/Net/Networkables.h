@@ -37,6 +37,7 @@
 #include "GameProtocol.h"
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <vector>
 #include <cstdint>
@@ -184,6 +185,18 @@ struct PlayerNetState {
 	int firePresses = -1;
 };
 
+// A Soldier's place on the wire (its mask 1, and the control-object record's
+// position when the record is the soldier's) is the object's, which is its
+// physics node's origin: the Soldier's mode-3 reader 0x005fcdb0 puts the
+// record's place into one matrix and hands it to the object (vtable 0x80 /
+// 0xe8) and its physics node (+0x50, vtable 0x4c) alike, and the node's
+// collision mesh has the feet a metre under that origin (0x006e4880). The
+// captures show it: R1's soldiers standing on flat terrain at 50.00 m are at
+// y 51.00; T1's soldier at 21.62 over terrain at 20.59. The rewrite's
+// soldier objects stand at their feet, so the codec takes this off as it
+// reads and puts it on as it writes.
+constexpr float kSoldierOriginHeight = 1.0f;
+
 struct NetworkableState {
 	NetworkableKind kind = NetworkableKind::Unknown;
 	uint32_t mask = 0;
@@ -199,6 +212,11 @@ struct NetworkableState {
 	Quat orientation;
 	bool hasAngles = false;      // Soldier: degrees
 	float yaw = 0, pitch = 0, roll = 0, aimPitch = 0;
+	// aimPitch here is up positive, as the game's look; the wire carries the
+	// soldier's +0x270 itself, down positive: 0x0058a6d0 adds PIMouseLookY
+	// x 5 to it (the mouse moved down is positive) and 0x005890a0 pitches
+	// the camera by it. T6: the first look's moves summed +11.45 degrees of
+	// PIMouseLookY and the record said +11.45 while the view looked down.
 	bool hasHealth = false;      // Soldier: a fraction of maxHitPoints; others: hit points
 	float health = 0;
 	int team = -1;               // ControlPoint mask 1
@@ -431,11 +449,20 @@ struct PlayerOwnState {
 };
 struct PlayerOwnStateHints {
 	bool controlObject = true;     // the control object has a PlayerControlObject on its parent chain
-	// Per weapon group: the selected firearm answers interface 0x94c0 slot 0x30
-	// (0x005c1360: its template's vector at +0x2c8, set by 0x00522125, has y
-	// > 0: ObjectTemplate.maxResetSpeed, see net::firearmSendsHeat; no
-	// shipped firearm sets it, so the rewrite's sides pass false).
+	// Per weapon group: the selected firearm answers interface 0x94c0 slot
+	// 0x30 (0x005c1360: its template's +0x2cc over 0, GenericFireArm's
+	// heatAddWhenFire; see net::firearmSendsHeat): the walkers' and the
+	// tanks' guns, the stationary and handheld machine guns.
 	bool weaponHeat[3] {};
+	// When set, asked instead for each active group as it is read, with the
+	// group's weapon's index as just read (0x005a98b0: its place in the
+	// control object's whole weapon list, interface 0xc4c5 slot 0x74; T6's
+	// walker driver: 0 the minigun, 1 the rockets, 2 the active defence).
+	std::function<bool(int group, int index)> weaponHeatOf;
+	bool heat(int group, int index) const
+	{
+		return weaponHeatOf ? weaponHeatOf(group, index) : weaponHeat[group];
+	}
 };
 bool decodePlayerOwnState(BitReader& in, const PlayerOwnStateHints& hints, PlayerOwnState& out);
 void encodePlayerOwnState(BitWriter& out, const PlayerOwnStateHints& hints, const PlayerOwnState& state);

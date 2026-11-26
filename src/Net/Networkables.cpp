@@ -534,8 +534,10 @@ bool readSoldier(BitReader& in, const NetworkableHints& h, const Vec3f& referenc
 		return s.complete;
 	}
 	if (m & 1) {
+		// The physics origin on the wire; `position` is the feet (kSoldierOriginHeight).
 		s.hasPosition = true;
 		s.position = readDelta(in, DeltaTable::Wide, 0.001f, reference);
+		s.position.y -= kSoldierOriginHeight;
 	}
 	if (full) {
 		// 0x005fb670 per field: the node's velocity (slot 0x58, set by
@@ -573,7 +575,7 @@ bool readSoldier(BitReader& in, const NetworkableHints& h, const Vec3f& referenc
 			s.roll = in.readFloat();
 		}
 		if (m & 0x10) {
-			s.aimPitch = in.readFloat();
+			s.aimPitch = -in.readFloat(); // down positive on the wire (NetworkableState::aimPitch)
 		}
 	} else {
 		if (m & 2) {
@@ -586,7 +588,7 @@ bool readSoldier(BitReader& in, const NetworkableHints& h, const Vec3f& referenc
 			s.roll = readSnorm(in, 12, 180.0f);
 		}
 		if (m & 0x10) {
-			s.aimPitch = readSnorm(in, 12, 90.0f);
+			s.aimPitch = -readSnorm(in, 12, 90.0f);
 		}
 	}
 	s.weaponZoom = static_cast<int>(readRanged(in, 4));      // the weapon's DefaultZoomComp +0xc
@@ -1326,7 +1328,9 @@ void encodeNetworkable(BitWriter& out, const NetworkableHints& h, const Vec3f* r
 			break;
 		}
 		if (m & 1) {
-			writeDelta(out, DeltaTable::Wide, 0.001f, s.position, reference);
+			// The wire's is the object's place, the physics origin (kSoldierOriginHeight).
+			writeDelta(out, DeltaTable::Wide, 0.001f, Vec3f {s.position.x, s.position.y + kSoldierOriginHeight, s.position.z},
+				reference);
 		}
 		if (full) {
 			// 0x005fb8c0 with mode 3 (0x00687510 per vector).
@@ -1352,7 +1356,7 @@ void encodeNetworkable(BitWriter& out, const NetworkableHints& h, const Vec3f* r
 				out.writeFloat(s.roll);
 			}
 			if (m & 0x10) {
-				out.writeFloat(s.aimPitch);
+				out.writeFloat(-s.aimPitch); // down positive on the wire
 			}
 		} else {
 			if (m & 0x100) {
@@ -1368,7 +1372,7 @@ void encodeNetworkable(BitWriter& out, const NetworkableHints& h, const Vec3f* r
 				writeSoldierSnorm(out, s.roll, 12, 180.0f);
 			}
 			if (m & 0x10) {
-				writeSoldierSnorm(out, s.aimPitch, 12, 90.0f);
+				writeSoldierSnorm(out, -s.aimPitch, 12, 90.0f);
 			}
 		}
 		writeRanged(out, static_cast<uint32_t>(std::clamp(s.weaponZoom, 0, 3)), 4);
@@ -1817,7 +1821,7 @@ bool decodePlayerOwnState(BitReader& in, const PlayerOwnStateHints& h, PlayerOwn
 			w.value1fc = static_cast<int>(in.read(2));
 			w.ammo = static_cast<int>(in.read(loopBits(0x400))) - 1;
 			w.magazines = static_cast<int>(in.read(loopBits(0x200))) - 1;
-			if (h.weaponHeat[g]) {
+			if (h.heat(g, w.index)) {
 				w.heat = static_cast<int>(static_cast<float>(in.read(8)) * (1.0f / 255.0f) * 6.0f);
 			}
 		}
@@ -1868,7 +1872,7 @@ void encodePlayerOwnState(BitWriter& out, const PlayerOwnStateHints& h, const Pl
 			out.write(static_cast<uint32_t>(w.value1fc) & 3, 2);
 			out.write(static_cast<uint32_t>(std::clamp(w.ammo + 1, 0, 0x3ff)), loopBits(0x400));
 			out.write(static_cast<uint32_t>(std::clamp(w.magazines + 1, 0, 0x1ff)), loopBits(0x200));
-			if (h.weaponHeat[g]) {
+			if (h.heat(g, w.index)) {
 				out.write(static_cast<uint32_t>(std::lround(std::clamp(w.heat / 6.0f, 0.0f, 1.0f) * 255.0f)), 8);
 			}
 		}

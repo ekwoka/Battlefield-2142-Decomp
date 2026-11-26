@@ -508,8 +508,8 @@ bool parseStrikeFire(const GameEvent& e, StrikeFireInfo& out);
 // kEvRemoveSpawnGroup (0x3a; read 0x00512880, written 0x005128e0, handled
 // 0x00512970 → slot 0x48 with the id): a spawn group the spawn screen
 // offers: its id (8 bits), team (4), three bits and two bytes, and the
-// ghost of the object it is at (16 bits: a control point, or a vehicle
-// carrying a SpawnPoint). The server's sender (0x00632e50, the constructor
+// ghost of the group's own networkable (16 bits, SpawnGroupState below;
+// 0x00632e50 sends the group's +8). The server's sender (0x00632e50, the constructor
 // 0x00512570) fills the bits and bytes from the group (SpawnManager.cpp):
 // +0x14 always 0 (the client passes it to the group's slot 0x24), +0x15 the
 // group's +0x8e (its spawn points' slot 0x4c flag: set by the first point
@@ -523,11 +523,32 @@ struct SpawnGroupInfo {
 	int id = 0, team = 0;
 	bool unused14 = false, pointFlag = false, hasPoints = false;
 	int mapX = 0, mapZ = 0;
-	uint16_t ghost = 0;
+	uint16_t ghost = 0;  // the group's networkable (SpawnGroupState)
+	int value4c = -1;    // the group's +0x4c, from its networkable (0x20) only
 };
 bool parseSpawnGroup(const GameEvent& e, SpawnGroupInfo& out);
 GameEvent makeCreateSpawnGroup(const SpawnGroupInfo& info);
 GameEvent makeRemoveSpawnGroup(int id, uint16_t ghost);
+// The spawn group's own networkable (the group's +4, vtable 0x00982688;
+// written 0x00632ca0, read 0x00633270, changes found by 0x00632b20): the
+// ghost id CreateSpawnGroup names (the group's +8, which 0x00634490
+// registers through 0x0067d3d0: 0x202 + its place for a group under 0xc0,
+// id - 0x80 + 0x202 for the squads' and the vehicles' from 0xc0). A
+// 6-bit mask, then for each bit set: 0x10 the group has spawn points (1,
+// +0x94), 0x02 the team (4, slot 0x14), 0x04 the event's +0x14 (1, slot
+// 0x24: +0x78, which its spawn test 0x00633060 asks first), 0x08 the
+// point flag (1, +0x8e), 0x01 the map x and z bytes (8 + 8, slot 0x2c as
+// CreateSpawnGroup's), 0x20 the group's +0x4c plus one (8, slot 0x1c): at
+// most 37 bits.
+struct SpawnGroupState {
+	uint32_t mask = 0;
+	bool hasPoints = false, unused14 = false, pointFlag = false;
+	int team = 0, mapX = 0, mapZ = 0, value4c = -1;
+};
+bool readSpawnGroupState(BitReader& in, SpawnGroupState& out);
+void writeSpawnGroupState(BitWriter& out, const SpawnGroupState& state);
+// The state's fields set on the group (those its mask names).
+void applySpawnGroupState(const SpawnGroupState& state, SpawnGroupInfo& group);
 
 // kEvPostRemote (0x005096a0, built 0x00509990): a message for the event
 // manager (0x00a7d06c) on the other side: category (4 bits), id (32 bits),
@@ -757,6 +778,14 @@ struct ControlObjectRecord {
 	Vec3f position;
 	uint16_t ghost = 0;
 	uint16_t second = 0;
+	// The soldier's kit's ghost (0x00580830: with a soldier on the record's
+	// object, 0x0057f060 -- the object itself or a seat's occupant -- its
+	// +0x18c interface's slot 0x58 object; the reader 0x00580cd0 skips the
+	// state when its own soldier's kit is another). Live: the kit of
+	// HandlePickup / CreateKit, never a vehicle.
+	uint16_t kit = 0;
+	// Not on the wire: the vehicle the record's ghost (a seat) belongs to,
+	// its root ghost; 0 on foot. RemoteWorld sets it from its objects.
 	uint16_t vehicle = 0;
 	std::vector<uint8_t> rest; // the bits after these fields, packed from bit 0
 	size_t restBits = 0;

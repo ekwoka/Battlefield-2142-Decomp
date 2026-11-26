@@ -285,6 +285,10 @@ void Player::tick()
 	enterFrameEvents();
 	m_vm->advance(1000.0 / m_frameRate);
 	runActions();
+	if (m_tickHook) {
+		m_tickHook(*this);
+		runActions();
+	}
 	syncTextFields();
 }
 
@@ -368,59 +372,75 @@ void Player::gotoFrame(Clip& clip, int frame, bool play)
 		enterFrame(clip, frame, true);
 		return;
 	}
-	// Back: what the timeline holds at `frame`, replayed from the start.
-	std::map<int, PlaceRecord> state;
-	for (int i = 0; i <= frame; ++i) {
-		for (const SwfTag& tag : clip.timeline->frames[static_cast<size_t>(i)].controls) {
-			if (isRemove(tag)) {
-				state.erase(removedDepth(tag, m_swf));
-				continue;
-			}
-			const PlaceRecord r = parsePlaceObject(tag, m_swf);
-			auto it = state.find(r.depth);
-			if (r.hasCharacter && (it == state.end() || !r.move || it->second.character != r.character)) {
-				PlaceRecord fresh = r;
-				if (it != state.end() && r.move) {
-					if (!fresh.hasMatrix) {
-						fresh.hasMatrix = it->second.hasMatrix;
-						fresh.matrix = it->second.matrix;
+	// Back, as SwiffPlayer's goto (0x100d05a0) does it. It works out what the
+	// timeline holds at the current frame and at `frame` (0x100d15d0: per
+	// depth, the PlaceObject tag that last placed or replaced there, then the
+	// moves after it), keeps an object only when the same tag placed it in
+	// both, and removes the rest (0x100dfcf0) to be placed afresh. So the
+	// same character placed at a depth by another tag (one button symbol on
+	// two pages of a clip) comes back as a new object, with that tag's name,
+	// clip events and onClipEvent(load) settings.
+	const auto stateAt = [&clip, this](int last) {
+		std::map<int, PlaceRecord> state;
+		for (int i = 0; i <= last; ++i) {
+			for (const SwfTag& tag : clip.timeline->frames[static_cast<size_t>(i)].controls) {
+				if (isRemove(tag)) {
+					state.erase(removedDepth(tag, m_swf));
+					continue;
+				}
+				const PlaceRecord r = parsePlaceObject(tag, m_swf);
+				auto it = state.find(r.depth);
+				if (r.hasCharacter) {
+					// A place or a replace (types 0 and 2, set by the
+					// PlaceObject2 reader near 0x100b5182) starts over.
+					PlaceRecord fresh = r;
+					if (it != state.end() && r.move) {
+						if (!fresh.hasMatrix) {
+							fresh.hasMatrix = it->second.hasMatrix;
+							fresh.matrix = it->second.matrix;
+						}
+						if (!fresh.hasColour) {
+							fresh.hasColour = it->second.hasColour;
+							fresh.colour = it->second.colour;
+						}
+						if (!fresh.hasName) {
+							fresh.hasName = it->second.hasName;
+							fresh.name = it->second.name;
+						}
 					}
-					if (!fresh.hasColour) {
-						fresh.hasColour = it->second.hasColour;
-						fresh.colour = it->second.colour;
+					fresh.move = false;
+					state[r.depth] = fresh;
+				} else if (it != state.end()) {
+					// A move (type 1) adds to the depth's record; on an
+					// empty depth it is dropped.
+					PlaceRecord& s = it->second;
+					if (r.hasMatrix) {
+						s.hasMatrix = true;
+						s.matrix = r.matrix;
 					}
-					if (!fresh.hasName) {
-						fresh.hasName = it->second.hasName;
-						fresh.name = it->second.name;
+					if (r.hasColour) {
+						s.hasColour = true;
+						s.colour = r.colour;
 					}
-				}
-				fresh.move = false;
-				state[r.depth] = fresh;
-			} else if (it != state.end()) {
-				PlaceRecord& s = it->second;
-				if (r.hasMatrix) {
-					s.hasMatrix = true;
-					s.matrix = r.matrix;
-				}
-				if (r.hasColour) {
-					s.hasColour = true;
-					s.colour = r.colour;
-				}
-				if (r.hasRatio) {
-					s.hasRatio = true;
-					s.ratio = r.ratio;
-				}
-				if (r.hasName) {
-					s.hasName = true;
-					s.name = r.name;
-				}
-				if (r.hasClipDepth) {
-					s.hasClipDepth = true;
-					s.clipDepth = r.clipDepth;
+					if (r.hasRatio) {
+						s.hasRatio = true;
+						s.ratio = r.ratio;
+					}
+					if (r.hasName) {
+						s.hasName = true;
+						s.name = r.name;
+					}
+					if (r.hasClipDepth) {
+						s.hasClipDepth = true;
+						s.clipDepth = r.clipDepth;
+					}
 				}
 			}
 		}
-	}
+		return state;
+	};
+	const std::map<int, PlaceRecord> now = stateAt(clip.frame);
+	const std::map<int, PlaceRecord> state = stateAt(frame);
 	std::vector<std::shared_ptr<DisplayObject>> current;
 	for (const auto& [depth, child] : clip.children) {
 		if (depth < kDepthOffset && child->placedByTimeline) {
@@ -429,7 +449,9 @@ void Player::gotoFrame(Clip& clip, int frame, bool play)
 	}
 	for (const auto& child : current) {
 		const auto it = state.find(child->depth);
-		if (it == state.end() || it->second.character != child->character) {
+		const auto was = now.find(child->depth);
+		if (it == state.end() || was == now.end() || was->second.tag != it->second.tag ||
+			it->second.character != child->character) {
 			remove(*child);
 		} else {
 			applyPlace(*child, it->second, false);
@@ -1822,16 +1844,33 @@ void Player::queueFrame(Clip& clip, int frame, bool play)
 	if (clip.frameCount() == 0 || clip.image) {
 		return;
 	}
-	if (clip.queuedFrames.empty()) {
+	std::vector<int>& queue = clip.queuedFrames;
+	if (queue.empty()) {
 		m_queuedClips.push_back(std::static_pointer_cast<Clip>(clip.shared_from_this()));
 	}
-	clip.queuedFrames.push_back(std::clamp(frame, 0, clip.frameCount() - 1));
+	frame = std::clamp(frame, 0, clip.frameCount() - 1);
+	// gameswf appends every goto (0x100cf5b0) and, taking the queue
+	// (0x100cfa40), goes to its first frame and drops the entries after it
+	// that equal it: a repeat of the last frame queued is dropped here,
+	// with the same gotos as the result.
+	if (!queue.empty() && queue.back() == frame) {
+		return;
+	}
+	// Not in retail: gameswf's queue grows without limit (0x100048a0), so
+	// a script alternating two frames in a loop queues millions of gotos
+	// and each backward one replays the timeline. Here only the last
+	// kMaxQueuedFrames are kept, the oldest dropped; the clip still ends on
+	// the last frame asked for.
+	if (queue.size() >= kMaxQueuedFrames) {
+		queue.erase(queue.begin());
+	}
+	queue.push_back(frame);
 }
 
 void Player::applyQueuedFrames(Clip& clip)
 {
 	// Each queued frame in turn, a repeat of the one just gone to once
-	// (0x100cfa40).
+	// (0x100cfa40; queueFrame already drops repeats).
 	const std::vector<int> frames = std::move(clip.queuedFrames);
 	clip.queuedFrames.clear();
 	for (size_t i = 0; i < frames.size(); ++i) {
