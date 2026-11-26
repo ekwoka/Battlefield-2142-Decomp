@@ -6,6 +6,16 @@ reference/
 __pycache__/
 *.pyc
 
+# recorded demos, from runs in the repository root: demo.recordDemo /
+# --record-demo (Demos/) and sv.autoRecord (mods/bf2142/demos/)
+/Demos/
+/mods/
+
 # local online credentials (never commit)
 bf2142-online.cfg
 .claude/worktrees
+
+# playtest output from runs in the repository root: --log, --net-log (*.log)
+# and --net-capture (*.cap). They can hold a soldier name and a login ticket.
+/*.log
+/*.cap

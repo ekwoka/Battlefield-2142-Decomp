@@ -3252,6 +3252,86 @@ TEST(RagDoll_RemoteSoldierAnimated)
 	CHECK(!game.world->isRemoteSoldier(id) && !game.objects.find(second));
 }
 
+// A joined client's own soldier: its weapon runs from our fire input at
+// once (its shots counted for the first person, GameWorld::remoteWeapon)
+// while the server's own state, a round trip behind, keeps the magazine:
+// its lagging rounds don't undo our shots, settled they're taken; our
+// reload fills the magazine without the server's old count taking it back,
+// and the server's reload done ends ours. The rounds are visual.
+TEST(RagDoll_OwnSoldierWeaponPredicted)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Game game(gameDir);
+	game.start();
+	world::Object* ghost = game.objects.create(game.templates.find("us_light_soldier"), {5, 0, 5});
+	const uint32_t id = ghost->id();
+	game::GameWorld::RemoteSoldierState state;
+	state.weapon = "eu_ar_rifle";
+	state.remoteFire = true;
+	state.predicted = true;
+	state.player = 0;
+	state.rounds = 30;
+	state.fireMode = game::kFireAutomatic;
+	const game::FireArmSettings arm = game::FireArmSettings::fromTemplate(*game.templates.find("eu_ar_rifle"));
+	game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+	game::GameWorld::RemoteWeapon run;
+	CHECK(game.world->remoteWeapon(id, run) && run.shots == 0 && run.rounds == 30 && !run.reloading);
+	game.world->takeWeaponSounds();
+	// A second of fire, the server still saying 30: ours go down.
+	state.firing = true;
+	for (int i = 0; i < 30; ++i) {
+		game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+	}
+	CHECK(game.world->remoteWeapon(id, run));
+	const int shots = static_cast<int>(run.shots);
+	CHECK(std::abs(shots - arm.roundsPerMinute / 60) <= 1 && run.rounds == 30 - shots);
+	int fires = 0;
+	for (const auto& sound : game.world->takeWeaponSounds()) {
+		fires += sound.kind == game::GameWorld::WeaponSoundEvent::Fire && sound.player == 0 && sound.fireMode == game::kFireAutomatic;
+	}
+	CHECK(fires == shots);
+	bool anyDamaging = false;
+	for (const game::Projectile& p : game.world->projectiles()) {
+		anyDamaging = anyDamaging || (p.alive && !p.visual);
+	}
+	CHECK(!anyDamaging);
+	// Let go: the server's settled count is taken.
+	state.firing = false;
+	state.rounds = 30 - shots - 1;
+	game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+	CHECK(game.world->remoteWeapon(id, run) && run.rounds == 30 - shots - 1);
+	// Our reload (the press): reloading; the server's old count meanwhile
+	// and just after doesn't take the full magazine back.
+	game.world->reloadRemoteSoldier(id, -1, 0);
+	int reloadSounds = 0;
+	for (const auto& sound : game.world->takeWeaponSounds()) {
+		reloadSounds += sound.kind == game::GameWorld::WeaponSoundEvent::Reload && sound.player == 0;
+	}
+	CHECK(reloadSounds == 1);
+	const uint32_t reloadsBefore = run.reloads;
+	for (int i = 0; i < static_cast<int>(arm.reloadTime * 30) + 3; ++i) {
+		game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+		if (i == 0) {
+			CHECK(game.world->remoteWeapon(id, run) && run.reloading && run.reloads == reloadsBefore + 1);
+		}
+	}
+	CHECK(game.world->remoteWeapon(id, run) && !run.reloading && run.rounds == arm.magSize);
+	// A server reload done first ends ours with its magazine.
+	state.rounds = 5;
+	for (int i = 0; i < 40; ++i) {
+		game.world->animateRemoteSoldier(id, state, 1 / 30.0f); // past the second's wait: 5 taken
+	}
+	CHECK(game.world->remoteWeapon(id, run) && run.rounds == 5);
+	game.world->reloadRemoteSoldier(id, -1, 0);
+	game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+	state.rounds = arm.magSize;
+	game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+	CHECK(game.world->remoteWeapon(id, run) && !run.reloading && run.rounds == arm.magSize);
+}
+
 // A joined client's rounds (GameWorld::fireRemoteRound): the remote
 // soldier's firearm makes its bullets here (a projectile template without a
 // networkable, 0x005f31d0), with tracers at the interval, which hit the

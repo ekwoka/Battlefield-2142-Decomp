@@ -23,6 +23,17 @@
 //     0x004a0980) report them. The login page shows the text with
 //     HEADER_loginerror, except for 2, 3 and 38 (EA Online unreachable: it
 //     offers offline mode), 20 and 21.
+//   Retrieve details (the login page's retrieveAccount frame):
+//     retrieveAccountName(email) (0x1004bec0 -> ProfileManager slot 0x8c
+//     -> EAOnlineManager 0x004a36f0) and retrievePassword(name)
+//     (0x1004bf40 -> slot 0x90 -> 0x004a37b0) start transactions: the
+//     connection unless there is one, then SendAccountName / SendPassword.
+//     The page polls isTransactionComplete and shows
+//     HEADER_accountretrieved / TEXT_accountretrieved, or
+//     HEADER_retrieveaccounterror with getLastErrorString(): FESL's 21
+//     (and 142 for the name) are LOCERROR_emailnotfound for the name and
+//     LOCERROR_accountnotfound for the password (0x004a1d70 cases 0x11
+//     and 0x12), the rest 0x004a1730's.
 //   Offline mode: Logic.setOfflineMode(account) (0x1003dc70) picks the
 //     soldiers kept locally for an account (the game caches them from
 //     online logins); with no name it leaves offline mode.
@@ -41,12 +52,16 @@
 //     isCustomPackMap, customMapLink.
 //   Joining: Multiplay.joinServer(serverAddress) (0x10043ed0) is false
 //     when the address cannot be used (the menu then shows
-//     TEXT_servererror). Here it calls onJoin and tries the server's
-//     handshake; a refusal or no answer comes back as a type 3 message
-//     (LOCERROR_serverfull, ..._connectionfailed) that replaces the menu's
-//     "joining server" popup.
+//     TEXT_servererror). Here it calls onJoin, and the game makes the one
+//     connection (the original's 0x00404780 -> 0x004b4d10) and reports a
+//     failure with joinFailed; without onJoin (no game) it tries the
+//     server's handshake itself. A refusal, no answer or a server gone
+//     silent comes back as a type 3 message (joinFailureKey:
+//     LOCERROR_srvpunkbuster, ..._connectionfailed, ..._connection) that
+//     replaces the menu's "joining server" popup.
 #pragma once
 
+#include "Net/Fesl.h"
 #include "Net/GameConnection.h"
 #include "Net/ServerBrowser.h"
 #include "Stats/Stats.h"
@@ -67,6 +82,7 @@ class Console;
 namespace dice::hfe::ui {
 class NativeRegistry;
 class CreditsScroller;
+class Player;
 }
 namespace dice::hfe::input {
 class ControlMaps;
@@ -84,10 +100,19 @@ enum ProfileError : int {
 	kProfileErrorNone = 0,
 	kProfileErrorNoConnection = 2,
 	kProfileErrorTimeout = 3,
+	kProfileErrorInvalidParameter = 5,
 	kProfileErrorPasswordWrong = 8,
+	kProfileErrorPasswordsNotIdentical = 9,
+	kProfileErrorPasswordInvalid = 13,
+	kProfileErrorAccountNameExists = 14,
 	kProfileErrorAccountNotFound = 15,
+	kProfileErrorBirthDateInvalid = 27,
+	kProfileErrorCountryRequired = 28,
+	kProfileErrorNoMoreSoldiers = 32,
+	kProfileErrorSoldierNameExists = 34,
 	kProfileErrorAccountDisabled = 20,
 	kProfileErrorAccountBanned = 21,
+	kProfileErrorEmailNotFound = 23,
 	kProfileErrorSystem = 38,
 	kProfileErrorUnhandled = 39,
 };
@@ -95,6 +120,12 @@ enum ProfileError : int {
 int profileErrorFromFesl(long code);
 // The localization key of an index ("" for none).
 const char* profileErrorKey(int error);
+// The key for a field error of AddAccount / AddSubAccount (0x004a0fe0):
+// "LOCERROR_" + the field (accountname, password, email, zip, country,
+// birthdate, parentalemail) + what is wrong (invalid, tooshort, toolong,
+// mustbeginwithletter, required, containsdisallowedtext, exists);
+// Account.BirthDate with 15 is LOCERROR_underage.
+std::string profileFieldErrorKey(const std::string& field, long code);
 
 // What the account service answered. `reached` is false when it could not
 // be reached at all; `error` is FESL's errorCode (0 for success).
@@ -105,6 +136,13 @@ struct AccountReply {
 	long profileId = 0;                // the soldier's profile (soldier login)
 	uint32_t nameChecksum = 0;         // of the soldier's name (0x00579410)
 	std::string loginTicket;           // GameSpy Presence's, the auth a game server is shown
+	// Which request failed (AddAccount, AddSubAccount, ...) and its field
+	// errors (errorContainer.N).
+	std::string failedRequest;
+	std::vector<std::pair<std::string, long>> fieldErrors;
+	// prepareCreateMasterAccount's: GetTos's text as shown, GetCountryList's.
+	std::string termsOfService;
+	std::vector<net::FeslCountry> countries;
 };
 
 // A level the menu can start: its folder name, a game mode it has and a
@@ -130,13 +168,48 @@ struct GameSetup {
 	int roundsPerMap = 3;
 	std::string serverName; // the create page's ServerSettings.setServerName / setPassword
 	std::string password;
+	// enhanced.singleplayBotCount: the singleplayer page's target of
+	// players (MenuBindings::singleplayBotCount), 0 when it doesn't apply
+	// (retail: `bots` for every map).
+	int playerTarget = 0;
 };
+
+// A map's bots and server maximum for a game the menu started. Retail
+// (no playerTarget): MaxBots less the player with MaxBotsIncludeHumans,
+// the same for every map, and the setup's maxPlayers. With a target:
+// min(target, the map's size) players with the player counted, so
+// min(target, size) - 1 bots; without MaxBotsIncludeHumans the target
+// counts the bots alone, still under the map's size with the player in
+// it (min(target, size - 1)). A size of 0 (unknown) caps nothing. The
+// maximum is raised to the players there will be, so the bot manager's
+// kick on a human's join (BotManager::population) keeps them.
+struct MapPlayers {
+	int bots = 0;
+	int maxPlayers = 0;
+};
+MapPlayers playersForMap(const GameSetup& setup, int mapSize);
 
 // The network behind the menu, replaceable (tests use fakes). Each
 // function blocks and runs on a worker thread.
 struct MenuServices {
 	// Whether the account service can be reached.
 	std::function<bool()> checkOnline;
+	// Why it can't, when there is more to say than "unreachable" (the
+	// real services without --online). Optional.
+	std::function<std::string()> unreachableReason;
+	// The account pages (net::OnlineSession): the creation page's terms
+	// and countries (the connection made if need be), a new account
+	// (logged in, no soldiers), a new soldier (logged in as it), a soldier
+	// removed (`soldiers` what is left).
+	std::function<AccountReply()> prepareAccount;
+	std::function<AccountReply(const net::FeslNewAccount& account)> createAccount;
+	std::function<AccountReply(const std::string& soldier)> createSoldier;
+	std::function<AccountReply(const std::string& soldier)> disableSoldier;
+	// The login page's RETRIEVE DETAILS: the account name mailed to an
+	// address, an account's password mailed to its address (the
+	// connection made if need be).
+	std::function<AccountReply(const std::string& email)> retrieveAccountName;
+	std::function<AccountReply(const std::string& name)> retrievePassword;
 	// Logs in to an EA account and lists its soldiers.
 	std::function<AccountReply(const std::string& name, const std::string& password)> loginAccount;
 	// Picks a soldier of the account logged in last.
@@ -174,12 +247,36 @@ public:
 	void fillAwardProgress(const std::string& id);
 
 	// Called when the menu joins a server (host and game port). The game
-	// takes over from here; the handshake probe (connectServer) runs after.
+	// takes over from here (no probe of the menu's own: see joinFailed).
 	std::function<void(const std::string& host, uint16_t port)> onJoin;
 	// Logic.quit.
 	std::function<void()> onQuit;
 	// Multiplay.createServer: the game takes over with this setup.
 	std::function<void(const GameSetup&)> onStartGame;
+	// enhanced.singleplayAllModes (Scene/EnhancedSettings.h): while this
+	// answers true, the singleplayer page (the gpm_sp filter) lists every
+	// level's every mode and size, each row naming its mode. Unset or
+	// false: the gpm_sp layouts only, as retail.
+	std::function<bool()> singleplayAllModes;
+	// enhanced.singleplayBotCount (Scene/EnhancedSettings.h): while this
+	// answers true, the singleplayer page has a players slider
+	// (MenuSingleplayBots.h) and a game its startServer starts fills each
+	// map with min(target, the map's size) players, the player included
+	// (GameSetup::playerTarget, playersForMap). Unset or false: 16 players
+	// on every map, as retail's page sets.
+	std::function<bool()> singleplayBotCount;
+	// The target: total players with you, kSingleplayPlayersMin..Max;
+	// kept in the profile (GeneralSettings.SingleplayBotCount, the
+	// rewrite's own Enhanced.con: SettingsObjects.h).
+	static constexpr int kSingleplayPlayersMin = 1;
+	static constexpr int kSingleplayPlayersMax = 64;
+	static constexpr int kSingleplayPlayersDefault = 16;
+	int singleplayPlayers() const;
+	void setSingleplayPlayers(int players);
+	// Set while the singleplayer page's startServer runs (its playlist
+	// button and instant action), so its createServer takes the target;
+	// the create-server page's doesn't.
+	void setSingleplayStarting(bool starting) { m_singleplayStarting = starting; }
 	// Logic.disconnectGame: leave the running game for the menu.
 	std::function<void()> onDisconnect;
 	// Whether a game runs under the menu (Logic.isGameRunning).
@@ -276,6 +373,22 @@ public:
 	void setMaps(std::vector<MenuMap> maps);
 	// The setup createServer would start now.
 	GameSetup gameSetup() const;
+
+	// A level started from the command line (--menu with +level): what the
+	// singleplayer page's instant action starts with that one map chosen,
+	// the profile's settings for the rest, and the command line's bots,
+	// bot skill and time limit over them where given.
+	struct LevelStart {
+		MenuMap map;          // the level (any case), its mode and size
+		int bots = -1;        // AI players, the player not counted; -1: the profile's
+		float botSkill = -1;  // 0..1; -1: the profile's
+		int timeLimit = -1;   // seconds; -1: the profile's
+	};
+	// Starts it as createServer does (onStartGame), with the installed
+	// map's spelling, in its mode, at that size or the nearest the level
+	// has. False (and nothing started) when the level or the mode isn't
+	// installed.
+	bool startLevel(const LevelStart& start);
 
 	// A message for the menu to show (dice.MessageHandler).
 	void raiseMessage(int type, const std::string& text, int code = 0);
@@ -446,8 +559,21 @@ public:
 	bool offlineMode() const { return m_offline; }
 	const std::string& accountName() const { return m_account.name; }
 	const std::string& soldierName() const { return m_soldier; }
+	// The account a login would start from: the last one logged in to,
+	// else the first kept for offline play ("" none).
+	std::string defaultLoginName() const { return !m_lastUser.empty() || m_local.empty() ? m_lastUser : m_local.front().name; }
 	// The soldier's online login (profile id 0 when offline or not logged in).
 	const AccountReply& soldierLogin() const { return m_soldierLogin; }
+	// A login made before the menu (the command line's --login): the menu
+	// starts logged in to this account as this soldier, as after its own
+	// account and soldier logins (getLoginStatus 2; the soldier's login
+	// goes to a server the menu joins). A remembered password is kept.
+	void adoptLogin(const std::string& account, const std::vector<std::string>& soldiers, const std::string& soldier,
+		const AccountReply& login);
+	// An adopted login's menu leaves its login page for the main one (once,
+	// when the movie first shows it: its root's gotoPage("start", ""), the
+	// page a soldier's login goes on to). Call each menu tick.
+	void showAdoptedLogin(ui::Player& player);
 	size_t serverCount() const { return m_servers.size(); }
 	// The last server the menu joined ("" before).
 	const std::string& joinedHost() const { return m_joinHost; }
@@ -457,6 +583,16 @@ public:
 	const std::string& joinPassword() const { return m_joinPassword; } // Multiplay.setJoinPassword
 	// The outcome of the last handshake probe ("" while none finished).
 	std::string joinOutcome() const;
+	// The menu's message (a LOCERROR_ key without the prefix) for a join
+	// that failed with this connect result, as the original picks it: the
+	// refusal's reason -> 0x004b4d10's result -> 0x00404780's activate
+	// reason -> mainMenu's checkForMessages (e.g. 0x1f srvpunkbuster).
+	static const char* joinFailureKey(const net::ConnectResult& result);
+	// The game's join failed (after onJoin): logs `why` and shows the
+	// message `key` (type 3) when the menu comes back, e.g. "connection"
+	// (LOCERROR_connection, activate reason 3, 0x004b52e0's answer to the
+	// connection's time-out, event 10) for a server that went silent.
+	void joinFailed(const std::string& key, int code, const std::string& why);
 	// Waits for the jobs running now (tests).
 	void finishJobs();
 
@@ -522,10 +658,28 @@ private:
 	void resetGeneralValues(const std::vector<std::pair<std::string, ui::avm1::Value>>& values);
 	void showMapLists();
 	std::vector<MenuMap> availableMaps() const;
+	bool listsAllModes() const;
+	// A mode as the game modes' box shows it: TEXT_<id> translated, else
+	// its name in the mod unless "N/A", else the id.
+	std::string gameModeText(const std::string& mode) const;
 
 	void startAccountLogin(const std::string& name, const std::string& password, bool remember);
 	void finishAccountLogin();
 	void finishSoldierLogin();
+	enum class Transaction {
+		None, Account, Soldier, Prepare, CreateAccount, CreateSoldier, DisableSoldier, RetrieveAccountName, RetrievePassword
+	};
+	void bindAccountPages();
+	// A finished online check's answer taken (and logged).
+	void takeOnlineCheck();
+	// Starts a transaction of the account pages on a worker.
+	void startTransaction(Transaction kind, const std::string& name, std::function<AccountReply()> work);
+	// The finished transaction's reply (empty when none ran); sets the
+	// last error from it, with the account pages' own mapping.
+	std::optional<AccountReply> takeTransaction();
+	void finishAccountPage(Transaction kind);
+	// The account logged in (a login, a new account).
+	void accountLoggedIn(const AccountReply& reply);
 	void startServerQuery();
 	bool finishServerQuery();
 	void showServers();
@@ -565,12 +719,26 @@ private:
 	} m_account;
 	std::string m_soldier, m_namePrefix;
 	AccountReply m_soldierLogin;
+	bool m_adoptedLoginPending = false; // adoptLogin: the login page still to leave
 	std::shared_ptr<Job> m_transaction; // the running login
-	enum class Transaction { None, Account, Soldier } m_transactionKind = Transaction::None;
+	// The running transaction: a login (account, soldier) or one of the
+	// account pages' (prepareCreateMasterAccount, createMasterAccount,
+	// createSubAccount, disableSubAccount).
+	Transaction m_transactionKind = Transaction::None;
 	bool m_transactionRemember = false;
 	std::string m_transactionName, m_transactionPassword;
 	int m_lastError = 0;
 	long m_lastFeslError = 0;
+	// Error 5's field errors (EAOnlineManager +0x110), the first shown;
+	// #MIN_AGE# of LOCERROR_underage (+0xf4).
+	std::vector<std::string> m_fieldErrors;
+	std::string m_minimumAge;
+	// The account page's: GetTos's text, GetCountryList's countries, the
+	// new account's country (an index into them, -1 none).
+	std::string m_termsOfService;
+	std::vector<net::FeslCountry> m_countries;
+	int m_accountCountry = -1;
+	int m_newAccountCountry = -1;
 
 	std::vector<LocalAccount> m_local;
 	std::string m_lastUser;
@@ -678,6 +846,7 @@ private:
 
 	// Starting a game.
 	bool m_gameRunning = false;
+	bool m_singleplayStarting = false; // setSingleplayStarting
 	std::vector<MenuMap> m_maps;
 	std::string m_filterGameMode = "gpm_sp";
 	std::vector<MenuMap> m_mapList;

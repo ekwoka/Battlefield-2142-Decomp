@@ -182,6 +182,13 @@ struct RemotePlayer {
 	// set by a c_PIReload press: 0x004bda00 -> 0x0059b330): each is a
 	// reload seen (the client's 0x00590e10: soldier input message 10).
 	uint32_t reloads = 0;
+	// The rounds in each group's magazine as last sent (the fire state's,
+	// which carries them only while firing or with mask 0x10000) and the
+	// soldier's selected weapon then (RemoteObject::weapon; -1 none): a
+	// followed player's HUD (enhanced.followFirstPerson) shows them while
+	// he holds that weapon. -1 unknown.
+	std::array<int, 3> knownRounds {-1, -1, -1};
+	std::array<int, 3> knownRoundsWeapon {-1, -1, -1};
 	// The time outside the combat area (player +0x294, the networkable's
 	// mask 0x800: whole seconds, 0 inside or after a respawn), the HUD's
 	// countdown (0x0044c7b0 through slot 0xf0).
@@ -266,12 +273,17 @@ public:
 	int fieldUnlockCredits() const { return m_fieldUnlockCredits; }
 	double squadOrderPoints() const { return m_squadOrderPoints; }
 	double squadOrderMax() const { return m_squadOrderMax; }
+	bool squadOrderBar() const { return m_squadOrderBar; }
 	const std::array<uint8_t, 56>& ownedUnlockMasks() const { return m_ownedUnlockMasks; }
 	const std::array<uint8_t, 56>& fieldUnlockMasks() const { return m_fieldUnlockMasks; }
 	int localPlayer() const { return m_localPlayer; }
 	// Our own soldier or vehicle as the last control-object record had it.
 	bool hasControlObject() const { return m_hasControl; }
 	const ControlObjectRecord& controlObject() const { return m_control; }
+	// The record's place as our objects stand: its `position` is the wire's
+	// (a soldier's physics origin, kSoldierOriginHeight over the feet), this
+	// the feet when the record's object is a soldier.
+	Vec3f controlPlace() const;
 	// The last record's prediction state (mode 3, GhostLayout.h's
 	// ControlState), nullptr when that record's couldn't be decoded (no
 	// ghost layout for its ghost, or a server that sent none).
@@ -416,6 +428,13 @@ public:
 		int32_t maxPlayers = 0;
 		bool commander = false;
 		int32_t seed = 0;
+		// The level's folder: the directory (a server's GSLevelDirectory,
+		// "Levels/" by default, 0x00407e60) and the map name, as the client
+		// loads them. A directory that already ends with the map's folder
+		// (older recordings of the rewrite's host) is taken as it is.
+		std::string path() const;
+		// The level's folder name (the map, as installed folders are named).
+		std::string name() const;
 	};
 	bool hasLevel() const { return m_levels > 0; }
 	const LevelInfo& level() const { return m_level; }
@@ -492,8 +511,23 @@ public:
 	// bit's values as last sent; tickets(team) -1 before the server sent them.
 	const TeamNetState& teamState() const { return m_teamState; }
 	int tickets(int team) const { return m_teamState.tickets(team); }
-	// The spawn groups the server offers (CreateSpawnGroup / RemoveSpawnGroup), by id.
+	// The spawn groups the server offers (CreateSpawnGroup / RemoveSpawnGroup), by id,
+	// as their networkables (ghost updates of `ghost`) last set them.
 	const std::map<int, SpawnGroupInfo>& spawnGroups() const { return m_spawnGroups; }
+	// A group a player of this team can spawn at now (--play on a server): the
+	// lowest id of the team's groups with points (a squad's has none until
+	// its leader lives), -1 none. The server spawns only at a group it has
+	// for the player's team (0x004bef90: the id looked up, its team checked);
+	// any other id, -1 included, never spawns him and isn't answered.
+	int spawnGroupFor(int team) const
+	{
+		for (const auto& [id, group] : m_spawnGroups) {
+			if (group.team == team && group.hasPoints && id > 0) {
+				return id;
+			}
+		}
+		return -1;
+	}
 	// The squads' requests to their commander (IssueSquadOrder with store 2,
 	// kept one a kind per squad as the squad's record does, 0x004c3f20;
 	// SetAcceptOrder for store 2 takes one off). team 0: every team's.
@@ -516,30 +550,15 @@ public:
 	std::vector<SquadOrder> squadOrders(int team = 0) const;
 	const SquadOrder* squadOrder(int team, int squad, int store) const;
 
-	// The local player's input, sent with each tick by the GameClient. The
-	// mouse look is a change, and a window reports one each frame: the
-	// frames' changes add up until a move takes them (moveSent).
-	void setInput(const PlayerInput& input)
-	{
-		const float x = m_input.get(kPIMouseLookX), y = m_input.get(kPIMouseLookY);
-		m_input = input;
-		m_input.set(kPIMouseLookX, x + input.get(kPIMouseLookX));
-		m_input.set(kPIMouseLookY, y + input.get(kPIMouseLookY));
-	}
+	// The local player's input, sent with each tick by the GameClient.
+	void setInput(const PlayerInput& input) { m_input = input; }
 	const PlayerInput& input() const { return m_input; }
-	// A move went: what it carried of the mouse look is gone, the rest its
-	// truncation (PlayerMove::setAxis) left waits for the next; none without one.
-	void moveSent(const PlayerMove* move)
-	{
-		for (const int axis : {kPIMouseLookX, kPIMouseLookY}) {
-			const float sent = move ? move->axis(axis) : m_input.get(axis);
-			m_input.set(axis, m_input.get(axis) - sent);
-		}
-	}
 
 	void clear();
 
 private:
+	// The spawn group whose networkable is this ghost (none for a created object's).
+	SpawnGroupInfo* spawnGroupByGhost(uint16_t ghost);
 	RemotePlayer& playerSlot(int id);
 	void applyStringBlock(const DataBlockChunk& chunk);
 	void applyDataBlock(const DataBlockChunk& chunk);
@@ -576,6 +595,7 @@ private:
 	uint32_t m_tick = 0;
 	int m_fieldUnlockCredits = 0;
 	double m_squadOrderPoints = 0, m_squadOrderMax = 0;
+	bool m_squadOrderBar = false; // the HUD's +0x302: a max message over -1 (0x007a2100 case 0x56)
 	std::array<uint8_t, 56> m_ownedUnlockMasks {}, m_fieldUnlockMasks {}, m_previousUnlockMasks {};
 	uint32_t m_gameState = 0;
 	bool m_roundStarted = false;

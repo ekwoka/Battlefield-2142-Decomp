@@ -95,6 +95,25 @@ public:
 	// The keys for the free camera (c_PIYaw, c_PIThrottle, the mouse, c_PILie
 	// up, c_PICrouch down, the sprints' speeds).
 	void setFreeInput(const game::camera::FreeInput& input) { m_freeInput = input; }
+	// --director (Game/Director.h): the shot it places each tick while the
+	// local player spectates, drawn as the external view (between the last
+	// two ticks, blended unless `cut`), with `hidden` (the subject's soldier
+	// and weapon in its first-person shot) left out of the world pass.
+	void direct(const game::camera::Look& look, float fovY, bool cut, std::vector<uint32_t> hidden = {});
+	void stopDirecting() { m_directed = false; }
+	bool directed() const { return m_directed; }
+	// A followed player's own first person (enhanced.followFirstPerson, not
+	// retail: BF2142.exe's spectator follow, 0x00614d00, and its demo
+	// camera's, 0x005f8f40, are chases behind the player): this camera
+	// shows `player` as it shows the local player, his arms and weapon
+	// animated from his state, his zoom and his seat's camera. -1: the
+	// local player. On a local round his state is the round's; with a
+	// remote source (setRemote, a demo's ghosts) the source's, `player`
+	// naming him. `zoomOf` gives his weapon's zoom level (the bots', which
+	// the local player's alternate fire stands for); none, he never zooms.
+	// It only reads the round: the simulation is the same with it.
+	void setSubject(int player, std::function<int(int)> zoomOf = {});
+	int subject() const { return m_subject; }
 
 	// The alternate fire as held now (its press cycles the zoom).
 	void setAltFire(bool held) {
@@ -138,6 +157,20 @@ public:
 		// and the seat gun's zoom works the same (stepSeatZoom).
 		uint32_t vehicle = 0;
 		int seat = -1;
+		// A followed player's (setSubject): his weapon's zoom level (the
+		// soldier ghost's, -1 unknown: the alternate fire's) and the
+		// reloads seen of him (each new one plays the reload).
+		int zoomLevel = -1;
+		uint32_t reloads = 0;
+		// Our own soldier's weapon as the client runs it (GameWorld::
+		// remoteWeapon: its rounds fired, reloading, the rounds it holds):
+		// each new shot plays the fire (the animation's pulse, the muzzle
+		// flash), a reload its animation. Without it the held fire input
+		// fires at the weapon's rate.
+		bool weaponRun = false;
+		uint32_t shots = 0;
+		bool reloading = false;
+		int rounds = -1;
 	};
 	void setRemote(std::function<bool(Remote&)> source) { m_remote = std::move(source); }
 	// A joined game's vehicles (object ids) whose driver seat is taken, for the
@@ -233,6 +266,7 @@ public:
 	// The frame's tick fraction for the first-person skeleton (FirstPersonRig::blend).
 	void setBlend(float alpha)
 	{
+		m_blendAlpha = alpha;
 		if (m_rig) {
 			m_rig->blend(alpha);
 		}
@@ -318,15 +352,26 @@ private:
 		bool fired = false; // local: an accepted shot in the current simulation tick
 		uint32_t weaponPulses = 0, weaponMessages = 0;
 		int64_t remoteShots = -1; // remote: our soldier's rounds fired (-1 unknown)
+		int zoomLevel = -1;   // a followed player's (Remote::zoomLevel, setSubject's zoomOf)
+		uint32_t reloads = 0; // Remote::reloads
+		bool shotsKnown = false; // remote: Remote::weaponRun
+		uint32_t shots = 0;
 	};
 	bool current(Me& me) const;
+	// The player shown: the subject (setSubject), else the local player.
+	int self() const;
+	int m_subject = -1;
+	std::function<int(int)> m_zoomOf;
+	uint32_t m_reloadsWas = 0;
+	bool m_reloadsKnown = false;
 	// A seat that leaves the primary fire to the soldier's own weapon (the air
 	// transports' passenger seats): his arms and weapon are drawn in it.
 	bool kitSeat(const Me& me) const;
 	std::function<bool(Remote&)> m_remote;
 	std::function<std::vector<uint32_t>()> m_remoteDriven;
 	int m_lastRemoteShot = -1000;
-	int64_t m_remoteShotsWas = -1;
+	uint32_t m_shotsWas = 0;
+	bool m_shotsWasKnown = false;
 	void startWeaponEffects(int effect);
 
 	// The seat camera's view modes and the dead player's camera (Cameras.h).
@@ -348,6 +393,11 @@ private:
 	int m_followPlayer = -1;
 	game::camera::FreeState m_free;
 	game::camera::FreeInput m_freeInput;
+	bool m_directed = false;
+	game::camera::Look m_directedLook, m_directedPrevious;
+	float m_directedFov = 1.0f;
+	std::vector<uint32_t> m_directedHidden;
+	float m_blendAlpha = 1;
 	bool m_hasExternal = false;
 	game::camera::Look m_external;
 	float m_externalFov = 1.1f;

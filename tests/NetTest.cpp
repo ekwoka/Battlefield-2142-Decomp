@@ -311,6 +311,98 @@ TEST(Net_FeslMessages)
 	CHECK(net::takeFeslMessages(junk, &bad).empty() && bad);
 }
 
+// The account pages' messages: values written as 0x008097d0 does, the
+// replies' field errors (0x00801ac0), countries (0x00801c40), terms
+// (0x004a0360), and OpenSpy's quirks (errorCode=182 for success, GetTos
+// unencoded over several lines).
+TEST(Net_FeslAccountMessages)
+{
+	CHECK(net::feslEscape("Tester") == "Tester");
+	CHECK(net::feslEscape("a b") == "\"a b\"" && net::feslEscape("x,y") == "\"x,y\"");
+	CHECK(net::feslEscape("50%=\"q\"\n") == "50%25%3d%22q%22%0a");
+	CHECK(net::feslEscape(std::string("\x7f", 1)) == "%7f" && net::feslEscape("$000000000000") == "$000000000000");
+	CHECK(net::feslUnquote(net::feslEscape("p%ss = \"w\", x")) == "p%ss = \"w\", x");
+	CHECK(net::feslNumber("12") == 12 && net::feslNumber("-3") == -3 && net::feslNumber("$1f") == 31
+		&& net::feslNumber("The specified email was invalid.") == 0 && net::feslNumber("7x") == 7);
+
+	// An error with fields, as OpenSpy's SendCustomError sends one.
+	net::FeslMessage error {net::kFeslAccount, 0x80000003,
+		{{"TXN", "AddAccount"}, {"TID", "3"}, {"errorContainer", "[]"}, {"errorCode", "21"},
+			{"errorContainer.0.fieldName", "Account.EmailAddress"}, {"errorContainer.0.fieldError", "The specified email was invalid."},
+			{"errorContainer.1.fieldName", "Account.ScreenName"}, {"errorContainer.1.fieldError", "2"}}};
+	CHECK(error.isError() && error.errorCode() == 21);
+	const auto fields = error.fieldErrors();
+	CHECK(fields.size() == 2 && fields[0].first == "Account.EmailAddress" && fields[0].second == 0 && fields[1].second == 2);
+	// OpenSpy's AddSubAccount success.
+	const net::FeslMessage made {net::kFeslAccount, 0x80000004, {{"TXN", "AddSubAccount"}, {"errorContainer", "[]"}, {"errorCode", "182"}}};
+	CHECK(!made.isError() && made.fieldErrors().empty());
+
+	// GetCountryList: no count, the age limits 18 and 13 unless given.
+	const net::FeslMessage list {net::kFeslAccount, 0x80000005,
+		{{"TXN", "GetCountryList"}, {"countryList.0.description", "\"United States\""}, {"countryList.0.ISOCode", "US"},
+			{"countryList.1.description", "\"Sweden\""}, {"countryList.1.ISOCode", "SE"},
+			{"countryList.1.parentalControlAgeLimit", "16"}, {"countryList.1.registrationAgeLimit", "12"},
+			{"countryList.3.description", "\"After a gap\""}}};
+	const auto countries = net::feslCountries(list);
+	CHECK(countries.size() == 2);
+	if (countries.size() == 2) {
+		CHECK(countries[0].description == "United States" && countries[0].isoCode == "US"
+			&& countries[0].parentalControlAgeLimit == 18 && countries[0].registrationAgeLimit == 13);
+		CHECK(countries[1].parentalControlAgeLimit == 16 && countries[1].registrationAgeLimit == 12);
+	}
+
+	// GetTos as OpenSpy sends it (fsys, the file's lines in quotes) read
+	// whole, then made text.
+	std::vector<uint8_t> stream = net::encodeFesl({net::kFeslSystem, 0x80000006,
+		{{"TXN", "GetTos"}, {"TID", "6"}, {"tos", "\"<html>\n<body x=1>Terms<br>Read <a href=\"http://a.b/c\">this</a>.\n</body>\"\n"}}});
+	const auto tos = net::takeFeslMessages(stream);
+	CHECK(tos.size() == 1);
+	if (tos.size() == 1) {
+		CHECK(tos[0].fields.size() == 3 && tos[0].number("TID") == 6);
+		CHECK(net::feslTermsText(tos[0].text("tos")) == "Terms\nRead this ( http://a.b/c ) .");
+	}
+	CHECK(net::feslTermsText("A<b>B</b>C") == "ABC");
+}
+
+// RETRIEVE DETAILS' requests as the client writes them (0x00802110:
+// SendAccountName, email; 0x00802150: SendPassword, name), and a request
+// nobody answers: a timeout, logged with the fields sent.
+TEST(Net_FeslRetrieveMessages)
+{
+	net::TcpListener listener;
+	CHECK(listener.listen(0));
+	net::FeslClient client;
+	std::vector<std::string> log;
+	client.onLog = [&log](const std::string& line) { log.push_back(line); };
+	CHECK(client.connect("127.0.0.1", listener.port(), 5, nullptr, false));
+	net::TcpSocket server;
+	CHECK(listener.accept(server, 2000));
+	CHECK(!client.sendAccountName("first last@example.com", 100));
+	CHECK(client.lastTimedOut() && client.connected());
+	CHECK(!client.sendPassword("Tester", 100));
+	std::vector<uint8_t> received;
+	for (int i = 0; i < 10; ++i) {
+		server.receiveFor(received, 50);
+	}
+	const auto messages = net::takeFeslMessages(received);
+	CHECK(messages.size() == 2);
+	if (messages.size() == 2) {
+		CHECK(messages[0].type == net::kFeslAccount && messages[0].id == 0xc0000001);
+		CHECK(messages[0].fields.size() == 3 && messages[0].txn() == "SendAccountName" && messages[0].get("TID") == "1"
+			&& messages[0].get("email") == "\"first last@example.com\"");
+		CHECK(messages[1].fields.size() == 3 && messages[1].txn() == "SendPassword" && messages[1].get("TID") == "2"
+			&& messages[1].get("name") == "Tester");
+	}
+	CHECK(log.size() == 4);
+	if (log.size() == 4) {
+		CHECK(log[0] == "fesl: acct SendAccountName (TID 1) -> no reply in 100 ms");
+		CHECK(log[1] == "fesl: acct SendAccountName (TID 1) sent: email=f***@example.com");
+		CHECK(log[3] == "fesl: acct SendPassword (TID 2) sent: name=Tester");
+	}
+	CHECK(std::string(net::feslErrorName(142)) == "no account with that email");
+	client.goodbye();
+}
+
 // The GhostManager's scoring (0x0057d300): moving, in view and near each
 // add up to 1; nothing at or past the radius.
 TEST(Net_GhostScore)
