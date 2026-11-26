@@ -157,12 +157,22 @@ void SoldierPrediction::reconcile(int32_t lastMove, const net::NetworkableState&
 		m_history.pop_front();
 	}
 	const bool known = !m_history.empty() && m_history.front().move == lastMove;
+	m_stats.lastErrorKnown = false;
 	if (known && m_history.front().stepped) {
 		// The state that move left, corrected by the server's. It stays
 		// remembered. (The server writes one record a move taken,
 		// 0x00582cd0's +0x20e8; the ticks it steps the last move again
 		// with none waiting come in the next move's record.)
 		const Snapshot& at = m_history.front();
+		const net::Vec3f server = (state.mask & 1) && state.hasPosition ? state.position : feet;
+		m_stats.lastErrorKnown = true;
+		m_stats.lastErrorPosition = {server.x - at.body.position.x, server.y - (at.body.position.y - 1.0f),
+			server.z - at.body.position.z};
+		m_stats.lastErrorVelocity = (state.mask & 0x100)
+			? net::Vec3f {state.velocity.x - at.body.velocity.x, state.velocity.y - at.body.velocity.y,
+				  state.velocity.z - at.body.velocity.z}
+			: net::Vec3f {};
+		m_stats.lastErrorYaw = (state.mask & 2) ? std::remainder(state.yaw - at.body.yawDegrees, 360.0f) : 0.0f;
 		m_control = at.control;
 		m_body = at.body;
 		m_input = at.inputState;

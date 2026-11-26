@@ -66,6 +66,7 @@ enum ClipEventFlag : uint32_t {
 // A PlaceObject/PlaceObject2 tag: what it sets (the has* flags) and the
 // values.
 struct PlaceRecord {
+	size_t tag = 0;            // the tag's place in the movie (SwfTag::headerOffset): which tag it is
 	uint16_t depth = 0;
 	bool move = false;         // PlaceObject2's "move" flag: modify the existing instance
 	bool hasCharacter = false;

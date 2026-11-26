@@ -33,6 +33,15 @@ namespace dice::main {
 	// (dead: 0x00754f29; alive: 0x00754e49..0x00754e65). Opening it
 	// calls setDone(false) and, while dead, clears the submitted group.
 	// From squad states 18/19 Enter selects state 1 first; it does not close.
+	// The level's HUD under the menu: --menu over a level with no soldier
+	// of ours (playTeam 0) draws none, but a game joined from the menu has
+	// playTeam 0 too (its soldier is the server's) and its HUD all the same
+	// (live R4: a menu join of a retail server had no HUD and no spawn screen).
+	constexpr bool levelHudShown(bool menuLoaded, int playTeam, bool joined)
+	{
+		return !menuLoaded || playTeam != 0 || joined;
+	}
+
 	constexpr bool deploymentConfirmPressed(bool doneButton, bool enterPressed, bool screenShown, bool squadTab = false)
 	{
 		return doneButton || (enterPressed && screenShown && !squadTab);

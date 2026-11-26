@@ -121,6 +121,9 @@ public:
 	// first; else one a call of update(). update() returns false at the end.
 	void playCapture(std::vector<CaptureRecord> records, bool paced, const GameClientOptions& options = {});
 	bool playingCapture() const { return m_replay; }
+	// A replay makes no moves of its own: the moves the recorded client sent
+	// go to onMoveSent as their datagrams come due (each once, by index), so
+	// the prediction steps what the server stepped.
 	// Logs every datagram and checks every record (NetDiagnostics.h); the
 	// diagnostics must outlive the client's use of them. nullptr: none.
 	void setDiagnostics(NetDiagnostics* diagnostics);
@@ -133,14 +136,26 @@ public:
 	// exactly one tick of the client's, as the server steps it.
 	void simulatedTick();
 	bool sendOnTicks = false;
-	// Shortcut for world().setInput().
-	void setInput(const PlayerInput& input) { m_world.setInput(input); }
+	// The player's input as the game polls it (each frame, or each tick;
+	// world().input() keeps the last). The look's mouse inputs
+	// (PIMouseLookX/Y) are movements: they add up until a move takes them,
+	// as retail's do. 0x00677b70 builds one PlayerInput a simulated tick,
+	// the input manager's slot 0x24 handing each device the tick's time
+	// (the mouse's 0x0067f7f0 -> 0x0067f670 takes the movement buffered
+	// over it; the last tick of a frame gets 10 s: all that is left), so a
+	// frame with no tick keeps its movement for the next one and a frame
+	// of several ticks sends its movement once. What a move's quantisation
+	// (x 100, truncated) leaves goes with the next, so the server's turns
+	// add up to the camera's.
+	void setInput(const PlayerInput& input);
 
 	// Requests (queued reliable events).
 	void sendEvent(const GameEvent& event) { m_events.queue(event); }
 	void selectTeam(int team);                 // PostRemote 6/7 (0x004c1dc0)
 	void selectSpawnGroup(int group);          // PostRemote 6/6 (0x004c1d50)
-	void selectKit(int kit, const std::array<int32_t, 4>& unlocks = {-1, -1, -1, -1}); // SelectKit (0x3f)
+	// SelectKit (0x3f), only when the kit or its unlocks differ from the last
+	// sent, as the player's 0x004c1e30 (+0x2a8 the kit, +0x2ac.. the unlocks).
+	void selectKit(int kit, const std::array<int32_t, 4>& unlocks = {-1, -1, -1, -1});
 	void suicide();                            // PostRemote 6/0xc (0x004c22e0)
 	void say(const std::string& text, uint32_t channel = 0); // a StringBlock chat line (channel: ChatChannel)
 	// A whisper (the HUD's 0x007d9e20: channel 14, kChatPlayer, through
@@ -257,6 +272,44 @@ public:
 	// The index the next move goes up with (0x005836b0's count).
 	int32_t nextMove() const { return m_moveIndex; }
 
+	// The join's stages, in the order a server takes us through them (for
+	// the log; each reported once, with the ms since connect()): the
+	// connect sent, accepted (or refused / no answer), the server's first
+	// data packet, its CD-key challenge (event 1), our response queued
+	// (event 2), its settings (data block 0), our player info (data block
+	// 1), the level (data block 2) and our player made (CreatePlayer).
+	enum class JoinStage { ConnectSent, Accepted, FirstData, Challenge, ChallengeAnswered, Settings, PlayerInfoSent, Level, OurPlayer };
+	static const char* joinStageName(JoinStage stage);
+	std::function<void(JoinStage stage, uint32_t milliseconds, const std::string& detail)> onJoinStage;
+	// The furthest stage reached, and what a server sends next after it.
+	JoinStage joinStage() const { return m_joinStage; }
+	std::string waitingFor() const;
+	// Ms since connect() / since anything came from the server.
+	uint32_t joinElapsed() const;
+	uint32_t sinceHeard() const { return m_connection.sinceHeard(); }
+	// Ms since the server's last data packet (type 15), and its sequence: a
+	// server whose data stops while its pongs still come (its network
+	// thread answers pings, its game sends the data) has stopped serving us.
+	uint32_t sinceData() const
+	{
+		return static_cast<uint32_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - m_lastData).count());
+	}
+	uint32_t lastDataSequence() const { return m_lastDataSequence; }
+	// The original's client time-out: nothing from the server for 10 s
+	// (0x0068f280 -> event 10, which 0x004b52e0 answers with activate
+	// reason 3, LOCERROR_connection).
+	static constexpr uint32_t kSilenceLimitMs = 10000;
+	uint32_t silenceLimitMs = kSilenceLimitMs;
+	// Connected, and nothing from the server for silenceLimitMs.
+	bool silent() const { return m_state == State::Connected && sinceHeard() > silenceLimitMs; }
+	// Why a connected join has no game to load, empty once the level block
+	// (data block 2) came. The original loads only the level that block
+	// names (0x004b5eb0 case 2); the server's settings and map list are no
+	// substitute, so a join with them and no level fails as any other stall
+	// does (`silent`: it ended on the time-out).
+	std::string joinFailure(bool silent) const;
+
 	// Counters for diagnostics.
 	size_t packetsReceived() const { return m_packetsReceived; }
 	size_t packetsSent() const { return m_packetsSent; }
@@ -278,12 +331,22 @@ private:
 	void handleEvents(const ReliableEventBlock& block);
 	void deliver(const GameEvent& event);
 	void sendTick(bool newMove = true);
+	void replayMoves(const std::vector<uint8_t>& datagram);
+	static bool carriesLoadComplete(const std::vector<uint8_t>& datagram);
+	std::optional<std::chrono::steady_clock::time_point> m_replayHeldSince; // a replay waiting for our level
 	void answer(const GameEvent& event);
 	void answerLevels();
 	void answerMessage(const GameEvent& event);
 	void sendPlayerInfo();
 	uint32_t m_levelsAnswered = 0;
 	uint32_t m_levelsLoaded = 0;
+	void reach(JoinStage stage, const std::string& detail = {});
+	void resetJoin();
+	JoinStage m_joinStage = JoinStage::ConnectSent;
+	uint32_t m_stagesReached = 0;
+	std::chrono::steady_clock::time_point m_joinStart = std::chrono::steady_clock::now();
+	std::chrono::steady_clock::time_point m_lastData = std::chrono::steady_clock::now();
+	uint32_t m_lastDataSequence = 0;
 
 	GameConnection m_connection;
 	GameClientOptions m_options;
@@ -297,6 +360,10 @@ private:
 
 	std::deque<PlayerMove> m_moves; // the last three
 	int32_t m_moveIndex = 0;
+	float m_look[2] = {0, 0}; // PIMouseLookX/Y not yet sent (setInput)
+	int32_t m_replayMoveNext = 0; // a replay: the next recorded move to hand onMoveSent
+	int m_kitSent = -1000; // the last SelectKit's kit (-1000 none yet) and unlocks
+	std::array<int32_t, 4> m_unlocksSent {};
 	std::chrono::steady_clock::time_point m_lastTick;
 	std::chrono::steady_clock::time_point m_lastPing; // 0x0068f280 pings every 3 s
 

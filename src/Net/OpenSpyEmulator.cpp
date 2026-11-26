@@ -5,6 +5,7 @@
 #include "PlayerAuth.h"
 #include "Socket.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -73,7 +74,7 @@ struct OpenSpyEmulator::Connection {
 	std::string text;
 	uint32_t sequence = 1;
 	// FESL: who logged in.
-	const EmulatorAccount* account = nullptr;
+	EmulatorAccount* account = nullptr;
 	long profileId = 0;
 	std::chrono::steady_clock::time_point lastPing = std::chrono::steady_clock::now();
 	// GP: the challenge sent.
@@ -97,6 +98,7 @@ EmulatorAccount OpenSpyEmulator::account(const std::string& spec, long userId, l
 											: spec.substr(colon + 1, (at == std::string::npos || at < colon ? spec.size() : at) - colon - 1);
 	a.userId = userId;
 	a.profileId = profileId;
+	a.email = a.name + "@example.invalid";
 	std::string soldiers = at == std::string::npos || at < colon ? a.name : spec.substr(at + 1);
 	std::stringstream list(soldiers);
 	std::string nick;
@@ -111,6 +113,20 @@ bool OpenSpyEmulator::start(const OpenSpyEmulatorOptions& options, std::string* 
 {
 	stop();
 	m_options = options;
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_accounts.assign(options.accounts.begin(), options.accounts.end());
+		m_mails.clear();
+		m_nextUserId = 1001;
+		m_nextProfileId = 2001;
+		for (const EmulatorAccount& a : m_accounts) {
+			m_nextUserId = std::max(m_nextUserId, a.userId + 1);
+			m_nextProfileId = std::max(m_nextProfileId, a.profileId + 1);
+			for (const EmulatorSoldier& s : a.soldiers) {
+				m_nextProfileId = std::max(m_nextProfileId, s.profileId + 1);
+			}
+		}
+	}
 	m_listeners = std::make_unique<Listeners>();
 	Listeners& l = *m_listeners;
 	const auto fail = [&](const std::string& what, uint16_t port) {
@@ -176,9 +192,21 @@ void OpenSpyEmulator::log(const std::string& text)
 	}
 }
 
+std::vector<EmulatorAccount> OpenSpyEmulator::accounts() const
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return std::vector<EmulatorAccount>(m_accounts.begin(), m_accounts.end());
+}
+
+std::vector<EmulatorMail> OpenSpyEmulator::mails() const
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return m_mails;
+}
+
 const EmulatorSoldier* OpenSpyEmulator::soldier(long profileId, const EmulatorAccount** owner) const
 {
-	for (const EmulatorAccount& a : m_options.accounts) {
+	for (const EmulatorAccount& a : m_accounts) {
 		for (const EmulatorSoldier& s : a.soldiers) {
 			if (s.profileId == profileId) {
 				if (owner) {
@@ -298,7 +326,7 @@ void OpenSpyEmulator::feslMessage(Connection& c, const FeslMessage& m)
 	}
 	if (txn == "Login") {
 		const std::string name = m.text("name"), password = m.text("password");
-		for (const EmulatorAccount& a : m_options.accounts) {
+		for (EmulatorAccount& a : m_accounts) {
 			if (a.name == name) {
 				if (a.password != password) {
 					error(122);
@@ -351,6 +379,143 @@ void OpenSpyEmulator::feslMessage(Connection& c, const FeslMessage& m)
 		out.emplace_back("challenge", challenge);
 		out.emplace_back("ticket", ticket);
 		reply(kFeslAccount);
+	} else if (txn == "GetTos") {
+		// handle_get_tos.cpp: the file's text in quotes, as it is, on fsys.
+		out.emplace_back("tos", "\"" + m_options.termsOfService + "\"");
+		reply(kFeslSystem);
+	} else if (txn == "GetCountryList") {
+		// handle_get_country_list.cpp: no count, no age limits.
+		static const char* const countries[][2] = {{"United States", "US"}, {"Canada", "CA"}, {"United Kingdom", "GB"},
+			{"Germany", "DE"}, {"France", "FR"}, {"Sweden", "SE"}, {"Australia", "AU"}, {"Japan", "JP"}};
+		int i = 0;
+		for (const auto& country : countries) {
+			out.emplace_back("countryList." + std::to_string(i) + ".description", "\"" + std::string(country[0]) + "\"");
+			out.emplace_back("countryList." + std::to_string(i) + ".ISOCode", country[1]);
+			++i;
+		}
+		reply(kFeslAccount);
+	} else if (txn == "AddAccount") {
+		// handle_add_account.cpp: an email is required; the name is the
+		// account's unique nick.
+		const auto custom = [&](const char* field, const char* text) {
+			out.emplace_back("errorContainer", "[]");
+			out.emplace_back("errorCode", "21");
+			out.emplace_back("errorContainer.0.fieldName", field);
+			out.emplace_back("errorContainer.0.fieldError", text);
+			reply(kFeslAccount);
+		};
+		const std::string name = m.text("name");
+		if (m.text("email").empty()) {
+			custom("Account.EmailAddress", "The specified email was invalid. Please change it and try again.");
+			return;
+		}
+		if (name.empty()) {
+			custom("Account.ScreenName", "The specified screen name was invalid.");
+			return;
+		}
+		std::lock_guard<std::mutex> lock(m_mutex);
+		for (const EmulatorAccount& a : m_accounts) {
+			bool taken = lower(a.name) == lower(name);
+			for (const EmulatorSoldier& s : a.soldiers) {
+				taken = taken || lower(s.nick) == lower(name);
+			}
+			if (taken) {
+				error(160);
+				return;
+			}
+		}
+		EmulatorAccount a;
+		a.name = name;
+		a.password = m.text("password");
+		a.userId = m_nextUserId++;
+		a.profileId = m_nextProfileId++;
+		a.email = m.text("email");
+		a.countryCode = m.text("countryCode");
+		a.zipCode = m.text("zipCode");
+		a.dobDay = static_cast<int>(m.number("DOBDay"));
+		a.dobMonth = static_cast<int>(m.number("DOBMonth"));
+		a.dobYear = static_cast<int>(m.number("DOBYear"));
+		m_accounts.push_back(a);
+		log("fesl: account " + name + " made (user " + std::to_string(a.userId) + ")");
+		out.emplace_back("userId", std::to_string(a.userId));
+		out.emplace_back("profileId", std::to_string(a.profileId));
+		reply(kFeslAccount);
+	} else if (txn == "RegisterGame") {
+		reply(kFeslAccount); // handle_register_game.cpp
+	} else if (txn == "AddSubAccount") {
+		if (!c.account) {
+			error(122);
+			return;
+		}
+		const std::string nick = m.text("name");
+		std::lock_guard<std::mutex> lock(m_mutex);
+		for (const EmulatorAccount& a : m_accounts) {
+			bool taken = lower(a.name) == lower(nick) && &a != c.account;
+			for (const EmulatorSoldier& s : a.soldiers) {
+				taken = taken || lower(s.nick) == lower(nick);
+			}
+			if (taken) {
+				error(160); // handle_web_error: UniqueNickInUse
+				return;
+			}
+		}
+		c.account->soldiers.push_back({nick, m_nextProfileId++});
+		log("fesl: soldier " + nick + " made (profile " + std::to_string(c.account->soldiers.back().profileId) + ")");
+		error(182); // m_create_profile_callback: SendError(FESL_ERROR_NO_ERROR)
+	} else if (txn == "DisableSubAccount") {
+		if (c.account) {
+			std::lock_guard<std::mutex> lock(m_mutex);
+			auto& soldiers = c.account->soldiers;
+			for (auto it = soldiers.begin(); it != soldiers.end(); ++it) {
+				if (it->nick == m.text("name")) {
+					if (c.profileId == it->profileId) {
+						c.profileId = 0;
+					}
+					log("fesl: soldier " + it->nick + " removed");
+					soldiers.erase(it);
+					reply(kFeslAccount);
+					return;
+				}
+			}
+		}
+		error(101);
+	} else if (txn == "GetAccount") {
+		if (!c.account) {
+			error(122);
+			return;
+		}
+		// handle_get_account.cpp's fields.
+		const EmulatorAccount& a = *c.account;
+		out.insert(out.end(), {{"parentalEmail", "parents@ea.com"}, {"countryCode", a.countryCode}, {"countryDesc", "\"\""},
+								  {"thirdPartyMailFlag", "0"}, {"dobDay", std::to_string(a.dobDay)},
+								  {"dobMonth", std::to_string(a.dobMonth)}, {"dobYear", std::to_string(a.dobYear)}, {"name", a.name},
+								  {"email", a.email}, {"profileID", std::to_string(a.profileId)}, {"userId", std::to_string(a.userId)},
+								  {"zipCode", a.zipCode}, {"gender", "M"}, {"eaMailFlag", "0"}});
+		reply(kFeslAccount);
+	} else if (txn == "SendAccountName" || txn == "SendPassword") {
+		// OpenSpy's handlers (handle_send_accountname.cpp,
+		// handle_send_password.cpp) send nothing.
+		if (!m_options.answerRetrievals) {
+			return;
+		}
+		const bool password = txn == "SendPassword";
+		const std::string wanted = lower(m.text(password ? "name" : "email"));
+		std::lock_guard<std::mutex> lock(m_mutex);
+		for (const EmulatorAccount& a : m_accounts) {
+			if (!wanted.empty() && lower(password ? a.name : a.email) == wanted) {
+				m_mails.push_back({a.email, a.name, password});
+				log(std::string("fesl: ") + (password ? "the password" : "the account name") + " of " + a.name + " mailed");
+				reply(kFeslAccount);
+				return;
+			}
+		}
+		// Not found: 21 with the field, which 0x004a1d70 cases 0x11 and
+		// 0x12 take for "not found" (EA's text unknown; made up here).
+		out.emplace_back("errorContainer", "[]");
+		out.emplace_back("errorCode", "21");
+		out.emplace_back("errorContainer.0.fieldName", password ? "Account.ScreenName" : "Account.EmailAddress");
+		out.emplace_back("errorContainer.0.fieldError", password ? "\"No account has that name.\"" : "\"No account has that email.\"");
+		reply(kFeslAccount);
 	} else {
 		error(99);
 	}
@@ -395,7 +560,7 @@ void OpenSpyEmulator::gpMessage(Connection& c, const GpMessage& m)
 	std::string nick = s ? s->nick : std::string();
 	long userId = owner ? owner->userId : 0;
 	if (!s) {
-		for (const EmulatorAccount& a : m_options.accounts) {
+		for (const EmulatorAccount& a : m_accounts) {
 			if (a.profileId == ticket.first) {
 				nick = a.name;
 				userId = a.userId;

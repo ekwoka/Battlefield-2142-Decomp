@@ -184,6 +184,18 @@ struct PlayerNetState {
 	int firePresses = -1;
 };
 
+// A Soldier's place on the wire (its mask 1, and the control-object record's
+// position when the record is the soldier's) is the object's, which is its
+// physics node's origin: the Soldier's mode-3 reader 0x005fcdb0 puts the
+// record's place into one matrix and hands it to the object (vtable 0x80 /
+// 0xe8) and its physics node (+0x50, vtable 0x4c) alike, and the node's
+// collision mesh has the feet a metre under that origin (0x006e4880). The
+// captures show it: R1's soldiers standing on flat terrain at 50.00 m are at
+// y 51.00; T1's soldier at 21.62 over terrain at 20.59. The rewrite's
+// soldier objects stand at their feet, so the codec takes this off as it
+// reads and puts it on as it writes.
+constexpr float kSoldierOriginHeight = 1.0f;
+
 struct NetworkableState {
 	NetworkableKind kind = NetworkableKind::Unknown;
 	uint32_t mask = 0;

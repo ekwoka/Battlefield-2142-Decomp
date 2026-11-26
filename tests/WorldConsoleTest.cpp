@@ -7,8 +7,12 @@
 #include "World/ObjectTemplateManager.h"
 #include "World/InertRows.h"
 #include "World/WorldConsole.h"
+#include "World/TemplateFiles.h"
+#include "IO/File/FileManager.h"
 
 #include <cmath>
+#include <cstdlib>
+#include <memory>
 #include <string>
 
 using namespace dice::hfe;
@@ -225,4 +229,64 @@ TEST(WorldConsole_InertRows)
 	CHECK(console.execute("texturemanager.customTextureSuffix \"Snow\"", out) == ConsoleResult::Ok);
 	CHECK(world::customTextureSuffix() == "Snow");
 	world::setCustomTextureSuffix("");
+}
+
+// The network-shared template ids a retail server gives (live L1/R1 on a
+// community server, Suez_Canal gpm_coop): GameLogicInit.con's two
+// FreeCamera templates (0, 1) and the level load's "sunlight" (2) come
+// before the Objects/ templates. Without them every CreateObject named the
+// template 3 before its own (EU_FAV_MachineGun_Base for eu_fav).
+TEST(WorldConsole_TemplateIdsAsARetailServerNumbersThem)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	io::FileManager files;
+	files.setRootPath(gameDir);
+	files.addSearchPath("mods/bf2142");
+	files.setMountingAllowed(true);
+	Console console(&files);
+	bindMethod(console, "fileManager.mountArchive", ConsoleAccess::Anyone,
+		[&files](std::string archive, std::string mountPoint, bool) { files.mountArchive(archive, mountPoint); }, 2);
+	std::string out;
+	CHECK(console.run("ServerArchives.con", {}, out));
+	files.setMountingAllowed(false);
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	world::registerWorldConsoleMethods(console, templates, objects);
+	// Sounds are client-only (numbered apart), as the sound manager's are.
+	templates.registerType(0x985fd1, "Sound",
+		[](uint32_t classId, const std::string& typeName, const std::string& name, uint32_t templateId) {
+			auto sound = std::make_unique<world::ObjectTemplate>(classId, typeName, name, templateId);
+			sound->setFlags(world::TemplateFlags::ClientOnly);
+			return sound;
+		});
+	CHECK(console.run("GameLogicInit.con", {}, out));
+	templates.setLoading(true);
+	world::createSunlight(templates);
+	CHECK(world::loadObjectTemplates(console, files, "Objects/", false) > 0);
+	world::createSunlight(templates); // a second level load finds it
+	templates.setLoading(false);
+	const auto id = [&templates](const char* name) {
+		const world::ObjectTemplate* t = templates.find(name);
+		return t ? static_cast<long>(t->id()) : -1L;
+	};
+	CHECK(id("MultiPlayerFreeCamera") == 0 && id("defaultCamera") == 1 && id("sunlight") == 2);
+	// The server's CreateObject template ids for these (L1, R1).
+	CHECK(id("eu_fav") == 4948);
+	CHECK(id("eu_tank") == 4987);
+	CHECK(id("static_av") == 5140);
+	CHECK(id("us_heavy_mech") == 5207);
+	CHECK(id("us_light_soldier") == 2730);
+	// T1 (Fall_of_Berlin gpm_coop): the directories named "common" sort as
+	// that name, not first (an archive's paths keep the zip's slashes, so
+	// the "\common\" rename never applies): the destroyable barrels and
+	// crates (staticobjects/common) at 3310/3311, the mech at the Streets
+	// spawner and its rockets (vehicles/common's 42 sorting after bp1),
+	// the AV rifle's rounds (weapons/common after weapons/armament).
+	CHECK(id("pac_heavy_soldier") == 2727 && id("us_heavy_soldier") == 2729);
+	CHECK(id("barrel_big_dest_c") == 3310 && id("crate01_dest_c") == 3311);
+	CHECK(id("as_heavy_mech") == 4452 && id("as_heavy_mech_dumrockets_projectile") == 4495);
+	CHECK(id("Unl_AV_Rifle_Projectile") == 5302);
+	CHECK(id("Unl_c4_Projectile") == 5414 && id("Unl_Grenade_EMP_Projectile") == 5444);
+	CHECK(id("Unl_Grenade_Frag_Projectile") == 5446 && id("commander_emp_strike") == 5494);
 }

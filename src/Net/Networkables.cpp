@@ -534,8 +534,10 @@ bool readSoldier(BitReader& in, const NetworkableHints& h, const Vec3f& referenc
 		return s.complete;
 	}
 	if (m & 1) {
+		// The physics origin on the wire; `position` is the feet (kSoldierOriginHeight).
 		s.hasPosition = true;
 		s.position = readDelta(in, DeltaTable::Wide, 0.001f, reference);
+		s.position.y -= kSoldierOriginHeight;
 	}
 	if (full) {
 		// 0x005fb670 per field: the node's velocity (slot 0x58, set by
@@ -1326,7 +1328,9 @@ void encodeNetworkable(BitWriter& out, const NetworkableHints& h, const Vec3f* r
 			break;
 		}
 		if (m & 1) {
-			writeDelta(out, DeltaTable::Wide, 0.001f, s.position, reference);
+			// The wire's is the object's place, the physics origin (kSoldierOriginHeight).
+			writeDelta(out, DeltaTable::Wide, 0.001f, Vec3f {s.position.x, s.position.y + kSoldierOriginHeight, s.position.z},
+				reference);
 		}
 		if (full) {
 			// 0x005fb8c0 with mode 3 (0x00687510 per vector).
