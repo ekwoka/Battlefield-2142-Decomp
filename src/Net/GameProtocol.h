@@ -523,12 +523,21 @@ struct SpawnGroupInfo {
 	int id = 0, team = 0;
 	bool unused14 = false, pointFlag = false, hasPoints = false;
 	int mapX = 0, mapZ = 0;
-	uint16_t ghost = 0;  // the group's networkable (SpawnGroupState)
-	int value4c = -1;    // the group's +0x4c, from its networkable (0x20) only
+	uint16_t netId = 0; // the group's own networkable id, not a carrying object's ghost
+	Vec3f position;     // reconstructed from mapX/mapZ and current level bounds
+	int squad = -1;     // T3 state field, -1 when no squad is associated
+	bool active = true; // native mapping from pointFlag; retail client usability is player-specific
 };
+// Retail's spawn group networkables occupy 0x202..0x281: CP compact IDs
+// 1..0x3f map to 0x202+id; mobile IDs 0xc0..0xff map to 0x202+id-0x80.
+uint16_t spawnGroupNetId(int id);
+// The group's 6-bit state mask (T3): pointFlag at 0x10, map bytes at 0x01,
+// and squad+1 at 0x20. Other retail fields are preserved only when traced.
+bool encodeSpawnGroupState(BitWriter& out, const SpawnGroupInfo& info, uint32_t mask = 0x31);
+bool decodeSpawnGroupState(BitReader& in, SpawnGroupInfo& info);
 bool parseSpawnGroup(const GameEvent& e, SpawnGroupInfo& out);
 GameEvent makeCreateSpawnGroup(const SpawnGroupInfo& info);
-GameEvent makeRemoveSpawnGroup(int id, uint16_t ghost);
+GameEvent makeRemoveSpawnGroup(int id, uint16_t netId);
 // The spawn group's own networkable (the group's +4, vtable 0x00982688;
 // written 0x00632ca0, read 0x00633270, changes found by 0x00632b20): the
 // ghost id CreateSpawnGroup names (the group's +8, which 0x00634490
