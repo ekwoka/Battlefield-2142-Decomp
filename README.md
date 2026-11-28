@@ -396,6 +396,7 @@ pushing a stick. A gamepad reads as an Xbox 360 pad.
 
 | Option | What it does |
 |---|---|
+| `--log <file>` | Also write everything the game prints (stdout and stderr) to the file, which is made anew. The terminal still shows it. In the file every line starts with the wall clock (`14:03:27.512`), so a note like "about 14:03 the tank vanished" finds its place, and the first lines give the date and the command line (passwords left out). It is flushed line by line, so a crash keeps all but the last moment. For a playtest: `--log s1.log --net-strict --net-log s1-net.log --net-capture s1.cap`. |
 | `--net-log <file>` | Log every datagram in and out, hex and decoded. |
 | `--net-strict` | Report every decode problem on stderr as it happens, with a summary at the end. |
 | `--net-capture <file>` / `--net-replay <file>` | Record a session's datagrams / replay a recording into the client offline (nothing is sent). |

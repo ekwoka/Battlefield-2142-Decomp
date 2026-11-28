@@ -15,6 +15,7 @@
 //               [--director-mode interest|kills|kills-rotate] [--director-idle <seconds>] [--director-streak <seconds>]
 //               [--director-travel <seconds|off>]
 //               [--record-demo <name>] [--demo <file|name>] [--demo-stats <file>]
+//               [--log <file>] (everything printed, also in the file, each line with the time)
 //               [--director-first-person] [--follow-hud] [--demo-follow <player>] [--demo-first-person]
 // --view opens a window showing the level (needs a build with SDL3);
 // --screenshot renders one frame to a PNG instead.
@@ -34,6 +35,7 @@
 // implemented are registered as stubs with the original's argument counts.
 #include "Animation/AnimationConsole.h"
 #include "DemoCamera.h"
+#include "LogFile.h"
 #include "Console/Console.h"
 #include "Console/ConsoleBinding.h"
 #include "Game/CombatAreas.h"
@@ -241,6 +243,7 @@ struct Options {
 	std::string probe;           // --probe host[:port]: shake hands and show what the server sends
 	// Network diagnostics for a joined game (Net/NetDiagnostics.h):
 	std::string netLog;          // --net-log <file>: every datagram in and out, hex and decoded, and the problems
+	std::string logFile;         // --log <file>: everything printed, also in this file, each line with the wall clock (LogFile.h)
 	bool netStrict = false;      // --net-strict: each problem on stderr as found, a summary at the end
 	std::string netCapture;      // --net-capture <file>: the datagrams, for --net-replay
 	std::string netReplay;       // --net-replay <file>: play a capture into the client (offline, nothing sent)
@@ -338,6 +341,8 @@ bool parseOptions(int argc, char** argv, Options& options)
 			options.demoStats = argv[++i];
 		} else if (arg == "--probe" && hasValue) {
 			options.probe = argv[++i];
+		} else if (arg == "--log" && hasValue) {
+			options.logFile = argv[++i];
 		} else if (arg == "--net-log" && hasValue) {
 			options.netLog = argv[++i];
 		} else if (arg == "--net-strict") {
@@ -2986,6 +2991,9 @@ int main(int argc, char** argv)
 	if (g_inputTrace) std::setvbuf(stdout, nullptr, _IOLBF, 0);
 	Options options;
 	if (!parseOptions(argc, argv, options)) {
+		return 2;
+	}
+	if (!options.logFile.empty() && !logfile::start(options.logFile, {"command: " + logfile::commandLine(argc, argv)})) {
 		return 2;
 	}
 	if (!options.rcon.empty()) {
