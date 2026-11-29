@@ -5153,10 +5153,6 @@ private:
 		uint32_t uavDrone = 0;
 		physics::Vec3 uavCentre;
 		float uavCircle = 0, uavTurnRate = 0, uavAngle = 0;
-		// The drone's yaw rate as the exe keeps it (+0x188, signed:
-		// negative) and uavVehicleSpeed, which 0x005a1f70 sets on its
-		// physics node each tick.
-		float uavYawRate = 0, uavSpeed = 0;
 	};
 	void launchUavDrone(int team, const physics::Vec3& at);
 	void flyUavDrones(float seconds);
