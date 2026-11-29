@@ -3102,7 +3102,8 @@ void LevelRenderer::buildParticleBuffer(std::initializer_list<const effects::Eff
 				return;
 			}
 			const uint32_t first = static_cast<uint32_t>(vertices.size());
-			static const float corners[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+			// Four corners a sprite, drawn indexed (GpuContext::quadIndices: 0 1 2, 0 2 3).
+			static const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
 			for (const effects::Sprite& sprite : sprites) {
 				const std::array<float, 3> light = lightAt(sprite.position, sprite.lightMapOffset, additive);
 				// How much of the cascades' shadow it takes (enh_particle.vert reads the unused slot).
@@ -3143,10 +3144,10 @@ void LevelRenderer::buildParticleBuffer(std::initializer_list<const effects::Eff
 			// Normal-blend sprites fog, additive ones don't (RendDX9 0x1012f750, ParticleFog.h).
 			const bool fogged = spriteGroupFogged(additive, m_particleSettings.particleSystemShaderQuality);
 			if (!groups.empty() && groups.back().texture == image && groups.back().additive == additive
-				&& !groups.back().repeat && groups.back().fogged == fogged) {
+				&& groups.back().quads && groups.back().fogged == fogged) {
 				groups.back().vertexCount += static_cast<uint32_t>(vertices.size()) - first;
 			} else {
-				groups.push_back({image, additive, first, static_cast<uint32_t>(vertices.size()) - first, false, nullptr, fogged});
+				groups.push_back({image, additive, first, static_cast<uint32_t>(vertices.size()) - first, false, nullptr, fogged, true});
 			}
 		});
 		// Non-screen-aligned quads and trails: placed already (a negative
@@ -3255,6 +3256,11 @@ void LevelRenderer::buildParticleBuffer(std::initializer_list<const effects::Eff
 	if (aspect > 0 && FrameStats::get().enabled()) {
 		countParticleCoverage(vertices, groups, camera, aspect);
 	}
+	uint32_t quads = 0;
+	for (const ParticleGroup& group : groups) {
+		quads = group.quads ? std::max(quads, group.vertexCount / 4) : quads;
+	}
+	m_gpu.quadIndices(quads);
 	m_gpu.uploadDynamic(buffer, SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
 		static_cast<uint32_t>(vertices.size() * sizeof(Vertex)));
 	m_gpu.flushUploads();
@@ -3276,18 +3282,20 @@ void LevelRenderer::countParticleCoverage(const std::vector<Vertex>& vertices, c
 		const bool shade = shadowed && !group.additive;
 		double share = 0;
 		const uint32_t end = group.firstVertex + group.vertexCount;
-		for (uint32_t i = group.firstVertex; i + 2 < end; i += 3) {
-			const Vertex& a = vertices[i];
-			if (a.part < 0) {
+		if (group.quads) {
+			for (uint32_t i = group.firstVertex; i + 3 < end; i += 4) {
+				const Vertex& a = vertices[i];
+				share += spriteScreenShare(view, {a.position[0], a.position[1], a.position[2]}, a.part, a.detailCoord[0],
+					a.detailCoord[1]);
+				shadedCount += shade ? 1 : 0;
+			}
+		} else {
+			for (uint32_t i = group.firstVertex; i + 2 < end; i += 3) {
 				const auto at = [&](uint32_t k) {
 					return Vec3f {vertices[k].position[0], vertices[k].position[1], vertices[k].position[2]};
 				};
 				share += triangleScreenShare(view, at(i), at(i + 1), at(i + 2));
 				shadedCount += shade ? 1.0 / 2 : 0; // two triangles a quad or a trail segment
-			} else if ((i - group.firstVertex) % 6 == 0) {
-				share += spriteScreenShare(view, {a.position[0], a.position[1], a.position[2]}, a.part, a.detailCoord[0],
-					a.detailCoord[1]);
-				shadedCount += shade ? 1 : 0;
 			}
 		}
 		all += share;
@@ -3863,7 +3871,17 @@ void LevelRenderer::drawParticles(SDL_GPUCommandBuffer* commands, SDL_GPURenderP
 		}
 		SDL_GPUTextureSamplerBinding sampler {group.texture, group.repeat ? m_gpu.repeatSampler() : m_gpu.clampSampler()};
 		SDL_BindGPUFragmentSamplers(pass, 0, &sampler, 1);
-		SDL_DrawGPUPrimitives(pass, group.vertexCount, 1, group.firstVertex, 0);
+		if (group.quads) {
+			// Sprites: four vertices each, indexed (GpuContext::quadIndices).
+			SDL_GPUBufferBinding indexBinding {m_gpu.quadIndices(0), 0};
+			if (!indexBinding.buffer) {
+				continue;
+			}
+			SDL_BindGPUIndexBuffer(pass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+			SDL_DrawGPUIndexedPrimitives(pass, group.vertexCount / 4 * 6, 1, 0, static_cast<Sint32>(group.firstVertex), 0);
+		} else {
+			SDL_DrawGPUPrimitives(pass, group.vertexCount, 1, group.firstVertex, 0);
+		}
 	}
 }
 
