@@ -277,4 +277,16 @@ TEST(WorldConsole_TemplateIdsAsARetailServerNumbersThem)
 	CHECK(id("static_av") == 5140);
 	CHECK(id("us_heavy_mech") == 5207);
 	CHECK(id("us_light_soldier") == 2730);
+	// T1 (Fall_of_Berlin gpm_coop): the directories named "common" sort as
+	// that name, not first (an archive's paths keep the zip's slashes, so
+	// the "\common\" rename never applies): the destroyable barrels and
+	// crates (staticobjects/common) at 3310/3311, the mech at the Streets
+	// spawner and its rockets (vehicles/common's 42 sorting after bp1),
+	// the AV rifle's rounds (weapons/common after weapons/armament).
+	CHECK(id("pac_heavy_soldier") == 2727 && id("us_heavy_soldier") == 2729);
+	CHECK(id("barrel_big_dest_c") == 3310 && id("crate01_dest_c") == 3311);
+	CHECK(id("as_heavy_mech") == 4452 && id("as_heavy_mech_dumrockets_projectile") == 4495);
+	CHECK(id("Unl_AV_Rifle_Projectile") == 5302);
+	CHECK(id("Unl_c4_Projectile") == 5414 && id("Unl_Grenade_EMP_Projectile") == 5444);
+	CHECK(id("Unl_Grenade_Frag_Projectile") == 5446 && id("commander_emp_strike") == 5494);
 }
