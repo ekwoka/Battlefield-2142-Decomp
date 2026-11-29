@@ -8184,7 +8184,10 @@ int runGame(Options& options, Session& session)
 				recordsSeen = own.controlRecords();
 				lastRecordAt = gameLogic.elapsed;
 				titanRecordTick = own.serverTick();
-				const net::ControlState* state = own.controlState();
+				// The new record's state, though a block without one came
+				// after it in the same frame (T5: 7 of the soldier's records
+				// in the first 70 s; each had stopped the prediction).
+				const net::ControlState* state = own.lastRecordState();
 				const net::ControlObjectRecord& record = own.controlObject();
 				// Our own state's hit indicator flag (0x00596ed0: player
 				// slot 0x20c(1), the alpha to 1).

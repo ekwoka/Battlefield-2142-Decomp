@@ -288,6 +288,10 @@ public:
 	// ControlState), nullptr when that record's couldn't be decoded (no
 	// ghost layout for its ghost, or a server that sent none).
 	const ControlState* controlState() const { return m_controlStateValid ? &m_controlState : nullptr; }
+	// The same, but kept over the ghost blocks without a record that came
+	// after it (controlState() goes with the last block): a frame that took
+	// a record and then a block without one still has the record's state.
+	const ControlState* lastRecordState() const { return m_recordStateValid ? &m_controlState : nullptr; }
 	// Whether the last ghost block carried a record (the server sends one
 	// while we have a living soldier).
 	bool controlInLastBlock() const { return m_controlInLastBlock; }
@@ -590,6 +594,7 @@ private:
 	std::array<std::vector<MotionHistory>, 8> m_historySlots; // the ghost manager's +0x20f4
 	uint32_t m_relativeStates = 0;
 	bool m_controlStateValid = false;
+	bool m_recordStateValid = false; // lastRecordState()
 	bool m_controlInLastBlock = false;
 	uint32_t m_controlRecords = 0, m_controlStates = 0;
 	uint32_t m_tick = 0;

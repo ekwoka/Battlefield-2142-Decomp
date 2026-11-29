@@ -44,7 +44,7 @@ void RemoteWorld::clear()
 	m_playerGhosts.clear();
 	m_localPlayer = -1;
 	m_hasControl = false;
-	m_controlInLastBlock = m_controlStateValid = false;
+	m_controlInLastBlock = m_controlStateValid = m_recordStateValid = false;
 	m_ghostParts.clear();
 	m_gameState = 0;
 	m_fieldUnlockCredits = 0;
@@ -936,7 +936,7 @@ void RemoteWorld::decodeControl()
 {
 	// 0x00580cd0: only with the record's ghost (0x00678d70) is the rest
 	// read; without it the 12-bit length skips it.
-	m_controlStateValid = false;
+	m_controlStateValid = m_recordStateValid = false;
 	const auto part = m_ghostParts.find(m_control.ghost);
 	if (part == m_ghostParts.end() || !part->second.first || m_control.restBits == 0) {
 		return;
@@ -977,7 +977,7 @@ void RemoteWorld::decodeControl()
 		++m_relativeStates;
 	}
 	m_controlState = std::move(state);
-	m_controlStateValid = true;
+	m_controlStateValid = m_recordStateValid = true;
 	++m_controlStates;
 	// The state also brings the ghost's object up to date (as the mode-3
 	// reader applies it, 0x0057f720 with 1). A soldier's mode-3 pitch and
@@ -1756,7 +1756,7 @@ void RemoteWorld::onLevel(const std::string& data)
 			p.alive = false;
 			p.soldierGhost = p.vehicleGhost = p.kitGhost = 0;
 		}
-		m_controlInLastBlock = m_controlStateValid = false;
+		m_controlInLastBlock = m_controlStateValid = m_recordStateValid = false;
 	}
 	++m_levels;
 	m_level = level;
