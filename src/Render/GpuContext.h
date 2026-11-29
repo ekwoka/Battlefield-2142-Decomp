@@ -256,6 +256,24 @@ struct ShadowUniforms {
 	float extra[4] {0, 0.8f, 0, 0}; // x: shadowIntensityBias, y: the fade's start, z: 1 for the undergrowth
 };
 
+// The enhanced mode's (Enhanced/enhanced_shadow.glsl's Shadows block): the
+// fragment stage's slot 1 for the lit variants, the vertex stage's for
+// enh_particle_vs.vert (enhanced.particleVertexShadows).
+struct EnhancedShadowUniforms {
+	ShadowUniforms base;
+	Mat4 cascadeMatrix[4];
+	float cascadeFar[4] {};
+	float cascadeBias[4] {};
+	float cascadeParams[4] {}; // cascades, an atlas texel in uv, 1 with the static atlas
+	float viewEye[4] {};
+	float viewForward[4] {};
+	float aoParams[4] {}; // 1 / width, 1 / height, 1 to apply, strength
+	Mat4 titanMatrix[2];
+	float titanParams[4] {}; // Titans mapped, a texel in uv, depth bias
+	float cascadeTexel[4] {}; // metres a texel, each cascade
+	float softParams[4] {};   // the light's depth a metre, penumbra a metre (0: plain PCF), TAA's frame
+};
+
 // The sky dome (sky.frag).
 struct SkyUniforms {
 	float domeCenter[4] {};   // xyz, w: the cloud layers
@@ -471,6 +489,9 @@ public:
 		SDL_GPUGraphicsPipeline* roadMesh = nullptr;
 		// The blended particles' (Enhanced/particle.*.patch): the cascades' shadow at the particle.
 		SDL_GPUGraphicsPipeline* particle = nullptr;
+		// enhanced.particleVertexShadows (Enhanced/particle_vs.*.patch): the same
+		// with the shadow taken once a vertex and interpolated.
+		SDL_GPUGraphicsPipeline* particleVertexShadows = nullptr;
 		// The prepass's depth (mesh.vert / shadowcaster.frag, terrain.vert /
 		// depth.frag) into shadowDepthFormat(); the cascades' terrain casters.
 		SDL_GPUGraphicsPipeline* depth = nullptr;

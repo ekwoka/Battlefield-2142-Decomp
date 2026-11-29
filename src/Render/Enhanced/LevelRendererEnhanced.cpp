@@ -133,6 +133,7 @@ bool LevelRenderer::planEnhancedFrame(uint32_t width, uint32_t height, bool over
 	m_enh.csm = on && settings->csm && m_gpu.enhancedLitAvailable() && p.terrainCaster;
 	m_enh.titanShadows = m_enh.csm && settings->titanShadows;
 	m_enh.particleShadows = m_enh.csm && settings->particleShadows && p.particle;
+	m_enh.particleVertexShadows = m_enh.particleShadows && settings->particleVertexShadows && p.particleVertexShadows;
 	m_enh.particleLights = on && settings->particleLights;
 	m_enh.aoBound = false;
 	m_enh.jittered = false;

@@ -439,7 +439,7 @@ Every join prints one `join:` line per stage, with the milliseconds since the co
 | `BF2142_CONFIG_DIR` | The folder for profiles, settings, stats and demos, instead of `~/Library/Application Support/bf2142-recomp` (`%APPDATA%\bf2142-recomp`, `~/.config/bf2142-recomp`). Point it at a scratch folder for test runs of the menu. |
 | `BF2142_ACCOUNT`, `BF2142_PASSWORD`, `BF2142_SOLDIER`, `BF2142_CDKEY` | Online credentials, instead of `bf2142-online.cfg`. |
 | `BF2142_FRAME_BENCH=<n>` | With `--screenshot`, print the mean cost of n rendered frames. |
-| `BF2142_FRAME_STATS=<seconds>` | Every `<seconds>` (5 if not a number; off when 0 or empty), print the main thread's time per frame stage (mean, 95th percentile and max, ms) and the frames over 50 ms. Also prints the GPU driver at startup. |
+| `BF2142_FRAME_STATS=<seconds>` | Every `<seconds>` (5 if not a number; off when 0 or empty), print the main thread's time per frame stage (mean, 95th percentile and max, ms) and the frames over 50 ms. Also prints the GPU driver at startup, and a `particle-stats` line: the particles' overdraw in screens' worth of pixels (all, and those taking `enhanced.particleShadows`) and how many take the shadow. |
 | `BF2142_BOT_SEED=<n>` | The bots' random seed, to compare rounds. Without it the seed comes from the clock, as in the original, except under `--simulate`, whose rounds repeat. |
 | `BF2142_BOT_STATS=1` | Per-bot statistics at the end of a run. |
 | `BF2142_SOUND_LOG=1` | Print every sound played. |
@@ -563,6 +563,7 @@ The rest only change what you see or hear.
 | `softShadows` | on | graphics | The two nearest cascades' shadows are sharp where they touch the caster and widen with distance from it (with `csm`). | no |
 | `titanShadows` | on | graphics | A Titan's hull casts into the cascades as it moves (with `csm`). | no |
 | `particleShadows` | on | graphics | Smoke and dust take the cascades' shadows (with `csm`). | no |
+| `particleVertexShadows` | off | graphics | Experimental: the particles' cascade shadow is looked up once a vertex instead of once a pixel (with `particleShadows`). A sprite took one value over its quad anyway (its centre's), so it looks the same, the soft shadows' per-pixel noise aside; trails and non-screen-aligned quads blend it between their corners. See `src/Render/Enhanced/particle-measure.sh`. | no |
 | `particleLights` | on | graphics | Smoke and dust are lit by the frame's point lights (explosions, muzzle flashes, lamps). | no |
 | `glowOcclusion` | on | graphics | A lamp's additive halo is skipped while the line from the camera to its centre is blocked; the original only depth-tests halos per pixel. | no |
 | `titanHullLods` | on | graphics | A Titan hull half drawn this frame takes its own LOD when the other half was culled, so a far Titan whose front half faded out draws whole; the original keeps the culled half's stale LOD. | no |

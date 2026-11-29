@@ -18,8 +18,17 @@
 //     gives way to the cascades where they reach.
 // The includer defines SHADOW_UNIFORM_BINDING, SHADOW_MAP_BINDING,
 // optionally HEMI_MAP_BINDING (as for shadow.glsl) and ENHANCED_AO_BINDING.
+// A vertex shader (enh_particle_vs.vert, enhanced.particleVertexShadows)
+// also defines SHADOW_PER_VERTEX and the vertex stage's sets (SDL: 0 its
+// samplers, 1 its uniforms) in SHADOW_MAP_SET and SHADOW_UNIFORM_SET.
+#ifndef SHADOW_UNIFORM_SET
+#define SHADOW_UNIFORM_SET 3
+#endif
+#ifndef SHADOW_MAP_SET
+#define SHADOW_MAP_SET 2
+#endif
 
-layout(set = 3, binding = SHADOW_UNIFORM_BINDING) uniform Shadows {
+layout(set = SHADOW_UNIFORM_SET, binding = SHADOW_UNIFORM_BINDING) uniform Shadows {
 	mat4 shadowMatrix;  // world -> the maps' uv (xy) and depth (z)
 	vec4 shadowParams;  // x: 1 with shadows, y: a texel in uv, z: depth bias, w: 1 with the static map
 	vec4 hemiConstants; // xy: the map's corner (world x, z), z: its size (0: no hemi map), w: lerp bias
@@ -39,8 +48,8 @@ layout(set = 3, binding = SHADOW_UNIFORM_BINDING) uniform Shadows {
 	vec4 softParams;       // x: the light's depth a metre, y: penumbra radius a metre of caster distance (0: plain PCF), z: TAA's frame
 };
 
-layout(set = 2, binding = SHADOW_MAP_BINDING) uniform sampler2DShadow dynamicShadowMap;
-layout(set = 2, binding = SHADOW_MAP_BINDING + 1) uniform sampler2DShadow staticShadowMap;
+layout(set = SHADOW_MAP_SET, binding = SHADOW_MAP_BINDING) uniform sampler2DShadow dynamicShadowMap;
+layout(set = SHADOW_MAP_SET, binding = SHADOW_MAP_BINDING + 1) uniform sampler2DShadow staticShadowMap;
 
 // The dynamic atlas is 2 x 3 tiles (the cascades' 2 x 2, then the Titans'
 // row), the static one 2 x 2: a 2 x 2 uv's place in the dynamic one.
@@ -73,9 +82,15 @@ float samplePcf(sampler2DShadow map, vec3 p, vec2 texel)
 // texel's size on the ground.
 float softShadow(sampler2DShadow map, vec3 p, vec2 texel, float texelMetres)
 {
+#ifdef SHADOW_PER_VERTEX
+	// No pixel to turn by: one fixed turn, so a particle drifting through a
+	// penumbra darkens smoothly instead of flickering with a turn per frame.
+	float turn = 0.0;
+#else
 	// Interleaved gradient noise turns the taps per pixel (per frame under TAA).
 	vec2 pixel = gl_FragCoord.xy + 5.588238 * softParams.z;
 	float turn = 6.2831853 * fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+#endif
 	vec2 axis = vec2(cos(turn), sin(turn));
 	vec2 ring[4] = vec2[4](axis, vec2(-axis.y, axis.x), -axis, vec2(axis.y, -axis.x));
 	float open = texture(map, p);
