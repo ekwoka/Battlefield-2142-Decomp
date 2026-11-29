@@ -202,7 +202,10 @@ bool GameClient::update()
 		if (m_replayNext >= m_replayRecords.size()
 			&& (!m_replayPaced || m_replayRecords.empty() || elapsed >= m_replayRecords.back().milliseconds - first)) {
 			m_replay = false;
-			m_state = State::Disconnected;
+			// A recording that ends with the server's refusal ends refused.
+			m_state = m_state == State::Connecting && m_connection.result().outcome == ConnectResult::Outcome::Refused
+				? State::Refused
+				: State::Disconnected;
 			return false;
 		}
 	}
