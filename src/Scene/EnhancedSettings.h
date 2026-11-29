@@ -28,8 +28,8 @@ struct EnhancedSettings {
 	bool staticShadows = true; // enhanced.staticShadows: the terrain and lightmapped surfaces also take the static meshes' and the terrain's cascade shadows, over their baked ones (with csm)
 	bool softShadows = true; // enhanced.softShadows: the two nearest cascades' shadows sharp at the caster's contact and wider with its distance (with csm)
 	bool titanShadows = true; // enhanced.titanShadows: a Titan's hull casts into the cascades as it moves (with csm)
-	bool particleShadows = true; // enhanced.particleShadows: smoke and dust take the cascades' shadows (with csm)
-	bool particleVertexShadows = false; // enhanced.particleVertexShadows: with particleShadows, the shadow is taken once a particle's vertex and interpolated, not once a pixel (Render/Shaders/Enhanced/particle_vs.vert.patch)
+	bool particleShadows = false; // enhanced.particleShadows: smoke and dust take the cascades' shadows (with csm); off, they take the baked terrain shadow (hemiShadowAt) as retail did
+	bool particleVertexShadows = true; // enhanced.particleVertexShadows: with particleShadows, the shadow is taken once a particle's vertex and interpolated, not once a pixel (off: once a pixel, as before) (Render/Shaders/Enhanced/particle_vs.vert.patch)
 	bool particleLights = true; // enhanced.particleLights: smoke and dust are lit by the frame's point lights (explosions, muzzle flashes, lamps)
 	bool glowOcclusion = true; // enhanced.glowOcclusion: a supportsGlow lamp's additive halo is skipped while the line from the camera to its centre is blocked (Render/LevelRenderer.cpp); retail depth-tests halos per pixel only
 	bool titanHullLods = true; // enhanced.titanHullLods: a Titan hull half drawn this frame takes its own LOD when the other half was culled, so a far Titan whose front half faded out draws whole (Render/TitanParts.h); retail keeps the culled half's stale LOD
