@@ -146,8 +146,6 @@ public:
 		std::array<float, 3> feet {};
 		std::array<float, 3> velocity {};
 		float yaw = 0, aimPitch = 0; // degrees: the local look
-		bool reloading = false;      // our soldier's weapon (GameWorld::remoteSoldierReloading)
-		int64_t shots = -1;          // its rounds fired (GameWorld::remoteSoldierShots; -1 unknown)
 		int stance = 0;
 		bool firing = false; // the fire input held
 		// In a seat: the vehicle's object and the seat (the control
@@ -351,7 +349,6 @@ private:
 		bool firing = false; // remote: the fire input held
 		bool fired = false; // local: an accepted shot in the current simulation tick
 		uint32_t weaponPulses = 0, weaponMessages = 0;
-		int64_t remoteShots = -1; // remote: our soldier's rounds fired (-1 unknown)
 		int zoomLevel = -1;   // a followed player's (Remote::zoomLevel, setSubject's zoomOf)
 		uint32_t reloads = 0; // Remote::reloads
 		bool shotsKnown = false; // remote: Remote::weaponRun

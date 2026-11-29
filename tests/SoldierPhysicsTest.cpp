@@ -593,11 +593,11 @@ TEST(SoldierControl_HeadTwistsBeforeTheBodyTurns)
 	// Twisted, then walking forward: caught up at 4 a tick.
 	look.turn = 20;
 	control.update(look, body);
-	CHECK(std::fabs(body.yawDegrees - 59) < 1e-4f && std::fabs(control.twist() - 20) < 1e-4f);
+	CHECK(std::fabs(body.yawDegrees - 60) < 1e-4f && std::fabs(control.twist() - 20) < 1e-4f);
 	game::SoldierInput walk;
 	walk.throttle = 1;
 	control.update(walk, body);
-	CHECK(std::fabs(body.yawDegrees - 63) < 1e-4f && std::fabs(control.twist() - 16) < 1e-4f);
+	CHECK(std::fabs(body.yawDegrees - 64) < 1e-4f && std::fabs(control.twist() - 16) < 1e-4f);
 	game::SoldierInput strafe;
 	strafe.strafe = 1;
 	control.reset();

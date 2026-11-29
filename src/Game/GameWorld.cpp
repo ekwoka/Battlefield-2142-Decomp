@@ -11271,6 +11271,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			if (state.rounds > remote.rounds) {
 				remote.reloadLeft = 0;
 			}
+			remote.rounds = state.rounds;
 		}
 		bool pressed = state.firing && !remote.wasFiring;
 		if (state.firePresses >= 0 && remote.presses >= 0 && state.firePresses != remote.presses) {
@@ -11297,7 +11298,6 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			&& (mode == kFireAutomatic ? state.firing : remote.burstLeft > 0)) {
 			input.pulses |= 1;
 			round(WeaponSoundEvent::Fire);
-			++remote.shots;
 			fireRemoteRound(remote, object, muzzle, turnTo, state.velocity);
 			++remote.shots;
 			if (state.own && remote.recoil.hasRecoilForce) { // the shot's forces (0x005dd3f0)

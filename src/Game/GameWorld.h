@@ -5017,7 +5017,6 @@ private:
 		RandomDistribution recoilUp, recoilLeftRight;
 		float recoilForceUp = 0;
 		int ticksSinceShot = 1000;
-		uint32_t shots = 0; // rounds fired (remoteSoldierShots)
 	};
 	std::map<uint32_t, RemoteSoldier> m_remoteSoldiers;
 	float m_ownKickPitch = 0;
