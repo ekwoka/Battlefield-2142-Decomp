@@ -211,6 +211,11 @@ void SoldierControl::update(const SoldierInput& input, physics::SoldierBody& bod
 		bodyTurn += step;
 	}
 	body.yawDegrees += bodyTurn;
+	// 0x005890a0 (the camera's orientation, called at the end of the look)
+	// clamps the twist to the limit: past it the body has taken the turn and
+	// the head stays at 40 degrees (T4's server records: a twist of exactly
+	// -40.00 while ours, unclamped, reached -79.4).
+	m_twist = std::clamp(m_twist, -kTwistLimit, kTwistLimit);
 	// Movement follows the view, including head twist, so W/S and A/D
 	// stay independent and diagonal strafing follows the crosshair.
 	const float yaw = (body.yawDegrees + m_twist) * 3.14159265f / 180.0f;

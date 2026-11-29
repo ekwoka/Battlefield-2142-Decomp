@@ -566,19 +566,24 @@ TEST(SoldierControl_HeadTwistsBeforeTheBodyTurns)
 	CHECK(body.yawDegrees == 0 && control.twist() == 30); // within the limit it stays twisted
 	look.turn = 15; // 45: past the limit
 	control.update(look, body);
-	CHECK(std::fabs(body.yawDegrees - 19) < 1e-4f && std::fabs(control.twist() - 41) < 1e-4f); // the turn and 4
+	// The body takes the turn and 4, the head stays at the limit (0x005890a0
+	// clamps the twist; T4's server records: -40.00): the look moves 29 for
+	// the turn's 15, as the server's soldier does.
+	CHECK(std::fabs(body.yawDegrees - 19) < 1e-4f && std::fabs(control.twist() - 40) < 1e-4f);
 	for (int i = 0; i < 20; ++i) {
 		control.update(still, body);
 	}
-	CHECK(std::fabs(control.twist()) < 1e-4f && std::fabs(body.yawDegrees - 60) < 1e-4f); // all caught up
+	// All caught up into the body: 59, the clamp's degree lost (the next
+	// tick finds the head at the limit and catches up its 40 afresh).
+	CHECK(std::fabs(control.twist()) < 1e-4f && std::fabs(body.yawDegrees - 59) < 1e-4f);
 	// Twisted, then walking forward: caught up at 4 a tick.
 	look.turn = 20;
 	control.update(look, body);
-	CHECK(std::fabs(body.yawDegrees - 60) < 1e-4f && std::fabs(control.twist() - 20) < 1e-4f);
+	CHECK(std::fabs(body.yawDegrees - 59) < 1e-4f && std::fabs(control.twist() - 20) < 1e-4f);
 	game::SoldierInput walk;
 	walk.throttle = 1;
 	control.update(walk, body);
-	CHECK(std::fabs(body.yawDegrees - 64) < 1e-4f && std::fabs(control.twist() - 16) < 1e-4f);
+	CHECK(std::fabs(body.yawDegrees - 63) < 1e-4f && std::fabs(control.twist() - 16) < 1e-4f);
 	game::SoldierInput strafe;
 	strafe.strafe = 1;
 	control.reset();
