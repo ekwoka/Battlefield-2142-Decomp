@@ -354,17 +354,27 @@ bool RemoteWorld::apply(const GameEvent& event)
 		}
 		return true;
 	}
-	case kEvEnterVehicle: // 0x0050b850: the player, the ghost of the seat (a PlayerControlObject) taken
+	case kEvEnterVehicle: { // 0x0050b850: the player, the ghost of the control object taken, a bit
+		// A retail server sends one at every spawn for the soldier itself
+		// (the soldier is the player's control object on foot; T4: 48 with
+		// the bit 1, each the ghost HandlePickup then names the soldier, the
+		// seats' 10 with 0). That is no seat: the player is on foot.
+		const uint16_t ghost = static_cast<uint16_t>(event.u(1));
+		const auto entered = m_objects.find(ghost);
+		const bool onFoot = (entered != m_objects.end() && entered->second.kind == NetworkableKind::Soldier)
+			|| event.u(2) == 1;
 		if (auto it = m_players.find(event.i(0)); it != m_players.end()) {
 			if (auto old = m_objects.find(it->second.vehicleGhost); old != m_objects.end() && old->second.occupant == event.i(0)) {
 				old->second.occupant = -1;
+				old->second.hasOccupantState = false;
 			}
-			it->second.vehicleGhost = static_cast<uint16_t>(event.u(1));
+			it->second.vehicleGhost = onFoot ? 0 : ghost;
 		}
-		if (auto it = m_objects.find(static_cast<uint16_t>(event.u(1))); it != m_objects.end()) {
-			it->second.occupant = event.i(0);
+		if (!onFoot && entered != m_objects.end()) {
+			entered->second.occupant = event.i(0);
 		}
 		return true;
+	}
 	case kEvExitVehicle:
 		if (auto it = m_players.find(event.i(0)); it != m_players.end()) {
 			if (auto seat = m_objects.find(it->second.vehicleGhost); seat != m_objects.end() && seat->second.occupant == event.i(0)) {

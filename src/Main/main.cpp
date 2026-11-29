@@ -10343,6 +10343,19 @@ int runGame(Options& options, Session& session)
 					: player.vehicle ? " (seat " + std::to_string(player.seat + 1) + ")" : "";
 				std::printf("  %-8s %s %-6s at %.2f/%.2f/%.2f kills %d deaths %d, %d rounds fired, %d hit%s%s%s\n",
 					player.name.c_str(), player.team == 1 ? "PAC" : "EU ", player.alive ? "alive" : "dead", player.position.x,
+					if (options.verbose) {
+						// What is drawn of him: his soldier ghost's object here,
+						// whether it is posed (animated) or a body, his kit's.
+						const auto body = p.soldierGhost ? ghostObjects.find(p.soldierGhost) : ghostObjects.end();
+						const world::Object* o = body != ghostObjects.end() ? objects.find(body->second) : nullptr;
+						const auto kit = p.kitGhost ? ghostObjects.find(p.kitGhost) : ghostObjects.end();
+						std::printf("    %s ghost %u%s%s, vehicle ghost %u, kit ghost %u%s: %s%s%s%s\n", p.alive ? "alive" : "dead",
+							p.soldierGhost, soldier ? "" : " (not held)", soldier && !soldier->hasPosition ? " (not placed)" : "",
+							p.vehicleGhost, p.kitGhost, p.kitGhost && kit == ghostObjects.end() ? " (no object)" : "",
+							o && o->objectTemplate() ? o->objectTemplate()->name().c_str() : "no object",
+							o && o->hidden() ? " hidden" : "", o && round.isRemoteSoldier(o->id()) ? " posed" : "",
+							soldier && soldier->ragdoll ? " ragdoll" : "");
+					}
 					player.position.y, player.position.z, player.kills, player.deaths,
 					fired.empty() ? 0 : fired[0].count, hit.empty() ? 0 : hit[0].count, player.ai ? "  " : "",
 					player.ai ? bots.behaviour(player.id).c_str() : "", seated.c_str());

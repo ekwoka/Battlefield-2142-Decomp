@@ -2064,6 +2064,52 @@ TEST(NetGame_RemoteWorldVehicleGhosts)
 	CHECK(!world.object(300) && !world.object(301));
 }
 
+// A retail server sends EnterVehicle at every spawn for the soldier itself
+// (T4: player, the soldier's ghost, bit 1; then HandlePickup names that
+// ghost the soldier): the player is on foot, not seated in his soldier.
+// Taken for a seat, every soldier on foot was drawn as seated in a seat
+// with no animation system: hidden.
+TEST(NetGame_RemoteWorldEnterOwnSoldier)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	world.setNetworkableHints([](uint32_t id) {
+		net::NetworkableHints h;
+		h.kind = id == 7 ? net::NetworkableKind::Soldier : net::NetworkableKind::Unknown;
+		return h;
+	});
+	net::CreatePlayerInfo me;
+	me.id = 3;
+	me.name = "Walker";
+	world.apply(net::makeCreatePlayer(me));
+	net::CreateObjectInfo soldier;
+	soldier.templateId = 7;
+	soldier.ghost = 897;
+	world.apply(net::makeCreateObject(soldier));
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 300;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	CHECK(world.object(897) && world.object(897)->kind == net::NetworkableKind::Soldier);
+	net::GameEvent enter;
+	enter.type = net::kEvEnterVehicle;
+	enter.values = {3, 897, 1}; // the spawn's
+	world.apply(enter);
+	CHECK(world.player(3)->vehicleGhost == 0 && world.object(897)->occupant == -1);
+	// A seat, then the soldier again (its kind alone tells, whatever the bit).
+	enter.values = {3, 301, 0};
+	world.apply(enter);
+	CHECK(world.player(3)->vehicleGhost == 301 && world.object(301)->occupant == 3);
+	enter.values = {3, 897, 0};
+	world.apply(enter);
+	CHECK(world.player(3)->vehicleGhost == 0 && world.object(301)->occupant == -1 && world.object(897)->occupant == -1);
+	// An object we hold no kind for: the bit says it is the soldier.
+	enter.values = {3, 950, 1};
+	world.apply(enter);
+	CHECK(world.player(3)->vehicleGhost == 0);
+}
+
 // The level, map list, settings and round flow (data blocks 2, 5, 0;
 // BeginRound, EndOfRound, the game status) and a map change.
 TEST(NetGame_RoundFlowAndLevel)
