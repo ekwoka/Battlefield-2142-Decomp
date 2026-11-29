@@ -2365,7 +2365,8 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		// man down says "critically wounded" (0x007516e5), dead "you were killed" (0x00751a04); the timer is
 		// "%s %2d" of HUD_TEXT_MENU_TIME_TO_RESPAWN and the seconds, 0..1000 (0x0044cd25..0x0044cd5d).
 		const bool killed = respawnSeconds >= 0
-			&& dice::main::killedInfoShown(respawnInfo.manDown, respawnInfo.respawnIn, g_deploymentOpen, g_spawnScreenHidden);
+			&& dice::main::killedInfoShown(respawnInfo.manDown, respawnInfo.respawnIn, g_deploymentOpen, g_spawnScreenHidden,
+				g_initialDeploymentPending);
 		hud.set("KilledState", killed ? 1 : 0);
 		if (killed) {
 			const auto text = [](const char* key) { return g_localize ? g_localize(key) : std::string(key); };
@@ -3703,7 +3704,10 @@ bool setupServer(Options& options, Session& session)
 // lives here, so the next map starts from nothing.
 int runGame(Options& options, Session& session)
 {
-	g_initialDeploymentPending = false;
+	// A joined game's player hasn't spawned yet: no killed lines until he
+	// has lived (killedInfoShown). T5: joined, the server's spawn tick 14 s
+	// ahead, and the HUD said "you were killed".
+	g_initialDeploymentPending = session.client != nullptr;
 	g_spawnScreenHidden = false;
 	g_deploymentOpen = false;
 	io::FileManager files;
@@ -8163,6 +8167,17 @@ int runGame(Options& options, Session& session)
 					};
 					std::printf("controlling %s%s%s at %.0f s\n", nameOf(record.ghost).c_str(),
 						record.vehicle ? " in " : "", record.vehicle ? nameOf(record.vehicle).c_str() : "", gameLogic.elapsed);
+				}
+			}
+			if (const net::RemotePlayer* me = options.verbose ? own.player(own.localPlayer()) : nullptr) {
+				// Our player as the server has him, as it changes: alive, down,
+				// and the tick he may spawn at (+0xdc, the player's mask 0x20).
+				static std::tuple<bool, bool, uint32_t> was {false, false, 0};
+				if (std::make_tuple(me->alive, me->manDown, me->spawnTick) != was) {
+					was = {me->alive, me->manDown, me->spawnTick};
+					std::printf("%.2f own player: alive %d, down %d, spawn tick %u (%.1f s from server tick %u)\n", gameLogic.elapsed,
+						me->alive ? 1 : 0, me->manDown ? 1 : 0, me->spawnTick,
+						static_cast<int32_t>(me->spawnTick - own.serverTick()) / 30.0f, own.serverTick());
 				}
 			}
 			if (own.controlRecords() != recordsSeen) {

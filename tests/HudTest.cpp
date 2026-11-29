@@ -71,6 +71,9 @@ TEST(DeploymentScreen_KilledLinesShowOutsideTheSpawnScreen)
 	CHECK(!killedInfoShown(false, 12, false, false)); // dead: the spawn screen is up
 	CHECK(killedInfoShown(false, 12, false, true));   // dead, Enter pressed: killed + timer
 	CHECK(!killedInfoShown(false, 0, false, true));   // never died (initial deployment)
+	// A retail server's joining player waits its spawn time too (T5: 14 s): no killed lines all the same.
+	CHECK(!killedInfoShown(false, 14, false, true, true));
+	CHECK(!killedInfoShown(false, 14, false, false, true));
 }
 
 TEST(Hud_ParsesFonts)
