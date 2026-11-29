@@ -5365,11 +5365,17 @@ TEST(Titan_WreckedGunshipOnTheDeckCantBeBoarded)
 
 // The jump state (0x005ef250 -> 0x005eef80) reads the node's slot 0x64, the
 // tick's displacement x 30 (0x006c5920), not its integrated velocity. On
-// Camp_Gibraltar's roof west of the Tollbooth a running soldier drifting
-// towards the side wall leaves the roof for a few ticks at the 2.3 cm step
-// between two meshes (z 208) and at the parapet's top edge (z 211): it rises
-// and settles by a centimetre or two, never falling past
-// anim_startLandAtSpeed (-0.5 m/s), so no land sound.
+// Camp_Gibraltar's roof west of the Tollbooth a running soldier leaves the
+// roof for a few ticks at the 2.3 cm step between two meshes (z 208): it
+// rises and settles by a centimetre or two while the integrated velocity
+// holds the cancelled push into the surface, past anim_startLandAtSpeed
+// (-0.5 m/s), so read from it the hop played a land sound. Over a sweep of
+// headings no land sound may come in a tick the soldier didn't fall at that
+// speed. At the parapet (z 211.03) a landing is real on some headings: as
+// the soldier runs into the wall, the sphere at 0.9 m meets its top edge
+// (y 24.375) with a radial normal (0, 0.49, -0.87), whose cancelled velocity
+// (0x006c24b0, per axis 0x006b6b60) lifts him about 5 cm, and he falls back
+// at over 1 m/s; how far he gets into the wall in that tick decides it.
 TEST(Physics_GibraltarRoofHopsMakeNoLandSound)
 {
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");
@@ -5405,43 +5411,61 @@ TEST(Physics_GibraltarRoofHopsMakeNoLandSound)
 	level.run(0.5f);
 	game::GameWorld::PlayerInfo info;
 	level.world->playerInfo(id, info);
-	game::SoldierInput input;
-	// Face +z, turned as a mouse turns, the look read back each tick:
-	// standing, the head twists at most 40 degrees (0x005890a0) and the
-	// body takes the rest, so one tick's turn by the whole angle overshoots
-	// (a turn by the spawn yaw, 132.6 degrees, left the look at 309).
-	for (int i = 0; i < 60; ++i) {
-		game::GameWorld::PlayerInfo now;
-		level.world->playerInfo(id, now);
-		const float off = std::remainder(-now.yaw, 360.0f);
-		if (std::fabs(off) < 0.01f) {
-			break;
-		}
-		input.turn = std::clamp(off, -30.0f, 30.0f);
+	const physics::SoldierBody* body = level.world->soldierBody(id);
+	bool cancelledPushSeen = false;
+	for (const float heading : {-20.0f, -10.0f, -5.0f, 0.0f, 5.0f, 10.0f, 15.0f, 20.0f, 25.0f, 30.0f, 37.86f, 45.0f}) {
+		game::SoldierInput input;
 		level.world->setInput(id, input);
-		level.world->tick(1 / 30.0f);
-	}
-	input.turn = 0;
-	level.world->setInput(id, input);
-	level.run(2);
-	CHECK(level.world->setSoldierPosition(info.soldier, {43.4f, 23.4f, 205}));
-	level.run(0.3f);
-	(void)level.world->takeSounds();
-	input.throttle = 1;
-	int airborne = 0, landings = 0;
-	for (int i = 0; i < 80; ++i) {
-		level.world->setInput(id, input);
-		level.world->tick(1 / 30.0f);
-		airborne += level.world->soldierBody(id)->onGround() ? 0 : 1;
-		for (const auto& sound : level.world->takeSounds()) {
-			landings += sound.sound == "S_Land";
+		CHECK(level.world->setSoldierPosition(info.soldier, {43.4f, 23.4f, 205}));
+		level.run(0.3f);
+		// Turned as a mouse turns, the look read back each tick: standing,
+		// the head twists at most 40 degrees (0x005890a0) and the body takes
+		// the rest, so one tick's turn by the whole angle overshoots.
+		for (int i = 0; i < 60; ++i) {
+			game::GameWorld::PlayerInfo now;
+			level.world->playerInfo(id, now);
+			const float off = std::remainder(heading - now.yaw, 360.0f);
+			if (std::fabs(off) < 0.01f) {
+				break;
+			}
+			input.turn = std::clamp(off, -30.0f, 30.0f);
+			level.world->setInput(id, input);
+			level.world->tick(1 / 30.0f);
 		}
+		input.turn = 0;
+		level.world->setInput(id, input);
+		level.run(0.3f);
+		(void)level.world->takeSounds();
+		input.throttle = 1;
+		int airborne = 0, landings = 0, unfallen = 0;
+		physics::Vec3 last = body->position;
+		for (int i = 0; i < 80; ++i) {
+			level.world->setInput(id, input);
+			level.world->tick(1 / 30.0f);
+			const float measured = (body->position.y - last.y) * 30; // the tick's displacement x 30
+			last = body->position;
+			if (!body->onGround()) {
+				++airborne;
+				cancelledPushSeen = cancelledPushSeen
+					|| (body->velocity.y < anim::SoldierJumpAnimation::kStartLandAtSpeed
+						&& measured >= anim::SoldierJumpAnimation::kStartLandAtSpeed);
+			}
+			for (const auto& sound : level.world->takeSounds()) {
+				if (sound.sound == "S_Land") {
+					++landings;
+					unfallen += measured >= anim::SoldierJumpAnimation::kStartLandAtSpeed;
+				}
+			}
+		}
+		const physics::Vec3 at = body->position;
+		std::fprintf(stderr, "  heading %.2f: over the roof to z %.2f, %d ticks in the air, %d land sounds, %d not falling\n",
+			heading, at.z, airborne, landings, unfallen);
+		CHECK(at.z > 210.5f && at.y < 24.5f); // reached the parapet, still on the roof
+		CHECK(airborne > 0);
+		CHECK(unfallen == 0);
 	}
-	const physics::Vec3 at = level.world->soldierBody(id)->position;
-	std::fprintf(stderr, "  over the roof to z %.2f: %d ticks in the air, %d land sounds\n", at.z, airborne, landings);
-	CHECK(at.z > 210.5f && at.y < 24.5f); // reached the parapet, still on the roof
-	CHECK(airborne > 0);
-	CHECK(landings == 0);
+	// Some hop held a velocity into the surface the soldier didn't fall at.
+	CHECK(cancelledPushSeen);
 }
 
 // Camp_Gibraltar, the guard wall tops west of the Tollbooth: running or
