@@ -5019,6 +5019,52 @@ TEST(Vehicles_StaticGunsLetTheirGunnerExit)
 	}
 }
 
+TEST(Vehicles_SeatedCrewFollowsTheCurrentVehicleFrame)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* name : {"us_ag", "eu_at", "eu_fav"}) {
+			Garage g(gameDir(), mod);
+			const uint32_t vehicle = g.start(name, {0, 3, 8});
+			if (!vehicle) return;
+			g.animate();
+			const bool entered = g.enter(vehicle);
+			CHECK(entered);
+			if (!entered) return;
+			const int player = g.world->localPlayer();
+			const world::Object* hull = g.objects.find(vehicle);
+			for (int seatKey : {1, 2}) {
+				game::SoldierInput input;
+				input.switchSeat = seatKey;
+				g.drive(input, 1 / 30.0f);
+				g.world->setPlayerInput({});
+				const world::Vec3 before = hull->position();
+				CHECK(g.world->setBodyVelocity(vehicle, {0, 0, 36}));
+				g.run(1 / 30.0f);
+				CHECK(hull->position().z - before.z > 0.5f);
+
+				game::GameWorld::PlayerInfo info;
+				CHECK(g.world->playerInfo(player, info) && info.vehicle == vehicle && info.seat == seatKey - 1);
+				const world::Object* soldier = g.objects.find(info.soldier);
+				const world::Object* kit = g.objects.find(info.kit);
+				game::GameWorld::LadderView view;
+				const bool seated = g.world->seatedSoldierView(player, view);
+				CHECK(seated && soldier && kit);
+				if (!seated || !soldier || !kit) return;
+				CHECK(!soldier->hidden());
+				const auto up = physics::Mat3::fromYawPitchRoll({soldier->rotation().x, soldier->rotation().y,
+					soldier->rotation().z}).transform({0, 1, 0});
+				const auto& root = soldier->position();
+				const float gap = std::sqrt(physics::lengthSquared(physics::Vec3 {root.x, root.y, root.z} + up - view.position));
+				std::fprintf(stderr, "  %s %s F%d: soldier %.4f m from current seat\n", mod, name, seatKey, gap);
+				CHECK(gap < 0.001f);
+				CHECK(kit->position().x == root.x && kit->position().y == root.y && kit->position().z == root.z);
+			}
+		}
+	}
+}
+
 // A seated soldier's worn kit (helmet, vest, pack) is his child (0x00571d10
 // addChild): it stands where the seat put him this tick, not a tick behind
 // on a moving vehicle.
