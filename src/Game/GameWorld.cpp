@@ -12374,6 +12374,15 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 			input.pose = SoldierPose::Stand;
 		}
 		input.pose = player.control.stancePose(input.pose, stance::waterTooDeep(player.body.position, m_ground), input.jump);
+		const SoldierPose previous = player.control.pose();
+		if ((previous == SoldierPose::Prone && input.pose != previous)
+			|| (previous == SoldierPose::Crouch && input.pose == SoldierPose::Stand)) {
+			soldierMovers(player.body.position, player.team, player.vehicle, player.object, player.body.movers);
+			if (!player.body.hasStanceClearance(static_cast<int>(input.pose))) {
+				input.pose = previous;
+				input.jump = false;
+			}
+		}
 	}
 	player.body.stance = static_cast<int>(input.pose);
 	// A ladder: the soldier sits in its container and climbs (0x0059f6b0)

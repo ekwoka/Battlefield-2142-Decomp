@@ -181,6 +181,9 @@ public:
 	// object (its owner), run over (0x006c2e50; its owner) or through a
 	// mesh by the server's segment test (no one: 0).
 	std::function<void(uint32_t attacker)> onCrushed;
+
+	// Check the extra space occupied when rising out of a lower stance.
+	bool hasStanceClearance(int nextStance) const;
 	bool server = true; // the segment test (game logic slot 0x144)
 	int team = 0;       // the run-over check's filter (interface 0xc4c5 slot 0x9c)
 	// 0x006c3890 with a mover's contacts that its response ignores (the
