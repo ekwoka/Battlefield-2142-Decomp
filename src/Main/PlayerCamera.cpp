@@ -170,7 +170,6 @@ bool PlayerCamera::current(Me& me) const
 		me.stance = remote.stance;
 		me.firing = remote.firing;
 		me.reloading = remote.reloading;
-		me.remoteShots = remote.shots;
 		me.vehicle = remote.vehicle;
 		me.seat = remote.seat;
 		me.zoomLevel = remote.zoomLevel;
@@ -178,7 +177,6 @@ bool PlayerCamera::current(Me& me) const
 		if (remote.weaponRun) {
 			me.shotsKnown = true;
 			me.shots = remote.shots;
-			me.reloading = remote.reloading;
 			me.rounds = remote.rounds;
 		}
 		return true;
@@ -248,7 +246,7 @@ void PlayerCamera::resetSoldier()
 	m_seatGun = nullptr;
 	m_inSeat = false;
 	m_roundsWas = -1;
-	m_remoteShotsWas = -1;
+	m_shotsWasKnown = false;
 	m_reloadingWas = m_zoomMessageWas = m_reloadPulseNext = false;
 	m_springState = {};
 	m_springOffset = {};
@@ -1086,6 +1084,7 @@ void PlayerCamera::tick(float seconds)
 	const world::ObjectTemplate* weaponTemplate = me.weaponTemplate;
 	if (weaponTemplate != m_weaponTemplate) {
 		m_reloadingWas = m_zoomMessageWas = m_reloadPulseNext = false;
+		m_shotsWasKnown = false;
 		m_weaponTemplate = weaponTemplate;
 		const std::string systemPath = weaponTemplate ? text(*weaponTemplate, "animationSystem1P") : std::string();
 		if (m_rig) {

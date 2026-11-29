@@ -8127,8 +8127,6 @@ int runGame(Options& options, Session& session)
 				me.aimPitch = remoteLook.pitch;
 				me.stance = remoteLook.stance;
 				me.firing = remoteLook.fire;
-				me.reloading = round.remoteSoldierReloading(soldier->id());
-				me.shots = round.remoteSoldierShots(soldier->id());
 				// The held weapon: the kit's firearm in the selected slot (the
 				// soldier's mask 0x2000; itemIndex, 3 the primary).
 				if (const net::RemotePlayer* player = world.player(world.localPlayer()); player && player->kitGhost) {
@@ -9076,8 +9074,9 @@ int runGame(Options& options, Session& session)
 					}
 				}
 				// A reload pressed on the server (mask 0x10000): the weapon in
-				// its hands reloads (0x00590e10's message 10); our own too.
-				{
+				// its hands reloads (0x00590e10's message 10). The local
+				// soldier already handled the press above.
+				if (!p.local) {
 					uint32_t& reloads = reloadsSeen.try_emplace(p.id, p.reloads).first->second;
 					if (p.reloads < reloads) {
 						reloads = p.reloads; // a new level's player
@@ -12315,7 +12314,7 @@ int runGame(Options& options, Session& session)
 			viewer.wantsPointer = [&session, &commanderScreen] {
 				return commanderScreen || g_deploymentOpen || joinedSpawnScreenShown() || (session.client && !session.client->world().hasControlObject());
 			};
-			viewer.onClick = [&session, &hudManager, &commanderScreen, &commanderClick, &mapMenuPoint, &localKit](float x, float y) {
+			viewer.onClick = [&session, &hudManager, &commanderScreen, &commanderClick, &mapMenuPoint](float x, float y) {
 				if (!session.client) {
 					return;
 				}
