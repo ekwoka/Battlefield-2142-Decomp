@@ -995,6 +995,69 @@ TEST(NetGame_JoinWithMapListButNoLevelFails)
 	CHECK(client.joinFailure(true).empty());
 }
 
+// A spawn group's own networkable (0x00633270): CreateSpawnGroup's ghost
+// (0x202 + n, here 515 as a retail server's first group) gets 37-bit
+// updates of its team, flags and map place, never a CreateObject.
+TEST(NetGame_SpawnGroupGhostState)
+{
+	net::SpawnGroupState full;
+	full.mask = 0x3f;
+	full.hasPoints = true;
+	full.team = 2;
+	full.unused14 = true;
+	full.pointFlag = false;
+	full.mapX = 54;
+	full.mapZ = 131;
+	full.value4c = 3;
+	net::BitWriter w;
+	net::writeSpawnGroupState(w, full);
+	CHECK(w.bits() == 37);
+	net::BitReader r(w.data().data(), w.data().size());
+	r.limit(w.bits());
+	net::SpawnGroupState back;
+	CHECK(net::readSpawnGroupState(r, back) && r.position() == 37);
+	CHECK(back.team == 2 && back.mapX == 54 && back.mapZ == 131 && back.value4c == 3 && back.hasPoints && back.unused14);
+
+	net::RemoteWorld world;
+	std::vector<std::string> problems;
+	world.onProblem = [&problems](const std::string& category, const std::string& text) {
+		problems.push_back(category + ": " + text);
+	};
+	net::SpawnGroupInfo group;
+	group.id = 1;
+	group.team = 1;
+	group.mapX = 10;
+	group.mapZ = 20;
+	group.ghost = 515;
+	world.apply(net::makeCreateSpawnGroup(group));
+	// Only the team and the place changed.
+	net::SpawnGroupState change;
+	change.mask = 0x02 | 0x01;
+	change.team = 2;
+	change.mapX = 54;
+	change.mapZ = 131;
+	net::BitWriter cw;
+	net::writeSpawnGroupState(cw, change);
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 10;
+	net::GhostUpdate update;
+	update.kind = 1;
+	update.ghost = 515;
+	update.state = cw.data();
+	update.stateBits = cw.bits();
+	ghosts.updates.push_back(update);
+	world.apply(ghosts);
+	CHECK(problems.empty());
+	const auto& groups = world.spawnGroups();
+	CHECK(groups.count(1) == 1);
+	if (groups.count(1)) {
+		const net::SpawnGroupInfo& g = groups.at(1);
+		CHECK(g.team == 2 && g.mapX == 54 && g.mapZ == 131 && g.ghost == 515);
+	}
+	CHECK(world.object(515) == nullptr);
+}
+
 // Data block 2's level: the directory (GSLevelDirectory, "Levels/") and
 // the map name make the folder (0x00515650; the client loads levelDir +
 // mapName), as a retail server sends it.
