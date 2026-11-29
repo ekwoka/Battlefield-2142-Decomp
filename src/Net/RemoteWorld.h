@@ -512,7 +512,7 @@ public:
 	const TeamNetState& teamState() const { return m_teamState; }
 	int tickets(int team) const { return m_teamState.tickets(team); }
 	// The spawn groups the server offers (CreateSpawnGroup / RemoveSpawnGroup), by id,
-	// as their networkables (ghost updates of `ghost`) last set them.
+	// as their networkables (ghost updates of `netId`) last set them.
 	const std::map<int, SpawnGroupInfo>& spawnGroups() const { return m_spawnGroups; }
 	// A group a player of this team can spawn at now (--play on a server): the
 	// lowest id of the team's groups with points (a squad's has none until
@@ -522,7 +522,7 @@ public:
 	int spawnGroupFor(int team) const
 	{
 		for (const auto& [id, group] : m_spawnGroups) {
-			if (group.team == team && group.hasPoints && id > 0) {
+			if (group.team == team && group.active && id > 0) {
 				return id;
 			}
 		}
@@ -570,8 +570,6 @@ public:
 	void clear();
 
 private:
-	// The spawn group whose networkable is this ghost (none for a created object's).
-	SpawnGroupInfo* spawnGroupByGhost(uint16_t ghost);
 	RemotePlayer& playerSlot(int id);
 	void applyStringBlock(const DataBlockChunk& chunk);
 	void applyDataBlock(const DataBlockChunk& chunk);
