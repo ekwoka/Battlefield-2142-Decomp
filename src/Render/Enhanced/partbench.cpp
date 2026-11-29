@@ -304,7 +304,8 @@ const float kSmoke[3] = {0.75f, 0.75f, 0.75f};
 
 void pushSprite(std::vector<Vertex>& out, const Vec3f& at, float size, float rotation)
 {
-	static const float corners[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+	// Four corners, drawn indexed as buildParticleBuffer's sprites are (GpuContext::quadIndices).
+	static const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
 	for (const auto& corner : corners) {
 		Vertex v {};
 		v.lightmapCoord[0] = 1; // takes all of the shadow (lightMapOffset 0)
@@ -344,7 +345,8 @@ void pushPlaced(std::vector<Vertex>& out, const Vec3f& at, float u, float v)
 }
 
 struct Scene {
-	std::vector<Vertex> vertices;
+	std::vector<Vertex> vertices; // the sprites (four vertices each), then the placed triangles
+	uint32_t quadVertices = 0; // the sprites' share of `vertices`
 	int sprites = 0;
 	float overdraw = 0; // screens' worth (ParticleCoverage.h)
 };
@@ -364,6 +366,7 @@ Scene smokeColumn(const CoverageView& view, float distance, float overdraw)
 		scene.overdraw += spriteScreenShare(view, at, size);
 		++scene.sprites;
 	}
+	scene.quadVertices = static_cast<uint32_t>(scene.vertices.size());
 	// The ribbon: 20 segments of 1.5 m, 0.8 m wide, two triangles each.
 	for (int i = 0; i < 20; ++i) {
 		const float x0 = -15 + 1.5f * static_cast<float>(i), x1 = x0 + 1.5f;
@@ -393,6 +396,7 @@ Scene dust(const CoverageView& view, int count)
 		scene.overdraw += spriteScreenShare(view, at, size);
 		++scene.sprites;
 	}
+	scene.quadVertices = static_cast<uint32_t>(scene.vertices.size());
 	return scene;
 }
 
@@ -408,6 +412,7 @@ struct Bench {
 	ParticleUniforms particles {};
 	LightingUniforms lighting {};
 	Cascades soft, pcf;
+	uint32_t quadVertices = 0; // the case's sprites: the first vertices, drawn indexed
 
 	// One pass: clear, then the vertices with the variant's pipeline
 	// (drawParticles' bindings); `draw` false: the clear alone.
@@ -452,7 +457,14 @@ struct Bench {
 			SDL_BindGPUVertexBuffers(pass, 0, &binding, 1);
 			SDL_GPUTextureSamplerBinding sampler {puff, gpu.clampSampler()};
 			SDL_BindGPUFragmentSamplers(pass, 0, &sampler, 1);
-			SDL_DrawGPUPrimitives(pass, count, 1, 0, 0);
+			SDL_GPUBufferBinding indices {gpu.quadIndices(0), 0};
+			if (quadVertices > 0 && indices.buffer) {
+				SDL_BindGPUIndexBuffer(pass, &indices, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+				SDL_DrawGPUIndexedPrimitives(pass, quadVertices / 4 * 6, 1, 0, 0, 0);
+			}
+			if (count > quadVertices) {
+				SDL_DrawGPUPrimitives(pass, count - quadVertices, 1, quadVertices, 0);
+			}
 		}
 		SDL_EndGPURenderPass(pass);
 	}
@@ -636,7 +648,9 @@ int main(int argc, char** argv)
 	for (Case& c : cases) {
 		SDL_GPUBuffer* buffer = gpu->createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, c.scene.vertices.data(),
 			static_cast<uint32_t>(c.scene.vertices.size() * sizeof(Vertex)));
+		gpu->quadIndices(c.scene.quadVertices / 4);
 		gpu->flushUploads();
+		bench.quadVertices = c.scene.quadVertices;
 		const uint32_t count = static_cast<uint32_t>(c.scene.vertices.size());
 		std::printf("%-10s %8d %8.1f %8u |", c.name.c_str(), c.scene.sprites, c.scene.overdraw, count);
 		for (int v = 0; v < VariantCount; ++v) {

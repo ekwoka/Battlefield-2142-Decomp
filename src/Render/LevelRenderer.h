@@ -1035,6 +1035,9 @@ private:
 		// sprites (ParticleFog.h); the additive techniques, like Rain.fx, set
 		// it FALSE.
 		bool fogged = false;
+		// Screen-aligned sprites: four vertices each (corners 0..3), drawn
+		// with GpuContext::quadIndices; otherwise a triangle list.
+		bool quads = false;
 	};
 	SDL_GPUBuffer* m_particleVertices = nullptr;
 	// The heat shimmer's sprites (ParticleHeatShimmer) and the copy of the
