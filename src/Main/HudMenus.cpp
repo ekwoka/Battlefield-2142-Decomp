@@ -1375,7 +1375,7 @@ void SquadRequests::received(int team, int squad, int kind)
 {
 	// 0x007c8f10: with the tool usable (0x007c7880) the line, else the 4 s
 	// wait (0x007c8c00).
-	const auto state = m_round.abilityState(team, game::GameWorld::requestAbility(kind));
+	const auto state = m_round.commanderInterfaceState(team, game::GameWorld::requestAbility(kind));
 	if (state.available && state.ready) {
 		if (onInfo) {
 			onInfo(receivedLine(squad, kind));
@@ -1405,7 +1405,7 @@ SquadRequests::Answer SquadRequests::answer(int commander, int squad, int kind, 
 		return Answer::Denied;
 	}
 	const physics::Vec3 at = request->position;
-	if (!m_round.commanderAction(me.team, game::GameWorld::requestAbility(kind), at.x, at.z)) {
+	if (!m_round.useCommanderAbility(me.team, game::GameWorld::requestAbility(kind), at.x, at.z)) {
 		m_round.hearRadio(commander, 2, tool + "_unavailable");
 		return Answer::Unavailable;
 	}

@@ -13717,8 +13717,17 @@ answers the offer of command that follows the 15 s apply period. Caps Lock
 opens the commander's screen (the full map and `CommanderShow`;
 `--commander-screen` takes command and opens it); the tools'
 `CommanderNo*Show`, `*Armor`, `*Reloading`, `*TimeUntilReloaded` and
-`*ShowFullStatus` come from `abilityState`, and the minimap shows the UAV,
-strikes on their way, supply crates and the squad's order.
+`*ShowFullStatus` come from `commanderInterfaceState`, and the minimap shows
+the UAV, strikes on their way, supply crates and the squad's order.
+The human commander's EMP and artillery reload times are 120 s and 90 s
+(`0x008f5d30`, `0x008f5d10`, read into the HUD by `0x007ad150`).
+The retail arming and placement handlers read the same reload flags as
+the HUD. Local play starts the timer when the round accepts the strike.
+In a joined game, the authority replies privately using PostRemote HUD
+`2/0x2b` (artillery) or `2/0x2c` (EMP), with a success byte at `+0xc`
+(`0x005a0980`). The joined commander starts the timer on success, like
+`0x0075857e` → `0x007a9420` for EMP. The authoritative strike scheduler
+and the AI still use the asset's authored interval through `abilityState`.
 
 The map tab's mini-map (`dice::meme::Bf2MiniMenuMapNode`: factory
 `0x007e8fb0`, constructor `0x007e8a90`, vtable `0x009bb688`; the HUD
