@@ -1,5 +1,6 @@
 #include "LevelRenderer.h"
 #include "FrameStats.h"
+#include "ParticleCoverage.h"
 #include "BundledShadow.h"
 #include "DistanceFade.h"
 #include "OvergrowthLod.h"
@@ -2964,7 +2965,7 @@ void LevelRenderer::buildParticles(const Camera& camera, float aspect)
 		}
 	}
 	buildParticleBuffer({m_sources ? m_sources->effects : nullptr, m_sources ? m_sources->objectEffects : nullptr},
-		m_particleVertices, m_particleGroups, camera, true);
+		m_particleVertices, m_particleGroups, camera, true, false, aspect);
 	buildShimmer(camera);
 }
 
@@ -3063,7 +3064,7 @@ void LevelRenderer::buildShimmer(const Camera& camera)
 }
 
 void LevelRenderer::buildParticleBuffer(std::initializer_list<const effects::EffectManager*> managers,
-	SDL_GPUBuffer*& buffer, std::vector<ParticleGroup>& groups, const Camera& camera, bool weather, bool zoomed)
+	SDL_GPUBuffer*& buffer, std::vector<ParticleGroup>& groups, const Camera& camera, bool weather, bool zoomed, float aspect)
 {
 	const Vec3f eye = camera.position;
 	groups.clear();
@@ -3251,9 +3252,51 @@ void LevelRenderer::buildParticleBuffer(std::initializer_list<const effects::Eff
 		groups.clear();
 		return;
 	}
+	if (aspect > 0 && FrameStats::get().enabled()) {
+		countParticleCoverage(vertices, groups, camera, aspect);
+	}
 	m_gpu.uploadDynamic(buffer, SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
 		static_cast<uint32_t>(vertices.size() * sizeof(Vertex)));
 	m_gpu.flushUploads();
+}
+
+// BF2142_FRAME_STATS' particle-stats line (ParticleCoverage.h): the screens'
+// worth the particle pass covers, all of it and what drawParticles gives the
+// cascades' shadow (enhanced.particleShadows: the normal-blend groups), and
+// how many particles take it.
+void LevelRenderer::countParticleCoverage(const std::vector<Vertex>& vertices, const std::vector<ParticleGroup>& groups,
+	const Camera& camera, float aspect) const
+{
+	const CoverageView view = coverageView(camera.position, camera.forward(), camera.right(), camera.fovY, aspect,
+		camera.nearPlane);
+	// As drawParticles decides it; the cascades' flag is last frame's here.
+	const bool shadowed = m_enh.particleShadows && m_enh.shadows.cascadeParams[0] > 0.5f;
+	double all = 0, shaded = 0, shadedCount = 0;
+	for (const ParticleGroup& group : groups) {
+		const bool shade = shadowed && !group.additive;
+		double share = 0;
+		const uint32_t end = group.firstVertex + group.vertexCount;
+		for (uint32_t i = group.firstVertex; i + 2 < end; i += 3) {
+			const Vertex& a = vertices[i];
+			if (a.part < 0) {
+				const auto at = [&](uint32_t k) {
+					return Vec3f {vertices[k].position[0], vertices[k].position[1], vertices[k].position[2]};
+				};
+				share += triangleScreenShare(view, at(i), at(i + 1), at(i + 2));
+				shadedCount += shade ? 1.0 / 2 : 0; // two triangles a quad or a trail segment
+			} else if ((i - group.firstVertex) % 6 == 0) {
+				share += spriteScreenShare(view, {a.position[0], a.position[1], a.position[2]}, a.part, a.detailCoord[0],
+					a.detailCoord[1]);
+				shadedCount += shade ? 1 : 0;
+			}
+		}
+		all += share;
+		shaded += shade ? share : 0;
+	}
+	FrameStats& stats = FrameStats::get();
+	stats.count(FrameStats::ParticleOverdraw, all);
+	stats.count(FrameStats::ShadedParticleOverdraw, shaded);
+	stats.count(FrameStats::ShadedParticles, shadedCount);
 }
 
 // The lights of this frame (MeshLights.h): the effect managers'
@@ -3792,17 +3835,26 @@ void LevelRenderer::drawParticles(SDL_GPUCommandBuffer* commands, SDL_GPURenderP
 	for (const ParticleGroup& group : groups) {
 		if (!bound || group.additive != additive || group.fogged != fogged) {
 			const bool shade = shadowed && !group.additive;
-			SDL_BindGPUGraphicsPipeline(pass, shade ? m_gpu.enhancedPipelines().particle : m_gpu.particlePipeline(group.additive));
+			// enhanced.particleVertexShadows: the vertex shader reads the cascades.
+			const bool perVertex = shade && m_enh.particleVertexShadows;
+			SDL_BindGPUGraphicsPipeline(pass, perVertex ? m_gpu.enhancedPipelines().particleVertexShadows
+										: shade     ? m_gpu.enhancedPipelines().particle
+													: m_gpu.particlePipeline(group.additive));
 			SDL_PushGPUVertexUniformData(commands, 0, &uniforms, sizeof(uniforms));
 			fog.material[3] = particleMaterialFlags(group.fogged, group.additive); // particle.frag: fixed-function fog, additive mask
 			SDL_PushGPUFragmentUniformData(commands, 0, &fog, sizeof(fog));
 			if (shade) {
-				SDL_PushGPUFragmentUniformData(commands, 1, &m_enh.shadows, sizeof(m_enh.shadows));
 				SDL_GPUTextureSamplerBinding maps[2] = {
 					{m_enh.cascadeDynamic, m_gpu.shadowSampler()},
 					{m_enh.staticValid ? m_enh.cascadeStatic : m_gpu.emptyShadowMap(), m_gpu.shadowSampler()},
 				};
-				SDL_BindGPUFragmentSamplers(pass, 1, maps, 2);
+				if (perVertex) {
+					SDL_PushGPUVertexUniformData(commands, 1, &m_enh.shadows, sizeof(m_enh.shadows));
+					SDL_BindGPUVertexSamplers(pass, 0, maps, 2);
+				} else {
+					SDL_PushGPUFragmentUniformData(commands, 1, &m_enh.shadows, sizeof(m_enh.shadows));
+					SDL_BindGPUFragmentSamplers(pass, 1, maps, 2);
+				}
 			}
 			SDL_BindGPUVertexBuffers(pass, 0, &vertexBinding, 1);
 			bound = true;

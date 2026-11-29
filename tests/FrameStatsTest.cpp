@@ -102,3 +102,60 @@ TEST(FrameStats_DroppedFrameAddsNothing)
 	}
 	CHECK(reported);
 }
+
+// The particle-stats line: per-frame amounts (FrameStats::count), each
+// counter's mean, 95th percentile and max over the window, only when some were
+// counted.
+TEST(FrameStats_ReportsParticleCountersWhenCounted)
+{
+	FrameStats stats(0.99); // reports at the 99th frame below: 5 of 10 screens, 94 of 2
+	const uint64_t ms = 1000000;
+	uint64_t t = 1000 * ms;
+	stats.endFrame(t);
+	std::string report;
+	for (int i = 0; i < 100; ++i) {
+		stats.count(FrameStats::ParticleOverdraw, i < 5 ? 10.0 : 2.0);
+		stats.count(FrameStats::ShadedParticleOverdraw, 1.0);
+		stats.count(FrameStats::ShadedParticles, 200.0);
+		t += 10 * ms;
+		const std::string line = stats.endFrame(t);
+		if (!line.empty()) {
+			report = line;
+		}
+	}
+	CHECK(report.find("\nparticle-stats: overdraw (screens) mean/p95/max: all 2.40/10.00/10.0 shaded 1.00/1.00/1.0"
+		" shaded-count 200.00/200.00/200.0") != std::string::npos);
+
+	FrameStats quiet(1.0);
+	t = 1000 * ms;
+	quiet.endFrame(t);
+	for (int i = 0; i < 100; ++i) {
+		t += 11 * ms;
+		const std::string line = quiet.endFrame(t);
+		CHECK(line.find("particle-stats") == std::string::npos);
+	}
+}
+
+#include "Render/ParticleCoverage.h"
+
+#include <cmath>
+
+// ParticleCoverage.h: a sprite's screen share from its distance and size, cut
+// at the screen's edges; a triangle's projected area.
+TEST(ParticleCoverage_SpritesAndTriangles)
+{
+	using namespace dice::hfe::render;
+	// Looking down +z, 90 degrees high, square screen: at 10 m the screen is 20 m across.
+	const CoverageView view = coverageView({0, 0, 0}, {0, 0, 1}, {1, 0, 0}, 2 * std::atan(1.0f), 1.0f, 0.5f);
+	const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+	CHECK(near(spriteScreenShare(view, {0, 0, 10}, 5), 0.25f));   // 10 m of 20 across, both ways
+	CHECK(near(spriteScreenShare(view, {0, 0, 10}, 20), 1.0f));   // bigger than the screen
+	CHECK(near(spriteScreenShare(view, {10, 0, 10}, 5), 0.125f)); // half off the right edge
+	CHECK(near(spriteScreenShare(view, {0, 0, 10}, 5, 2, 0), 0.125f)); // pivot: moved half off
+	CHECK(near(spriteScreenShare(view, {40, 0, 10}, 5), 0.0f));   // off screen
+	CHECK(near(spriteScreenShare(view, {0, 0, 1}, 2), 1.0f));     // round the camera
+	CHECK(near(spriteScreenShare(view, {0, 0, -10}, 2), 0.0f));   // behind
+	// A right triangle with 10 m legs at 10 m: half of a quarter of the screen.
+	CHECK(near(triangleScreenShare(view, {0, 0, 10}, {10, 0, 10}, {0, 10, 10}), 0.125f));
+	CHECK(near(triangleScreenShare(view, {0, 0, 10}, {10, 0, 10}, {0, 10, -1}), 0.0f)); // a corner behind
+}

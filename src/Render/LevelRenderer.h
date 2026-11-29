@@ -916,24 +916,10 @@ private:
 	// prepass with view-space normals and motion vectors, GTAO on the lit
 	// shaders' ambient term, TAA before the post-production, cascaded sun
 	// shadows. Off, none of it runs and the frame is drawn as before.
-	struct EnhancedShadowUniforms { // enhanced_shadow.glsl's Shadows block
-		ShadowUniforms base;
-		Mat4 cascadeMatrix[4];
-		float cascadeFar[4] {};
-		float cascadeBias[4] {};
-		float cascadeParams[4] {}; // cascades, an atlas texel in uv, 1 with the static atlas
-		float viewEye[4] {};
-		float viewForward[4] {};
-		float aoParams[4] {}; // 1 / width, 1 / height, 1 to apply, strength
-		Mat4 titanMatrix[2];
-		float titanParams[4] {}; // Titans mapped, a texel in uv, depth bias
-		float cascadeTexel[4] {}; // metres a texel, each cascade
-		float softParams[4] {};   // the light's depth a metre, penumbra a metre (0: plain PCF), TAA's frame
-	};
 	struct Enhanced {
 		bool on = false; // this frame's passes
 		bool taa = false, ssao = false, csm = false, prepass = false;
-		bool titanShadows = false, particleShadows = false, particleLights = false;
+		bool titanShadows = false, particleShadows = false, particleVertexShadows = false, particleLights = false;
 		bool jittered = false;
 		Mat4 jitter;                 // post-multiplied onto the view-projections
 		Mat4 projection;             // the world's, unjittered
@@ -1160,7 +1146,10 @@ private:
 		const scene::LightSettings& lights, std::initializer_list<const effects::EffectManager*> managers);
 	// Effect managers' particles into a buffer (released and rebuilt).
 	void buildParticleBuffer(std::initializer_list<const effects::EffectManager*> managers, SDL_GPUBuffer*& buffer,
-		std::vector<ParticleGroup>& groups, const Camera& camera, bool weather = false, bool zoomed = false);
+		std::vector<ParticleGroup>& groups, const Camera& camera, bool weather = false, bool zoomed = false,
+		float aspect = 0); // aspect > 0: counts the overdraw (BF2142_FRAME_STATS)
+	void countParticleCoverage(const std::vector<Vertex>& vertices, const std::vector<ParticleGroup>& groups,
+		const Camera& camera, float aspect) const;
 	// Rain and snow (LevelSources::rain), stepped by buildParticles.
 	effects::Weather m_weather;
 	uint64_t m_lastWeatherTicks = 0;
