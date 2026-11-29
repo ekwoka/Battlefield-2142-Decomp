@@ -14,3 +14,8 @@ __pycache__/
 # local online credentials (never commit)
 bf2142-online.cfg
 .claude/worktrees
+
+# playtest output from runs in the repository root: --log, --net-log (*.log)
+# and --net-capture (*.cap). They can hold a soldier name and a login ticket.
+/*.log
+/*.cap
