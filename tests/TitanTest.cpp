@@ -5406,9 +5406,21 @@ TEST(Physics_GibraltarRoofHopsMakeNoLandSound)
 	game::GameWorld::PlayerInfo info;
 	level.world->playerInfo(id, info);
 	game::SoldierInput input;
-	input.turn = level.world->soldierBody(id)->yawDegrees; // face +z
-	level.world->setInput(id, input);
-	level.world->tick(1 / 30.0f);
+	// Face +z, turned as a mouse turns, the look read back each tick:
+	// standing, the head twists at most 40 degrees (0x005890a0) and the
+	// body takes the rest, so one tick's turn by the whole angle overshoots
+	// (a turn by the spawn yaw, 132.6 degrees, left the look at 309).
+	for (int i = 0; i < 60; ++i) {
+		game::GameWorld::PlayerInfo now;
+		level.world->playerInfo(id, now);
+		const float off = std::remainder(-now.yaw, 360.0f);
+		if (std::fabs(off) < 0.01f) {
+			break;
+		}
+		input.turn = std::clamp(off, -30.0f, 30.0f);
+		level.world->setInput(id, input);
+		level.world->tick(1 / 30.0f);
+	}
 	input.turn = 0;
 	level.world->setInput(id, input);
 	level.run(2);
