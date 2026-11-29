@@ -11123,7 +11123,9 @@ int runGame(Options& options, Session& session)
 				}
 				return shown->frame();
 			};
-			if (menu.loaded() && options.playTeam == 0) {
+			// A game joined from the menu has playTeam 0 too (its soldier is the
+			// server's) and its HUD all the same.
+			if (!dice::main::levelHudShown(menu.loaded(), options.playTeam, session.client != nullptr)) {
 				sources.overlay = nullptr; // no soldier: no HUD under the menu
 			}
 		}
@@ -11292,7 +11294,7 @@ int runGame(Options& options, Session& session)
 			viewer.onMenuInput = [toMenu, toEndOfRound, toLoading, &showMenu, &menu, &joinPending](const ViewerOptions::MenuInput& input) {
 				(joinPending ? toLoading : showMenu && menu.loaded() ? toMenu : toEndOfRound)(input);
 			};
-			if (menu.loaded() && !startedGame) {
+			if (menu.loaded() && !startedGame && !session.client) {
 				viewer.menuActive = [&showMenu] { return showMenu; }; // --menu over a level: always up
 			} else {
 				viewer.menuActive = [&showMenu, &menu, &endOfRound, &joinPending] {

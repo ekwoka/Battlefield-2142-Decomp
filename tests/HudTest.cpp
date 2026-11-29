@@ -36,6 +36,17 @@ TEST(DeploymentDone_InitialAndDeathRespawnLifecycle)
 	CHECK(deploymentDoneAction(true, true, false, false, 0) == DeploymentDoneAction::Respawn);
 }
 
+// --menu over a level with no soldier of ours draws no HUD; a game joined
+// from the menu (playTeam 0, its soldier the server's) has its HUD and spawn
+// screen (live R4: a menu join of a retail server showed neither).
+TEST(DeploymentScreen_MenuJoinedGameHasItsHud)
+{
+	using dice::main::levelHudShown;
+	CHECK(!levelHudShown(true, 0, false));
+	CHECK(levelHudShown(true, 0, true));
+	CHECK(levelHudShown(true, 2, false) && levelHudShown(false, 0, false) && levelHudShown(false, 0, true));
+}
+
 TEST(DeploymentScreen_EnterClosesAndConfirmsWhileTimerRuns)
 {
 	using dice::main::deploymentScreenShown;
