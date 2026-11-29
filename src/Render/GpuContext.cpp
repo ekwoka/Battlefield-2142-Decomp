@@ -180,6 +180,9 @@ GpuContext::~GpuContext()
 		}
 	}
 	SDL_ReleaseGPUTexture(m_device, m_emptyShadowMap);
+	if (m_quadIndices) {
+		SDL_ReleaseGPUBuffer(m_device, m_quadIndices);
+	}
 	releaseWorldPipelines(m_singleSampled);
 	releaseWorldPipelines(m_multisampled);
 	SDL_ReleaseGPUGraphicsPipeline(m_device, m_shadowCasterPipeline);
@@ -874,6 +877,39 @@ SDL_GPUBuffer* GpuContext::createBuffer(SDL_GPUBufferUsageFlags usage, const voi
 	SDL_UploadToGPUBuffer(copyPass(), &source, &destination, false);
 	m_pendingTransfers.push_back(transfer);
 	return buffer;
+}
+
+SDL_GPUBuffer* GpuContext::quadIndices(uint32_t quads)
+{
+	if (quads <= m_quadIndexQuads) {
+		return m_quadIndices;
+	}
+	uint32_t capacity = std::max<uint32_t>(m_quadIndexQuads, 1024);
+	while (capacity < quads) {
+		capacity *= 2;
+	}
+	std::vector<uint32_t> indices(static_cast<size_t>(capacity) * 6);
+	for (uint32_t q = 0; q < capacity; ++q) {
+		const uint32_t v = q * 4;
+		uint32_t* out = &indices[static_cast<size_t>(q) * 6];
+		out[0] = v;
+		out[1] = v + 1;
+		out[2] = v + 2;
+		out[3] = v;
+		out[4] = v + 2;
+		out[5] = v + 3;
+	}
+	SDL_GPUBuffer* buffer = createBuffer(SDL_GPU_BUFFERUSAGE_INDEX, indices.data(),
+		static_cast<uint32_t>(indices.size() * sizeof(uint32_t)));
+	if (!buffer) {
+		return m_quadIndices;
+	}
+	if (m_quadIndices) {
+		SDL_ReleaseGPUBuffer(m_device, m_quadIndices); // SDL keeps it while a submitted pass still reads it
+	}
+	m_quadIndices = buffer;
+	m_quadIndexQuads = capacity;
+	return m_quadIndices;
 }
 
 void GpuContext::uploadDynamic(SDL_GPUBuffer*& buffer, SDL_GPUBufferUsageFlags usage, const void* data, uint32_t size)

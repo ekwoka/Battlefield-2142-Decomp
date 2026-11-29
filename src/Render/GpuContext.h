@@ -538,6 +538,13 @@ public:
 	// releaseDynamicBuffer.
 	void uploadDynamic(SDL_GPUBuffer*& buffer, SDL_GPUBufferUsageFlags usage, const void* data, uint32_t size);
 	void releaseDynamicBuffer(SDL_GPUBuffer*& buffer);
+	// 32-bit indices drawing quads of four vertices (corners 0, 1, 2, 3
+	// counter-clockwise) as the triangles 0 1 2 and 0 2 3, for at least
+	// `quads` quads: the particle sprites, drawn indexed so each corner is
+	// shaded once, not six vertices a sprite. Grown by doubling, never shrunk;
+	// a new buffer's upload goes with the others (flushUploads). quadIndices(0)
+	// is the buffer as it stands (null before the first call with quads).
+	SDL_GPUBuffer* quadIndices(uint32_t quads);
 	// A 2D texture, or with `cube` a cube map (null if the file is the other kind).
 	SDL_GPUTexture* createTexture(const texture::DdsTexture& texture, bool cube = false);
 	SDL_GPUTexture* createRgbaTexture(uint32_t width, uint32_t height, const void* pixels);
@@ -586,6 +593,8 @@ private:
 	SDL_GPUTextureFormat m_shadowDepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 	SDL_GPUSampler* m_shadowSampler = nullptr;
 	SDL_GPUTexture* m_emptyShadowMap = nullptr;
+	SDL_GPUBuffer* m_quadIndices = nullptr;
+	uint32_t m_quadIndexQuads = 0;
 	SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
 	SDL_GPUSampler* m_repeatSampler = nullptr;
 	SDL_GPUSampler* m_clampSampler = nullptr;
