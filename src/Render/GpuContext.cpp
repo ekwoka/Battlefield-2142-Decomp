@@ -171,7 +171,7 @@ GpuContext::~GpuContext()
 	SDL_ReleaseGPUSampler(m_device, m_menuClampSampler);
 	SDL_ReleaseGPUSampler(m_device, m_menuRepeatSampler);
 	for (SDL_GPUGraphicsPipeline* pipeline : {m_enhanced.mesh, m_enhanced.meshCulled, m_enhanced.fadedMesh,
-			 m_enhanced.additiveMesh, m_enhanced.glowMesh, m_enhanced.terrain, m_enhanced.undergrowth, m_enhanced.road, m_enhanced.roadMesh, m_enhanced.particle,
+			 m_enhanced.additiveMesh, m_enhanced.glowMesh, m_enhanced.terrain, m_enhanced.undergrowth, m_enhanced.road, m_enhanced.roadMesh, m_enhanced.particle, m_enhanced.particleVertexShadows,
 			 m_enhanced.depth, m_enhanced.depthCulled, m_enhanced.terrainDepth, m_enhanced.terrainCaster,
 			 m_enhanced.shadowDepthCopy, m_enhanced.gbuffer,
 			 m_enhanced.motion, m_enhanced.motionCulled, m_enhanced.motionOverlay, m_enhanced.gtao, m_enhanced.aoBlur, m_enhanced.taa}) {
@@ -548,6 +548,12 @@ bool GpuContext::createPipelines(std::string& error, uint32_t samples, WorldPipe
 	m_enhanced.particle = enhanced(k_enh_particle_vert_spv, k_enh_particle_vert_spv_size, k_enh_particle_vert_msl,
 		k_enh_particle_vert_msl_size, k_enh_particle_frag_spv, k_enh_particle_frag_spv_size, k_enh_particle_frag_msl,
 		k_enh_particle_frag_msl_size, 3, 2, "enhanced particle");
+	// enhanced.particleVertexShadows: the cascades read by the vertex shader
+	// (its maps in the vertex samplers, the Shadows block in its second slot).
+	m_enhanced.particleVertexShadows = enhanced(k_enh_particle_vs_vert_spv, k_enh_particle_vs_vert_spv_size,
+		k_enh_particle_vs_vert_msl, k_enh_particle_vs_vert_msl_size, k_enh_particle_vs_frag_spv,
+		k_enh_particle_vs_frag_spv_size, k_enh_particle_vs_frag_msl, k_enh_particle_vs_frag_msl_size, 1, 1,
+		"enhanced particle (vertex shadows)", 2, 2);
 	// Depth only into the shadow maps' (sampleable) format: the prepass,
 	// and the cascades' terrain casters with the casters' slope bias.
 	state(false, false, true, SDL_GPU_CULLMODE_NONE, 0);

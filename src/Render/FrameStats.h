@@ -25,6 +25,12 @@ public:
 	enum Stage { Frame, Events, Ticks, Sync, Acquire, Draw, Overlay, Menu, Particles, Prepare, Shadows, Submit, Loads,
 		StageCount };
 
+	// Per-frame amounts (not times), summed over a frame and reported per
+	// window on their own line, only when some were counted: the particles'
+	// overdraw (Render/ParticleCoverage.h; screens' worth drawn), all of them
+	// and those taking the cascades' shadow (enhanced.particleShadows).
+	enum Counter { ParticleOverdraw, ShadedParticleOverdraw, ShadedParticles, CounterCount };
+
 	explicit FrameStats(double intervalSeconds) : m_interval(static_cast<uint64_t>(intervalSeconds * 1e9)) {}
 
 	static FrameStats& get()
@@ -56,6 +62,7 @@ public:
 
 	bool enabled() const { return m_interval > 0; }
 	void add(Stage stage, uint64_t ns) { m_current[stage] += ns; }
+	void count(Counter counter, double amount) { m_counts[counter] += amount; }
 	// A load inside another (a mesh's textures) is named, not added again.
 	void load(const std::string& what, uint64_t ns, bool nested = false)
 	{
@@ -75,6 +82,7 @@ public:
 			return;
 		}
 		m_current = {};
+		m_counts = {};
 		if (m_last != 0) {
 			m_last = nowNs;
 		}
@@ -94,6 +102,10 @@ public:
 			for (int s = 0; s < StageCount; ++s) {
 				m_samples[s].push_back(m_current[s]);
 			}
+			for (int c = 0; c < CounterCount; ++c) {
+				m_countSamples[c].push_back(m_counts[c]);
+				m_counted = m_counted || m_counts[c] > 0;
+			}
 			if (m_current[Frame] > kHitchNs) {
 				hitch = hitchLine(kNames);
 			}
@@ -101,6 +113,7 @@ public:
 			m_windowStart = nowNs;
 		}
 		m_current = {};
+		m_counts = {};
 		m_loads.clear();
 		m_last = nowNs;
 		if (nowNs - m_windowStart < m_interval || m_samples[Frame].empty()) {
@@ -128,6 +141,28 @@ public:
 			report += line;
 			v.clear();
 		}
+		if (m_counted) {
+			// "particle-stats: overdraw mean/p95/max: all 2.10/6.40/12.0 shaded 1.30/4.20/9.5 shaded-count 210/640/1200"
+			static const char* const kCounterNames[CounterCount] = {"all", "shaded", "shaded-count"};
+			report += "\nparticle-stats: overdraw (screens) mean/p95/max:";
+			for (int c = 0; c < CounterCount; ++c) {
+				std::vector<double>& v = m_countSamples[c];
+				double sum = 0;
+				for (const double x : v) {
+					sum += x;
+				}
+				const size_t at = std::min(v.size() - 1, v.size() * 95 / 100);
+				const double most = *std::max_element(v.begin(), v.end());
+				std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(at), v.end());
+				std::snprintf(line, sizeof line, " %s %.2f/%.2f/%.1f", kCounterNames[c], sum / static_cast<double>(v.size()),
+					v[at], most);
+				report += line;
+			}
+		}
+		for (std::vector<double>& v : m_countSamples) {
+			v.clear();
+		}
+		m_counted = false;
 		m_windowStart = nowNs;
 		return report;
 	}
@@ -203,6 +238,9 @@ private:
 	uint64_t m_windowStart = 0;
 	std::array<uint64_t, StageCount> m_current {};
 	std::array<std::vector<uint64_t>, StageCount> m_samples;
+	std::array<double, CounterCount> m_counts {};
+	std::array<std::vector<double>, CounterCount> m_countSamples;
+	bool m_counted = false; // a counter was above 0 in this window
 	std::vector<std::pair<uint64_t, std::string>> m_loads; // this frame's loads over 1 ms
 	int m_loadDepth = 0;
 };

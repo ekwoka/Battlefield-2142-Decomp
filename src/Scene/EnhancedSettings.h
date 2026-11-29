@@ -29,6 +29,7 @@ struct EnhancedSettings {
 	bool softShadows = true; // enhanced.softShadows: the two nearest cascades' shadows sharp at the caster's contact and wider with its distance (with csm)
 	bool titanShadows = true; // enhanced.titanShadows: a Titan's hull casts into the cascades as it moves (with csm)
 	bool particleShadows = true; // enhanced.particleShadows: smoke and dust take the cascades' shadows (with csm)
+	bool particleVertexShadows = false; // enhanced.particleVertexShadows: with particleShadows, the shadow is taken once a particle's vertex and interpolated, not once a pixel (Render/Shaders/Enhanced/particle_vs.vert.patch)
 	bool particleLights = true; // enhanced.particleLights: smoke and dust are lit by the frame's point lights (explosions, muzzle flashes, lamps)
 	bool glowOcclusion = true; // enhanced.glowOcclusion: a supportsGlow lamp's additive halo is skipped while the line from the camera to its centre is blocked (Render/LevelRenderer.cpp); retail depth-tests halos per pixel only
 	bool titanHullLods = true; // enhanced.titanHullLods: a Titan hull half drawn this frame takes its own LOD when the other half was culled, so a far Titan whose front half faded out draws whole (Render/TitanParts.h); retail keeps the culled half's stale LOD
@@ -91,6 +92,8 @@ inline void registerEnhancedConsoleMethods(Console& console, EnhancedSettings& s
 		[&settings](const bool& v) { settings.titanShadows = v; });
 	bindProperty<bool>(console, "enhanced.particleShadows", ConsoleAccess::Anyone, [&settings] { return settings.particleShadows; },
 		[&settings](const bool& v) { settings.particleShadows = v; });
+	bindProperty<bool>(console, "enhanced.particleVertexShadows", ConsoleAccess::Anyone,
+		[&settings] { return settings.particleVertexShadows; }, [&settings](const bool& v) { settings.particleVertexShadows = v; });
 	bindProperty<bool>(console, "enhanced.particleLights", ConsoleAccess::Anyone, [&settings] { return settings.particleLights; },
 		[&settings](const bool& v) { settings.particleLights = v; });
 	bindProperty<bool>(console, "enhanced.clearWater", ConsoleAccess::Anyone, [&settings] { return settings.clearWater; },

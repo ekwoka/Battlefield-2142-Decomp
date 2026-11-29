@@ -58,4 +58,11 @@ bf2142_embed_shaders(Render
 	enh_undergrowth.frag=Shaders/undergrowth.frag+Shaders/Enhanced/undergrowth.frag.patch
 	enh_particle.vert=Shaders/particle.vert+Shaders/Enhanced/particle.vert.patch
 	enh_particle.frag=Shaders/particle.frag+Shaders/Enhanced/particle.frag.patch
+	enh_particle_vs.vert=Shaders/particle.vert+Shaders/Enhanced/particle_vs.vert.patch
+	enh_particle_vs.frag=Shaders/particle.frag+Shaders/Enhanced/particle_vs.frag.patch
 )
+
+# partbench (Enhanced/partbench.cpp): the particle pass's cascade shadows,
+# per pixel and per vertex, timed on this machine's GPU (Enhanced/particle-measure.sh).
+add_executable(partbench Enhanced/partbench.cpp)
+target_link_libraries(partbench PRIVATE Render)
