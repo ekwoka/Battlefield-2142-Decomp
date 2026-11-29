@@ -546,6 +546,16 @@ void GameWorld::addStaticObject(const world::Object& object)
 	if (sameName(t->typeName(), "GenericFireArm")) {
 		return;
 	}
+	// Nor is a soldier or his kit: the soldier moves on his own node and the
+	// kit (worn, in his tree; wornKit) with him. A joined client's round has
+	// no players of its own, so the ghosts' soldiers and kits (HandlePickup's,
+	// the control record's) were taken for statics where they were made:
+	// T1's own soldier at its spawn point stood inside its kit's weapons
+	// (57 contacts, 0.47 m deep), and every soldier left a post where it
+	// was first seen.
+	if (sameName(t->typeName(), "Soldier") || sameName(t->typeName(), "Kit")) {
+		return;
+	}
 	m_staticCollisionObjects.insert(object.id());
 	if (!object.destroyed()) {
 		addStaticCollision(*t, physics::Mat3::fromYawPitchRoll({object.rotation().x, object.rotation().y, object.rotation().z}),

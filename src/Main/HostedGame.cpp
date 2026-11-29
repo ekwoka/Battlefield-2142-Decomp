@@ -2544,6 +2544,12 @@ void HostedGame::trackPlayers()
 			// Spawned: the kit and the soldier it holds (HandlePickup, 0x0050bfd0).
 			sendToPlaying(eventOf(net::kEvHandlePickup, {static_cast<uint32_t>(p.id) & 0xff, ghostOfObject(p.kit),
 				ghostOfObject(p.soldier), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+			// And to everyone, as the server game logic's spawn does (0x004bef90:
+			// 0x00509990(6, 9, the player's id) sent by slot 0x94):
+			// PlayerSpawned with the id.
+			if (!s.alive || s.soldier != p.soldier) {
+				sendToPlaying(net::makePostRemote(net::kMsgNetworkCategory, net::kNePlayerSpawned, net::int32Payload(p.id)));
+			}
 		}
 		const uint32_t vehicle = p.alive ? p.vehicle : 0;
 		if (vehicle != s.vehicle || (vehicle && p.seat != s.seat)) {
@@ -3461,7 +3467,9 @@ net::GhostBlock HostedGame::ghostsFor(int id, size_t budgetBits)
 		control.lastMove = recordMove;
 		const world::Object* body = m_round->objects().find(me.vehicle ? me.vehicle : me.soldier);
 		if (body) {
-			control.position = {body->position().x, body->position().y, body->position().z};
+			// A soldier's is its physics origin, as its networkable's (net::kSoldierOriginHeight).
+			control.position = {body->position().x, body->position().y + (me.vehicle ? 0.0f : net::kSoldierOriginHeight),
+				body->position().z};
 		}
 		control.ghost = me.vehicle ? ghostOfObject(me.vehicle, me.seat) : ghostOfObject(me.soldier);
 		// The soldier's kit (0x00580830: the soldier's, seated or not).

@@ -113,8 +113,10 @@ TEST(NetHost_ServerHandshakeEventsAndMoves)
 		ordered = ordered && moves[i].index == moves[i - 1].index + 1;
 	}
 	CHECK(ordered && moves.back().axis(net::kPIThrottle) == 1);
-	// The ghost block reaches the client.
-	CHECK(pumpUntil(step, [&] { return client.world().hasControlObject(); }));
+	// The ghost block reaches the client (a record for a ghost it has no
+	// object for: no control object of ours, RemoteWorld::hasControlObject).
+	CHECK(pumpUntil(step, [&] { return client.world().controlRecords() > 0; }));
+	CHECK(!client.world().hasControlObject());
 	CHECK(client.world().serverTick() == 77 && client.world().controlObject().position.z == 3);
 	// Kicked.
 	server.kick(joined, 3);
@@ -3620,4 +3622,65 @@ TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
 	hud.mapSize[0] = hud.mapSize[1] = 1024;
 	points = hud.controlPointList();
 	CHECK(points.size() == 1 && points[0].id == 3);
+}
+
+// A joined client's round has no players: the ghosts' soldiers and kits
+// are objects with no body of their own. Neither is a static: T1's own
+// soldier at its spawn point stood inside its kit's weapons (57 contacts,
+// 0.47 m deep, eight solve passes and squashed each tick), and every
+// soldier left a post where it was first seen.
+TEST(Host_JoinedRoundTakesNoSoldierOrKitAsStatic)
+{
+	using namespace dice::hfe;
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	world::ObjectTemplate* kit = templates.create("Kit", "EU_Assault");
+	world::ObjectTemplate* soldier = templates.create("Soldier", "eu_soldier");
+	world::ObjectTemplate* crate = templates.create("SimpleObject", "crate01_stack02_a");
+	game::GameWorld round(templates, objects);
+	io::FileManager files;
+	physics::CollisionTemplateManager collisionTemplates;
+	round.enablePhysics(files, collisionTemplates,
+		{[](float, float) { return 0.0f; }, [](float, float, physics::Vec3& normal) {
+			 normal = {0, 1, 0};
+			 return 0.0f;
+		 }});
+	round.startRound();
+	const uint32_t kitId = objects.create(kit, {24, 20, -130})->id();
+	const uint32_t soldierId = objects.create(soldier, {24, 20, -130})->id();
+	const uint32_t crateId = objects.create(crate, {27, 20, -129})->id();
+	round.tick(1.0f / 30.0f);
+	CHECK(round.takenAsStatic(crateId));
+	CHECK(!round.takenAsStatic(kitId) && !round.takenAsStatic(soldierId));
+}
+
+// A soldier's place on the wire is its physics origin, a metre over its
+// feet (0x005fcdb0 sets the record's place as the object's and its node's
+// matrix; R1's soldiers on flat 50 m terrain are at 51.00). The codec
+// takes it off as it reads and puts it on as it writes.
+TEST(Host_SoldierPlaceIsItsOrigin)
+{
+	using namespace dice::hfe;
+	net::NetworkableHints hints;
+	hints.kind = net::NetworkableKind::Soldier;
+	net::NetworkableState feet;
+	feet.kind = net::NetworkableKind::Soldier;
+	feet.mask = 1;
+	feet.hasPosition = true;
+	feet.position = {10, 50, 20};
+	// The delta goes against the stream's reference (the record's place):
+	// read against a reference a metre lower, the feet come out a metre
+	// lower, so the wire carried 51.
+	const net::Vec3f origin {10, 51, 20}, lower {10, 50, 20};
+	net::BitWriter out;
+	net::encodeNetworkable(out, hints, &origin, feet);
+	const std::vector<uint8_t> bytes = out.data();
+	net::BitReader in(bytes.data(), bytes.size());
+	net::NetworkableState read;
+	CHECK(net::decodeNetworkable(in, hints, origin, read));
+	CHECK(read.hasPosition && std::abs(read.position.y - 50) < 0.002f && std::abs(read.position.x - 10) < 0.002f);
+	net::BitReader again(bytes.data(), bytes.size());
+	net::NetworkableState shifted;
+	CHECK(net::decodeNetworkable(again, hints, lower, shifted));
+	CHECK(shifted.hasPosition && std::abs(shifted.position.y - 49) < 0.002f);
 }

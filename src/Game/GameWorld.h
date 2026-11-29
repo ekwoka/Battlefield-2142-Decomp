@@ -1396,6 +1396,9 @@ public:
 	// executor 0x004ff358, getter 0x005c67e0; shipped on the Titans).
 	bool firstPersonEffects(uint32_t object) const;
 	const physics::CollisionWorld& staticCollision() const { return m_collision; }
+	// Whether `object` was taken in as a static (its collision, if it has any,
+	// in the static worlds); checked when the round next syncs them.
+	bool takenAsStatic(uint32_t object) const { return m_staticCollisionObjects.count(object) > 0; }
 	// The static objects' parts the mobile mesh physics meets (their grid's list).
 	size_t staticPartCount() const { return m_staticParts.size(); }
 	// The projectile LOD's faces a round's hit lands on, for its decal's

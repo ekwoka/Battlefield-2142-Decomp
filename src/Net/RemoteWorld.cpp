@@ -430,11 +430,15 @@ bool RemoteWorld::apply(const GameEvent& event)
 		if (info.category == kMsgGameCategory && info.id == 1) {
 			m_gameState = static_cast<uint32_t>(info.payloadInt());
 		}
-		if (info.category == kMsgNetworkCategory && info.id == kNePlayerSpawned && m_localPlayer >= 0) {
-			m_players[m_localPlayer].alive = true;
-		}
-		if (info.category == kMsgNetworkCategory && info.id == kNePlayerDead && m_localPlayer >= 0) {
-			m_players[m_localPlayer].alive = false;
+		// PlayerSpawned / PlayerDead name their player (0x004b6630 cases 9
+		// and 10: the payload's first int is the id the player manager's
+		// slot 0x20 looks up; 9 sets that player's slot 0x70(1)): a server
+		// tells every client of every spawn, the bots' included.
+		if (info.category == kMsgNetworkCategory && (info.id == kNePlayerSpawned || info.id == kNePlayerDead)
+			&& info.payload.size() >= 4) {
+			if (auto it = m_players.find(info.payloadInt()); it != m_players.end()) {
+				it->second.alive = info.id == kNePlayerSpawned;
+			}
 		}
 		// A radio spot (the minimap node's case 0x2e, 0x00791faa): the
 		// spotted object, when not our team's, is listed for 12 s (the map's
@@ -695,7 +699,6 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 		m_controlStateValid = false;
 	}
 	if (ghosts.control) {
-		m_hasControl = true;
 		m_control = *ghosts.control;
 		// In a vehicle the record's ghost is the seat's (0x00580830 writes
 		// the control object's ghost): its object's root is the vehicle.
@@ -707,11 +710,11 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			m_control.vehicle = seat->second.rootGhost ? seat->second.rootGhost : m_control.ghost;
 		}
 		++m_controlRecords;
+		decodeControl(); // first: its state tells a soldier's record (controlPlace)
 		if (auto it = m_objects.find(m_control.ghost); it != m_objects.end()) {
-			it->second.position = m_control.position;
+			it->second.position = controlPlace();
 			it->second.hasPosition = true;
 		}
-		decodeControl();
 		// The record is for whatever the player controls: a soldier or a
 		// seat makes him alive, but a dead (or never spawned) player's is a
 		// camera, or a ghost we have no object for (live: a retail co-op
@@ -720,6 +723,11 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 		const auto body = m_objects.find(m_control.ghost);
 		const bool controlsBody = body != m_objects.end() && body->second.kind != NetworkableKind::FreeCamera
 			&& body->second.kind != NetworkableKind::OverheadCamera;
+		// Only such a record is a control object of ours: a retail server keeps
+		// sending one for the waiting player's camera (T2: ghost 258, never
+		// created, at 63/23/-42 the whole run), and while it does the spawn
+		// screen has the pointer and its clicks choose the spawn point.
+		m_hasControl = controlsBody;
 		if (m_localPlayer >= 0 && controlsBody) {
 			RemotePlayer& p = m_players[m_localPlayer];
 			if (p.soldierGhost == 0) {
@@ -1274,6 +1282,21 @@ const StickyProjectileInfo* RemoteWorld::stuckProjectile(uint16_t ghost) const
 {
 	const auto it = m_stuck.find(ghost);
 	return it != m_stuck.end() ? &it->second : nullptr;
+}
+
+Vec3f RemoteWorld::controlPlace() const
+{
+	bool soldier = false;
+	if (m_controlStateValid && !m_controlState.groups.empty()) {
+		soldier = m_controlState.groups.front().kind == NetworkableKind::Soldier;
+	} else if (const auto it = m_objects.find(m_control.ghost); it != m_objects.end()) {
+		soldier = it->second.kind == NetworkableKind::Soldier;
+	}
+	Vec3f at = m_control.position;
+	if (soldier) {
+		at.y -= kSoldierOriginHeight;
+	}
+	return at;
 }
 
 const RemoteObject* RemoteWorld::object(uint16_t ghost) const

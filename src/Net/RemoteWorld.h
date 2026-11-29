@@ -280,6 +280,10 @@ public:
 	// Our own soldier or vehicle as the last control-object record had it.
 	bool hasControlObject() const { return m_hasControl; }
 	const ControlObjectRecord& controlObject() const { return m_control; }
+	// The record's place as our objects stand: its `position` is the wire's
+	// (a soldier's physics origin, kSoldierOriginHeight over the feet), this
+	// the feet when the record's object is a soldier.
+	Vec3f controlPlace() const;
 	// The last record's prediction state (mode 3, GhostLayout.h's
 	// ControlState), nullptr when that record's couldn't be decoded (no
 	// ghost layout for its ghost, or a server that sent none).

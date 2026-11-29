@@ -242,7 +242,7 @@ void RemoteHudWorld::fill(const net::RemotePlayer& p, PlayerInfo& out) const
 			out.yaw = yaw;
 			out.aimPitch = pitch;
 		} else if (m_world.hasControlObject() && m_world.controlInLastBlock()) {
-			const net::Vec3f& at = m_world.controlObject().position;
+			const net::Vec3f at = m_world.controlPlace();
 			out.position = {at.x, at.y, at.z};
 		}
 		if (const net::ControlState* state = m_world.controlState(); state && state->hasOwn) {
