@@ -236,6 +236,21 @@ public:
 		m_lastPose = SoldierPose::Prone;
 		m_holdProne = true;
 	}
+	// A client's prediction taking the server's pose (mask 0x20, +0x268)
+	// where lying and not lying differ: a revived soldier is down until his
+	// stance changes it.
+	void takePose(SoldierPose pose)
+	{
+		if ((pose == SoldierPose::Prone) == (m_lastPose == SoldierPose::Prone)) {
+			return;
+		}
+		if (pose == SoldierPose::Prone) {
+			holdProne();
+		} else {
+			m_lastPose = pose;
+			m_holdProne = false;
+		}
+	}
 	// The weapon in hand zoomed (its zoom index not 0): standing, not
 	// sprinting, the soldier walks at speed index 2.
 	void setZoomed(bool zoomed, float lookScale = 1) { m_zoomed = zoomed; m_lookScale = lookScale > 0 ? lookScale : 1.0f; }

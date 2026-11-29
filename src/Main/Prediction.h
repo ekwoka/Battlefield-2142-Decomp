@@ -126,6 +126,7 @@ public:
 		bool lastErrorKnown = false;
 		net::Vec3f lastErrorPosition, lastErrorVelocity;
 		float lastErrorYaw = 0;
+		float lastErrorTwist = 0; // the look's twist (+0x278), the server's minus ours
 	};
 	const Stats& stats() const { return m_stats; }
 
@@ -151,6 +152,7 @@ private:
 	net::MoveInputState m_input;
 	float m_battery = -1;
 	float m_batteryRate = 0;
+	bool m_dead = false; // the last record's soldier had no health left
 	std::deque<Snapshot> m_history; // the moves after the last record's, oldest first
 	int32_t m_lastMove = -1;
 	Stats m_stats;

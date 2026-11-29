@@ -832,6 +832,54 @@ TEST(NetHost_PredictionFeelIsBeforeTheStep)
 	CHECK(prediction.step(net::PlayerMove {}).getUp > 0);
 }
 
+// A record's health and pose (mask 0x40, 0x20) hold for the moves on top
+// of it: a soldier with no health left lies where the server has him, his
+// moves moving nothing (T4: ours slid and was put back each record of the
+// 8 s down), and a revived one is down as the server's (pose 2) until his
+// stance changes it (T4's: crawling at 0.8 m/s while ours ran at 3.8).
+TEST(NetHost_PredictionTakesTheRecordsHealthAndPose)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState standing;
+	standing.mask = 0x40;
+	standing.hasHealth = true;
+	standing.health = 1;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, standing, {0, 0, 0});
+	net::PlayerInput run;
+	run.set(net::kPIThrottle, 1);
+	for (int i = 1; i <= 10; ++i) {
+		prediction.step(run.toMove(i));
+	}
+	const net::Vec3f ran = prediction.feet();
+	const float running = std::hypot(prediction.velocity().x, prediction.velocity().z);
+	CHECK(running > 2.0f); // alive, he runs
+
+	net::NetworkableState dead = standing;
+	dead.health = 0;
+	dead.mask |= 1;
+	dead.hasPosition = true;
+	dead.position = ran;
+	prediction.reconcile(10, dead, ran);
+	for (int i = 11; i <= 20; ++i) {
+		prediction.step(run.toMove(i));
+	}
+	const net::Vec3f lay = prediction.feet();
+	CHECK(std::fabs(lay.x - ran.x) < 1e-4f && std::fabs(lay.z - ran.z) < 1e-4f);
+
+	net::NetworkableState revived = dead;
+	revived.health = 0.5f;
+	revived.mask |= 0x20;
+	revived.soldierValues[0] = static_cast<int>(dice::hfe::game::SoldierPose::Prone);
+	prediction.reconcile(20, revived, lay);
+	for (int i = 21; i <= 50; ++i) {
+		prediction.step(run.toMove(i));
+	}
+	CHECK(prediction.control().pose() == dice::hfe::game::SoldierPose::Prone);
+	const float crawling = std::hypot(prediction.velocity().x, prediction.velocity().z);
+	CHECK(crawling > 0.1f && crawling < 0.4f * running); // a crawl, not a run
+}
+
 // The control-object record's mode-3 state end to end: a client predicts
 // its soldier from its own moves (Prediction.h) while the host steps the
 // same moves one a tick; every record corrects the prediction. A bot

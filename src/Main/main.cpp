@@ -8145,6 +8145,11 @@ int runGame(Options& options, Session& session)
 						const world::ObjectTemplate* t = soldier ? soldier->objectTemplate()
 							: ghost ? templates.findById(ghost->templateId) : nullptr;
 						prediction.start(t, record.lastMove, state->groups.front(), own.controlPlace());
+						if (g_predictionTrace) {
+							const net::Vec3f f = prediction.feet();
+							std::printf("predict %.3f start at move %d: feet %.3f/%.3f/%.3f look %.2f\n", gameLogic.elapsed, record.lastMove, f.x,
+								f.y, f.z, prediction.lookYaw());
+						}
 					} else {
 						prediction.reconcile(record.lastMove, state->groups.front(), own.controlPlace());
 						if (g_predictionTrace) {
@@ -8154,10 +8159,17 @@ int runGame(Options& options, Session& session)
 							std::printf("predict %.3f move %d (next %d) mask %05x server %.3f/%.3f/%.3f yaw %.2f v %.2f/%.2f/%.2f",
 								gameLogic.elapsed, record.lastMove, client.nextMove(), g.mask, g.position.x, g.position.y, g.position.z,
 								g.yaw, g.velocity.x, g.velocity.y, g.velocity.z);
+							std::printf(" twist %.2f", g.pitch);
 							if (s.lastErrorKnown) {
 								std::printf(" error %.3f/%.3f/%.3f yaw %.2f v %.2f/%.2f/%.2f", s.lastErrorPosition.x,
 									s.lastErrorPosition.y, s.lastErrorPosition.z, s.lastErrorYaw, s.lastErrorVelocity.x,
 									s.lastErrorVelocity.y, s.lastErrorVelocity.z);
+								std::printf(" twist %.2f", s.lastErrorTwist);
+							}
+							std::printf(" look %.2f", prediction.lookYaw());
+							std::printf(" pose %d/%d", (g.mask & 0x20) ? g.soldierValues[0] : -1, static_cast<int>(prediction.control().pose()));
+							if (const net::RemotePlayer* me = own.player(own.localPlayer())) {
+								std::printf(" alive %d down %d", me->alive ? 1 : 0, me->manDown ? 1 : 0);
 							}
 							std::printf(" correction %.3f\n", s.lastCorrection);
 						}
