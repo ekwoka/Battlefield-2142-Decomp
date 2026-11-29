@@ -7481,6 +7481,7 @@ int runGame(Options& options, Session& session)
 			}
 		};
 		uint32_t recordsSeen = 0;
+		double lastRecordAt = -1e9; // gameLogic.elapsed at the last control record
 		// A joined game's soldier deviation for the crosshair (the client
 		// runs its own soldier's weapon feel, as the server's soldier does,
 		// 0x005de980): each move's inputs into the weapon in hand's
@@ -8166,6 +8167,7 @@ int runGame(Options& options, Session& session)
 			}
 			if (own.controlRecords() != recordsSeen) {
 				recordsSeen = own.controlRecords();
+				lastRecordAt = gameLogic.elapsed;
 				titanRecordTick = own.serverTick();
 				const net::ControlState* state = own.controlState();
 				const net::ControlObjectRecord& record = own.controlObject();
@@ -8268,7 +8270,17 @@ int runGame(Options& options, Session& session)
 					carPrediction.stop();
 				}
 			} else if (!own.controlInLastBlock() && (prediction.active() || carPrediction.active())) {
-				prediction.stop();
+				// A block without a record is no soldier gone: the server
+				// writes one for each move it took (0x00582cd0's +0x20e8), so
+				// a packet after none of ours came in likely carries none (T6:
+				// 13 such blocks in the first 50 s, each stopping the soldier's
+				// prediction for two frames, the view back on the ghost's
+				// lagging place and look). The soldier is gone when the
+				// records stop or we are dead.
+				const net::RemotePlayer* me = own.player(own.localPlayer());
+				if (gameLogic.elapsed - lastRecordAt > 0.5 || !me || !me->alive) {
+					prediction.stop();
+				}
 				carPrediction.stop();
 			}
 			// The Titans move here as on the server (the client's frame
