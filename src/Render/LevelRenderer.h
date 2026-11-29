@@ -226,8 +226,9 @@ struct LevelSources {
 	std::function<bool(uint32_t object)> hiddenInView;
 	// The geometry and LOD an object's meshes with more than one geometry
 	// draw instead of the exterior (a vehicle's cockpit seen from inside,
-	// BF2142.exe 0x00612880); false for the default. Asked by syncObjects.
-	std::function<bool(uint32_t object, const std::string& source, int& geometry, int& lod)> geometryFor;
+	// BF2142.exe 0x00612880); false for the default. Asked by syncObjects,
+	// with playerView false when the commander camera owns the world view.
+	std::function<bool(uint32_t object, const std::string& source, bool playerView, int& geometry, int& lod)> geometryFor;
 	// The vehicle the view is inside (its cockpit drawn), 0 for none.
 	std::function<uint32_t()> cockpitVehicle;
 	// Rain and snow (rainManager.*), if any.
@@ -737,6 +738,7 @@ private:
 	// 0x00897af0); RendDX9's scene filters pass 2 (0x101aa0a0), so the
 	// original's overhead view fades by its own camera.
 	bool m_distanceFadeOn = true;
+	bool m_playerObjectView = true;
 	// This frame's VideoSettings view distance scale (frameViewDistanceScale:
 	// 1 under the overhead view).
 	float m_viewDistanceScale = 1;

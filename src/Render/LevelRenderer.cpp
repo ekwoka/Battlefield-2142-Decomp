@@ -2356,6 +2356,9 @@ void LevelRenderer::syncObjects(TickBlend blend)
 			drawn(drawn, i);
 		}
 	};
+	// The overhead camera sees the exterior of the player's own objects.
+	OverheadView overhead;
+	m_playerObjectView = !(m_sources->overheadView && m_sources->overheadView(overhead));
 	// Move instances with their objects.
 	const world::Object* current = nullptr;
 	Mat4 objectWorld;
@@ -2370,7 +2373,7 @@ void LevelRenderer::syncObjects(TickBlend blend)
 				continue;
 			}
 			objectWorld = drawnTransform(*current);
-			hiddenInView = m_sources->hiddenInView && m_sources->hiddenInView(instance.object);
+			hiddenInView = m_playerObjectView && m_sources->hiddenInView && m_sources->hiddenInView(instance.object);
 		}
 		if (instance.posedRoot) {
 			instance.local = posedLocal(*instance.posedRoot, instance.posedPath, instance.object);
@@ -2387,7 +2390,7 @@ void LevelRenderer::syncObjects(TickBlend blend)
 		// The cockpit from inside: another geometry of its mesh.
 		if (instance.mesh->geometries > 1) {
 			int geometry = -1, lod = 0;
-			if (!(m_sources->geometryFor && m_sources->geometryFor(instance.object, instance.source, geometry, lod))) {
+			if (!(m_sources->geometryFor && m_sources->geometryFor(instance.object, instance.source, m_playerObjectView, geometry, lod))) {
 				geometry = -1;
 				lod = 0;
 			}
@@ -3980,7 +3983,7 @@ void LevelRenderer::prepareInstances(const Camera& camera, const Mat4& viewProje
 			(forceCloak || (m_sources->cloaked && m_sources->cloaked(instance.object)))) {
 			// Active camouflage: hidden from the world pass, drawn into the
 			// camouflage mask (the first person's own soldier stays out).
-			if (!(m_sources->hiddenInView && m_sources->hiddenInView(instance.object))) {
+			if (!(m_playerObjectView && m_sources->hiddenInView && m_sources->hiddenInView(instance.object))) {
 				m_cloakedList.push_back({&instance, instance.mesh, nullptr, instance.lightmapTransform});
 			}
 			continue;
@@ -5075,7 +5078,7 @@ void LevelRenderer::draw(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* color, 
 	const bool hemiAndShadows = !m_sources || !m_sources->quality || m_sources->quality->meshHemiAndShadows();
 	const GpuMesh* bound = nullptr;
 	bool culling = false;
-	const uint32_t inside = m_sources && m_sources->cockpitVehicle ? m_sources->cockpitVehicle() : 0;
+	const uint32_t inside = m_playerObjectView && m_sources && m_sources->cockpitVehicle ? m_sources->cockpitVehicle() : 0;
 	const auto drawInstance = [&](const DrawItem& item, MeshQueue queue) {
 		const Instance& instance = *item.instance;
 		bool any = false;

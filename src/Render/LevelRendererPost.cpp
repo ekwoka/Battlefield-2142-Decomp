@@ -373,7 +373,8 @@ void LevelRenderer::drawShadowCasterInstances(SDL_GPUCommandBuffer* commands, SD
 		// (shadowManager.dynamic1pShadowsEnabled).
 		if (instance.hidden) {
 			const world::Object* object =
-				!statics && settings.dynamic1pShadowsEnabled && m_sources && m_sources->hiddenInView && instance.object != 0
+				m_playerObjectView && !statics && settings.dynamic1pShadowsEnabled && m_sources &&
+				m_sources->hiddenInView && instance.object != 0
 				? m_sources->objects.find(instance.object)
 				: nullptr;
 			if (!object || object->hidden() || !m_sources->hiddenInView(instance.object)) {
