@@ -173,6 +173,12 @@ bool PlayerCamera::current(Me& me) const
 		me.seat = remote.seat;
 		me.zoomLevel = remote.zoomLevel;
 		me.reloads = remote.reloads;
+		if (remote.weaponRun) {
+			me.shotsKnown = true;
+			me.shots = remote.shots;
+			me.reloading = remote.reloading;
+			me.rounds = remote.rounds;
+		}
 		return true;
 	}
 	game::GameWorld::PlayerInfo info;
@@ -1130,10 +1136,19 @@ void PlayerCamera::tick(float seconds)
 	// Magazine deltas miss the first shot and guns whose ammo is unlimited.
 	bool fired = m_remote ? m_roundsWas >= 0 && rounds >= 0 && rounds < m_roundsWas : me.fired;
 	m_roundsWas = rounds;
-	// A joined game's shots aren't known before the server's state comes:
-	// the held fire input fires at the weapon's rate (fire.roundsPerMinute)
-	// as the client's own prediction.
-	if (m_remote && me.firing && weaponTemplate) {
+	if (!m_remote || !me.shotsKnown) {
+		m_shotsWasKnown = false;
+	}
+	if (m_remote && me.shotsKnown) {
+		// Our own soldier's weapon as the client runs it (its rate of fire,
+		// fire mode, magazine and reload; GameWorld::remoteWeapon): a new
+		// round is a shot. A new weapon (or soldier) starts its count again.
+		fired = m_shotsWasKnown && me.shots > m_shotsWas;
+		m_shotsWas = me.shots;
+		m_shotsWasKnown = true;
+	} else if (m_remote && me.firing && weaponTemplate) {
+		// A joined game's shots without the client's weapon: the held fire
+		// input fires at the weapon's rate (fire.roundsPerMinute).
 		const float perMinute = number(*weaponTemplate, "fire.roundsPerMinute", 600);
 		const int interval = std::max(1, static_cast<int>(1800.0f / std::max(perMinute, 1.0f)));
 		if (m_tick - m_lastRemoteShot >= interval) {

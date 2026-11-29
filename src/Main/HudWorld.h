@@ -347,6 +347,10 @@ public:
 	// (0x00596ed0 -> player slot 0x20c(1)), falling 3 a second
 	// (0x005912c0); PlayerInfo::hitIndicator of the local player.
 	float hitIndicator = 0;
+	// Our fire input as our moves take it up (any fire state the server sends
+	// of our own player comes a round trip late): our playerInfo's firing,
+	// which holds our weapon's fire sound (GameAudio::weapons).
+	bool ownFiring = false;
 	// Our hit direction (0x00596ed0: a record carrying it raises HUD event
 	// 0x39 when its count +0x1d4 was 0, then sets it to 2; each record
 	// counts it down): PlayerInfo::hitDirection / hitDirectionHits.

@@ -160,6 +160,15 @@ public:
 		// reloads seen of him (each new one plays the reload).
 		int zoomLevel = -1;
 		uint32_t reloads = 0;
+		// Our own soldier's weapon as the client runs it (GameWorld::
+		// remoteWeapon: its rounds fired, reloading, the rounds it holds):
+		// each new shot plays the fire (the animation's pulse, the muzzle
+		// flash), a reload its animation. Without it the held fire input
+		// fires at the weapon's rate.
+		bool weaponRun = false;
+		uint32_t shots = 0;
+		bool reloading = false;
+		int rounds = -1;
 	};
 	void setRemote(std::function<bool(Remote&)> source) { m_remote = std::move(source); }
 	// A joined game's vehicles (object ids) whose driver seat is taken, for the
@@ -342,6 +351,8 @@ private:
 		uint32_t weaponPulses = 0, weaponMessages = 0;
 		int zoomLevel = -1;   // a followed player's (Remote::zoomLevel, setSubject's zoomOf)
 		uint32_t reloads = 0; // Remote::reloads
+		bool shotsKnown = false; // remote: Remote::weaponRun
+		uint32_t shots = 0;
 	};
 	bool current(Me& me) const;
 	// The player shown: the subject (setSubject), else the local player.
@@ -356,6 +367,8 @@ private:
 	std::function<bool(Remote&)> m_remote;
 	std::function<std::vector<uint32_t>()> m_remoteDriven;
 	int m_lastRemoteShot = -1000;
+	uint32_t m_shotsWas = 0;
+	bool m_shotsWasKnown = false;
 	void startWeaponEffects(int effect);
 
 	// The seat camera's view modes and the dead player's camera (Cameras.h).

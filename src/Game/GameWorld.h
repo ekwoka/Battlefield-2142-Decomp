@@ -308,6 +308,12 @@ public:
 		bool firing = false;     // the fire state (player +0x19c)
 		int firePresses = -1;    // mask 0x4000000's count (-1 unknown)
 		int rounds = -1;         // the server's rounds in the magazine while firing (-1 unknown)
+		// The client's own soldier: `firing` is our fire input and `rounds`
+		// the server's own state's (always sent, a round trip behind): taken
+		// when it is fewer than ours, and whenever we neither fire nor reload
+		// (the server's reload done, ammo picked up), so the magazine stays
+		// the server's while the shots are ours at once.
+		bool predicted = false;
 		int fireMode = -1;       // 0 single, 1 burst, 2 automatic (-1 the template's first)
 		int player = -1;         // whose (the sounds' first person for the local player)
 		bool muzzleEffects = true; // off for our own soldier seen from inside
@@ -387,7 +393,21 @@ public:
 	// reload): the weapon in the remote soldier's hands starts its reload
 	// (the Reload sound, the reload message) unless it reloads already or
 	// its magazine is full.
-	void reloadRemoteSoldier(uint32_t object, int serverRounds);
+	// `player` the sound's (-1 none; the local player's is first person).
+	void reloadRemoteSoldier(uint32_t object, int serverRounds, int player = -1);
+	// The weapon a joined game's soldier ghost runs (animateRemoteSoldier):
+	// the rounds it has fired and the reloads it has begun (counts, so a
+	// view stepping at its own rate misses none), whether it reloads, and
+	// the rounds it holds (-1 unknown). The client's own soldier's is its
+	// prediction of its weapon (the same state machine as the server's,
+	// from our PlayerInput), whose shots and reloads the first-person view
+	// plays (PlayerCamera::Remote). False for no remote soldier or weapon.
+	struct RemoteWeapon {
+		uint32_t shots = 0, reloads = 0;
+		bool reloading = false;
+		int rounds = -1;
+	};
+	bool remoteWeapon(uint32_t object, RemoteWeapon& out) const;
 	// A server projectile's ghost on a joined client (a GenericProjectile
 	// with a networkable: the server's FireComp makes it, 0x005f31d0, and
 	// the client's leaves it to the ghost: 0x005f1440): it flies here as
@@ -4718,6 +4738,11 @@ private:
 		bool animationReloadWas = false;
 		int burstLeft = 0;
 		int tracerCount = 0;       // the fire comp's +0x78 (FireArm::takeTracer)
+		uint32_t shots = 0, reloads = 0; // rounds fired and reloads begun (remoteWeapon)
+		// Our own: the time since our reload filled the magazine, while the
+		// server's state may still say the rounds before it (-1 none).
+		float sinceOwnReload = -1;
+		int serverRoundsWas = -1;
 		std::vector<HitBone> hitBones; // the soldier template's skeletonCollisionBone records
 		// Seated or on a ladder: the seat's (the container's) system in
 		// place of the body's, and the height it was last at.

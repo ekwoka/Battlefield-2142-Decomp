@@ -196,7 +196,7 @@ void RemoteHudWorld::fill(const net::RemotePlayer& p, PlayerInfo& out) const
 	out.commander = p.commander;
 	out.rank = p.rank;
 	out.manDown = p.manDown; // the player networkable's 0x20 (+0xe0); ours below from our own state
-	out.firing = p.fire[0].on;
+	out.firing = p.local ? ownFiring : p.fire[0].on;
 	out.kit = objectOf(p.kitGhost);
 	// The seat (EnterVehicle's ghost, a PlayerControlObject of the vehicle's
 	// tree) and its vehicle (the root's ghost); ours from the control-object

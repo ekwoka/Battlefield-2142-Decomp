@@ -370,13 +370,15 @@ void GameAudio::tick(const Camera& given)
 // no round has left for longer than its fire interval.
 void GameAudio::weapons(const Camera& camera)
 {
-	const int local = m_round.localPlayer();
+	// A joined game's players are the HUD world's (the server's): our own
+	// shots are first person there too, and the triggers held are theirs.
+	const int local = localPlayer();
 	std::map<int, game::GameWorld::PlayerInfo> infos;
 	const auto info = [&](int player) -> const game::GameWorld::PlayerInfo* {
 		auto it = infos.find(player);
 		if (it == infos.end()) {
 			game::GameWorld::PlayerInfo p;
-			if (!m_round.playerInfo(player, p)) {
+			if (!playerInfo(player, p)) {
 				return nullptr;
 			}
 			it = infos.emplace(player, p).first;
@@ -406,7 +408,9 @@ void GameAudio::weapons(const Camera& camera)
 			const game::GameWorld::PlayerInfo* p = event.player >= 0 ? info(event.player) : nullptr;
 			// The fire component's mode (slot 0xdc): the hand weapon's or the
 			// seat gun's own (no fire.addFireRate: automatic).
-			fire.mode = p && !p->vehicle ? p->fireMode : event.fireMode >= 0 ? event.fireMode : 2;
+			// (A joined game's soldiers: the mode the client's run of the
+			// weapon fires in, GameWorld::animateRemoteSoldier.)
+			fire.mode = event.fireMode >= 0 ? event.fireMode : p && !p->vehicle ? p->fireMode : 2;
 			const int burst = weapon ? std::max(1, static_cast<int>(number(*weapon, "fire.burstSize", 3))) : 1;
 			fire.burstRounds = fire.mode == 0 ? 1 : fire.mode == 1 ? burst : std::max(1, p ? p->roundsInMag : 1);
 			fire.held = event.fireHeld;

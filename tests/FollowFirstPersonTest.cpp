@@ -35,6 +35,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -491,4 +492,74 @@ TEST(FollowFirstPerson_DemoPlaybackFollowsABot)
 	CHECK(w.weapon == data.rifle && w.rounds == roundsLeft && w.mags == -1 && w.gun == nullptr);
 	game::GameWorld::AbilityBarInfo bar;
 	CHECK(!hud.abilityBar(bar)); // his battery and gifts aren't sent
+}
+
+// A joined game's own soldier (PlayerCamera::Remote with the client's run
+// of its weapon, GameWorld::remoteWeapon): each new shot plays the first
+// person's fire and a reload its reload, as a local round's firearm does;
+// no shot without one (the fire input alone no longer fires it).
+TEST(FollowFirstPerson_JoinedOwnShotsAndReloadPlay)
+{
+	Field field;
+	FirstPersonData data(field);
+	if (!data.load(field)) {
+		return;
+	}
+	field.start();
+	const PlayerCamera::Loader load = data.loader();
+	field.world->setAnimationSystems(data.systems.get(), load);
+	const uint32_t soldier = field.objects.create(data.soldier, {10, 0, 10})->id();
+	PlayerCamera::Remote state;
+	state.alive = true;
+	state.soldier = soldier;
+	state.soldierTemplate = data.soldier;
+	state.weaponTemplate = data.rifle;
+	state.feet = {10, 0, 10};
+	state.weaponRun = true;
+	state.rounds = 4;
+	PlayerCamera camera(*field.world, *data.systems, load);
+	camera.setRemote([&state](PlayerCamera::Remote& me) {
+		me = state;
+		return true;
+	});
+	const auto playingNow = [&camera]() {
+		const std::vector<std::string> names = camera.playing();
+		return std::set<std::string>(names.begin(), names.end());
+	};
+	for (int i = 0; i < 30; ++i) {
+		camera.tick(1 / 30.0f);
+	}
+	const std::set<std::string> idle = playingNow();
+	CHECK(!idle.empty());
+	// The fire held, no shot counted: nothing new.
+	state.firing = true;
+	for (int i = 0; i < 3; ++i) {
+		camera.tick(1 / 30.0f);
+	}
+	CHECK(playingNow() == idle);
+	state.firing = false;
+	// A shot.
+	state.shots = 1;
+	state.rounds = 3;
+	camera.tick(1 / 30.0f);
+	const std::set<std::string> fired = playingNow();
+	bool fireNew = false;
+	for (const std::string& name : fired) {
+		fireNew = fireNew || !idle.count(name);
+	}
+	CHECK(fireNew);
+	for (int i = 0; i < 90; ++i) {
+		camera.tick(1 / 30.0f);
+	}
+	// A reload.
+	const std::set<std::string> before = playingNow();
+	state.reloading = true;
+	camera.tick(1 / 30.0f);
+	camera.tick(1 / 30.0f);
+	const std::set<std::string> reloading = playingNow();
+	bool reloadNew = false;
+	for (const std::string& name : reloading) {
+		reloadNew = reloadNew || (!before.count(name) && !fired.count(name));
+	}
+	CHECK(reloadNew);
 }

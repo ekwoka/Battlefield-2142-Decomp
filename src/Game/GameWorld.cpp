@@ -10400,8 +10400,9 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 	const physics::Vec3 feet {soldier->position().x, soldier->position().y, soldier->position().z};
 	const physics::Vec3 muzzle = feet + physics::Vec3 {0, eye, 0} + turnTo.transform({0, 0, 0.5f});
 	if (state.remoteFire && !remote.weaponName.empty()) {
+		int soundMode = -1; // the fire mode the Fire sound plays (GameAudio::weapons)
 		const auto round = [&](WeaponSoundEvent::Kind kind) {
-			m_weaponSounds.push_back({kind, state.player, object, remote.weaponName, muzzle});
+			m_weaponSounds.push_back({kind, state.player, object, remote.weaponName, muzzle, kind == WeaponSoundEvent::Fire ? soundMode : -1});
 			if (m_weaponSounds.size() > 256) {
 				m_weaponSounds.erase(m_weaponSounds.begin(), m_weaponSounds.end() - 256);
 			}
@@ -10417,7 +10418,26 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 		}
 		// The server's rounds while it fires (0x00595c60 hands them to the
 		// firearm's magazine list): a reload done there ends ours.
-		if (state.firing && state.rounds >= 0) {
+		if (state.predicted) {
+			// After our reload the server's state says the old rounds for up
+			// to a round trip: kept off until it rises (its reload done) or a
+			// second has gone.
+			if (remote.sinceOwnReload >= 0) {
+				remote.sinceOwnReload += seconds;
+				if (remote.sinceOwnReload > 1.0f || (state.rounds >= 0 && state.rounds > remote.serverRoundsWas)) {
+					remote.sinceOwnReload = -1;
+				}
+			}
+			if (remote.reloadLeft > 0 && state.rounds >= 0 && remote.serverRoundsWas >= 0 && state.rounds > remote.serverRoundsWas) {
+				remote.reloadLeft = 0; // the server's reload done: its magazine
+				remote.rounds = state.rounds;
+			}
+			if (state.rounds >= 0 && remote.sinceOwnReload < 0 && remote.reloadLeft <= 0
+				&& (state.rounds < remote.rounds || !state.firing)) {
+				remote.rounds = state.rounds;
+			}
+			remote.serverRoundsWas = state.rounds;
+		} else if (state.firing && state.rounds >= 0) {
 			if (state.rounds > remote.rounds) {
 				remote.reloadLeft = 0;
 			}
@@ -10430,6 +10450,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 		remote.presses = state.firePresses;
 		remote.wasFiring = state.firing;
 		const int mode = state.fireMode >= 0 ? state.fireMode : arm.fireRates.empty() ? kFireAutomatic : arm.fireRates.front();
+		soundMode = mode;
 		if (pressed && mode != kFireAutomatic) {
 			remote.burstLeft = mode == kFireBurst ? std::max(1, arm.burstSize) : 1;
 		}
@@ -10439,11 +10460,15 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			if (remote.reloadLeft <= 0) {
 				remote.reloadLeft = 0;
 				remote.rounds = arm.magSize > 0 ? arm.magSize : 1;
+				if (state.predicted) {
+					remote.sinceOwnReload = 0;
+				}
 			}
 		} else if (remote.nextRound <= 0 && remote.rounds != 0
 			&& (mode == kFireAutomatic ? state.firing : remote.burstLeft > 0)) {
 			input.pulses |= 1;
 			round(WeaponSoundEvent::Fire);
+			++remote.shots;
 			fireRemoteRound(remote, object, muzzle, turnTo, state.velocity);
 			remote.nextRound = arm.roundsPerMinute > 0 ? 60.0f / static_cast<float>(arm.roundsPerMinute) : 0.1f;
 			remote.burstLeft = std::max(0, remote.burstLeft - 1);
@@ -10463,6 +10488,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 	// see PlayerCamera::tick).
 	if (reloadingNow && !remote.reloadingWas) {
 		input.pulses |= 2;
+		++remote.reloads;
 	}
 	remote.reloadingWas = reloadingNow;
 	if (remote.body) {
@@ -10495,6 +10521,19 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 		held->setRotation(soldier->rotation());
 		held->setHidden(soldier->hidden());
 	}
+}
+
+bool GameWorld::remoteWeapon(uint32_t object, RemoteWeapon& out) const
+{
+	const auto it = m_remoteSoldiers.find(object);
+	if (it == m_remoteSoldiers.end() || it->second.weaponName.empty()) {
+		return false;
+	}
+	out.shots = it->second.shots;
+	out.reloads = it->second.reloads;
+	out.reloading = it->second.reloadLeft > 0;
+	out.rounds = it->second.rounds;
+	return true;
 }
 
 void GameWorld::removeRemoteSoldier(uint32_t object)
@@ -10670,7 +10709,7 @@ void GameWorld::explodeEffects(const physics::Vec3& at, const ProjectileSettings
 	ambientExplosion(at); // the triggers' event 8 (0x005a6e70)
 }
 
-void GameWorld::reloadRemoteSoldier(uint32_t object, int serverRounds)
+void GameWorld::reloadRemoteSoldier(uint32_t object, int serverRounds, int player)
 {
 	const auto it = m_remoteSoldiers.find(object);
 	if (it == m_remoteSoldiers.end() || it->second.weaponName.empty()) {
@@ -10692,7 +10731,7 @@ void GameWorld::reloadRemoteSoldier(uint32_t object, int serverRounds)
 	const world::Object* soldier = m_objects.find(object);
 	const physics::Vec3 at = soldier ? physics::Vec3 {soldier->position().x, soldier->position().y, soldier->position().z}
 									 : physics::Vec3 {};
-	m_weaponSounds.push_back({WeaponSoundEvent::Reload, -1, object, remote.weaponName, at});
+	m_weaponSounds.push_back({WeaponSoundEvent::Reload, player, object, remote.weaponName, at});
 	if (m_weaponSounds.size() > 256) {
 		m_weaponSounds.erase(m_weaponSounds.begin(), m_weaponSounds.end() - 256);
 	}

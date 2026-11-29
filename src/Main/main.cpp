@@ -7491,14 +7491,27 @@ int runGame(Options& options, Session& session)
 			const world::ObjectTemplate* weapon = nullptr;
 			float lastPitch = 0;
 		} remoteDeviation;
+		// Our soldier's fire and reload as each move takes them up (what the
+		// server steps; a replay's are the recording's): the client's run of
+		// its own weapon (GameWorld::animateRemoteSoldier) fires and reloads
+		// on them, as the exe's client steps its player with the input.
+		struct OwnMoves {
+			bool fire = false, reload = false;
+			uint32_t reloadPresses = 0, reloadsTaken = 0;
+			bool known = false;
+		} ownMoves;
 		g_remoteDeviation = -1;
 		if (session.client) {
-			session.client->onMoveSent = [&prediction, &carPrediction, &remoteDeviation, &playerCamera](const net::PlayerMove& move) {
+			session.client->onMoveSent = [&prediction, &carPrediction, &remoteDeviation, &playerCamera, &ownMoves](const net::PlayerMove& move) {
 				// The soldier as the move finds him, as the server's stepWeaponFeel reads him before the step.
 				const host::SoldierPrediction::Feel feel = prediction.step(move);
 				carPrediction.step(move);
 				remoteDeviation.inputs.stance.prone = feel.prone;
 				const game::SoldierInput in = net::soldierInputFromMove(move, remoteDeviation.inputs);
+				ownMoves.reloadPresses += in.reload && !ownMoves.reload;
+				ownMoves.fire = in.fire;
+				ownMoves.reload = in.reload;
+				ownMoves.known = true;
 				const world::ObjectTemplate* weapon = g_remoteHud && prediction.active() ? g_remoteHud->heldWeapon().weapon : nullptr;
 				if (weapon != remoteDeviation.weapon) {
 					remoteDeviation.weapon = weapon;
@@ -7768,6 +7781,14 @@ int runGame(Options& options, Session& session)
 				me.alive = ghost->health != 0;
 				me.soldier = soldier->id();
 				me.weapon = round.remoteSoldierWeapon(soldier->id()); // its third-person weapon (not in the eye's view)
+				// The client's run of its weapon (animateRemoteSoldier): its
+				// shots and reloads play in the first person.
+				if (game::GameWorld::RemoteWeapon run; round.remoteWeapon(soldier->id(), run)) {
+					me.weaponRun = true;
+					me.shots = run.shots;
+					me.reloading = run.reloading;
+					me.rounds = run.rounds;
+				}
 				me.soldierTemplate = soldier->objectTemplate();
 				const net::Vec3f feet = ownFeet();
 				me.feet = {feet.x, feet.y, feet.z};
@@ -8264,6 +8285,7 @@ int runGame(Options& options, Session& session)
 					remoteHud->hitIndicator = 0;
 				}
 				// Our tool's scan (the ReplenishingAmmoComp's update, here too).
+				remoteHud->ownFiring = ownMoves.known ? ownMoves.fire : remoteLook.fire;
 				remoteHud->stepAbility(1.0f / 30.0f, remoteLook.fire);
 			}
 			std::set<uint16_t> seen;
@@ -8544,10 +8566,29 @@ int runGame(Options& options, Session& session)
 					state.pose = remoteLook.stance == 2 ? game::SoldierPose::Prone
 						: remoteLook.stance == 1     ? game::SoldierPose::Crouch
 													 : game::SoldierPose::Stand;
-					// Our own: the fire held now (the server's rounds when it
-					// says it fires), no muzzle effects seen from inside.
-					state.firing = remoteLook.fire;
+					// Our own: the client runs its soldier's weapon from our
+					// input, as the exe's client steps its own player with it
+					// (0x00590c00) and hands the firearm what the server's own
+					// state says (0x00595d90 -> slot 0x68: the fire mode; the
+					// rounds and magazines, PlayerOwnState): the fire held now,
+					// the server's rounds and fire mode of the active group,
+					// no muzzle effects seen from inside (the first person's
+					// own, PlayerCamera). Its rounds are visual: the server's
+					// hit.
+					state.firing = ownMoves.known ? ownMoves.fire : remoteLook.fire;
 					state.firePresses = -1;
+					state.predicted = true;
+					state.rounds = -1;
+					state.fireMode = -1;
+					if (const net::ControlState* own = client.world().controlState(); own && own->hasOwn) {
+						for (const auto& g : own->own.weapons) {
+							if (g.active) {
+								state.rounds = g.ammo;
+								state.fireMode = g.value1fc;
+								break;
+							}
+						}
+					}
 					state.muzzleEffects = !playerCamera.insideView();
 				}
 				if (g_follow.active && p.id == g_follow.player) {
@@ -8573,6 +8614,31 @@ int runGame(Options& options, Session& session)
 				}
 				round.animateRemoteSoldier(found->second, state, 1.0f / 30.0f);
 				animated.insert(found->second);
+				if (p.local) {
+					// Our reload press (c_PIReload, the firearm's action 10 on
+					// the press, as the server's soldier takes it): our weapon
+					// reloads at once, unless reloading or full; the server's
+					// rounds follow when its reload is done.
+					if (ownMoves.reloadPresses != ownMoves.reloadsTaken) {
+						ownMoves.reloadsTaken = ownMoves.reloadPresses;
+						round.reloadRemoteSoldier(found->second, -1, p.id);
+					}
+					if (options.verbose) {
+						// Our weapon as the client runs it: a line when it changes.
+						static std::string shown;
+						game::GameWorld::RemoteWeapon run;
+						const bool known = round.remoteWeapon(found->second, run);
+						char line[220];
+						std::snprintf(line, sizeof line,
+							"own weapon %s: fire %d, server rounds %d mode %d; ours %d%s, %u shots, %u reloads",
+							state.weapon.c_str(), state.firing ? 1 : 0, state.rounds, state.fireMode, known ? run.rounds : -1,
+							known && run.reloading ? " reloading" : "", run.shots, run.reloads);
+						if (shown != line) {
+							shown = line;
+							std::printf("%.2f %s\n", gameLogic.elapsed, line);
+						}
+					}
+				}
 				// A reload pressed on the server (mask 0x10000): the weapon in
 				// its hands reloads (0x00590e10's message 10).
 				if (!p.local) {
