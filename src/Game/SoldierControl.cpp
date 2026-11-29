@@ -183,13 +183,10 @@ void SoldierControl::update(const SoldierInput& input, physics::SoldierBody& bod
 		m_minProne = stance::kMinProneTime;
 	}
 	m_lastPose = input.pose;
-	// The sprint (0x00645760 on the key's events, 0x006457f0 each tick from
-	// 0x0058d350): crouching or prone it can't (in a vehicle neither, but
-	// then this isn't called). Without the template's numbers, sprinting
-	// is the key.
-	// The zoomed weapon's speed index applies only when sprinting is off. The
-	// soldier cannot sprint while aiming, including the tick zoom starts.
-	const bool sprintInput = input.sprint && !m_zoomed;
+	// Retail's player input gate (0x004ce000) requires positive forward
+	// throttle before issuing sprint events. Track the gated input so holding
+	// Shift and then pressing forward sends a new request.
+	const bool sprintInput = input.sprint && input.throttle > 0 && !m_zoomed;
 	if (sprintInput) {
 		m_stamina.request(m_sprintHeld);
 	}

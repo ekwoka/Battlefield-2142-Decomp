@@ -12891,10 +12891,13 @@ template's `sprintDissipationTime`, `sprintRecoverTime`, `sprintLimit` and
 the player's ability modifiers; `0x006457f0` each tick from `0x0058d350`):
 sprinting drains it by the time over the dissipation time and ends when it
 is out, not asked for, crouching, prone or seated; otherwise it recovers by
-the time over the recovery time (none while `+0x408` runs) and a sprint
-asked for (`0x00645760`: the key's press; holding only keeps one going)
-starts at the limit or more. Rewritten in `game::SprintStamina`; the
-ability modifiers are 1.
+the time over the recovery time (none while `+0x408` runs). The player
+input gate (`0x004ce000`) requires positive forward throttle and either
+sprint trigger over 0.5. The transition into eligible input sends event
+0x2a to request a sprint at or above the limit, and continuing eligible
+input sends event 0x29 to maintain it (`0x00645760`). Losing eligibility
+stops the sprint after the current tick's drain. See `game::SoldierControl`
+and `game::SprintStamina`.
 
 **Water** (`0x006c28c0`): the feet's depth under the water level is the
 node's `+0x5c`. Deeper than 0.3 m (`0x00975eb8`) the water lifts by gravity

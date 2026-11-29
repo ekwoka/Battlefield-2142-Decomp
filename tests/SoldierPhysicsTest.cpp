@@ -72,6 +72,48 @@ TEST(SoldierPhysics_RunsAtThePoseSpeed)
 	CHECK(std::fabs(body.velocity.z) < 0.2f);
 }
 
+TEST(SoldierControl_SprintRequiresForwardInput)
+{
+	physics::SoldierBody body;
+	game::SoldierControl control;
+	control.stamina().configure(12, 17, 0.1f);
+	game::SoldierInput input;
+	input.sprint = true;
+
+	const auto checkNoSprint = [&](float throttle, float strafe) {
+		input.throttle = throttle;
+		input.strafe = strafe;
+		for (int tick = 0; tick < 30; ++tick) {
+			control.update(input, body);
+		}
+		CHECK(!control.stamina().sprinting());
+		CHECK(control.stamina().stamina() == 1);
+	};
+	checkNoSprint(0, 0);
+	checkNoSprint(-1, 0);
+	checkNoSprint(0, 1);
+
+	input.throttle = 1;
+	input.strafe = 0;
+	control.update(input, body);
+	CHECK(control.stamina().sprinting());
+	control.update(input, body);
+	const float sprintingStamina = control.stamina().stamina();
+	CHECK(sprintingStamina < 1);
+
+	input.throttle = 0;
+	control.update(input, body);
+	CHECK(!control.stamina().sprinting());
+	const float stoppedStamina = control.stamina().stamina();
+	CHECK(stoppedStamina < sprintingStamina); // retail drains once before clearing the flag
+	control.update(input, body);
+	CHECK(control.stamina().stamina() > stoppedStamina);
+
+	input.throttle = 1;
+	control.update(input, body);
+	CHECK(control.stamina().sprinting());
+}
+
 TEST(SoldierPhysics_ADSAndSprintAreMutuallyExclusiveAcrossTransitions)
 {
 	physics::SoldierBody body;
