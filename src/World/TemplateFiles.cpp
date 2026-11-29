@@ -2,6 +2,7 @@
 
 #include "Console/Console.h"
 #include "IO/File/FileManager.h"
+#include "ObjectTemplateManager.h"
 
 #include <algorithm>
 #include <map>
@@ -56,5 +57,7 @@ size_t loadObjectTemplates(Console& console, const io::FileManager& files, const
 	}
 	return scripts.size();
 }
+
+void createSunlight(ObjectTemplateManager& templates) { templates.create("LightSource", "sunlight"); }
 
 } // namespace dice::hfe::world

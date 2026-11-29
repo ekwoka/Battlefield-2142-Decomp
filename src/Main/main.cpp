@@ -4033,6 +4033,13 @@ int runGame(Options& options, Session& session)
 	run("Init.con");
 	session.moviesQueued = true;
 	run("Settings/RankSettings.con");
+	// The game logic's start-up script (0x004cbea0 runs it on the game
+	// logic's event 2): its "run Common/FreeCamera/Object.con" makes the
+	// FreeCamera templates MultiPlayerFreeCamera and defaultCamera, the
+	// first network-shared ids (0 and 1) before any level's. Left out,
+	// every template id was 3 under a retail server's (with "sunlight",
+	// below) and its CreateObjects named the wrong templates.
+	run("GameLogicInit.con");
 	// Remaster's widescreen HUD fix: its replacement PortedMenuShader.fx
 	// multiplies every HUD vertex's x by fAspectComp (12/16) about the
 	// screen's centre (the HUD in 4:3, pillarboxed), and its HudRotation.con
@@ -5089,6 +5096,10 @@ int runGame(Options& options, Session& session)
 		// archives, which may hold the track (Wake: levels/wake_island_2142/Music).
 		levelMusic(session.menuMusic, loadingTrack, sounds);
 		loadingStep(0.1f);
+		// 0x004d3450 -> game slot 0x2f8 (0x004cbd30), before "Loading
+		// Templates..": the LightSource "sunlight" (made once, found after),
+		// a network-shared id before the Objects/ templates'.
+		world::createSunlight(templates);
 		std::printf("%zu template scripts run from Objects/\n",
 			world::loadObjectTemplates(console, files, "Objects/", options.bots > 0));
 		loadingStep(0.5f);
@@ -5187,7 +5198,13 @@ int runGame(Options& options, Session& session)
 				}
 			}
 		};
-		if (const world::ObjectTemplate* t = templates.find(options.dumpTemplate)) {
+		if (options.dumpTemplate == "*") {
+			// Every template's network id in creation order (the numbering a
+			// server's CreateObject uses), with its type and file.
+			for (const auto& t : templates.templates()) {
+				std::printf("%u %s %s %s\n", t->id(), t->typeName().c_str(), t->name().c_str(), t->creationFile().c_str());
+			}
+		} else if (const world::ObjectTemplate* t = templates.find(options.dumpTemplate)) {
 			dump(*t, "", 0);
 		}
 		return 0;
