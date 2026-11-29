@@ -7271,6 +7271,130 @@ TEST(Vehicles_AdsSpikesPixelsOptIn)
 	SDL_Quit();
 }
 
+TEST(Vehicles_SuezWaterImpactAndTankWake)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		titantest::TitanLevel level(gameDir(), "Suez_Canal", 16, true, mod, false, nullptr, "gpm_coop");
+		CHECK(level.loaded && level.heightmaps.hasSea());
+		if (!level.loaded || !level.heightmaps.hasSea()) continue;
+		const float sea = level.heightmaps.seaWaterLevel();
+		const auto* terrain = level.heightmaps.primary();
+		const physics::Vec3 canal {140, sea, -220};
+		CHECK(terrain->heightAt(canal.x, canal.z) < sea - 0.5f);
+		CHECK(terrain->heightAt(canal.x, canal.z + 10) < sea - 0.5f);
+		level.world->setWaterLevel(sea);
+		level.world->effects().setWater(true, sea);
+		level.run(0.4f); // clear the per-projectile impact feedback's initial tick gate
+		CHECK(level.world->launchProjectile("eu_ar_rifleProjectile", canal + physics::Vec3 {0, 0.5f, 0}, {0, -90, 180}));
+		level.run(1 / 30.0f);
+		const auto& impacts = level.world->impacts();
+		CHECK(!impacts.empty());
+		if (!impacts.empty()) {
+			CHECK(impacts.back().material == 1 && std::fabs(impacts.back().point.y - sea) < 0.001f);
+			CHECK(std::fabs(impacts.back().point.z - canal.z - 1) < 0.05f);
+		}
+		CHECK(level.world->projectiles().size() == 1);
+		const auto& emitters = level.world->effects().emitterList();
+		CHECK(std::any_of(emitters.begin(), emitters.end(), [](const auto& system) {
+			return system->particleTemplate().forceToWaterSurface;
+		}));
+		CHECK(level.world->launchProjectile("eu_tank_Barrel_Projectile", canal + physics::Vec3 {0, 0.5f, 0}, {0, -90, 180}));
+		level.run(1 / 30.0f);
+		CHECK(level.world->projectiles().size() == 1); // the rifle round continues, the tank shell detonates
+		CHECK(impacts.size() == 2 && impacts.back().material == 1);
+
+		effects::EffectManager manager(level.templates);
+		manager.setWater(true, sea);
+		effects::ObjectEffects bundles(level.templates);
+		effects::ObjectEffects::ObjectState tank;
+		tank.id = 1;
+		tank.objectTemplate = level.templates.find("eu_tank");
+		tank.occupied = true;
+		CHECK(tank.objectTemplate);
+		for (int i = 0; i < 30; ++i) {
+			tank.position = canal + physics::Vec3 {0, 0.25f, i * 0.25f};
+			bundles.update({tank}, manager);
+			manager.update(1 / 30.0f);
+		}
+		int wakes = 0;
+		manager.forEachWorldGroup(canal + physics::Vec3 {0, 12, 4},
+			[&](const std::string& texture, bool, const std::vector<effects::WorldVertex>& vertices) {
+				if (texture.find("wake_tile") == std::string::npos) return;
+				++wakes;
+				CHECK(std::all_of(vertices.begin(), vertices.end(), [&](const auto& vertex) {
+					return std::fabs(vertex.position.y - sea - 0.13f) < 0.001f;
+				}));
+				CHECK(std::any_of(vertices.begin(), vertices.end(), [](const auto& vertex) {
+					return vertex.color[3] > 0.05f;
+				}));
+			});
+		std::fprintf(stderr, "  %s Suez: %d wake strips, %zu water impacts\n", mod, wakes, impacts.size());
+		CHECK(wakes == 1); // the reversed rear emitter has zero scale when driving forward
+	}
+}
+
+TEST(Vehicles_GrenadeWaterEffects)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		titantest::TitanLevel level(gameDir(), "Suez_Canal", 16, true, mod, false, nullptr, "gpm_coop");
+		CHECK(level.loaded && level.heightmaps.hasSea());
+		if (!level.loaded || !level.heightmaps.hasSea()) continue;
+		auto& world = *level.world;
+		const float sea = level.heightmaps.seaWaterLevel();
+		const physics::Vec3 canal {140, sea, -220};
+		CHECK(world.terrainHeight(canal.x, canal.z) < sea - 0.5f);
+		world.setWaterLevel(sea);
+		world.effects().setWater(true, sea);
+		const auto checkWaterFeedback = [&](const char* sound, float rippleHeight) {
+			const auto sounds = world.takeSounds();
+			CHECK(std::count_if(sounds.begin(), sounds.end(), [&](const auto& event) {
+				if (event.sound != sound) return false;
+				CHECK(std::fabs(event.position.y - sea - 0.05f) < 0.001f);
+				return true;
+			}) == 1);
+			const auto& emitters = world.effects().emitterList();
+			CHECK(std::count_if(emitters.begin(), emitters.end(), [&](const auto& emitter) {
+				return emitter->particleTemplate().texture.find("waterRipples") != std::string::npos
+					&& std::fabs(emitter->position().y - rippleHeight) < 0.001f;
+			}) == 1);
+		};
+		const char* blastTexture = std::string_view(mod) == "mods/bf2142" ? "exp_cloud06" : "anim_grenade2";
+		const auto hasBlast = [&](bool submerged) {
+			const auto& emitters = world.effects().emitterList();
+			return std::any_of(emitters.begin(), emitters.end(), [&](const auto& emitter) {
+				return emitter->particleTemplate().texture.find(blastTexture) != std::string::npos
+					&& (emitter->position().y < sea) == submerged;
+			});
+		};
+		const auto waitForFuse = [&] {
+			level.runUntil(3.0f, [&] { return world.projectilesInFlight() == 0; }, 1 / 30.0f);
+			CHECK(world.projectilesInFlight() == 0);
+		};
+		const char* grenade = "Unl_Grenade_Frag_Projectile";
+		CHECK(world.launchProjectile(grenade, canal + physics::Vec3 {0, 0.5f, 0}, {0, -4, 0}));
+		level.run(0.2f);
+		CHECK(world.projectilesInFlight() == 1);
+		if (!world.projectiles().empty()) CHECK(world.projectiles().front().position.y < sea);
+		checkWaterFeedback("S_HGR_Water_collision", sea + 0.05f);
+		CHECK(!hasBlast(true));
+		waitForFuse();
+		checkWaterFeedback("S_Water_Explo_Small", sea);
+		CHECK(hasBlast(true));
+
+		CHECK(world.launchProjectile(grenade, canal + physics::Vec3 {0, 80, 0}, {}));
+		waitForFuse();
+		const auto sounds = world.takeSounds();
+		CHECK(std::none_of(sounds.begin(), sounds.end(), [](const auto& event) {
+			return event.sound == "S_HGR_Water_collision" || event.sound == "S_Water_Explo_Small";
+		}));
+		CHECK(hasBlast(false));
+	}
+}
+
 TEST(Vehicles_CommanderGunshipExteriorPixelsOptIn)
 {
 	const char* output = std::getenv("BF2142_RENDER_TEST_DIR");

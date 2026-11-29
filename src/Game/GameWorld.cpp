@@ -3146,19 +3146,22 @@ static const std::string* materialImpactTemplate(const physics::MaterialManager*
 // - the heading turns by penetrationDeviation x (0.5 - U) along the
 //   round's right and up, U from a generator started at the tick count
 //   mod 0x3ff (*0x00a02e80); the speed is kept.
-// Water never stops the rewrite's rounds (they don't meet it), so the
-// liquid rule has no use here yet.
 bool GameWorld::penetrate(Projectile& p, const physics::CollisionWorld::Hit& hit, uint32_t hitObject, const Body* hitBody,
 	bool soldier)
 {
-	if (!m_materials || hitObject == 0) {
+	if (!m_materials) {
 		return false;
 	}
 	const physics::Material* surface = m_materials->find(hit.material);
 	if (!surface) {
 		return false;
 	}
-	const Penetration kind = game::penetration(*p.settings, *surface, true);
+	const Penetration kind = game::penetration(*p.settings, *surface, hitObject != 0);
+	if (kind == Penetration::Free && hitObject == 0) {
+		// Resume just under the surface (0x006c0713), so the rest of the
+		// tick's segment cannot skip a submerged obstacle.
+		p.position = hit.point - p.settings->collisionOffset - physics::Vec3 {0, 0.001f, 0};
+	}
 	if (kind != Penetration::Loss) {
 		return kind == Penetration::Free;
 	}
@@ -3349,7 +3352,7 @@ bool GameWorld::detonateHit(Projectile& p, const physics::Vec3& point, const phy
 	// gameLogic slot 0x114 (0x004cd100 -> 0x005a36d0) with the projectile's
 	// explosion material and the struck surface. This callback follows the
 	// normal end-effect path, so it adds the MaterialManager cell's effect and
-	// Sound template. A material is required; timed detonation has no hit cell.
+	// Sound template for the struck material.
 	if (p.settings->useMMOnEndEffect && m_materials && hitMaterial) {
 		const physics::MaterialCell* cell = m_materials->cell(
 			static_cast<uint32_t>(std::max(p.settings->explosionMaterial, 0)), *hitMaterial);
@@ -4765,6 +4768,16 @@ void GameWorld::stepProjectiles(float seconds)
 				} else {
 					explode(p.position, *p.settings, p.player, p.yaw);
 				}
+				if (p.settings->useMMOnEndEffect && p.settings->explosionMaterial >= 0 && m_ground.waterLevel) {
+					const float surface = m_ground.waterLevel(p.position.x, p.position.z);
+					const auto material = static_cast<uint32_t>(p.settings->explosionMaterial);
+					// Place the water feedback at the surface above the blast.
+					if (p.position.y < surface && terrainHeight(p.position.x, p.position.z) < surface
+						&& m_materials && m_materials->cell(material, kWaterDeepMaterial)) {
+						queueMaterialImpact(material, kWaterDeepMaterial, 0,
+							{p.position.x, surface, p.position.z}, {0, 1, 0});
+					}
+				}
 			}
 			continue;
 		}
@@ -5213,6 +5226,32 @@ void GameWorld::stepProjectiles(float seconds)
 			hitSoldier = 0;
 			hitBody = nullptr;
 			hitRound = &q;
+		}
+		// Both Point and RotationalPoint detect the exposed water surface
+		// (0x006c0560 and 0x006c0f90). Only Point uses it as a solid hit here.
+		const bool pointWaterHit = frontOnly && !p.settings->bounces;
+		const bool thrownWaterEntry = p.settings->rotationalPoint && p.settings->bounces;
+		if ((pointWaterHit || thrownWaterEntry) && m_ground.waterLevel) {
+			const float sea = m_ground.waterLevel(from.x, from.z);
+			if (from.y >= sea && to.y < sea) {
+				const float fraction = (from.y - sea) / (from.y - to.y);
+				const physics::Vec3 at = from + (to - from) * fraction;
+				if (fraction < best && terrainHeight(at.x, at.z) < sea) {
+					const physics::Vec3 surface {at.x, sea, at.z};
+					if (thrownWaterEntry) {
+						const uint32_t own = static_cast<uint32_t>(std::max(p.settings->material, 0));
+						if (m_materials && m_materials->cell(own, kWaterDeepMaterial)) {
+							queueMaterialImpact(own, kWaterDeepMaterial, 0, surface, {0, 1, 0});
+						}
+					} else {
+						best = fraction;
+						hit = {best, surface, {0, 1, 0}, kWaterDeepMaterial, 0};
+						hitObject = hitSoldier = 0;
+						hitBody = nullptr;
+						hitRound = nullptr;
+					}
+				}
+			}
 		}
 		// onlyDetonateOnMaterial within its time (0x005b4ff0): an object of
 		// another material that is no Titan's is destroyed on the server

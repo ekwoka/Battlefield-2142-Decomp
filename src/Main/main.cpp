@@ -6983,6 +6983,10 @@ int runGame(Options& options, Session& session)
 		// The effect bundles the world's objects carry (engines, exhausts,
 		// trails), following them (effects::ObjectEffects).
 		effects::EffectManager objectEffects(templates, 0x2f6b1d3u);
+		// The round can emit particles before the renderer's first frame,
+		// including all the simulation ticks for a scripted screenshot.
+		objectEffects.setWater(heightmaps.hasSea(), heightmaps.seaWaterLevel());
+		round.effects().setWater(heightmaps.hasSea(), heightmaps.seaWaterLevel());
 		effects::ObjectEffects objectEffectBundles(templates);
 		// Bone parts carry their bundles as the renderer draws them.
 		objectEffectBundles.setPartBone([&round](uint32_t object, const std::string& part, std::array<float, 16>& local) {
