@@ -6769,28 +6769,19 @@ int runGame(Options& options, Session& session)
 				}
 			});
 		});
-		// The kills seen since the last frame (players' counters), for the
-		// kill messages (0x00759bf0).
-		std::map<int, std::array<int, 3>> killCounts;
+		// Death counters tell us which players died this frame. Read each
+		// victim's recorded killer so simultaneous deaths are credited separately.
+		std::map<int, int> deathCounts;
 		const auto trackKills = [&] {
 			const auto players = round.playerList();
-			std::vector<int> victims, killers;
-			for (const auto& p : players) {
-				auto& seen = killCounts[p.id];
-				if (p.deaths > seen[1]) {
-					victims.push_back(p.id);
-				}
-				if (p.kills > seen[0] || p.teamKills > seen[2]) {
-					killers.push_back(p.id);
-				}
-				seen = {p.kills, p.deaths, p.teamKills};
-			}
 			game::GameWorld::PlayerInfo me;
 			round.playerInfo(round.localPlayer(), me);
-			for (const int victim : victims) {
-				game::GameWorld::PlayerInfo v, k;
-				round.playerInfo(victim, v);
-				const bool byOther = !killers.empty() && round.playerInfo(killers.front(), k) && k.id != victim;
+			for (const auto& v : players) {
+				if (v.deaths <= std::exchange(deathCounts[v.id], v.deaths)) {
+					continue;
+				}
+				game::GameWorld::PlayerInfo k;
+				const bool byOther = v.killer >= 0 && v.killer != v.id && round.playerInfo(v.killer, k);
 				std::string weapon;
 				if (byOther) {
 					const world::ObjectTemplate *vehicle = nullptr, *gun = nullptr;
@@ -6807,7 +6798,7 @@ int runGame(Options& options, Session& session)
 				if (byOther && k.id == round.localPlayer() && k.team != v.team && !k.commander) {
 					chat.addKillScore(v.name);
 				}
-				if (victim == round.localPlayer()) {
+				if (v.id == round.localPlayer()) {
 					chat.setKilledBy(byOther ? k.name : v.name);
 				}
 			}

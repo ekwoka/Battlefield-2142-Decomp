@@ -1049,25 +1049,53 @@ TEST(SoldierPhysics_RunOver)
 	CHECK(by == 0);
 }
 
-// The server's segment test (0x006c48c0): the origin's way crossing a face
-// of a soldier LOD from the front kills, even where the spheres pass (a
-// prone soldier under a wall 0.6 m up).
-TEST(SoldierPhysics_SegmentThroughAMeshKills)
+// A prone soldier can crawl below geometry that crosses the standing
+// origin. The same geometry must block a request to stand underneath it.
+TEST(SoldierPhysics_ProneClearsOverhang)
+{
+	for (const bool movingMesh : {false, true}) {
+		physics::CollisionWorld mesh;
+		mesh.addMesh(boxMesh({-2, 0.6f, 3}, {2, 1.5f, 5}), physics::CollisionUser::Soldier, {}, {});
+		physics::SoldierBody body;
+		body.position = {0, 1, 2.8f};
+		body.stance = 2;
+		if (movingMesh) {
+			physics::SoldierBody::Mover mover;
+			mover.mesh = &mesh;
+			mover.asleep = true;
+			body.movers = {mover};
+		} else {
+			body.world = &mesh;
+		}
+		body.step(1 / 30.0f, slope(0));
+		int killed = 0;
+		body.onCrushed = [&](uint32_t) { ++killed; };
+		body.velocity = {0, 0, 10};
+		for (int i = 0; i < 4; ++i) {
+			body.step(1 / 30.0f, slope(0));
+		}
+		CHECK(killed == 0);
+		CHECK(body.position.z > 3.5f && body.position.z < 4.5f);
+		CHECK(!body.hasStanceClearance(0));
+		body.position.z = 6;
+		CHECK(body.hasStanceClearance(0));
+	}
+}
+
+// A wall that reaches the prone sphere still stops a fast crawl.
+TEST(SoldierPhysics_ProneStopsAtSolidWall)
 {
 	physics::CollisionWorld world;
-	world.addMesh(wallFrom(0.6f), physics::CollisionUser::Soldier, {}, {});
+	world.addMesh(wallFrom(0), physics::CollisionUser::Soldier, {}, {});
 	physics::SoldierBody body;
-	body.position = {0, 1, 2.8f};
+	body.position = {0, 1, 2};
 	body.stance = 2;
 	body.world = &world;
-	body.step(1 / 30.0f, slope(0));
-	int killed = 0;
-	body.onCrushed = [&killed](uint32_t by) { killed += by == 0 ? 1 : 100; };
 	body.velocity = {0, 0, 10};
-	for (int i = 0; i < 10 && killed == 0; ++i) {
+	for (int i = 0; i < 10; ++i) {
 		body.step(1 / 30.0f, slope(0));
 	}
-	CHECK(killed == 1);
+	CHECK(body.position.z < 3);
 }
 
 // The run-over check's team filter (0x006c2e50's start): the soldier's

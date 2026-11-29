@@ -577,26 +577,52 @@ void SoldierBody::runOver()
 	}
 }
 
-// The server's segment test (0x006c48c0's end, game logic slot 0x144):
-// the origin's way from before the last integration to now, less each
-// moving object's own motion, crossing a face of an object's soldier LOD
-// from the front (collision mesh slot 22 0x006e5920 with LOD 2): the
-// soldier is killed (1000, no one credited).
+bool SoldierBody::hasStanceClearance(int nextStance) const
+{
+	const float currentTop = stance == 2 ? 2 * soldier::kRadius : soldier::stanceHeight(stance);
+	const float nextTop = nextStance == 2 ? 2 * soldier::kRadius : soldier::stanceHeight(nextStance);
+	if (nextTop <= currentTop) {
+		return true;
+	}
+	const Vec3 from = position + Vec3 {0, currentTop - soldier::kRadius - 1, 0};
+	const Vec3 to = position + Vec3 {0, nextTop - soldier::kRadius - 1, 0};
+	std::vector<SphereContact> contacts;
+	if (world) {
+		world->sweepSphere(from, to, soldier::kRadius * soldier::kSolveScale, contacts);
+	}
+	for (const Mover& mover : movers) {
+		if (!contacts.empty()) {
+			return false;
+		}
+		if (mover.mesh && !mover.ignoresThis) {
+			mover.mesh->sweepSphere(mover.rotation.untransform(from - mover.position),
+				mover.rotation.untransform(to - mover.position), soldier::kRadius * soldier::kSolveScale, contacts);
+		}
+	}
+	return contacts.empty();
+}
+
+// The server checks the path after the collision solve for tunnelling
+// (retail 0x006c48c0). While prone, trace the centre of the contact sphere:
+// retail's fixed origin can cross a low overhang that the sphere clears.
 void SoldierBody::segmentTest(float seconds)
 {
 	if (!server || !onCrushed) {
 		return;
 	}
-	const Vec3 way = position - m_lastPosition;
+	const Vec3 offset {0, stance == 2 ? soldier::kRadius - 1.0f : 0, 0};
+	const Vec3 from = m_lastPosition + offset;
+	const Vec3 to = position + offset;
+	const Vec3 way = to - from;
 	SphereContact contact;
-	if (world && lengthSquared(way) > 0 && world->segmentContact(m_lastPosition, position, contact)) {
+	if (world && lengthSquared(way) > 0 && world->segmentContact(from, to, contact)) {
 		onCrushed(0);
 		return;
 	}
 	for (const Mover& mover : movers) {
 		const Vec3 relative = way - mover.pointVelocity(mover.position) * seconds;
 		if (mover.mesh && lengthSquared(relative) > 0
-			&& mover.mesh->segmentContact(m_lastPosition, m_lastPosition + relative, mover.rotation, mover.position, contact)) {
+			&& mover.mesh->segmentContact(from, from + relative, mover.rotation, mover.position, contact)) {
 			onCrushed(0);
 			return;
 		}

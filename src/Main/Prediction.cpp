@@ -119,6 +119,8 @@ void SoldierPrediction::tick(const net::PlayerMove& move)
 	if (!m_round.ground().height || m_dead) {
 		return;
 	}
+	// The moving objects near it now (GameWorld::stepSoldier's broad phase).
+	m_round.soldierMovers(m_body.position, m_team, 0, m_object, m_body.movers);
 	// GameWorld::stepSoldier's pose rules: swimming (the response's +0xfa)
 	// takes the swimming pose and stops strafing.
 	if (m_body.swimming()) {
@@ -129,6 +131,14 @@ void SoldierPrediction::tick(const net::PlayerMove& move)
 			input.pose = game::SoldierPose::Stand;
 		}
 		input.pose = m_control.stancePose(input.pose, game::stance::waterTooDeep(m_body.position, m_round.ground()), input.jump);
+		const game::SoldierPose previous = m_control.pose();
+		if ((previous == game::SoldierPose::Prone && input.pose != previous)
+			|| (previous == game::SoldierPose::Crouch && input.pose == game::SoldierPose::Stand)) {
+			if (!m_body.hasStanceClearance(static_cast<int>(input.pose))) {
+				input.pose = previous;
+				input.jump = false;
+			}
+		}
 	}
 	m_body.stance = static_cast<int>(input.pose);
 	m_control.sprintStrafe = m_round.sprintStrafe();
@@ -136,8 +146,6 @@ void SoldierPrediction::tick(const net::PlayerMove& move)
 	if (m_battery >= 0) {
 		m_battery = std::min(1.0f, m_battery + m_batteryRate * kTick);
 	}
-	// The moving objects near it now (GameWorld::stepSoldier's broad phase).
-	m_round.soldierMovers(m_body.position, m_team, 0, m_object, m_body.movers);
 	m_body.step(kTick, m_round.ground());
 }
 
