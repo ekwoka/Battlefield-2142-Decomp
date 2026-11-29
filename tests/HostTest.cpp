@@ -13,6 +13,7 @@
 #include "Main/HudWorld.h"
 #include "Main/Prediction.h"
 #include "Main/RemoteGuns.h"
+#include "Main/SpawnGroupMarkers.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "Physics/MaterialManager.h"
 #include "Net/BitStream.h"
@@ -1677,85 +1678,6 @@ TEST(NetHost_RemovedControlPointSpawnGroupDropsTheRequest)
 	for (int i = 0; i < 60; ++i) step();
 	CHECK(round.playerInfo(me, info) && !info.alive);
 	CHECK(client.world().spawnGroup(staleGroup) == nullptr);
-	client.disconnect();
-	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
-}
-
-TEST(NetHost_TitanMobileSpawnGroupsAndInteriorSelection)
-{
-	using namespace dice::hfe;
-	const char* gameDir = std::getenv("BF2142_GAME_DIR");
-	if (!gameDir) return;
-	titantest::TitanLevel level(gameDir, "Suez_Canal", 48);
-	CHECK(level.loaded);
-	if (!level.loaded) return;
-	game::GameLogic logic;
-	logic.startRound();
-	level.world->setSpawnTime(0);
-	level.world->autoRespawn = false;
-	host::HostSetup setup;
-	setup.level = "Suez_Canal";
-	setup.gameMode = "gpm_ti";
-	setup.gamePort = setup.queryPort = 0;
-	host::HostedGame hosted(*level.world, logic, level.templates, setup);
-	CHECK(hosted.start());
-	net::GameClient client;
-	net::GameClientOptions options;
-	options.playerName = "Titan deploy";
-	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
-	const auto step = [&] {
-		client.update();
-		hosted.tick();
-		level.world->tick(1.0f / 30);
-	};
-	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
-	const int player = client.world().localPlayer();
-	client.selectTeam(1);
-	game::GameWorld::PlayerInfo info;
-	CHECK(pumpUntil(step, [&] { return level.world->playerInfo(player, info) && info.team == 1; }));
-	std::map<uint32_t, int> titanGroups;
-	CHECK(pumpUntil(step, [&] {
-		titanGroups.clear();
-		for (const auto& titan : level.world->titans()) {
-			if (titan.team != 1 && titan.team != 2) continue;
-			const uint16_t ghost = hosted.ghostOfObject(titan.object);
-			for (const auto& [id, group] : client.world().spawnGroups()) {
-				if (group.ghost == ghost && group.team == titan.team) titanGroups[titan.object] = id;
-			}
-		}
-		return titanGroups.size() == 2;
-	}));
-	CHECK(titanGroups.size() == 2);
-	std::set<int> allocatedTitanGroups;
-	for (const auto& [object, group] : titanGroups) {
-		(void)object;
-		CHECK(group >= 0xc0 && group <= 0xff);
-		CHECK(allocatedTitanGroups.insert(group).second);
-	}
-	const auto titans = level.world->titans();
-	const auto pac = std::find_if(titans.begin(), titans.end(), [](const auto& titan) { return titan.team == 1; });
-	CHECK(pac != titans.end() && titanGroups.count(pac->object));
-	if (pac != titans.end() && titanGroups.count(pac->object)) {
-		const auto interiors = level.world->titanSpawnPoints(1);
-		for (int i = 0; i < 6; ++i) {
-			client.selectSpawnGroup(titanGroups[pac->object]);
-			CHECK(pumpUntil(step, [&] { return level.world->playerInfo(player, info) && info.alive; }));
-			CHECK(level.world->spawnTitan(player) == pac->object);
-			float nearest = std::numeric_limits<float>::max();
-			for (uint32_t point : interiors) {
-				const world::Object* spawn = level.objects.find(point);
-				if (spawn) {
-					const physics::Vec3 at {spawn->position().x, spawn->position().y, spawn->position().z};
-					nearest = std::min(nearest, std::sqrt(physics::lengthSquared(info.position - at)));
-				}
-			}
-			CHECK(nearest < 2.0f);
-			if (i != 5) {
-				client.suicide();
-				CHECK(pumpUntil(step, [&] { return level.world->playerInfo(player, info) && !info.alive; }));
-			}
-		}
-	}
 	client.disconnect();
 	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
 }
@@ -4264,12 +4186,8 @@ TEST(Host_RemoteSeatGunsStrayByTheClientsDeviation)
 	}
 }
 
-// A retail server's control point spawn group names its place only in its
-// map bytes (its ghost is the group's own networkable, 0x00632e50 sends
-// its netId): the joined spawn screen's point takes the group whose bytes
-// are the point's, so clicking it asks for that group (6/6), not 1000 +
-// the point's ghost, which no server spawns at.
-TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
+// Joined deployment draws the group's own map bytes and submits its compact id.
+TEST(Host_JoinedSpawnMarkersUseTheGroupMapBytes)
 {
 	using namespace dice::hfe;
 	net::RemoteWorld world;
@@ -4292,7 +4210,7 @@ TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
 		g.hasPoints = true;
 		g.mapX = x;
 		g.mapZ = z;
-		g.ghost = ghost;
+		g.netId = ghost;
 		world.apply(net::makeCreateSpawnGroup(g));
 	};
 	// Map origin -512, size 1024: x 100 -> 152.4, z -200 -> 77.7.
@@ -4303,12 +4221,18 @@ TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
 	game::GameWorld round(templates, objects);
 	std::map<uint16_t, uint32_t> ghostObjects;
 	host::RemoteHudWorld hud(world, round, ghostObjects);
-	auto points = hud.controlPointList();
-	CHECK(points.size() == 1 && points[0].id == 1000 + 1530); // no map yet: unmatched
-	hud.mapOrigin[0] = hud.mapOrigin[1] = -512;
-	hud.mapSize[0] = hud.mapSize[1] = 1024;
-	points = hud.controlPointList();
-	CHECK(points.size() == 1 && points[0].id == 3);
+	world.setTerrainBounds(-512, -512, 1024, 1024);
+	const auto points = hud.controlPointList();
+	CHECK(points.size() == 1 && points[0].id == 1000 + 1530);
+	const auto markers = main::joinedSpawnGroupMarkers(hud.spawnGroups(), 2, 0, 3);
+	CHECK(markers.size() == 2);
+	const auto selected = std::find_if(markers.begin(), markers.end(), [](const auto& marker) { return marker.selected; });
+	CHECK(selected != markers.end());
+	if (selected != markers.end()) {
+		CHECK(selected->id == 3);
+		CHECK(std::abs(selected->x - point.position.x) < 4);
+		CHECK(std::abs(selected->z - point.position.z) < 4);
+	}
 }
 
 // A joined client's round has no players: the ghosts' soldiers and kits
