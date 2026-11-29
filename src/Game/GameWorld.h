@@ -4349,6 +4349,7 @@ private:
 	bool startRagDoll(Player& victim, bool thrown = false);
 	void stepRagDoll(Player& player, float seconds);
 	anim::RagDollWorld ragDollWorld(const anim::Vec& middle) const;
+	physics::Mat3 placeSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat);
 	void poseSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat, float seconds);
 	void stepControlPoints(float seconds);
 	void createFlagObjects(ControlPoint& point);
