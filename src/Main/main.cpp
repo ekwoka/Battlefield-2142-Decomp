@@ -7886,6 +7886,10 @@ int runGame(Options& options, Session& session)
 			});
 		}
 		std::map<uint16_t, uint32_t> ragdollUpdates; // ghost -> the ragdoll update last applied
+		// Seated soldiers' ghosts -> their last positionTick while seated (a
+		// retail server sends a seated soldier's ghost nothing): out of the
+		// seat, the soldier stays at the seat's place until a newer one.
+		std::map<uint16_t, uint32_t> seatedSoldierTick;
 		std::map<uint16_t, uint32_t> projectileUpdates; // a projectile ghost -> the update last applied to its round
 		// A Titan's ghost carries no velocity (its SimpleObject writer,
 		// 0x005ff5d0, skips the node's vectors for a Titan, 0x00561d90): the
@@ -8432,8 +8436,20 @@ int runGame(Options& options, Session& session)
 						if (titanSynced) {
 							at = object->position();
 						}
-						object->setPosition(at);
-						object->setRotation(turned);
+						// A soldier out of his seat stays where it had him (its
+						// place, its turn) until his ghost sends a place again:
+						// the one it holds is from before he sat down.
+						bool keep = false;
+						if (const auto sat = seatedSoldierTick.find(ghost.ghost); sat != seatedSoldierTick.end()) {
+							keep = !predicted && ghost.positionTick <= sat->second; // (ours: where the prediction has him)
+							if (!keep) {
+								seatedSoldierTick.erase(sat);
+							}
+						}
+						if (!keep) {
+							object->setPosition(at);
+							object->setRotation(turned);
+						}
 						if (ghost.kind != net::NetworkableKind::Soldier) {
 							physics::Vec3 v = ghost.hasVelocity
 								? physics::Vec3 {ghost.velocity.x, ghost.velocity.y, ghost.velocity.z}
@@ -8556,6 +8572,23 @@ int runGame(Options& options, Session& session)
 						round.animateRemoteSeated(found->second, vehicle->second, seatGhost->part, bodyYaw, 1.0f / 30.0f,
 							seatGhost->seatDucking);
 						animated.insert(found->second);
+						seatedSoldierTick[ghost] = body->positionTick;
+						if (options.verbose) {
+							// Where the seated are drawn: a line a second each.
+							static std::map<int, int> shownAt;
+							const int second = static_cast<int>(gameLogic.elapsed);
+							const world::Object* drawn = objects.find(found->second);
+							const world::Object* carrier = objects.find(vehicle->second);
+							if (drawn && carrier && shownAt[p.id] != second) {
+								shownAt[p.id] = second;
+								const world::Vec3 a = drawn->position(), b = carrier->position();
+								std::printf("seated %s%s: %s seat %d, soldier at %.1f/%.1f/%.1f%s, vehicle at %.1f/%.1f/%.1f (%.1f m)\n",
+									p.name.c_str(), p.local ? " (us)" : "",
+									carrier->objectTemplate() ? carrier->objectTemplate()->name().c_str() : "?", seatGhost->part, a.x,
+									a.y, a.z, drawn->hidden() ? " hidden" : "", b.x, b.y, b.z,
+									std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)));
+							}
+						}
 						// The seat's guns from the player's fire states (the
 						// client's 0x00590e10 -> 0x004cc7a0: the control
 						// object's input): their rounds' sound and muzzle
@@ -8581,6 +8614,10 @@ int runGame(Options& options, Session& session)
 							gunner.presses = -1;
 						}
 						gunners.push_back(gunner);
+					} else {
+						// His vehicle isn't here (out of our scope): nor is he.
+						round.animateRemoteSeated(found->second, 0, -1, 0, 1.0f / 30.0f);
+						animated.insert(found->second);
 					}
 					continue;
 				}
@@ -8811,6 +8848,7 @@ int runGame(Options& options, Session& session)
 					round.removeRemoteRagDoll(it->second);
 					round.removeRemoteSoldier(it->second);
 					ragdollUpdates.erase(it->first);
+					seatedSoldierTick.erase(it->first);
 					objects.remove(it->second);
 					it = ghostObjects.erase(it);
 				} else {

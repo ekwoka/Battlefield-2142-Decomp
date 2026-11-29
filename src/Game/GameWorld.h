@@ -5320,6 +5320,9 @@ private:
 	bool openParachute(Player& player);
 	// The rider's tick in place of a seat's (stepSoldier).
 	void rideParachute(Player& player, world::Object& soldier, Body& body, float seconds);
+	// A (personal) parachute's one seat as its seatInformation and
+	// seatAnimationSystem give it: the rider hangs under the parachute itself.
+	SeatLayout parachuteSeat(const world::ObjectTemplate& parachute) const;
 	void stepParachutes(float seconds);
 	// The Parachute's collision handler (0x005cf750) before the
 	// PlayerControlObject's: the landing.

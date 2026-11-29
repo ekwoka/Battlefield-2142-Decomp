@@ -10231,11 +10231,19 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 {
 	RemoteSoldier* started = startRemoteSoldier(object);
 	world::Object* soldier = m_objects.find(object);
-	const world::Object* carrier = m_objects.find(vehicle);
-	if (!started || !soldier || !carrier || !carrier->objectTemplate()) {
+	const world::Object* carrier = vehicle ? m_objects.find(vehicle) : nullptr;
+	if (!started || !soldier) {
 		return;
 	}
 	RemoteSoldier& remote = *started;
+	if (!carrier || !carrier->objectTemplate()) {
+		// The vehicle isn't here (out of our scope: 0x0057bb10 hides its
+		// tree, the seat's soldier with it): neither is he.
+		remote.hiddenBySeat = true;
+		soldier->setHidden(true);
+		remote.worldPose.clear();
+		return;
+	}
 	// The weapon is put away in a seat (0x005878b0).
 	if (remote.weaponObject) {
 		m_objects.remove(remote.weaponObject);
@@ -10248,9 +10256,55 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	const SeatLayout* seat = seatIndex >= 0 && static_cast<size_t>(seatIndex) < layout.seats.size()
 		? &layout.seats[static_cast<size_t>(seatIndex)]
 		: nullptr;
+	// A personal parachute's rider hangs under it, shown (rideParachute's seat).
+	SeatLayout chute;
+	if (sameName(carrier->objectTemplate()->typeName(), "Parachute") && number(*carrier->objectTemplate(), "isPod", 0) == 0) {
+		chute = parachuteSeat(*carrier->objectTemplate());
+		seat = &chute;
+	}
+	// 0x00587a30: Ry(+0x25c) x the seat's matrix (the seat's turn on the
+	// vehicle's), the seat riding the turret that carries it (seatMount:
+	// the carrier seat's yaw bundle about its pivot, the bundle's turn as
+	// its ghost's RotationalBundle networkable has it, read 0x00602070).
+	SeatMount mounted;
+	if (seat && seat->seatAnchor.yawSeat >= 0 && static_cast<size_t>(seat->seatAnchor.yawSeat) < layout.seats.size()) {
+		const SeatLayout& turret = layout.seats[static_cast<size_t>(seat->seatAnchor.yawSeat)];
+		world::Vec3 offset, turn;
+		if (!turret.yawBundle.empty() && seatPartPose(vehicle, turret.yawBundle, offset, turn, true)) {
+			mounted.turn = physics::Mat3::fromYawPitchRoll({turn.x, 0, 0});
+			mounted.at = turret.yawPivot - mounted.turn.transform(turret.yawPivot);
+		}
+	}
+	// The bone part it rides (the mechs' torsospring), as the client's own
+	// bundle animation poses it (animateRemoteVehicle).
+	if (seat) {
+		boneMount(vehicle, seat->seatAnchor, mounted);
+	}
+	const physics::Mat3& mount = mounted.turn;
+	const world::Vec3& turned = carrier->rotation();
+	const physics::Mat3 hull = physics::Mat3::fromYawPitchRoll({turned.x, turned.y, turned.z});
+	const physics::Mat3 rotation = physics::Mat3::fromYawPitchRoll({bodyYaw, 0, 0})
+		* physics::Mat3::fromYawPitchRoll(seat ? seat->rotation : physics::Vec3 {}) * mount * hull;
+	// The place is the seat's: a seated soldier is the seat's child
+	// (0x005cdd60 hangs him under the seat's object at its place), and a
+	// retail server sends his ghost no update while he sits (T6: player
+	// 230's soldier ghost 796, none from his EnterVehicle to his
+	// ExitVehicle 18 s later; the seat's ghost 929, 52). As poseSeated: the
+	// seat's point on the vehicle, the model a metre under it in the seat's
+	// frame. The vehicle object stands where its ghost (or our prediction)
+	// put it this frame.
+	const physics::Vec3 hullAt {carrier->position().x, carrier->position().y, carrier->position().z};
+	const physics::Vec3 at = hullAt + hull.transform(mounted.place(seat ? seat->position : physics::Vec3 {}))
+		+ rotation.transform({0, -1, 0});
+	soldier->setPosition({at.x, at.y, at.z});
+	const physics::Vec3 ypr = rotation.yawPitchRoll();
+	soldier->setRotation({ypr.x, ypr.y, ypr.z});
+	remote.lastYaw = ypr.x;
 	const std::string path = seat ? seat->animationSystem : std::string();
-	if (!remoteSeatSystem(remote, path)) {
-		// No seatAnimationSystem: the sitter isn't shown (poseSeated).
+	// A seat that doesn't show its sitter (no seatInformation object: the
+	// enter disables him, updateFlags (1, 0)) or has no seatAnimationSystem:
+	// he isn't drawn (poseSeated).
+	if (!seat || !seat->seatShown || !remoteSeatSystem(remote, path)) {
 		remote.hiddenBySeat = true;
 		soldier->setHidden(true);
 		remote.worldPose.clear();
@@ -10260,28 +10314,6 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 		remote.hiddenBySeat = false;
 		soldier->setHidden(false);
 	}
-	// 0x00587a30: Ry(+0x25c) x the seat's matrix (the seat's turn on the
-	// vehicle's), the seat riding the turret that carries it (seatMount:
-	// the carrier seat's yaw bundle about its pivot, the bundle's turn as
-	// its ghost's RotationalBundle networkable has it, read 0x00602070).
-	SeatMount mounted;
-	if (seat->seatAnchor.yawSeat >= 0 && static_cast<size_t>(seat->seatAnchor.yawSeat) < layout.seats.size()) {
-		const SeatLayout& turret = layout.seats[static_cast<size_t>(seat->seatAnchor.yawSeat)];
-		world::Vec3 offset, turn;
-		if (!turret.yawBundle.empty() && seatPartPose(vehicle, turret.yawBundle, offset, turn, true)) {
-			mounted.turn = physics::Mat3::fromYawPitchRoll({turn.x, 0, 0});
-		}
-	}
-	// The bone part it rides (the mechs' torsospring), as the client's own
-	// bundle animation poses it (animateRemoteVehicle).
-	boneMount(vehicle, seat->seatAnchor, mounted);
-	const physics::Mat3& mount = mounted.turn;
-	const world::Vec3& turned = carrier->rotation();
-	const physics::Mat3 rotation = physics::Mat3::fromYawPitchRoll({bodyYaw, 0, 0})
-		* physics::Mat3::fromYawPitchRoll(seat->rotation) * mount * physics::Mat3::fromYawPitchRoll({turned.x, turned.y, turned.z});
-	const physics::Vec3 ypr = rotation.yawPitchRoll();
-	soldier->setRotation({ypr.x, ypr.y, ypr.z});
-	remote.lastYaw = ypr.x;
 	// The seat's LookAroundTrigger: the body's turn / 360 (poseSeated).
 	anim::AnimationInput look;
 	look.lookAroundY = std::clamp(std::remainder(bodyYaw / 360.0f, 2.0f), -1.0f, 1.0f);

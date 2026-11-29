@@ -3069,6 +3069,38 @@ TEST(RagDoll_RemoteSoldierSeatedAndOnLadder)
 	CHECK(game.world->remoteSoldierWeapon(id) == 0); // put away
 	CHECK(!ghost->hidden());
 	CHECK(std::abs(std::remainder(ghost->rotation().x - 30, 360.0f)) < 0.5f);
+	// At the seat (a seated soldier's ghost gets no update: he is the seat's
+	// child): its point on the car, the model a metre under it; and with
+	// the car as it drives off.
+	const auto offCar = [&](const world::Vec3& car) {
+		const world::Vec3 s = ghost->position();
+		return std::make_pair(std::hypot(s.x - car.x, s.z - car.z), s.y - car.y);
+	};
+	CHECK(std::abs(offCar({3, 1, 0}).first - 0.4f) < 0.01f && std::abs(offCar({3, 1, 0}).second + 0.5f) < 0.01f);
+	game.objects.find(vehicle)->setPosition({40, 3, -20});
+	game.world->animateRemoteSeated(id, vehicle, 0, 0, 1 / 30.0f);
+	CHECK(std::abs(offCar({40, 3, -20}).first - 0.4f) < 0.01f && std::abs(offCar({40, 3, -20}).second + 0.5f) < 0.01f);
+	// His vehicle out of our scope (no object): not drawn.
+	game.world->animateRemoteSeated(id, 0, 0, 0, 1 / 30.0f);
+	CHECK(ghost->hidden());
+	game.objects.find(vehicle)->setPosition({3, 1, 0});
+	// Under a personal parachute (its seatInformation names the parachute
+	// itself, 0/-1.95/0 under it): shown, hanging there as it drifts.
+	world::ObjectTemplate* chuteTemplate = game.templates.create("Parachute", "test_parachute");
+	CHECK(chuteTemplate != nullptr);
+	if (chuteTemplate) {
+		chuteTemplate->settings()["seatInformation"] = "Test_Parachute 0/-1.95/0 0/0/0";
+		chuteTemplate->settings()["seatAnimationSystem"] = "Objects/Vehicles/Common/Animations/3p_parachute_animSys.inc";
+	}
+	if (chuteTemplate) {
+		const uint32_t chute = game.objects.create(chuteTemplate, {20, 60, 20})->id();
+		game.world->animateRemoteSeated(id, chute, 0, 0, 1 / 30.0f);
+		CHECK(!ghost->hidden() && std::abs(ghost->position().y - (60 - 1.95f - 1)) < 0.05f);
+		game.objects.find(chute)->setPosition({25, 50, 20});
+		game.world->animateRemoteSeated(id, chute, 0, 0, 1 / 30.0f);
+		CHECK(std::abs(ghost->position().y - (50 - 1.95f - 1)) < 0.05f && std::abs(ghost->position().x - 25) < 0.2f);
+		game.objects.remove(chute);
+	}
 	if (seated.size() > 9 && standing.size() > 9) {
 		std::fprintf(stderr, "  remote seated: hips %.2f knees %.2f (standing %.2f %.2f)\n", height(seated, 1),
 			height(seated, 2), height(standing, 1), height(standing, 2));
