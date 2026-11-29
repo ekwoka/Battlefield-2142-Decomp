@@ -600,8 +600,6 @@ void GameWorld::launchUavDrone(int team, const physics::Vec3& at)
 	}
 	CommanderTeam& side = m_commanders[team];
 	side.uavDrone = placed->id();
-	side.uavYawRate = rate;
-	side.uavSpeed = speed;
 	side.uavTurnRate = std::fabs(rate);
 	side.uavCircle = side.uavTurnRate > 0 ? speed / side.uavTurnRate : 0;
 	side.uavCentre = {at.x + radius - side.uavCircle, height, at.z};
@@ -641,23 +639,12 @@ void GameWorld::flyUavDrones(float seconds)
 			removeUavDrone(team);
 			continue;
 		}
-		// eu_drone is a mobile Mesh node (hasMobilePhysics 1, physicsType
-		// Mesh): 0x005a1f70 sets its node's angular velocity (slot 0x6c,
-		// 0x006c9530) to (0, +0x188, 0) and its velocity (slot 0x5c,
-		// 0x006c5a90) to its forward (the matrix's third row, slot 0x34)
-		// x uavVehicleSpeed, and the node's own step moves it, gravity
-		// and all; so the body the rounds meet is where the drone flies.
-		// It does so for a wreck too, until the armour removes it
-		// (timeToStayAsWreck 0: at once).
-		if (Body* body = findBody(side.uavDrone)) {
-			body->body.angularVelocity = {0, side.uavYawRate, 0};
-			body->body.velocity = body->body.rotation.rows[2] * side.uavSpeed;
-			continue;
-		}
-		if (m_files && number(*drone->objectTemplate(), "hasMobilePhysics", 0) != 0) {
+		Body* body = findBody(side.uavDrone);
+		if (!body && m_files && number(*drone->objectTemplate(), "hasMobilePhysics", 0) != 0) {
 			continue; // its node comes at the next addBodies
 		}
-		// Without physics: the same circle, placed.
+		// Commander UAVs are excluded from generic physics movement. Advance
+		// the world object and its collision body on the same orbit.
 		if (drone->destroyed()) {
 			removeUavDrone(team);
 			continue;
@@ -669,7 +656,7 @@ void GameWorld::flyUavDrones(float seconds)
 		const float yaw = std::atan2(-s, c) * 57.29578f;
 		// The commander supplies the flight motion before the soldier and
 		// projectile collision passes. Their meshes use the same pose.
-		if (Body* body = findBody(side.uavDrone)) {
+		if (body) {
 			const float speed = side.uavCircle * side.uavTurnRate;
 			body->lastPosition = body->body.position;
 			body->body.position = at;
