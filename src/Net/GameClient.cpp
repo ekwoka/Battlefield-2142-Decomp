@@ -25,6 +25,8 @@ bool GameClient::connect(const std::string& host, uint16_t port, const GameClien
 	m_playerInfoSent = false;
 	m_moves.clear();
 	m_moveIndex = 0;
+	m_look[0] = m_look[1] = 0;
+	m_kitSent = -1000;
 	m_levelsAnswered = 0;
 	m_levelsLoaded = 0;
 	m_replay = false;
@@ -147,6 +149,10 @@ void GameClient::playCapture(std::vector<CaptureRecord> records, bool paced, con
 	m_playerInfoSent = false;
 	m_moves.clear();
 	m_moveIndex = 0;
+	m_look[0] = m_look[1] = 0;
+	m_kitSent = -1000;
+	m_replayMoveNext = 0;
+	m_replayHeldSince.reset();
 	m_levelsAnswered = 0;
 	m_levelsLoaded = 0;
 	m_replayRecords = std::move(records);
@@ -207,15 +213,31 @@ bool GameClient::update()
 		const auto elapsed = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 			std::chrono::steady_clock::now() - m_replayStart).count());
 		bool handed = false;
-		while (m_replayNext < m_replayRecords.size()) {
+		// The recorded client's LoadComplete waits for ours: the server's
+		// data after it answered that client's loaded level, and a slower
+		// load here would otherwise get it all at once. The clock stops
+		// meanwhile.
+		const auto now = std::chrono::steady_clock::now();
+		const bool loading = answerLoadAfterLevel && m_levelsLoaded < m_world.levelsReceived();
+		if (m_replayHeldSince && !loading) {
+			m_replayStart += now - *m_replayHeldSince;
+			m_replayHeldSince.reset();
+		}
+		while (m_replayNext < m_replayRecords.size() && !m_replayHeldSince) {
 			const CaptureRecord& r = m_replayRecords[m_replayNext];
 			if (!r.outgoing && (m_replayPaced ? r.milliseconds - first > elapsed : handed)) {
+				break;
+			}
+			if (r.outgoing && loading && carriesLoadComplete(r.datagram)) {
+				m_replayHeldSince = now;
 				break;
 			}
 			++m_replayNext;
 			if (!r.outgoing) {
 				handed = true;
 				m_connection.inject(r.datagram, onData);
+			} else {
+				replayMoves(r.datagram);
 			}
 		}
 		// Paced, the session lasts as long as it was recorded (a server gone
@@ -457,6 +479,69 @@ void GameClient::answerMessage(const GameEvent& event)
 	}
 }
 
+namespace {
+
+// A data packet's payload (after its 16-bit length), empty when the
+// datagram isn't one.
+std::vector<uint8_t> dataPayload(const std::vector<uint8_t>& datagram)
+{
+	ConnectedPacket packet;
+	BitReader type(datagram.data(), datagram.size());
+	if (datagram.empty() || type.read(4) != 15 || !readConnectedPacket(datagram, packet) || packet.payload.size() < 2) {
+		return {};
+	}
+	return std::vector<uint8_t>(packet.payload.begin() + 2, packet.payload.end());
+}
+
+} // namespace
+
+bool GameClient::carriesLoadComplete(const std::vector<uint8_t>& datagram)
+{
+	const std::vector<uint8_t> payload = dataPayload(datagram);
+	GamePayload decoded;
+	if (payload.empty()) {
+		return false;
+	}
+	readGamePayload(payload, decoded);
+	for (const GameEvent& e : decoded.events.events) {
+		PostRemoteInfo info;
+		if (parsePostRemote(e, info) && info.category == kMsgNetworkCategory && info.id == kNeLoadComplete) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void GameClient::setInput(const PlayerInput& input)
+{
+	m_world.setInput(input);
+	m_look[0] += input.get(kPIMouseLookX);
+	m_look[1] += input.get(kPIMouseLookY);
+}
+
+void GameClient::replayMoves(const std::vector<uint8_t>& datagram)
+{
+	const std::vector<uint8_t> payload = dataPayload(datagram);
+	if (payload.empty()) {
+		return;
+	}
+	BitReader in(payload.data(), payload.size());
+	InputBlock block;
+	if (!readInputBlock(in, block) || !block.present) {
+		return;
+	}
+	for (const PlayerMove& move : block.moves) {
+		if (move.index < m_replayMoveNext) {
+			continue;
+		}
+		m_replayMoveNext = move.index + 1;
+		m_moveIndex = m_replayMoveNext;
+		if (onMoveSent) {
+			onMoveSent(move);
+		}
+	}
+}
+
 void GameClient::sendTick(bool newMove)
 {
 	// The input: this frame's move and the two before (0x00590450). Only
@@ -466,8 +551,19 @@ void GameClient::sendTick(bool newMove)
 	// makes its move whether a packet goes or not (0x00590c00 steps the
 	// player, then 0x004b2750 adds the move to his list and to these
 	// three), so a held packet's move goes in the next one.
-	if (m_world.localPlayer() >= 0 && (newMove || m_moves.empty())) {
-		m_moves.push_back(m_world.input().toMove(m_moveIndex++));
+	if (m_world.localPlayer() < 0) {
+		m_look[0] = m_look[1] = 0; // no player to turn yet
+	} else if (m_replay) {
+		// A replay's moves are the recording's (replayMoves).
+	} else if (newMove || m_moves.empty()) {
+		// The look's movement since the last move (setInput), what the
+		// quantisation leaves kept for the next.
+		PlayerInput input = m_world.input();
+		input.set(kPIMouseLookX, m_look[0]);
+		input.set(kPIMouseLookY, m_look[1]);
+		m_moves.push_back(input.toMove(m_moveIndex++));
+		m_look[0] -= m_moves.back().axis(kPIMouseLookX);
+		m_look[1] -= m_moves.back().axis(kPIMouseLookY);
 		if (onMoveSent) {
 			onMoveSent(m_moves.back());
 		}
@@ -518,6 +614,11 @@ void GameClient::selectSpawnGroup(int group)
 
 void GameClient::selectKit(int kit, const std::array<int32_t, 4>& unlocks)
 {
+	if (kit == m_kitSent && unlocks == m_unlocksSent) {
+		return;
+	}
+	m_kitSent = kit;
+	m_unlocksSent = unlocks;
 	sendEvent(makeSelectKit(kit, unlocks));
 }
 

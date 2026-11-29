@@ -892,6 +892,7 @@ float g_overheadFov = 0.3f, g_overheadHeight = 260.0f;
 int g_mapMenu = 0;
 // BF2142_INPUT_TRACE: the input and HUD traces, read once at startup.
 const bool g_inputTrace = std::getenv("BF2142_INPUT_TRACE") != nullptr;
+const bool g_predictionTrace = std::getenv("BF2142_PREDICTION_TRACE") != nullptr;
 // The weapon, item selection and vehicle parts of the HUD
 // (HudMenusVehicles.h) and the sound the weapon HUD starts (its overheat).
 dice::hfe::menu::WeaponHud g_weaponHud;
@@ -7489,7 +7490,7 @@ int runGame(Options& options, Session& session)
 			if (carPrediction.active()) {
 				return carPrediction.position();
 			}
-			return session.client ? session.client->world().controlObject().position : net::Vec3f {};
+			return session.client ? session.client->world().controlPlace() : net::Vec3f {};
 		};
 		// A joined game's look, as our input turns it (PlayerCamera::Remote).
 		struct RemoteLook {
@@ -8117,9 +8118,23 @@ int runGame(Options& options, Session& session)
 						const net::RemoteObject* ghost = own.object(record.ghost);
 						const world::ObjectTemplate* t = soldier ? soldier->objectTemplate()
 							: ghost ? templates.findById(ghost->templateId) : nullptr;
-						prediction.start(t, record.lastMove, state->groups.front(), record.position);
+						prediction.start(t, record.lastMove, state->groups.front(), own.controlPlace());
 					} else {
-						prediction.reconcile(record.lastMove, state->groups.front(), record.position);
+						prediction.reconcile(record.lastMove, state->groups.front(), own.controlPlace());
+						if (g_predictionTrace) {
+							// BF2142_PREDICTION_TRACE: each record against our prediction of its move.
+							const host::SoldierPrediction::Stats& s = prediction.stats();
+							const net::NetworkableState& g = state->groups.front();
+							std::printf("predict %.3f move %d (next %d) mask %05x server %.3f/%.3f/%.3f yaw %.2f v %.2f/%.2f/%.2f",
+								gameLogic.elapsed, record.lastMove, client.nextMove(), g.mask, g.position.x, g.position.y, g.position.z,
+								g.yaw, g.velocity.x, g.velocity.y, g.velocity.z);
+							if (s.lastErrorKnown) {
+								std::printf(" error %.3f/%.3f/%.3f yaw %.2f v %.2f/%.2f/%.2f", s.lastErrorPosition.x,
+									s.lastErrorPosition.y, s.lastErrorPosition.z, s.lastErrorYaw, s.lastErrorVelocity.x,
+									s.lastErrorVelocity.y, s.lastErrorVelocity.z);
+							}
+							std::printf(" correction %.3f\n", s.lastCorrection);
+						}
 						if (options.verbose && prediction.stats().lastCorrection > 0.5f) {
 							const net::Vec3f f = prediction.feet();
 							std::printf("prediction: corrected by %.2f m at move %d (now at %.2f/%.2f/%.2f)\n",
@@ -10233,8 +10248,8 @@ int runGame(Options& options, Session& session)
 					if (p.local && prediction.active()) {
 						const net::Vec3f f = prediction.feet();
 						std::printf("  %-8s %s (ours) predicted at %.2f/%.2f/%.2f, server at %.2f/%.2f/%.2f", p.name.c_str(),
-							p.team == 1 ? "PAC" : "EU ", f.x, f.y, f.z, world.controlObject().position.x,
-							world.controlObject().position.y, world.controlObject().position.z);
+							p.team == 1 ? "PAC" : "EU ", f.x, f.y, f.z, world.controlPlace().x,
+							world.controlPlace().y, world.controlPlace().z);
 					} else if (soldier && soldier->hasPosition) {
 						std::printf("  %-8s %s at %.2f/%.2f/%.2f health %.2f (tick %u)", p.name.c_str(), p.team == 1 ? "PAC" : "EU ",
 							soldier->position.x, soldier->position.y, soldier->position.z, soldier->health, soldier->lastTick);

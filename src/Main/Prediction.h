@@ -120,6 +120,12 @@ public:
 		float maxCorrection = 0;
 		double sumCorrection = 0;
 		uint32_t corrections = 0;  // records that moved it over 1 cm
+		// The last record against what we had predicted for its own move
+		// (the server's minus ours; set when that move was stepped):
+		// the feet, the velocity and the body's yaw.
+		bool lastErrorKnown = false;
+		net::Vec3f lastErrorPosition, lastErrorVelocity;
+		float lastErrorYaw = 0;
 	};
 	const Stats& stats() const { return m_stats; }
 

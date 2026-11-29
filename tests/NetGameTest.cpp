@@ -834,6 +834,96 @@ TEST(NetGame_LoopbackSession)
 	CHECK(client.state() == net::GameClient::State::Disconnected && !client.update());
 }
 
+// The look's mouse movement adds up until a move takes it, as retail's
+// PlayerInput per tick (0x00677b70: the mouse device hands each tick the
+// movement over its time): a frame with no tick keeps its turn, a frame of
+// several ticks sends it once, and what the x 100 truncation leaves goes in
+// the next move. Before, each tick's move took the last frame's turn: a
+// 144 Hz window lost most of it, T1's 330 ms frame sent one 55-degree turn
+// in nine moves (985-995, all at 36398-36401 ms). The SelectKit goes only
+// when the kit or unlocks change (0x004c1e30).
+TEST(NetGame_MouseLookAddsUpUntilAMove)
+{
+	LoopbackServer server;
+	CHECK(server.start());
+	net::GameClient client;
+	CHECK(client.connect("127.0.0.1", server.port(), {}));
+	CHECK(runUntil(client, server, [&] { return countType(server.received, net::kEvConnectionType) == 1; }));
+	net::CreatePlayerInfo me;
+	me.id = 3;
+	me.team = 1;
+	me.name = "Tester";
+	server.send({net::makeCreatePlayer(me)});
+	CHECK(runUntil(client, server, [&] { return client.world().localPlayer() == 3; }));
+	client.sendOnTicks = true;
+	std::vector<net::PlayerMove> sent;
+	client.onMoveSent = [&sent](const net::PlayerMove& m) { sent.push_back(m); };
+
+	net::PlayerInput frame;
+	frame.set(net::kPIThrottle, 1.0f);
+	frame.set(net::kPIMouseLookX, 1.0f);
+	frame.set(net::kPIMouseLookY, -0.5f);
+	for (int i = 0; i < 3; ++i) {
+		client.setInput(frame); // three frames, no tick
+	}
+	client.simulatedTick();
+	client.simulatedTick(); // a second tick in the same frame
+	CHECK(sent.size() == 2);
+	if (sent.size() == 2) {
+		CHECK(sent[0].axes[net::kPIMouseLookX] == 300 && sent[0].axes[net::kPIMouseLookY] == -150);
+		CHECK(sent[0].axes[net::kPIThrottle] == 100 && sent[1].axes[net::kPIThrottle] == 100); // held keys stay
+		CHECK(sent[1].axes[net::kPIMouseLookX] == 0 && sent[1].axes[net::kPIMouseLookY] == 0);
+	}
+	// 0.375 a frame truncates to 37, the 0.005 left goes with the next.
+	sent.clear();
+	frame.set(net::kPIMouseLookY, 0);
+	frame.set(net::kPIMouseLookX, 0.375f);
+	client.setInput(frame);
+	client.simulatedTick();
+	client.setInput(frame);
+	client.simulatedTick();
+	CHECK(sent.size() == 2 && sent[0].axes[net::kPIMouseLookX] == 37 && sent[1].axes[net::kPIMouseLookX] == 38);
+
+	client.selectKit(2, {1, 0, 0, 0});
+	client.selectKit(2, {1, 0, 0, 0}); // the same again: nothing
+	client.selectKit(2, {1, 0, 2, 0}); // another unlock
+	CHECK(runUntil(client, server, [&] {
+		server.send({});
+		return countType(server.received, net::kEvSelectKit) >= 2;
+	}));
+	CHECK(countType(server.received, net::kEvSelectKit) == 2);
+}
+
+// PlayerSpawned and PlayerDead (6/9, 6/10) name their player (0x004b6630
+// cases 9 and 10): a retail server tells everyone of each bot's spawn, and
+// they must not make our own player alive (T2: the living HUD, no spawn
+// screen, while the bots spawned).
+TEST(NetGame_PlayerSpawnedNamesItsPlayer)
+{
+	net::RemoteWorld world;
+	net::CreatePlayerInfo me;
+	me.id = 1;
+	me.team = 2;
+	me.name = "Me";
+	world.apply(net::makeCreatePlayer(me));
+	net::CreatePlayerInfo bot;
+	bot.id = 255;
+	bot.team = 2;
+	bot.remote = true;
+	bot.name = "Bot";
+	world.apply(net::makeCreatePlayer(bot));
+	CHECK(world.localPlayer() == 1);
+	world.apply(net::makePostRemote(6, net::kNePlayerSpawned, net::int32Payload(255)));
+	CHECK(world.player(255) && world.player(255)->alive);
+	CHECK(world.player(1) && !world.player(1)->alive);
+	world.apply(net::makePostRemote(6, net::kNePlayerSpawned, net::int32Payload(1)));
+	CHECK(world.player(1)->alive);
+	std::string dead = net::int32Payload(1);
+	dead.append(4, '\0');
+	world.apply(net::makePostRemote(6, net::kNePlayerDead, dead));
+	CHECK(!world.player(1)->alive && world.player(255)->alive);
+}
+
 TEST(NetGame_NoServerAnswer)
 {
 	// A bound port that never answers: three tries, then NoAnswer.
