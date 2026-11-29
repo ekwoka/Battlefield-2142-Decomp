@@ -1072,6 +1072,20 @@ const world::ObjectTemplate* controlledTemplate(game::GameWorld& round, const ga
 	return vehicle->objectTemplate();
 }
 
+// Whether a joined game shows its spawn screen: our player dead or down
+// with the screen not hidden (DeploymentLifecycle.h). The control record
+// goes on naming the soldier while he lies there (T4: ghost 897, kit 0,
+// for the 8 s before the revive), so a control object alone doesn't say
+// we are playing.
+bool joinedSpawnScreenShown()
+{
+	game::GameWorld::PlayerInfo me;
+	if (!g_remoteHud || !g_remoteHud->playerInfo(g_remoteHud->localPlayer(), me)) {
+		return false;
+	}
+	return (!me.alive || me.manDown) && dice::main::deploymentScreenShown(me.alive, g_deploymentOpen, g_spawnScreenHidden);
+}
+
 // A joined game's spawn group for a spawn screen marker: a control
 // point's id is its group's; the squad leader's and a vehicle's markers
 // ask for the server's group placed at the leader's soldier (or beacon)
@@ -11603,13 +11617,15 @@ int runGame(Options& options, Session& session)
 				session.client->setInput(net::playerInputFrom(input, lastAimPitch));
 				lastAimPitch = input.aimPitch;
 			};
-			viewer.wantsPointer = [&session] { return g_deploymentOpen || (session.client && !session.client->world().hasControlObject()); };
+			viewer.wantsPointer = [&session] {
+				return g_deploymentOpen || joinedSpawnScreenShown() || (session.client && !session.client->world().hasControlObject());
+			};
 			viewer.onClick = [&session, &hudManager, &localKit](float x, float y) {
 				if (!session.client) {
 					return;
 				}
 				const int point = hudManager.mapMarkerAt(x, y);
-				if (dice::hfe::menu::joinedClick(session.client->world().hasControlObject(), point)
+				if (dice::hfe::menu::joinedClick(session.client->world().hasControlObject() && !joinedSpawnScreenShown(), point)
 					== dice::hfe::menu::JoinedClick::SpawnAt && g_remoteHud) {
 					g_remoteHud->chosenSpawnMarker = point;
 					g_remoteHud->chosenSpawn = point == kMarkerLeader ? game::GameWorld::kSpawnOnLeader
@@ -12009,7 +12025,8 @@ int runGame(Options& options, Session& session)
 				const auto action = dice::main::deploymentDoneAction(done, playerPresent, alive, g_initialDeploymentPending, me.respawnIn);
 				if ((done && alive) || action != dice::main::DeploymentDoneAction::None) {
 					kitMenu.commit();
-					if (!alive && session.client && g_remoteHud && g_remoteHud->chosenSpawnMarker >= 0) {
+					if ((!alive || manDown) && session.client && g_remoteHud && g_remoteHud->chosenSpawnMarker >= 0) {
+						// (down: the server takes the group for when the wait is over)
 						selectRemoteKit(*session.client, me.team, localKit);
 						session.client->selectSpawnGroup(joinedSpawnGroup(g_remoteHud->chosenSpawnMarker));
 						g_remoteHud->requestedSpawn = true;
