@@ -50,6 +50,12 @@ struct Fake {
 	{
 		menu::MenuServices s;
 		s.checkOnline = [this] { return reachable; };
+		// CREATE NEW ACCOUNT's connection, terms and countries: there.
+		s.prepareAccount = [] {
+			menu::AccountReply reply;
+			reply.termsOfService = "The terms.";
+			return reply;
+		};
 		s.loginAccount = [this](const std::string& name, const std::string& password) {
 			++logins;
 			menu::AccountReply r;
@@ -569,6 +575,8 @@ TEST(MenuBindings_LoginPageSubpagesAndBack)
 
 	// The terms page, declined.
 	CHECK(menu.click("login.btnCreateAccount"));
+	menu.run(0.5);
+	bindings.finishJobs(); // prepareCreateMasterAccount's answer
 	menu.run(3);
 	CHECK(layout().count("_level0.login.btnAccept") == 1);
 	CHECK(menu.click("login.btnCancel"));
@@ -592,6 +600,8 @@ TEST(MenuBindings_LoginPageSubpagesAndBack)
 
 	// Both again, then the page still logs in: the soldier list.
 	CHECK(menu.click("login.btnCreateAccount"));
+	menu.run(0.5);
+	bindings.finishJobs(); // prepareCreateMasterAccount's answer
 	menu.run(3);
 	CHECK(menu.click("login.btnCancel"));
 	menu.run(3);

@@ -21,3 +21,14 @@ TEST(LogFile_CommandLineLeavesSecretsOut)
 	CHECK(line.find("\"source/Battlefield 2142\"") != std::string::npos);
 	CHECK(line.find("--connect 10.0.0.1:17567 --login --online") != std::string::npos);
 }
+
+// Only an option's value is left out, not whatever follows a value that
+// mentions a password; a --menu-script that types text is left out whole.
+TEST(LogFile_CommandLineLeavesOnlyOptionValuesOut)
+{
+	const char* args[] = {"bf2142", "--menu-script", "click:login type:hunter2 key:enter", "--screenshot", "shot.png",
+		"--name", "password", "--view"};
+	const std::string line = logfile::commandLine(8, const_cast<char**>(args));
+	CHECK(line.find("hunter2") == std::string::npos);
+	CHECK(line.find("--screenshot shot.png --name password --view") != std::string::npos);
+}

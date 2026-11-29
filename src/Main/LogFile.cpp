@@ -129,9 +129,12 @@ std::string commandLine(int argc, char** argv)
 				const size_t at = arg.find('@', colon);
 				arg = arg.substr(0, colon) + ":***" + (at == std::string::npos ? "" : arg.substr(at));
 			}
-		} else if (before.find("assword") != std::string::npos || before.find("cdkey") != std::string::npos
-			|| before.find("cdKey") != std::string::npos) {
-			arg = "***";
+		} else if (before == "--menu-script" && arg.find("type:") != std::string::npos) {
+			arg = "*** (a script that types text: left out)"; // it may type a password
+		} else if ((before.rfind("-", 0) == 0 || before.rfind("+", 0) == 0) && before.find(' ') == std::string::npos
+			&& (before.find("assword") != std::string::npos || before.find("cdkey") != std::string::npos
+				|| before.find("cdKey") != std::string::npos)) {
+			arg = "***"; // an option named for a password or a CD key: its value
 		}
 		if (arg.find(' ') != std::string::npos) {
 			arg = '"' + arg + '"';
