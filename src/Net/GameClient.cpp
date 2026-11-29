@@ -101,6 +101,8 @@ void GameClient::resetJoin()
 	m_joinStage = JoinStage::ConnectSent;
 	m_stagesReached = 0;
 	m_joinStart = std::chrono::steady_clock::now();
+	m_lastData = m_joinStart;
+	m_lastDataSequence = 0;
 }
 
 void GameClient::reach(JoinStage stage, const std::string& detail)
@@ -291,6 +293,8 @@ void GameClient::simulatedTick()
 void GameClient::onPacket(const ConnectedPacket& packet)
 {
 	++m_packetsReceived;
+	m_lastData = std::chrono::steady_clock::now();
+	m_lastDataSequence = packet.sequence;
 	reach(JoinStage::FirstData, "sequence " + std::to_string(packet.sequence));
 	if (packet.payload.size() < 2) {
 		return;

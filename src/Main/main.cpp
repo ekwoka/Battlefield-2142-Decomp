@@ -245,6 +245,7 @@ struct Options {
 	std::string netLog;          // --net-log <file>: every datagram in and out, hex and decoded, and the problems
 	std::string logFile;         // --log <file>: everything printed, also in this file, each line with the wall clock (LogFile.h)
 	bool netStrict = false;      // --net-strict: each problem on stderr as found, a summary at the end
+	int joinDelay = 0;            // --join-delay <s>: with --login, wait this long after the login before --connect (live tests)
 	std::string netCapture;      // --net-capture <file>: the datagrams, for --net-replay
 	std::string netReplay;       // --net-replay <file>: play a capture into the client (offline, nothing sent)
 	int netReplaySession = 1;    // --net-replay-session <n>: the capture's nth connect (a menu run may hold several)
@@ -346,6 +347,8 @@ bool parseOptions(int argc, char** argv, Options& options)
 			options.logFile = argv[++i];
 		} else if (arg == "--net-log" && hasValue) {
 			options.netLog = argv[++i];
+		} else if (arg == "--join-delay" && hasValue) {
+			options.joinDelay = std::max(0, std::atoi(argv[++i]));
 		} else if (arg == "--net-strict") {
 			options.netStrict = true;
 		} else if (arg == "--net-capture" && hasValue) {
@@ -3111,6 +3114,12 @@ int main(int argc, char** argv)
 			return 0;
 		}
 		onlineSession.keepAlive();
+		if (options.joinDelay > 0 && !options.connect.empty()) {
+			// As the menu joins: seconds after the login, its connections kept
+			// open meanwhile (to tell a stale login from the menu's own doing).
+			std::printf("--join-delay: connecting %d s after the login\n", options.joinDelay);
+			std::this_thread::sleep_for(std::chrono::seconds(options.joinDelay));
+		}
 	}
 	options.profileId = profileId;
 	if (!options.probe.empty()) {
@@ -4844,10 +4853,27 @@ int runGame(Options& options, Session& session)
 		// names one, 0x004b5eb0 case 2). A server silent for 10 s ends it
 		// as the original's time-out does (0x0068f280, event 10).
 		bool silent = false;
+		bool dataStopped = false, pongsStopped = false;
 		while (std::chrono::steady_clock::now() < deadline && !client.world().hasLevel()) {
 			if (!client.update() && client.state() != net::GameClient::State::Connecting &&
 				client.state() != net::GameClient::State::Connected) {
 				break;
+			}
+			// A server whose data stops while it still answers our pings:
+			// its network thread is alive (it acknowledges and pongs), its
+			// game no longer serves us (live: L2, S1). Said once each.
+			if (client.state() == net::GameClient::State::Connected) {
+				if (!dataStopped && client.sinceData() > 2000 && client.sinceHeard() < 1000) {
+					dataStopped = true;
+					std::printf("join: %6u ms the server's data stopped %u ms ago (its last data packet: sequence %u, %zu in all), "
+								"but it still answers our pings\n",
+						client.joinElapsed(), client.sinceData(), client.lastDataSequence(), client.packetsReceived());
+				}
+				if (dataStopped && !pongsStopped && client.sinceHeard() > 2000) {
+					pongsStopped = true;
+					std::printf("join: %6u ms and now nothing at all: its last pong came %u ms ago\n", client.joinElapsed(),
+						client.sinceHeard());
+				}
 			}
 			if (client.silent()) {
 				silent = true;

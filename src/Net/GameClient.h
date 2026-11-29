@@ -271,6 +271,15 @@ public:
 	// Ms since connect() / since anything came from the server.
 	uint32_t joinElapsed() const;
 	uint32_t sinceHeard() const { return m_connection.sinceHeard(); }
+	// Ms since the server's last data packet (type 15), and its sequence: a
+	// server whose data stops while its pongs still come (its network
+	// thread answers pings, its game sends the data) has stopped serving us.
+	uint32_t sinceData() const
+	{
+		return static_cast<uint32_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - m_lastData).count());
+	}
+	uint32_t lastDataSequence() const { return m_lastDataSequence; }
 	// The original's client time-out: nothing from the server for 10 s
 	// (0x0068f280 -> event 10, which 0x004b52e0 answers with activate
 	// reason 3, LOCERROR_connection).
@@ -317,6 +326,8 @@ private:
 	JoinStage m_joinStage = JoinStage::ConnectSent;
 	uint32_t m_stagesReached = 0;
 	std::chrono::steady_clock::time_point m_joinStart = std::chrono::steady_clock::now();
+	std::chrono::steady_clock::time_point m_lastData = std::chrono::steady_clock::now();
+	uint32_t m_lastDataSequence = 0;
 
 	GameConnection m_connection;
 	GameClientOptions m_options;
