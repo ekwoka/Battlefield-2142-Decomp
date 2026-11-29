@@ -2486,3 +2486,63 @@ TEST(NetGame_RemoteWorldSquadReportsEndWithTheLevel)
 	world.clear();
 	CHECK(world.squadReportedPlayers().empty());
 }
+
+// A dead (never spawned) player's control-object record is for a camera
+// or a ghost we have no object for (live: a retail co-op server's ghost
+// 257 at a fixed place while we waited to spawn): he stays dead, so his
+// spawn screen shows. A soldier's record makes him alive.
+TEST(NetGame_ControlRecordOfNoBodyLeavesThePlayerDead)
+{
+	net::RemoteWorld world;
+	net::CreatePlayerInfo me;
+	me.id = 0;
+	me.team = 2;
+	me.name = "Tester";
+	world.apply(net::makeCreatePlayer(me));
+	CHECK(world.localPlayer() == 0 && world.player(0) && !world.player(0)->alive);
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 10;
+	net::ControlObjectRecord control;
+	control.ghost = 257;
+	control.position = {-455, 66, -55};
+	ghosts.control = control;
+	world.apply(ghosts);
+	CHECK(world.player(0) && !world.player(0)->alive && world.player(0)->soldierGhost == 0);
+	net::CreateObjectInfo soldier;
+	soldier.templateId = 11;
+	soldier.ghost = 300;
+	soldier.team = 2;
+	soldier.hasPosition = true;
+	world.apply(net::makeCreateObject(soldier));
+	ghosts.tick = 11;
+	ghosts.control->ghost = 300;
+	world.apply(ghosts);
+	CHECK(world.player(0) && world.player(0)->alive && world.player(0)->soldierGhost == 300);
+}
+
+// --play's spawn group: one the server offers our team with points (as
+// L1's co-op server listed them: control points 1-5, squads' from 192
+// without points), never -1, which a retail server never spawns at
+// (0x004bef90 looks the id up and checks its team).
+TEST(NetGame_SpawnGroupForTeam)
+{
+	net::RemoteWorld world;
+	CHECK(world.spawnGroupFor(2) == -1);
+	const auto group = [&world](int id, int team, bool points) {
+		net::SpawnGroupInfo g;
+		g.id = id;
+		g.team = team;
+		g.hasPoints = points;
+		g.ghost = static_cast<uint16_t>(500 + id);
+		world.apply(net::makeCreateSpawnGroup(g));
+	};
+	group(192, 1, false);
+	group(193, 2, false);
+	CHECK(world.spawnGroupFor(1) == -1 && world.spawnGroupFor(2) == -1);
+	group(2, 0, true);
+	group(4, 1, true);
+	group(5, 2, true);
+	group(1, 2, true);
+	CHECK(world.spawnGroupFor(2) == 1 && world.spawnGroupFor(1) == 4 && world.spawnGroupFor(0) == 2);
+}

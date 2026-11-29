@@ -509,6 +509,20 @@ public:
 	int tickets(int team) const { return m_teamState.tickets(team); }
 	// The spawn groups the server offers (CreateSpawnGroup / RemoveSpawnGroup), by id.
 	const std::map<int, SpawnGroupInfo>& spawnGroups() const { return m_spawnGroups; }
+	// A group a player of this team can spawn at now (--play on a server): the
+	// lowest id of the team's groups with points (a squad's has none until
+	// its leader lives), -1 none. The server spawns only at a group it has
+	// for the player's team (0x004bef90: the id looked up, its team checked);
+	// any other id, -1 included, never spawns him and isn't answered.
+	int spawnGroupFor(int team) const
+	{
+		for (const auto& [id, group] : m_spawnGroups) {
+			if (group.team == team && group.hasPoints && id > 0) {
+				return id;
+			}
+		}
+		return -1;
+	}
 	// The squads' requests to their commander (IssueSquadOrder with store 2,
 	// kept one a kind per squad as the squad's record does, 0x004c3f20;
 	// SetAcceptOrder for store 2 takes one off). team 0: every team's.

@@ -2918,6 +2918,9 @@ struct Session {
 	bool joinSpectate = false; // --spectate on a server: Logic.readyToPlay(true) once in the game
 	bool spectating = false;   // the server said our player spectates (JoinAsSpectator back)
 	int joinTeam = 0;       // --play 1|2 on a server: the team asked for first
+	// --play: when that team was asked for (SelectTeam); the kit and the
+	// group wait for the server to move us (the player networkable's team).
+	std::optional<std::chrono::steady_clock::time_point> joinTeamAsked;
 	// A game on a server (--connect, or the menu's join): the connection
 	// and the replicated world, for as long as it lasts.
 	// --net-log / --net-strict / --net-capture, for every client: before
@@ -8564,27 +8567,42 @@ int runGame(Options& options, Session& session)
 				playerCamera.spectator = me->spectator;
 			}
 			if (session.joinSpawn && client.world().gameState() == 1 && client.world().localPlayer() >= 0) {
-				session.joinSpawn = false;
 				const net::RemotePlayer* me = client.world().player(client.world().localPlayer());
-				if (session.joinTeam != 0 && me && me->team != session.joinTeam) {
+				const auto now = std::chrono::steady_clock::now();
+				if (session.joinTeam != 0 && me && me->team != session.joinTeam && !session.joinTeamAsked) {
 					client.selectTeam(session.joinTeam); // PostRemote 6/7, before the kit (the team's)
+					session.joinTeamAsked = now;
 				}
-				// The spawn screen's kit (spawnManager.setPlayerKit; the
-				// original's spawn screen sends the kit selected there, as
-				// the local round takes it: not always the team's first, the
-				// recon's); --kit's (by name or its number from 1) when given.
-				if (!options.kit.empty()) {
-					const int team = session.joinTeam != 0 ? session.joinTeam : me ? me->team : 2;
-					const auto& kits = gameLogic.team(team == 1 ? 1 : 2).kits;
-					for (size_t i = 0; i < kits.size(); ++i) {
-						if (kits[i].name == options.kit || std::to_string(i + 1) == options.kit) {
-							localKit = static_cast<int>(i);
+				// The server sets the team (0x004bbd50: player slot 0xf4) and
+				// says nothing unless it refused (PostRemote 0/8 back); the
+				// change comes with the player networkable. Up to 3 s for it,
+				// then the team we are on.
+				const bool teamPending = session.joinTeamAsked && me && me->team != session.joinTeam
+					&& now - *session.joinTeamAsked < std::chrono::seconds(3);
+				// A group the server has for our team (6/6 with any other id,
+				// -1 included, never spawns: 0x004bfe40 / 0x004bef90).
+				const int myTeam = me ? me->team : session.joinTeam;
+				const int group = client.world().spawnGroupFor(myTeam);
+				if (!teamPending && group >= 0) {
+					session.joinSpawn = false;
+					// The spawn screen's kit (spawnManager.setPlayerKit; the
+					// original's spawn screen sends the kit selected there, as
+					// the local round takes it: not always the team's first, the
+					// recon's); --kit's (by name or its number from 1) when given.
+					// The team's own kits: the team we are on now.
+					const int team = myTeam == 1 ? 1 : 2;
+					if (!options.kit.empty()) {
+						const auto& kits = gameLogic.team(team).kits;
+						for (size_t i = 0; i < kits.size(); ++i) {
+							if (kits[i].name == options.kit || std::to_string(i + 1) == options.kit) {
+								localKit = static_cast<int>(i);
+							}
 						}
 					}
+					std::printf("--play: kit %d of team %d, spawn group %d\n", localKit + 1, team, group);
+					selectRemoteKit(client, team, localKit);
+					client.selectSpawnGroup(group);
 				}
-				const int team = session.joinTeam != 0 ? session.joinTeam : me ? me->team : 2;
-				selectRemoteKit(client, team, localKit);
-				client.selectSpawnGroup(-1);
 			}
 			const net::RemotePlayer* self = client.world().player(client.world().localPlayer());
 			const auto speakerOf = [self](const net::RemotePlayer* p) {

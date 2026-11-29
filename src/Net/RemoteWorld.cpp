@@ -688,7 +688,15 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			it->second.hasPosition = true;
 		}
 		decodeControl();
-		if (m_localPlayer >= 0) {
+		// The record is for whatever the player controls: a soldier or a
+		// seat makes him alive, but a dead (or never spawned) player's is a
+		// camera, or a ghost we have no object for (live: a retail co-op
+		// server's ghost 257, never created, at a fixed place while we
+		// waited to spawn), and he stays dead: his spawn screen shows.
+		const auto body = m_objects.find(m_control.ghost);
+		const bool controlsBody = body != m_objects.end() && body->second.kind != NetworkableKind::FreeCamera
+			&& body->second.kind != NetworkableKind::OverheadCamera;
+		if (m_localPlayer >= 0 && controlsBody) {
 			RemotePlayer& p = m_players[m_localPlayer];
 			if (p.soldierGhost == 0) {
 				p.soldierGhost = m_control.ghost;
