@@ -522,7 +522,6 @@ TEST(HudLists_CustomizeDragClearsHiddenMapAndPreservesAllUnlocked)
 	io::FileManager files;
 	physics::CollisionTemplateManager collisionTemplates;
 	game::GameWorld round(templates, objects);
-	round.unlockAllByDefault = true;
 	physics::Ground ground;
 	ground.height = [](float, float) { return 0.0f; };
 	ground.heightAndNormal = [](float, float, physics::Vec3& n) {
@@ -535,6 +534,7 @@ TEST(HudLists_CustomizeDragClearsHiddenMapAndPreservesAllUnlocked)
 	logic.team(2).kits.push_back({"EU_Recon", "soldier", ""});
 	round.startRound();
 	const int me = round.joinPlayer(2);
+	round.setUnlocks(me, {}, true);
 	round.setKit(me, "EU_Recon", "soldier");
 
 	hud::HudManager hud = emptyHud();
