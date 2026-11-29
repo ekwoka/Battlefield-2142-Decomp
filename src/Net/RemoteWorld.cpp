@@ -722,21 +722,6 @@ std::string describeBits(size_t decoded, size_t length)
 
 } // namespace
 
-SpawnGroupInfo* RemoteWorld::spawnGroupByGhost(uint16_t ghost)
-{
-	// A ghost the server made an object of is that object's (our own host
-	// names a group by the ghost of the object it is at).
-	if (ghost == 0 || m_objects.count(ghost) || m_hidden.count(ghost)) {
-		return nullptr;
-	}
-	for (auto& [id, group] : m_spawnGroups) {
-		if (group.ghost == ghost) {
-			return &group;
-		}
-	}
-	return nullptr;
-}
-
 // 0x0057fce0's kind 3: the object is hidden (0x0057bb10) only when it has
 // no parent (+0x34) and, with an owning player (its networkable's +0x18),
 // that player is alive (slot 0x60); without one, unless it is the root of
@@ -842,22 +827,6 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			m_objects[u.ghost] = std::move(it->second);
 			m_hidden.erase(it);
 		}
-		if (SpawnGroupInfo* group = spawnGroupByGhost(u.ghost)) {
-			// A spawn group's own networkable (0x00633270): the ghost its
-			// CreateSpawnGroup named, never a CreateObject's.
-			BitReader in(u.state.data(), (u.stateBits + 7) / 8);
-			in.limit(u.stateBits);
-			SpawnGroupState state;
-			const bool decoded = readSpawnGroupState(in, state);
-			if (onProblem && (!decoded || in.position() != u.stateBits)) {
-				onProblem("ghost length", "spawn group " + std::to_string(group->id) + " (ghost " + std::to_string(u.ghost)
-					+ "): " + describeBits(in.position(), u.stateBits) + (decoded ? "" : ", not decoded"));
-			}
-			if (decoded) {
-				applySpawnGroupState(state, *group);
-			}
-			continue;
-		}
 		if (u.ghost == kTeamStateGhost) {
 			// The teams' networkable (0x00560ff0), registered by 0x0042b8b0
 			// as the client connects: only the bits sent change.
@@ -958,7 +927,7 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 		const auto spawnGroup = std::find_if(m_spawnGroups.begin(), m_spawnGroups.end(), [&u](const auto& entry) {
 			return entry.second.netId == u.ghost;
 		});
-		if (spawnGroup != m_spawnGroups.end()) {
+		if (spawnGroup != m_spawnGroups.end() && u.ghost && !m_objects.count(u.ghost)) {
 			SpawnGroupInfo& group = spawnGroup->second;
 			if (const auto created = m_spawnGroupCreatedAfterTick.find(u.ghost);
 				created != m_spawnGroupCreatedAfterTick.end() && ghosts.tick <= created->second) {
@@ -970,10 +939,10 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			}
 			BitReader in(u.state.data(), (u.stateBits + 7) / 8);
 			in.limit(u.stateBits);
-			SpawnGroupInfo decodedGroup = group;
-			const bool decoded = decodeSpawnGroupState(in, decodedGroup) && in.position() == u.stateBits;
+			SpawnGroupState state;
+			const bool decoded = readSpawnGroupState(in, state) && in.position() == u.stateBits;
 			if (decoded) {
-				group = decodedGroup;
+				applySpawnGroupState(state, group);
 				group.position.x = m_terrainOriginX + static_cast<float>(group.mapX & 0xff) / 255.0f * m_terrainSizeX;
 				group.position.y = 0;
 				group.position.z = m_terrainOriginZ + static_cast<float>(group.mapZ & 0xff) / 255.0f * m_terrainSizeZ;
