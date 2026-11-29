@@ -7499,6 +7499,7 @@ int runGame(Options& options, Session& session)
 			bool fire = false, reload = false;
 			uint32_t reloadPresses = 0, reloadsTaken = 0;
 			bool known = false;
+			float sentPitch = 0; // the pitch the moves sent turned, summed (BF2142_PREDICTION_TRACE)
 		} ownMoves;
 		g_remoteDeviation = -1;
 		if (session.client) {
@@ -7512,6 +7513,7 @@ int runGame(Options& options, Session& session)
 				ownMoves.fire = in.fire;
 				ownMoves.reload = in.reload;
 				ownMoves.known = true;
+				ownMoves.sentPitch -= move.axis(net::kPIMouseLookY) * net::kDegreesPerMouseLookUnit;
 				const world::ObjectTemplate* weapon = g_remoteHud && prediction.active() ? g_remoteHud->heldWeapon().weapon : nullptr;
 				if (weapon != remoteDeviation.weapon) {
 					remoteDeviation.weapon = weapon;
@@ -7561,6 +7563,9 @@ int runGame(Options& options, Session& session)
 			bool fire = false;
 			int stance = 0;
 		} remoteLook;
+		// The window's pitch (degrees, up positive) the joined input last
+		// sent its movement from (viewer.takeAimKick below).
+		float joinedWindowPitch = 0;
 		// On foot the view's yaw is the predicted soldier's look: its body's
 		// yaw and the look's twist (0x005890a0 turns the soldier's camera by
 		// +0x25c and +0x278; the movement reads its direction back from that
@@ -7571,6 +7576,11 @@ int runGame(Options& options, Session& session)
 		// limit (T4: the server's look 17 degrees past the turns sent after
 		// the first standing turn, 90 after the revive), so W walked off the
 		// view's forward. In a replay it follows the recorded moves.
+		// The pitch likewise: the soldier's +0x270, which 0x005890a0 pitches
+		// the camera by, is the server's sum of our PIMouseLookY and its own
+		// kicks (0x0058a6d0 adds the firearm's recoil, 0x005861a0), clamped
+		// at 85 degrees; the window's own pitch knew neither (T6: the
+		// server's look 4.6 degrees over ours after one burst).
 		const auto followPredictedLook = [&session, &prediction, &remoteLook] {
 			if (!session.client || !prediction.active() || !session.client->world().hasControlObject()
 				|| session.client->world().controlObject().vehicle != 0) {
@@ -7578,6 +7588,7 @@ int runGame(Options& options, Session& session)
 			}
 			const float pending = session.client->pendingLook(0) * net::kDegreesPerMouseLookUnit;
 			remoteLook.yaw = std::remainder(prediction.lookYaw() + pending, 360.0f);
+			remoteLook.pitch = net::predictedViewPitch(prediction.aimPitch(), session.client->pendingLook(1));
 			remoteLook.started = true;
 			return true;
 		};
@@ -8233,6 +8244,13 @@ int runGame(Options& options, Session& session)
 								std::printf(" twist %.2f", s.lastErrorTwist);
 							}
 							std::printf(" look %.2f", prediction.lookYaw());
+							if (g.mask & 0x10) {
+								std::printf(" pitch %.2f", g.aimPitch);
+								if (s.lastErrorKnown) {
+									std::printf(" error %.2f", s.lastErrorPitch);
+								}
+							}
+							std::printf(" sent %.2f shown %.2f", ownMoves.sentPitch, remoteLook.pitch);
 							std::printf(" pose %d/%d", (g.mask & 0x20) ? g.soldierValues[0] : -1, static_cast<int>(prediction.control().pose()));
 							if (const net::RemotePlayer* me = own.player(own.localPlayer())) {
 								std::printf(" alive %d down %d", me->alive ? 1 : 0, me->manDown ? 1 : 0);
@@ -8559,7 +8577,24 @@ int runGame(Options& options, Session& session)
 				state.rounds = p.fire[0].on ? p.fire[0].rounds : -1;
 				state.fireMode = p.fire[0].on ? p.fire[0].fireMode : -1;
 				if (p.local && prediction.active()) {
-					state.yaw = prediction.yaw();
+					// The look as the view has it (followPredictedLook: the
+					// prediction's, with the turn not yet sent), and the eye the
+					// camera stands at: our rounds leave from there along it, as
+					// the soldier's firearm fires from his camera (0x005f1a20 ->
+					// 0x005f1bcd, GameWorld::fire). T6 replayed: the rounds had
+					// gone along the body's yaw without the head's twist (13 degrees
+					// off the view on average, up to the twist's 40) and the
+					// ghost's pitch with its sign turned (a recoil's climb sent
+					// them down).
+					followPredictedLook();
+					state.yaw = remoteLook.yaw;
+					state.aimPitch = remoteLook.pitch;
+					{
+						const net::Vec3f f = prediction.feet();
+						state.hasEye = true;
+						state.eye = {f.x, f.y + 1.0f + playerCamera.eyeHeight(), f.z};
+						state.deviation = std::max(g_remoteDeviation, 0.0f);
+					}
 					state.onGround = prediction.onGround();
 					const net::Vec3f v = prediction.velocity();
 					state.velocity = {v.x, v.y, v.z};
@@ -11650,8 +11685,23 @@ int runGame(Options& options, Session& session)
 				}
 				return true;
 			};
-			viewer.onPlayerInput = [&session, &scoreboardHeld, &options, &playerCamera, &remoteLook, &prediction, lastAimPitch = 0.0f,
-										toggleCameraWas = false, cameraWas = 0, autoReloadTick = 0, stance = ProneToggle{},
+			// The window's pitch is kept on the view's (followPredictedLook:
+			// the server's soldier with our moves on top), as its aim kick
+			// (Viewer::takeAimKick) and not sent: only the mouse's own
+			// movement goes up as PIMouseLookY. Else the server's recoil and
+			// clamp left the window's pitch elsewhere, and its 85-degree stop
+			// cut the mouse short of the soldier's.
+			viewer.takeAimKick = [&followPredictedLook, &remoteLook, &joinedWindowPitch] {
+				if (!followPredictedLook()) {
+					return 0.0f;
+				}
+				const float kick = remoteLook.pitch - joinedWindowPitch;
+				joinedWindowPitch += kick;
+				return kick;
+			};
+			viewer.onPlayerInput = [&session, &scoreboardHeld, &options, &playerCamera, &remoteLook, &prediction,
+										&lastAimPitch = joinedWindowPitch, toggleCameraWas = false, cameraWas = 0, autoReloadTick = 0,
+										stance = ProneToggle{},
 										stanceSteps = 0u](const ViewerOptions::PlayerInput& raw) mutable {
 				scoreboardHeld = options.scoreboard || raw.scoreboard;
 				if (!session.client) {

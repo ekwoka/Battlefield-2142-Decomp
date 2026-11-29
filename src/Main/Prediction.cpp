@@ -187,6 +187,7 @@ void SoldierPrediction::reconcile(int32_t lastMove, const net::NetworkableState&
 			: net::Vec3f {};
 		m_stats.lastErrorYaw = (state.mask & 2) ? std::remainder(state.yaw - at.body.yawDegrees, 360.0f) : 0.0f;
 		m_stats.lastErrorTwist = (state.mask & 4) ? state.pitch - at.control.twist() : 0.0f;
+		m_stats.lastErrorPitch = (state.mask & 0x10) ? state.aimPitch - at.inputState.pitch : 0.0f;
 		m_control = at.control;
 		m_body = at.body;
 		m_input = at.inputState;

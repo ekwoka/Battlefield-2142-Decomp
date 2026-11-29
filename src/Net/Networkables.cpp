@@ -575,7 +575,7 @@ bool readSoldier(BitReader& in, const NetworkableHints& h, const Vec3f& referenc
 			s.roll = in.readFloat();
 		}
 		if (m & 0x10) {
-			s.aimPitch = in.readFloat();
+			s.aimPitch = -in.readFloat(); // down positive on the wire (NetworkableState::aimPitch)
 		}
 	} else {
 		if (m & 2) {
@@ -588,7 +588,7 @@ bool readSoldier(BitReader& in, const NetworkableHints& h, const Vec3f& referenc
 			s.roll = readSnorm(in, 12, 180.0f);
 		}
 		if (m & 0x10) {
-			s.aimPitch = readSnorm(in, 12, 90.0f);
+			s.aimPitch = -readSnorm(in, 12, 90.0f);
 		}
 	}
 	s.weaponZoom = static_cast<int>(readRanged(in, 4));      // the weapon's DefaultZoomComp +0xc
@@ -1356,7 +1356,7 @@ void encodeNetworkable(BitWriter& out, const NetworkableHints& h, const Vec3f* r
 				out.writeFloat(s.roll);
 			}
 			if (m & 0x10) {
-				out.writeFloat(s.aimPitch);
+				out.writeFloat(-s.aimPitch); // down positive on the wire
 			}
 		} else {
 			if (m & 0x100) {
@@ -1372,7 +1372,7 @@ void encodeNetworkable(BitWriter& out, const NetworkableHints& h, const Vec3f* r
 				writeSoldierSnorm(out, s.roll, 12, 180.0f);
 			}
 			if (m & 0x10) {
-				writeSoldierSnorm(out, s.aimPitch, 12, 90.0f);
+				writeSoldierSnorm(out, -s.aimPitch, 12, 90.0f);
 			}
 		}
 		writeRanged(out, static_cast<uint32_t>(std::clamp(s.weaponZoom, 0, 3)), 4);
