@@ -710,6 +710,7 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 	}
 	if (ghosts.control) {
 		m_control = *ghosts.control;
+		m_controlTick = ghosts.tick;
 		// In a vehicle the record's ghost is the seat's (0x00580830 writes
 		// the control object's ghost): its object's root is the vehicle.
 		// The soldier's own ghost (or one we have no object for) is on foot.

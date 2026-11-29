@@ -301,6 +301,8 @@ public:
 	// Of them, those written against a history slot (relative records).
 	uint32_t relativeControlStates() const { return m_relativeStates; }
 	uint32_t serverTick() const { return m_tick; }
+	// The tick of the ghost block that carried the last record.
+	uint32_t controlTick() const { return m_controlTick; }
 
 	// The game status (PostRemote category 0, id 1; game logic +0x40,
 	// 0x004ba2a0): 1 playing, 2 end of game, 3 before the start, 4 paused;
@@ -598,6 +600,7 @@ private:
 	bool m_controlInLastBlock = false;
 	uint32_t m_controlRecords = 0, m_controlStates = 0;
 	uint32_t m_tick = 0;
+	uint32_t m_controlTick = 0;
 	int m_fieldUnlockCredits = 0;
 	double m_squadOrderPoints = 0, m_squadOrderMax = 0;
 	bool m_squadOrderBar = false; // the HUD's +0x302: a max message over -1 (0x007a2100 case 0x56)

@@ -8253,8 +8253,8 @@ int runGame(Options& options, Session& session)
 							// BF2142_PREDICTION_TRACE: each record against our prediction of its move.
 							const host::SoldierPrediction::Stats& s = prediction.stats();
 							const net::NetworkableState& g = state->groups.front();
-							std::printf("predict %.3f move %d (next %d) mask %05x server %.3f/%.3f/%.3f yaw %.2f v %.2f/%.2f/%.2f",
-								gameLogic.elapsed, record.lastMove, client.nextMove(), g.mask, g.position.x, g.position.y, g.position.z,
+							std::printf("predict %.3f move %d (next %d) tick %u mask %05x server %.3f/%.3f/%.3f yaw %.2f v %.2f/%.2f/%.2f",
+								gameLogic.elapsed, record.lastMove, client.nextMove(), own.controlTick(), g.mask, g.position.x, g.position.y, g.position.z,
 								g.yaw, g.velocity.x, g.velocity.y, g.velocity.z);
 							std::printf(" twist %.2f", g.pitch);
 							if (s.lastErrorKnown) {
