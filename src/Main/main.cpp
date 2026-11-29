@@ -7038,8 +7038,7 @@ int runGame(Options& options, Session& session)
 				return true;
 			},
 			[&materials](uint32_t bundle, uint32_t ground) {
-				const physics::MaterialCell* cell = materials.cell(bundle, ground);
-				return cell && !cell->effectTemplates.empty() ? cell->effectTemplates[0] : std::string();
+				return materials.groundEffectTemplate(bundle, ground);
 			});
 		client::RemoteStrikes remoteStrikes; // a joined client's strikes (RemoteGuns.h)
 		std::map<const world::ObjectTemplate*, bool> projectileEffectTemplates;

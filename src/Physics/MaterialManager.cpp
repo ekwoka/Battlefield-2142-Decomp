@@ -32,6 +32,17 @@ const MaterialCell* MaterialManager::cell(uint32_t a, uint32_t b) const
 	return it == m_cells.end() ? nullptr : &it->second;
 }
 
+std::string MaterialManager::groundEffectTemplate(uint32_t bundle, uint32_t surface) const
+{
+	for (const uint32_t material : {surface, 0u}) {
+		const MaterialCell* found = cell(bundle, material);
+		if (found && !found->effectTemplates.empty() && !found->effectTemplates.front().empty()) {
+			return found->effectTemplates.front();
+		}
+	}
+	return {};
+}
+
 const MaterialCell::RadioMessage* MaterialManager::radioMessage(uint32_t a, uint32_t b, int index) const
 {
 	for (const uint32_t second : {b, 0u}) {

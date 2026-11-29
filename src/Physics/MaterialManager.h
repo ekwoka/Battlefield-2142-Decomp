@@ -76,6 +76,8 @@ public:
 	const Material* find(uint32_t id) const;
 	MaterialCell& createCell(uint32_t a, uint32_t b);
 	const MaterialCell* cell(uint32_t a, uint32_t b) const;
+	// Slot 0x68 (0x0060a610): use effect slot 0 for the surface, then for material 0.
+	std::string groundEffectTemplate(uint32_t bundle, uint32_t surface) const;
 	// Slot 0x78 (0x0060a730): a radio message of the cell (a, b) at
 	// `index`, else of (a, 0); null for none.
 	const MaterialCell::RadioMessage* radioMessage(uint32_t a, uint32_t b, int index) const;
