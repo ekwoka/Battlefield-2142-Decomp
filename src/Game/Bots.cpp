@@ -2061,9 +2061,11 @@ void BotManager::update(float seconds)
 		bot.gunTurn = false;
 		// enhanced.botTitan: a repair claim and the tool's AI target last one think; titanRepair names them
 		// again while it is still on the way to the part or at it (off the hull, in a seat, the setting off: none).
-		if (bot.titanRepair) {
+		// RepairVehicle's AI target likewise lasts one think (repair names it again).
+		if (bot.titanRepair || bot.repairAbilityTarget) {
 			m_world.setAiAbilityTarget(self->id, 0);
 			bot.titanRepair = 0;
+			bot.repairAbilityTarget = false;
 		}
 		const float elapsed = bot.lastAct < 0 ? seconds : m_time - bot.lastAct;
 		bot.lastAct = m_time;
@@ -6655,6 +6657,14 @@ void BotManager::repair(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInpu
 	}
 	input.selectItem = self.inHandSlot != slot ? slot : 0;
 	aim(bot, self, vehicle->position, {}, true, {}, input, seconds);
+	// The plan's object is the tool's AI target: 0x005d84a0 takes the AI's
+	// target (its interface's slot 0x58) when the ray along the look meets
+	// nothing to treat. Stopped at the box's farthest corner, a ray at the
+	// vehicle's middle can fall short of it (the repair tool's 2.5 m); the
+	// look only swept over a nearer part while the head's twist had no
+	// limit (0x005890a0 clamps it to 40 degrees).
+	m_world.setAiAbilityTarget(self.id, vehicle->object);
+	bot.repairAbilityTarget = true;
 	const physics::Vec3 forward {std::sin(self.yaw * kRadians), 0, std::cos(self.yaw * kRadians)};
 	physics::Vec3 to = vehicle->position - self.position;
 	to.y = 0;

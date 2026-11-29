@@ -1334,6 +1334,9 @@ private:
 		// vehicle's object for RepairVehicle).
 		int assistTarget = -1;
 		uint32_t repairTarget = 0;
+		// RepairVehicle named repairTarget as the tool's AI target this
+		// think (GameWorld::setAiAbilityTarget); cleared at the next.
+		bool repairAbilityTarget = false;
 		// c4 (the bot's charge memory, bot+0x1b8): placed where, at which
 		// area, when (it lapses after 240 s); and the plan's step.
 		bool c4Placed = false;
