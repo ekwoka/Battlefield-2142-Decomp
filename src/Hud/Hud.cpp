@@ -1988,8 +1988,11 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 	}
 	// The zoom level.
 	static const float kFoot[3] = {0.5f, 1.5f, 2.5f}, kVehicle[3] = {0, 1, 2}, kTitan[3] = {1, 2, 2.3f};
-	const float target = full ? 0.0f
-							  : (m_mapInVehicle ? kVehicle : kFoot)[m_mapZoomIndex] *
+	// The commander map uses its own zoom levels (0x0077a390, defaults at
+	// 0x00787b96). At level 2 the live camera sets the scale below.
+	const float target = commander ? static_cast<float>(m_commanderZoomIndex)
+		: full ? 0.0f
+		: (m_mapInVehicle ? kVehicle : kFoot)[m_mapZoomIndex] *
 				(m_mapInsideTitan ? kTitan[m_mapZoomIndex] : 1.0f);
 	if (!m_mapLevelSet) {
 		m_mapLevel = target;
