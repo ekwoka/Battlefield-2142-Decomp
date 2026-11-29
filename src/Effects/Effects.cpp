@@ -2500,7 +2500,7 @@ void EffectManager::collectTrail(const Emitter& emitter, const Vec3& eye, std::v
 			along += std::sqrt(physics::lengthSquared(at - placed.back().position));
 		}
 		placed.push_back({at, std::max(0.0f, std::min(t.sizeGraph.at(f), 1.0f) * t.particleMaxSize),
-			{color.x, color.y, color.z, alpha}, along, p.age});
+			{color.x, color.y, color.z, alpha * p.alpha}, along, p.age});
 	}
 	if (along <= 1e-3f) {
 		return;
@@ -2510,8 +2510,15 @@ void EffectManager::collectTrail(const Emitter& emitter, const Vec3& eye, std::v
 	for (size_t i = 0; i + 1 < placed.size(); ++i) {
 		const Point& a = placed[i];
 		const Point& b = placed[i + 1];
-		const Vec3 tangent = normalized(b.position - a.position);
-		const Vec3 base = perpendicular(tangent);
+		const Vec3 segment = b.position - a.position;
+		if (physics::lengthSquared(segment) <= 1e-12f) {
+			continue;
+		}
+		const Vec3 tangent = normalized(segment);
+		// RendDX9 builds the plane vectors from the emitter frame at birth
+		// (0x1013b120). Keep the first plane across a water trail level
+		// with its surface, using the direction of the strip here.
+		const Vec3 base = t.forceToWaterSurface ? normalized(physics::cross({0, 1, 0}, tangent)) : perpendicular(tangent);
 		for (int plane = 0; plane < t.planes; ++plane) {
 			const float angle = 3.14159265f * static_cast<float>(plane) / static_cast<float>(t.planes);
 			const Vec3 side = base * std::cos(angle) + physics::cross(tangent, base) * std::sin(angle);
@@ -3219,7 +3226,9 @@ void ObjectEffects::updateGround(const ObjectState& object, const Vec3& velocity
 	}
 	if (wheel && m_probe && m_materialEffect && !idle) {
 		if (wheel->contact && m_probe(wheel->point + Vec3 {0, 0.5f, 0}, wheel->point - Vec3 {0, 0.5f, 0}, object.id, hit, material)) {
-			hit = wheel->point;
+			if (material != 1) { // Water_deep: keep the probe's surface point for the spray.
+				hit = wheel->point;
+			}
 			effect = m_materialEffect(g.material, material);
 		}
 	} else if (m_probe && m_materialEffect && !idle) {

@@ -996,6 +996,18 @@ TEST(Effects_WheelBundlesFollowTheirContact)
 	state.velocity = {0, 0, -5};
 	objects.update({state}, manager);
 	CHECK(directionZ() == -1);
+
+	objects.setGround(
+		[](const effects::Vec3& from, const effects::Vec3&, uint32_t, effects::Vec3& hit, uint32_t& material) {
+			hit = {from.x, 0.25f, from.z};
+			material = 1;
+			return true;
+		},
+		[](uint32_t bundle, uint32_t ground) { return bundle == 67 && ground == 1 ? std::string("e_puff") : std::string(); });
+	objects.update({state}, manager);
+	CHECK(std::any_of(manager.emitterList().begin(), manager.emitterList().end(), [](const auto& emitter) {
+		return emitter->anchor == 8 && emitter->tag == 1 && emitter->position().y == 0.25f;
+	}));
 }
 
 // The WindAffector winds (0x0064b5f0) and the WindManager's sum (0x00703b20).
