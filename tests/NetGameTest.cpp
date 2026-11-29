@@ -2193,6 +2193,44 @@ TEST(NetGame_RemoteWorldKeepsOurVehicleOutOfScope)
 	CHECK(!world.object(898));
 }
 
+// T5 #3472: DestroyObject 1548 (a vehicle) in a packet whose ghost block
+// still updates ghost 1548. 0x0057fce0 finds no ghost for it (0x00678670)
+// and skips the update's bits; we took it for a ghost never created (a
+// strict problem) and made a stub object of it.
+TEST(NetGame_RemoteWorldUpdateAfterItsDestroy)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	int problems = 0;
+	world.onProblem = [&problems](const std::string&, const std::string&) { ++problems; };
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 1548;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	net::GameEvent destroy;
+	destroy.type = net::kEvDestroyObject;
+	destroy.values = {1548, 1};
+	world.apply(destroy);
+	world.apply(destroy); // T5's packet has it twice
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 1970;
+	net::GhostUpdate update;
+	update.kind = 1;
+	update.ghost = 1548;
+	update.state = {0xff, 0xff, 0xff};
+	update.stateBits = 20;
+	ghosts.updates.push_back(update);
+	world.apply(ghosts);
+	CHECK(problems == 0 && !world.object(1548) && world.staleUpdates() == 1);
+	// A later block's update of a ghost never made is still one.
+	update.ghost = 1600;
+	ghosts.updates = {update};
+	world.apply(ghosts);
+	CHECK(problems == 1);
+}
+
 // The player's own state sends a firearm's heat (8 bits) only for one with
 // heatAddWhenFire (0x005c1360 reads the template's +0x2cc); the weapon's
 // index is its place in the control object's whole list (0x005a98b0). T6's

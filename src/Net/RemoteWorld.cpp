@@ -38,6 +38,7 @@ void RemoteWorld::clear()
 {
 	m_objects.clear();
 	m_hidden.clear();
+	m_destroyedSinceBlock.clear();
 	m_stuck.clear();
 	m_players.clear();
 	m_objectHints.clear();
@@ -346,6 +347,9 @@ bool RemoteWorld::apply(const GameEvent& event)
 			gone.insert(gone.end(), it->second.seats.begin(), it->second.seats.end());
 		}
 		for (uint16_t g : gone) {
+			if (m_objects.count(g) || m_hidden.count(g)) {
+				m_destroyedSinceBlock.insert(g);
+			}
 			m_objects.erase(g);
 			m_hidden.erase(g);
 			m_stuck.erase(g);
@@ -915,6 +919,10 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			}
 			continue;
 		}
+		if (!m_objects.count(u.ghost) && m_destroyedSinceBlock.count(u.ghost)) {
+			++m_staleUpdates; // destroyed by this packet's events: no ghost to take it
+			continue;
+		}
 		if (onProblem && !m_objects.count(u.ghost)) {
 			onProblem("unknown ghost", "an update of ghost " + std::to_string(u.ghost) + " (" + std::to_string(u.stateBits)
 				+ " bits), never created");
@@ -967,6 +975,7 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			}
 		}
 	}
+	m_destroyedSinceBlock.clear();
 }
 
 void RemoteWorld::decodeControl()

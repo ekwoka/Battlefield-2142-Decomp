@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -310,6 +311,11 @@ public:
 	// object's vehicle or soldier, a seat, a seated or dead player's
 	// soldier (0x0057fce0 hides none of them).
 	uint32_t keptOutOfScope() const { return m_keptOutOfScope; }
+	// Updates of a ghost a DestroyObject of the same packet had taken (T5:
+	// ghost 1548, a vehicle destroyed and still updated after its event):
+	// 0x0057fce0 finds no ghost (0x00678670) and skips the bits; so do we,
+	// with no problem reported.
+	uint32_t staleUpdates() const { return m_staleUpdates; }
 	uint32_t serverTick() const { return m_tick; }
 
 	// The game status (PostRemote category 0, id 1; game logic +0x40,
@@ -603,6 +609,10 @@ private:
 	void decodeControl();
 	bool hiddenOutOfScope(const RemoteObject& object) const;
 	uint32_t m_keptOutOfScope = 0;
+	// Ghosts a DestroyObject took since the last ghost block, and the
+	// updates of them that came after (staleUpdates).
+	std::set<uint16_t> m_destroyedSinceBlock;
+	uint32_t m_staleUpdates = 0;
 	ControlState m_controlState;
 	std::array<std::vector<MotionHistory>, 8> m_historySlots; // the ghost manager's +0x20f4
 	uint32_t m_relativeStates = 0;
