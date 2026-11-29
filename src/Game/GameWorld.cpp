@@ -10383,7 +10383,7 @@ void GameWorld::pendingLook(float& turn, float& pitch)
 		std::max(seat.leftLimit, seat.rightLimit));
 }
 
-void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat, float seconds)
+physics::Mat3 GameWorld::placeSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat)
 {
 	// The seat rides what carries it (seatMount: another seat's turret, a
 	// bone part).
@@ -10398,10 +10398,20 @@ void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& b
 	// The seat is where the soldier's object would be: the physics origin a
 	// metre over the skeleton's (0x005f0a00 poses the skeleton at 0/-1/0
 	// from it), so the model goes a metre below, in the seat's frame.
-	const physics::Vec3 at
-		= body.body.position + body.body.rotation.transform(mount.place(seat.position)) + rotation.transform({0, -1, 0});
+	const physics::Vec3 seatAt = body.body.position + body.body.rotation.transform(mount.place(seat.position));
+	player.body.position = seatAt + physics::Vec3 {0, 1, 0};
+	player.body.velocity = body.body.velocity;
+	const physics::Vec3 at = seatAt + rotation.transform({0, -1, 0});
+	const physics::Vec3 angles = rotation.yawPitchRoll();
 	soldier.setPosition({at.x, at.y, at.z});
-	soldier.setRotation({rotation.yawPitchRoll().x, rotation.yawPitchRoll().y, rotation.yawPitchRoll().z});
+	soldier.setRotation({angles.x, angles.y, angles.z});
+	return rotation;
+}
+
+void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat, float seconds)
+{
+	const physics::Mat3 rotation = placeSeated(player, soldier, body, seat);
+	const world::Object* vehicleObject = m_objects.find(body.object);
 	if (player.seatAnimationPath != seat.animationSystem) {
 		player.seatAnimationPath = seat.animationSystem;
 		player.seatAnimation.reset();
@@ -10456,6 +10466,7 @@ void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& b
 	// lets go of the grips until it rises; dying in the seat sets it too
 	// (0x005cee90's die bundle; the seated corpses here have no IK).
 	std::vector<anim::IkTarget> targets;
+	const auto& at = soldier.position();
 	const physics::Vec3 place {at.x, at.y, at.z};
 	if (!ducking && seatIkTargets(player.vehicle, player.skeleton, seat, rotation, place, targets)) {
 		player.worldPose = anim::worldMatricesWithIk(*player.skeleton, player.pose, targets);
@@ -12223,13 +12234,11 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 			}
 			stepSeatCamera(player, *body, seconds);
 			// The soldier rides in the seat.
-			physics::Vec3 seatAt = body->body.position;
 			const SeatLayout* seat = nullptr;
 			if (const world::Object* vehicleObject = m_objects.find(body->object)) {
 				const VehicleLayout& layout = vehicleLayout(*vehicleObject->objectTemplate());
 				if (player.seat >= 0 && static_cast<size_t>(player.seat) < layout.seats.size()) {
 					seat = &layout.seats[static_cast<size_t>(player.seat)];
-					seatAt = seatAt + body->body.rotation.transform(seatMount(*body, layout, seat->seatAnchor).place(seat->position));
 				}
 			}
 			SoldierInput turned = input;
@@ -12239,12 +12248,13 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 			if (seat) {
 				stepSeatedLook(player, *seat, turned);
 			}
-			player.body.position = {seatAt.x, seatAt.y + 1.0f, seatAt.z};
-			player.body.velocity = body->body.velocity;
 			followSoldier(player, *object);
 			if (seat) {
 				poseSeated(player, *object, *body, *seat, seconds);
 			} else {
+				const physics::Vec3& seatAt = body->body.position;
+				player.body.position = seatAt + physics::Vec3 {0, 1, 0};
+				player.body.velocity = body->body.velocity;
 				object->setPosition({seatAt.x, seatAt.y, seatAt.z});
 				object->setRotation({body->body.rotation.yawPitchRoll().x, 0, 0});
 				object->setHidden(true);
@@ -12465,6 +12475,20 @@ void GameWorld::gatherSoldierContacts(Player& player)
 
 void GameWorld::stepSoldierAfter(Player& player, float seconds)
 {
+	if (player.alive && player.vehicle && player.seat >= 0 && !findParachute(player.vehicle)) {
+		const Body* body = findBody(player.vehicle);
+		const world::Object* vehicle = body ? m_objects.find(body->object) : nullptr;
+		world::Object* soldier = m_objects.find(player.object);
+		if (soldier && vehicle && vehicle->objectTemplate()) {
+			const VehicleLayout& layout = vehicleLayout(*vehicle->objectTemplate());
+			if (static_cast<size_t>(player.seat) < layout.seats.size()) {
+				// The pose used during the tick was placed before the carrier moved.
+				// Publish it and the worn kit in the solved vehicle frame for drawing.
+				placeSeated(player, *soldier, *body, layout.seats[static_cast<size_t>(player.seat)]);
+				followKit(player, *soldier);
+			}
+		}
+	}
 	if (!player.physicsPending) {
 		return;
 	}
