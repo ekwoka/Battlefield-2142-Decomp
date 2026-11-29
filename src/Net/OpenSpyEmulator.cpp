@@ -98,6 +98,7 @@ EmulatorAccount OpenSpyEmulator::account(const std::string& spec, long userId, l
 											: spec.substr(colon + 1, (at == std::string::npos || at < colon ? spec.size() : at) - colon - 1);
 	a.userId = userId;
 	a.profileId = profileId;
+	a.email = a.name + "@example.invalid";
 	std::string soldiers = at == std::string::npos || at < colon ? a.name : spec.substr(at + 1);
 	std::stringstream list(soldiers);
 	std::string nick;
@@ -115,6 +116,7 @@ bool OpenSpyEmulator::start(const OpenSpyEmulatorOptions& options, std::string* 
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_accounts.assign(options.accounts.begin(), options.accounts.end());
+		m_mails.clear();
 		m_nextUserId = 1001;
 		m_nextProfileId = 2001;
 		for (const EmulatorAccount& a : m_accounts) {
@@ -194,6 +196,12 @@ std::vector<EmulatorAccount> OpenSpyEmulator::accounts() const
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	return std::vector<EmulatorAccount>(m_accounts.begin(), m_accounts.end());
+}
+
+std::vector<EmulatorMail> OpenSpyEmulator::mails() const
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return m_mails;
 }
 
 const EmulatorSoldier* OpenSpyEmulator::soldier(long profileId, const EmulatorAccount** owner) const
@@ -483,6 +491,30 @@ void OpenSpyEmulator::feslMessage(Connection& c, const FeslMessage& m)
 								  {"dobMonth", std::to_string(a.dobMonth)}, {"dobYear", std::to_string(a.dobYear)}, {"name", a.name},
 								  {"email", a.email}, {"profileID", std::to_string(a.profileId)}, {"userId", std::to_string(a.userId)},
 								  {"zipCode", a.zipCode}, {"gender", "M"}, {"eaMailFlag", "0"}});
+		reply(kFeslAccount);
+	} else if (txn == "SendAccountName" || txn == "SendPassword") {
+		// OpenSpy's handlers (handle_send_accountname.cpp,
+		// handle_send_password.cpp) send nothing.
+		if (!m_options.answerRetrievals) {
+			return;
+		}
+		const bool password = txn == "SendPassword";
+		const std::string wanted = lower(m.text(password ? "name" : "email"));
+		std::lock_guard<std::mutex> lock(m_mutex);
+		for (const EmulatorAccount& a : m_accounts) {
+			if (!wanted.empty() && lower(password ? a.name : a.email) == wanted) {
+				m_mails.push_back({a.email, a.name, password});
+				log(std::string("fesl: ") + (password ? "the password" : "the account name") + " of " + a.name + " mailed");
+				reply(kFeslAccount);
+				return;
+			}
+		}
+		// Not found: 21 with the field, which 0x004a1d70 cases 0x11 and
+		// 0x12 take for "not found" (EA's text unknown; made up here).
+		out.emplace_back("errorContainer", "[]");
+		out.emplace_back("errorCode", "21");
+		out.emplace_back("errorContainer.0.fieldName", password ? "Account.ScreenName" : "Account.EmailAddress");
+		out.emplace_back("errorContainer.0.fieldError", password ? "\"No account has that name.\"" : "\"No account has that email.\"");
 		reply(kFeslAccount);
 	} else {
 		error(99);

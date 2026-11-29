@@ -301,12 +301,14 @@ MenuServices MenuServices::openSpy()
 	// The account pages: what failed and its field errors go back with
 	// FESL's error code.
 	const auto failure = [](AccountReply& out, const net::FeslFailure& f, const std::string& error) {
-		out.reached = f.code != 0;
-		out.error = f.code != 0 ? f.code : 99;
+		// No reply in time: the code retail's SDK completes the transaction
+		// with (-0x66, 0x00833450), LOCERROR_servertimeout by 0x004a1730.
+		out.reached = f.code != 0 || f.timedOut;
+		out.error = f.code != 0 ? f.code : f.timedOut ? -0x66 : 99;
 		out.failedRequest = f.txn;
 		out.fieldErrors = f.fields;
-		// FESL's own refusals are in its log already.
-		if (f.code == 0) {
+		// FESL's own refusals and silences are in its log already.
+		if (f.code == 0 && !f.timedOut) {
 			std::printf("online: %s\n", error.c_str());
 		}
 	};
@@ -361,6 +363,19 @@ MenuServices MenuServices::openSpy()
 		}
 		return out;
 	};
+	for (const bool password : {false, true}) {
+		(password ? services.retrievePassword : services.retrieveAccountName) = [session, failure, password](
+			const std::string& value) {
+			AccountReply out;
+			std::string error;
+			net::FeslFailure f;
+			const bool sent = password ? session->retrievePassword(value, &error, &f) : session->retrieveAccountName(value, &error, &f);
+			if (!sent) {
+				failure(out, f, error);
+			}
+			return out;
+		};
+	}
 	services.logoutAccount = [session]() { session->logout(); };
 	services.fetchServers = [](std::string* error) {
 		// The fields the game's browser asks for.
@@ -1137,6 +1152,12 @@ std::optional<AccountReply> MenuBindings::takeTransaction()
 		}
 	} else if (adding && reply.error == 160) {
 		m_lastError = kind == Transaction::CreateAccount ? kProfileErrorAccountNameExists : kProfileErrorSoldierNameExists;
+	} else if (reply.failedRequest == "SendAccountName" && (reply.error == 21 || reply.error == 142)) {
+		// Case 0x11: no field errors read, error 0x17.
+		m_lastError = kProfileErrorEmailNotFound;
+	} else if (reply.failedRequest == "SendPassword" && reply.error == 21) {
+		// Case 0x12: as case 0xc, error 0xf.
+		m_lastError = kProfileErrorAccountNotFound;
 	} else {
 		m_lastError = profileErrorFromFesl(reply.error);
 	}
@@ -1168,7 +1189,9 @@ void MenuBindings::finishAccountPage(Transaction kind)
 	const char* what = kind == Transaction::Prepare        ? "account creation"
 					   : kind == Transaction::CreateAccount ? "new account"
 					   : kind == Transaction::CreateSoldier ? "new soldier"
-															: "soldier removal";
+					   : kind == Transaction::RetrieveAccountName ? "account name retrieval"
+					   : kind == Transaction::RetrievePassword    ? "password retrieval"
+																   : "soldier removal";
 	if (m_lastError != kProfileErrorNone) {
 		std::string detail = profileErrorKey(m_lastError);
 		for (const std::string& key : m_fieldErrors) {
@@ -1226,6 +1249,11 @@ void MenuBindings::finishAccountPage(Transaction kind)
 			m_soldier.clear();
 		}
 		log("soldier " + name + " removed");
+		break;
+	case Transaction::RetrieveAccountName:
+	case Transaction::RetrievePassword:
+		// Nothing kept (0x004a1d70 has no success case for 0x11 or 0x12).
+		log(std::string(what) + ": the service mails the details");
 		break;
 	default: break;
 	}
@@ -1346,6 +1374,23 @@ void MenuBindings::bindAccountPages()
 			create ? std::function<AccountReply()>([create, soldier] { return create(soldier); }) : nullptr);
 		return Value(true);
 	});
+	// The retrieve page's buttons: 0x1004bec0 (mcEmail's text) -> slot 0x8c
+	// (0x00488460) -> 0x004a36f0, and 0x1004bf40 (mcAccountName's) -> slot
+	// 0x90 (0x00488480) -> 0x004a37b0. No checks: the connection unless
+	// there is one, then the request. Nothing is returned; the page polls
+	// isTransactionComplete (checkRetrieveTransaction).
+	for (const bool password : {false, true}) {
+		n.setFunction(kProfile, password ? "retrievePassword" : "retrieveAccountName", [this, password](Interpreter& vm, const Args& args) {
+			const std::string value = vm.toString(arg(args, 0));
+			// The address shown as the FESL log shows it.
+			const std::string shown = password ? value : net::feslLogValue("email", value);
+			log(std::string(password ? "asking for the password of " : "asking for the account name of ") + shown);
+			const auto retrieve = password ? m_services.retrievePassword : m_services.retrieveAccountName;
+			startTransaction(password ? Transaction::RetrievePassword : Transaction::RetrieveAccountName, shown,
+				retrieve ? std::function<AccountReply()>([retrieve, value] { return retrieve(value); }) : nullptr);
+			return Value();
+		});
+	}
 	// 0x1004baa0 -> slot 0x7c -> 0x004a3620.
 	n.setFunction(kProfile, "disableSubAccount", [this](Interpreter& vm, const Args& args) {
 		const std::string soldier = vm.toString(arg(args, 0));

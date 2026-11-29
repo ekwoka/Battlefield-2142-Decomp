@@ -20,8 +20,9 @@ std::string feslFailure(const std::string& step, const std::optional<FeslMessage
 	return step + ": " + feslErrorName(reply->errorCode()) + " (" + reply->get("errorCode") + ")";
 }
 
-// The failure of `txn` (no reply: code 0).
-std::string failed(const std::string& txn, const std::optional<FeslMessage>& reply, FeslFailure* failure)
+// The failure of `txn` (no reply: code 0, timed out when the connection
+// is still open).
+std::string failed(const std::string& txn, const std::optional<FeslMessage>& reply, FeslFailure* failure, const FeslClient& fesl)
 {
 	if (failure) {
 		*failure = {};
@@ -29,7 +30,12 @@ std::string failed(const std::string& txn, const std::optional<FeslMessage>& rep
 		if (reply) {
 			failure->code = reply->errorCode();
 			failure->fields = reply->fieldErrors();
+		} else {
+			failure->timedOut = fesl.lastTimedOut() && fesl.connected();
 		}
+	}
+	if (!reply && fesl.lastTimedOut()) {
+		return txn + ": no reply in time";
 	}
 	return feslFailure(txn, reply, nullptr);
 }
@@ -118,7 +124,7 @@ bool OnlineSession::presence(OnlineIdentity identity, std::string* error, FeslFa
 	};
 	auto reply = m_fesl.gameSpyPreAuth();
 	if (!good(reply)) {
-		return fail(failed("GameSpyPreAuth", reply, failure));
+		return fail(failed("GameSpyPreAuth", reply, failure, m_fesl));
 	}
 	const std::string ticket = reply->text("ticket");
 	const std::string challenge = reply->text("challenge");
@@ -182,6 +188,66 @@ bool OnlineSession::loginSoldier(const std::string& soldier, std::string* error,
 	return true;
 }
 
+bool OnlineSession::ensureConnected(std::string* error, FeslFailure* failure)
+{
+	// The request queue's step 0 (0x004a2770 -> 0x004a0270): a connection
+	// and its Hello only when there is none (state 0).
+	if (m_fesl.connected()) {
+		return true;
+	}
+	std::string why;
+	if (!connectFesl(&why)) {
+		if (failure) {
+			failure->txn = "connect";
+		}
+		if (error) {
+			*error = why;
+		}
+		return false;
+	}
+	auto reply = m_fesl.hello();
+	if (!good(reply)) {
+		const std::string text = failed("Hello", reply, failure, m_fesl);
+		if (error) {
+			*error = text;
+		}
+		return false;
+	}
+	return true;
+}
+
+bool OnlineSession::retrieve(bool password, const std::string& value, std::string* error, FeslFailure* failure)
+{
+	bool sent = false;
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (failure) {
+			*failure = {};
+		}
+		// 0x004a36f0 / 0x004a37b0: step 0 (the connection), then 0x11 or
+		// 0x12 (the request); nothing is checked before.
+		if (!ensureConnected(error, failure)) {
+			return false;
+		}
+		const char* txn = password ? "SendPassword" : "SendAccountName";
+		const auto reply =
+			password ? m_fesl.sendPassword(value, m_retrievalTimeout) : m_fesl.sendAccountName(value, m_retrievalTimeout);
+		sent = good(reply);
+		if (sent) {
+			log(std::string("fesl: ") + (password ? "the password" : "the account name") + " is on its way by mail");
+		} else {
+			const std::string text = failed(txn, reply, failure, m_fesl);
+			if (error) {
+				*error = text;
+			}
+		}
+	}
+	// Either way the connection stays open (pings answered), as the
+	// retail client keeps it after its queue empties.
+	keepAlive();
+	return sent;
+}
+
 bool OnlineSession::prepareAccountCreation(std::string* error, FeslFailure* failure)
 {
 	{
@@ -197,30 +263,20 @@ bool OnlineSession::prepareAccountCreation(std::string* error, FeslFailure* fail
 		}
 		// 0x004a3ff0's steps 0, 1 and 2: the connection (0x004a0270), then
 		// GetTos and GetCountryList unless they were fetched before.
-		if (!m_fesl.connected()) {
-			std::string why;
-			if (!connectFesl(&why)) {
-				if (failure) {
-					failure->txn = "connect";
-				}
-				return fail(why);
-			}
-			auto reply = m_fesl.hello();
-			if (!good(reply)) {
-				return fail(failed("Hello", reply, failure));
-			}
+		if (!ensureConnected(error, failure)) {
+			return false;
 		}
 		if (m_tos.empty()) {
 			auto reply = m_fesl.termsOfService();
 			if (!good(reply)) {
-				return fail(failed("GetTos", reply, failure));
+				return fail(failed("GetTos", reply, failure, m_fesl));
 			}
 			m_tos = feslTermsText(reply->text("tos"));
 		}
 		if (m_countries.empty()) {
 			auto reply = m_fesl.countryList();
 			if (!good(reply)) {
-				return fail(failed("GetCountryList", reply, failure));
+				return fail(failed("GetCountryList", reply, failure, m_fesl));
 			}
 			m_countries = feslCountries(*reply);
 		}
@@ -253,12 +309,12 @@ std::optional<FeslAccount> OnlineSession::createAccount(const FeslNewAccount& ac
 	}
 	auto reply = m_fesl.addAccount(account);
 	if (!good(reply)) {
-		return fail(failed("AddAccount", reply, failure));
+		return fail(failed("AddAccount", reply, failure, m_fesl));
 	}
 	log("fesl: account " + account.name + " created (user " + reply->get("userId") + ")");
 	reply = m_fesl.login(account.name, account.password, 10000, true);
 	if (!good(reply)) {
-		return fail(failed("Login", reply, failure));
+		return fail(failed("Login", reply, failure, m_fesl));
 	}
 	m_account = {};
 	m_identity = {};
@@ -269,7 +325,7 @@ std::optional<FeslAccount> OnlineSession::createAccount(const FeslNewAccount& ac
 	const std::string cdKey = m_cdKey ? *m_cdKey : onlineConfig().credentials.cdKey;
 	reply = m_fesl.registerGame(cdKey, account.name, account.password);
 	if (!good(reply)) {
-		return fail(failed("RegisterGame", reply, failure));
+		return fail(failed("RegisterGame", reply, failure, m_fesl));
 	}
 	log("fesl: logged in as " + m_account.displayName + " (user " + std::to_string(m_account.userId) + ", a new account)");
 	return m_account;
@@ -296,11 +352,11 @@ bool OnlineSession::createSoldier(const std::string& soldier, std::string* error
 	// 0x004a3c00's steps 4, 0xb, 0xd, 0xe and 0x13.
 	auto reply = m_fesl.addSubAccount(soldier);
 	if (!good(reply)) {
-		return fail(failed("AddSubAccount", reply, failure));
+		return fail(failed("AddSubAccount", reply, failure, m_fesl));
 	}
 	reply = m_fesl.loginSubAccount(soldier);
 	if (!good(reply)) {
-		return fail(failed("LoginSubAccount", reply, failure));
+		return fail(failed("LoginSubAccount", reply, failure, m_fesl));
 	}
 	OnlineIdentity identity;
 	identity.soldier = soldier;
@@ -309,12 +365,12 @@ bool OnlineSession::createSoldier(const std::string& soldier, std::string* error
 	identity.cdKey = m_cdKey ? *m_cdKey : onlineConfig().credentials.cdKey;
 	reply = m_fesl.subAccounts();
 	if (!good(reply)) {
-		return fail(failed("GetSubAccounts", reply, failure));
+		return fail(failed("GetSubAccounts", reply, failure, m_fesl));
 	}
 	m_account.soldiers = reply->list("subAccounts");
 	reply = m_fesl.getAccount();
 	if (!good(reply)) {
-		return fail(failed("GetAccount", reply, failure));
+		return fail(failed("GetAccount", reply, failure, m_fesl));
 	}
 	log("fesl: soldier " + soldier + " created (profile " + std::to_string(identity.profileId) + "; the account has "
 		+ std::to_string(m_account.soldiers.size()) + ")");
@@ -341,11 +397,11 @@ bool OnlineSession::disableSoldier(const std::string& soldier, std::string* erro
 	}
 	auto reply = m_fesl.disableSubAccount(soldier);
 	if (!good(reply)) {
-		return fail(failed("DisableSubAccount", reply, failure));
+		return fail(failed("DisableSubAccount", reply, failure, m_fesl));
 	}
 	reply = m_fesl.subAccounts();
 	if (!good(reply)) {
-		return fail(failed("GetSubAccounts", reply, failure));
+		return fail(failed("GetSubAccounts", reply, failure, m_fesl));
 	}
 	m_account.soldiers = reply->list("subAccounts");
 	log("fesl: soldier " + soldier + " removed (the account has " + std::to_string(m_account.soldiers.size()) + ")");

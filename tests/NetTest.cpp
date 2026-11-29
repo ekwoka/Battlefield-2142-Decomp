@@ -364,6 +364,45 @@ TEST(Net_FeslAccountMessages)
 	CHECK(net::feslTermsText("A<b>B</b>C") == "ABC");
 }
 
+// RETRIEVE DETAILS' requests as the client writes them (0x00802110:
+// SendAccountName, email; 0x00802150: SendPassword, name), and a request
+// nobody answers: a timeout, logged with the fields sent.
+TEST(Net_FeslRetrieveMessages)
+{
+	net::TcpListener listener;
+	CHECK(listener.listen(0));
+	net::FeslClient client;
+	std::vector<std::string> log;
+	client.onLog = [&log](const std::string& line) { log.push_back(line); };
+	CHECK(client.connect("127.0.0.1", listener.port(), 5, nullptr, false));
+	net::TcpSocket server;
+	CHECK(listener.accept(server, 2000));
+	CHECK(!client.sendAccountName("first last@example.com", 100));
+	CHECK(client.lastTimedOut() && client.connected());
+	CHECK(!client.sendPassword("Tester", 100));
+	std::vector<uint8_t> received;
+	for (int i = 0; i < 10; ++i) {
+		server.receiveFor(received, 50);
+	}
+	const auto messages = net::takeFeslMessages(received);
+	CHECK(messages.size() == 2);
+	if (messages.size() == 2) {
+		CHECK(messages[0].type == net::kFeslAccount && messages[0].id == 0xc0000001);
+		CHECK(messages[0].fields.size() == 3 && messages[0].txn() == "SendAccountName" && messages[0].get("TID") == "1"
+			&& messages[0].get("email") == "\"first last@example.com\"");
+		CHECK(messages[1].fields.size() == 3 && messages[1].txn() == "SendPassword" && messages[1].get("TID") == "2"
+			&& messages[1].get("name") == "Tester");
+	}
+	CHECK(log.size() == 4);
+	if (log.size() == 4) {
+		CHECK(log[0] == "fesl: acct SendAccountName (TID 1) -> no reply in 100 ms");
+		CHECK(log[1] == "fesl: acct SendAccountName (TID 1) sent: email=f***@example.com");
+		CHECK(log[3] == "fesl: acct SendPassword (TID 2) sent: name=Tester");
+	}
+	CHECK(std::string(net::feslErrorName(142)) == "no account with that email");
+	client.goodbye();
+}
+
 // The GhostManager's scoring (0x0057d300): moving, in view and near each
 // add up to 1; nothing at or past the radius.
 TEST(Net_GhostScore)

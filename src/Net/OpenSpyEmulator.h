@@ -18,6 +18,15 @@
 //     160 for a nick in use; success as errorCode=182), DisableSubAccount
 //     (101 for none of the account's; an empty reply), GetAccount (the
 //     account's fields as handle_get_account.cpp lists them).
+//     The login page's RETRIEVE DETAILS: SendAccountName (email) and
+//     SendPassword (name) answer with an empty reply when an account has
+//     that address or name (case aside) and record the mail the service
+//     would send (mails()), else errorCode 21 with an errorContainer
+//     naming Account.EmailAddress / Account.ScreenName. That is EA's
+//     service as the retail client expects it (0x004a1d70 takes 21 for
+//     "not found"), not OpenSpy's: its handle_send_accountname.cpp and
+//     handle_send_password.cpp answer nothing at all, and the client times
+//     out. `answerRetrievals` false does that instead.
 //   - GP (gpcm, TCP): \lc\1 with a 10-letter challenge on connecting
 //     (GPPeer.cpp), the pre-authenticated login by the ticket
 //     (Auth_PreAuth_Token_GPHash: the response checked with the ticket's
@@ -63,9 +72,16 @@ struct EmulatorAccount {
 	std::string name, password;
 	long userId = 0, profileId = 0; // the account's own profile
 	std::vector<EmulatorSoldier> soldiers;
-	// AddAccount's.
+	// AddAccount's (account(): "<name>@example.invalid").
 	std::string email, countryCode, zipCode;
 	int dobDay = 0, dobMonth = 0, dobYear = 0;
+};
+
+// A mail the service would have sent for RETRIEVE DETAILS.
+struct EmulatorMail {
+	std::string to;      // the account's address
+	std::string account; // whose details
+	bool password = false; // SendPassword's (else SendAccountName's)
 };
 
 struct OpenSpyEmulatorOptions {
@@ -75,6 +91,8 @@ struct OpenSpyEmulatorOptions {
 	std::vector<std::string> cdKeys; // empty: every key is fine (OpenSpy)
 	std::vector<ServerEntry> servers; // what the master lists
 	int pingSeconds = 120;            // FESL_PING_TIME
+	// SendAccountName / SendPassword answered (false: silence, as OpenSpy).
+	bool answerRetrievals = true;
 	// GetTos's text (OpenSpy sends a file's).
 	std::string termsOfService = "<html>\n<body bgcolor=\"#000000\">LOCAL OPENSPY EMULATOR<br>Accounts made here live in memory and "
 								 "nothing leaves this machine.<br>See <a href=\"http://127.0.0.1/\">the README</a>.</body>\n</html>";
@@ -98,6 +116,8 @@ public:
 	int validations() const { return m_validations; }
 	// The accounts as they are now (with those made since the start).
 	std::vector<EmulatorAccount> accounts() const;
+	// RETRIEVE DETAILS' mails, oldest first.
+	std::vector<EmulatorMail> mails() const;
 
 	// A soldier named in "account:password@soldier" form with ids made up.
 	static EmulatorAccount account(const std::string& spec, long userId = 1001, long profileId = 2001);
@@ -117,6 +137,7 @@ private:
 	// The options' accounts and the ones made since (a deque: connections
 	// keep pointers to them).
 	std::deque<EmulatorAccount> m_accounts;
+	std::vector<EmulatorMail> m_mails;
 	long m_nextUserId = 1, m_nextProfileId = 1;
 	struct Listeners;
 	std::unique_ptr<Listeners> m_listeners;

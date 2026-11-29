@@ -778,9 +778,17 @@ the login page fetches the terms and the country list (GetTos,
 GetCountryList), the form sends AddAccount and logs the new account in,
 and the soldier page then creates (AddSubAccount, then the soldier is
 logged in and played) and deletes (DisableSubAccount) soldiers, at most
-four, as the retail client does. The emulator keeps what is made in
-memory until it stops. For example, with `bf2142 --openspy-emulator` in
-one terminal:
+four, as the retail client does. RETRIEVE DETAILS sends SendAccountName
+(the address typed) or SendPassword (the account name) and shows the
+game's ACCOUNT INFORMATION SENT or RETRIEVE ACCOUNT ERROR popup. The
+emulator answers both as EA's service did (found: done, and the mail it
+would have sent is recorded; not found: the game's "email not found" /
+"account not found") and keeps what is made in memory until it stops.
+OpenSpy's own FESL server accepts both requests but answers neither, so
+against `--online` the page waits the retail client's 10 seconds and then
+shows "The server timed out" (LOCERROR_servertimeout); no mail is sent.
+The emulator's accounts have the address `<name>@example.invalid`. For
+example, with `bf2142 --openspy-emulator` in one terminal:
 
 ```
 bf2142 --game "source/Battlefield 2142" --menu --view --log account.log
@@ -788,8 +796,12 @@ bf2142 --game "source/Battlefield 2142" --menu --view --log account.log
 
 Every FESL request the menu sends is logged with its outcome
 (`online: fesl: acct AddAccount (TID 4) -> ok`, `... -> error 160 (the
-name is taken)`), never the values sent, so passwords, session keys and the
-CD key stay out of the log. Without `--online`, a sign-in that finds no
+name is taken)`). A request that fails (an error, or no reply) gets a
+second line with the fields it sent, so a refusal can be traced:
+`online: fesl: acct AddAccount (TID 4) sent: name=newbie, password=***,
+email=n***@example.com, DOBDay=17, ...`. Passwords, the CD key (`code`),
+session keys and tickets are always `***`, and an address keeps only the
+first letter of its local part. Without `--online`, a sign-in that finds no
 service says so: `account service unreachable: nothing answers at
 127.0.0.1:18300; without --online the menu signs in to the local emulator
 (bf2142 --openspy-emulator), and the real account service needs --online`

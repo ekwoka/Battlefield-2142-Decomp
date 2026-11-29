@@ -27,7 +27,8 @@
 // The server sends fsys Ping now and then (OpenSpy: every 120 s, and it
 // drops a connection silent for 240 s); the client answers it.
 // The 1.51 client speaks this "acct" set (the TXN table 0x008017e0: Login,
-// GetSubAccounts, LoginSubAccount, GameSpyPreAuth, AddSubAccount, ...),
+// GetSubAccounts, LoginSubAccount, GameSpyPreAuth, AddSubAccount,
+// SendAccountName, SendPassword, ...),
 // not the later Nu* one (NuLogin, NuGetPersonas, NuLoginPersona) nor
 // GetTelemetryToken, which OpenSpy keeps for other games.
 //
@@ -177,6 +178,11 @@ public:
 	std::optional<FeslMessage> addSubAccount(const std::string& soldier, int timeoutMilliseconds = 10000);
 	std::optional<FeslMessage> disableSubAccount(const std::string& soldier, int timeoutMilliseconds = 10000);
 	std::optional<FeslMessage> getAccount(int timeoutMilliseconds = 10000);
+	// The login page's RETRIEVE DETAILS: the account name mailed to an
+	// address (0x00802110: SendAccountName, email) and an account's
+	// password mailed to its address (0x00802150: SendPassword, name).
+	std::optional<FeslMessage> sendAccountName(const std::string& email, int timeoutMilliseconds = 10000);
+	std::optional<FeslMessage> sendPassword(const std::string& name, int timeoutMilliseconds = 10000);
 	void goodbye();
 	// Answers what the server sent meanwhile (pings); false once closed.
 	bool pump(int timeoutMilliseconds = 0);
@@ -189,8 +195,14 @@ public:
 	bool connected() const { return m_connected; }
 	// A line per request sent and per outcome ("fesl: acct AddAccount
 	// (TID 3) -> ok"): the TXN, the TID and the answer's error and field
-	// errors, never a value sent (passwords, keys) or a session key.
+	// errors. When a request fails, a second line lists the fields sent
+	// ("fesl: acct AddAccount (TID 3) sent: name=newbie, password=***,
+	// email=n***@example.invalid, ..."), each value as feslLogValue shows
+	// it: never a password, CD key or session key.
 	std::function<void(const std::string&)> onLog;
+	// Whether the last request() got no reply in its time while the
+	// connection stayed open (the SDK's transaction timeout, -0x66).
+	bool lastTimedOut() const { return m_lastTimedOut; }
 
 private:
 	bool send(const FeslMessage& message);
@@ -204,7 +216,15 @@ private:
 	std::vector<uint8_t> m_received;
 	uint32_t m_nextTid = 1;
 	bool m_connected = false;
+	bool m_lastTimedOut = false;
 };
+
+// A field's value as a failed request's log line shows it: "***" for
+// secrets (password, encryptedInfo, code: the CD key, lkey, ticket and
+// other session keys), an address with its local part hidden but for the
+// first character ("u***@example.com") for email and parentalEmail, the
+// value itself otherwise.
+std::string feslLogValue(const std::string& key, const std::string& value);
 
 // Logs in and picks a soldier (the first when `soldier` is empty): the
 // whole sequence the game's login screen runs. `error` says what failed.

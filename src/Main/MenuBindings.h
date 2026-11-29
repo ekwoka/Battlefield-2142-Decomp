@@ -23,6 +23,17 @@
 //     0x004a0980) report them. The login page shows the text with
 //     HEADER_loginerror, except for 2, 3 and 38 (EA Online unreachable: it
 //     offers offline mode), 20 and 21.
+//   Retrieve details (the login page's retrieveAccount frame):
+//     retrieveAccountName(email) (0x1004bec0 -> ProfileManager slot 0x8c
+//     -> EAOnlineManager 0x004a36f0) and retrievePassword(name)
+//     (0x1004bf40 -> slot 0x90 -> 0x004a37b0) start transactions: the
+//     connection unless there is one, then SendAccountName / SendPassword.
+//     The page polls isTransactionComplete and shows
+//     HEADER_accountretrieved / TEXT_accountretrieved, or
+//     HEADER_retrieveaccounterror with getLastErrorString(): FESL's 21
+//     (and 142 for the name) are LOCERROR_emailnotfound for the name and
+//     LOCERROR_accountnotfound for the password (0x004a1d70 cases 0x11
+//     and 0x12), the rest 0x004a1730's.
 //   Offline mode: Logic.setOfflineMode(account) (0x1003dc70) picks the
 //     soldiers kept locally for an account (the game caches them from
 //     online logins); with no name it leaves offline mode.
@@ -97,6 +108,7 @@ enum ProfileError : int {
 	kProfileErrorSoldierNameExists = 34,
 	kProfileErrorAccountDisabled = 20,
 	kProfileErrorAccountBanned = 21,
+	kProfileErrorEmailNotFound = 23,
 	kProfileErrorSystem = 38,
 	kProfileErrorUnhandled = 39,
 };
@@ -187,6 +199,11 @@ struct MenuServices {
 	std::function<AccountReply(const net::FeslNewAccount& account)> createAccount;
 	std::function<AccountReply(const std::string& soldier)> createSoldier;
 	std::function<AccountReply(const std::string& soldier)> disableSoldier;
+	// The login page's RETRIEVE DETAILS: the account name mailed to an
+	// address, an account's password mailed to its address (the
+	// connection made if need be).
+	std::function<AccountReply(const std::string& email)> retrieveAccountName;
+	std::function<AccountReply(const std::string& name)> retrievePassword;
 	// Logs in to an EA account and lists its soldiers.
 	std::function<AccountReply(const std::string& name, const std::string& password)> loginAccount;
 	// Picks a soldier of the account logged in last.
@@ -621,7 +638,9 @@ private:
 	void startAccountLogin(const std::string& name, const std::string& password, bool remember);
 	void finishAccountLogin();
 	void finishSoldierLogin();
-	enum class Transaction { None, Account, Soldier, Prepare, CreateAccount, CreateSoldier, DisableSoldier };
+	enum class Transaction {
+		None, Account, Soldier, Prepare, CreateAccount, CreateSoldier, DisableSoldier, RetrieveAccountName, RetrievePassword
+	};
 	void bindAccountPages();
 	// A finished online check's answer taken (and logged).
 	void takeOnlineCheck();

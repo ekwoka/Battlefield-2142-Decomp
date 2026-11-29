@@ -56,6 +56,23 @@ struct Fake {
 			reply.termsOfService = "The terms.";
 			return reply;
 		};
+		// RETRIEVE DETAILS: mailed for the tester, else not found.
+		s.retrieveAccountName = [](const std::string& email) {
+			menu::AccountReply reply;
+			if (email != "tester@example.invalid") {
+				reply.error = 21;
+				reply.failedRequest = "SendAccountName";
+			}
+			return reply;
+		};
+		s.retrievePassword = [](const std::string& name) {
+			menu::AccountReply reply;
+			if (name != "tester") {
+				reply.error = 21;
+				reply.failedRequest = "SendPassword";
+			}
+			return reply;
+		};
 		s.loginAccount = [this](const std::string& name, const std::string& password) {
 			++logins;
 			menu::AccountReply r;
@@ -342,6 +359,76 @@ TEST(MenuBindings_AccountPagesNatives)
 	}
 	profile("logout");
 	bindings.finishJobs();
+}
+
+// RETRIEVE DETAILS' natives (0x1004bec0, 0x1004bf40) through
+// MenuServices::openSpy() against the local emulator: the account found
+// (the mail recorded) or not, with 0x004a1d70's errors (23 for the
+// address, 15 for the name), then the codes the cases 0x11 and 0x12 take
+// apart and the timeout, from fakes.
+TEST(MenuBindings_RetrieveDetailsNatives)
+{
+	{
+		EmulatorServices online({net::OpenSpyEmulator::account("tester:secret@Tester")});
+		CHECK(online.started);
+		NativeRegistry natives;
+		menu::MenuBindings bindings(natives, menu::MenuServices::openSpy());
+		std::vector<std::string> log;
+		bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+		avm1::Interpreter vm;
+		const auto profile = [&](const char* member, std::vector<avm1::Value> args = {}) {
+			return call(vm, natives, "dice.bf2.Profile", member, std::move(args));
+		};
+		const auto retrieve = [&](const char* native, const std::string& value) {
+			CHECK(profile(native, {avm1::Value(value)}).isUndefined());
+			bindings.finishJobs();
+			return avm1::toBoolean(profile("isTransactionComplete")) ? vm.toNumber(profile("getLastError")) : -1;
+		};
+		CHECK(retrieve("retrieveAccountName", "TESTER@example.invalid") == 0);
+		CHECK(retrieve("retrieveAccountName", "nobody@example.invalid") == 23);
+		CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_emailnotfound");
+		CHECK(retrieve("retrievePassword", "tester") == 0);
+		CHECK(retrieve("retrievePassword", "nobody") == 15);
+		CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_accountnotfound");
+		const auto mails = online.emulator.mails();
+		CHECK(mails.size() == 2 && mails[0].account == "tester" && !mails[0].password && mails[1].password);
+		// Not logged in by it.
+		CHECK(!bindings.loggedIn() && vm.toNumber(profile("getLoginStatus")) == 0);
+		for (const std::string& line : log) {
+			CHECK(line.find("nobody@") == std::string::npos);
+			std::fprintf(stderr, "  %s\n", line.c_str());
+		}
+	}
+
+	// The fakes: 142 is the address's too; another code goes through
+	// 0x004a1730 (101 -> 15, 99 -> 38); no reply in time is 3.
+	long code = 0;
+	menu::MenuServices services;
+	for (const bool password : {false, true}) {
+		(password ? services.retrievePassword : services.retrieveAccountName) = [&code, password](const std::string&) {
+			menu::AccountReply r;
+			r.error = code;
+			r.failedRequest = code ? (password ? "SendPassword" : "SendAccountName") : "";
+			return r;
+		};
+	}
+	NativeRegistry natives;
+	natives.setLocalizer([](const std::string& key) { return key; });
+	menu::MenuBindings bindings(natives, services);
+	avm1::Interpreter vm;
+	const auto retrieve = [&](const char* native, long answer) {
+		code = answer;
+		call(vm, natives, "dice.bf2.Profile", native, {avm1::Value("x")});
+		bindings.finishJobs();
+		CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Profile", "isTransactionComplete")));
+		return vm.toNumber(call(vm, natives, "dice.bf2.Profile", "getLastError"));
+	};
+	CHECK(retrieve("retrieveAccountName", 142) == 23 && retrieve("retrieveAccountName", 21) == 23);
+	CHECK(retrieve("retrievePassword", 142) == 39 && retrieve("retrievePassword", 21) == 15);
+	CHECK(retrieve("retrieveAccountName", 101) == 15 && retrieve("retrievePassword", 99) == 38);
+	CHECK(retrieve("retrieveAccountName", -0x66) == 3);
+	CHECK(vm.toString(call(vm, natives, "dice.bf2.Profile", "getLastErrorString")) == "LOCERROR_servertimeout");
+	CHECK(retrieve("retrievePassword", 0) == 0);
 }
 
 // Without --online the sign-in's "unreachable" says why: a public host is
@@ -720,6 +807,92 @@ TEST(MenuBindings_CreateAccountPages)
 		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
 	}
 	CHECK(menu.player.scriptErrors().empty());
+}
+
+// The shipped menu's RETRIEVE DETAILS against the local emulator: the
+// login page's button, an address typed and RETRIEVE ACCOUNT NAME (the
+// "contacting" popup, then ACCOUNT INFORMATION SENT), an unknown account
+// name and RETRIEVE ACCOUNT PASSWORD (RETRIEVE ACCOUNT ERROR with
+// LOCERROR_accountnotfound), each popup closed by OK, then BACK to a
+// login page that logs in.
+TEST(MenuBindings_RetrieveDetailsPages)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	EmulatorServices online({net::OpenSpyEmulator::account("tester:secret@Tester")});
+	CHECK(online.started);
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), menu::MenuServices::openSpy());
+	std::vector<std::string> log;
+	bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+	CHECK(menu.load(gameDir));
+	const auto settle = [&](double seconds) {
+		menu.run(0.3);
+		bindings.finishJobs();
+		menu.run(seconds);
+	};
+	const auto field = [&](const std::string& name, const std::string& text) {
+		CHECK(menu.click("login." + name + ".mcInput.inputField"));
+		for (const char ch : text) {
+			const int key = ch == '.' ? 0xbe : std::toupper(static_cast<unsigned char>(ch));
+			menu.player.keyDown(key, static_cast<uint8_t>(ch));
+			menu.player.keyUp(key);
+		}
+		menu.run(0.1);
+	};
+	settle(3);
+	const std::string frame = menu.text("login._currentframe");
+
+	CHECK(menu.click("login.BUTTON_retrievedetails"));
+	menu.run(3);
+	CHECK(!menu.player.evaluate("login.btnRetrieveAccountName").isUndefined());
+	CHECK(!menu.player.evaluate("login.btnRetrieveAccountPassword").isUndefined());
+
+	// The address: sent, the popup says so.
+	field("mcEmail", "tester@example.invalid");
+	CHECK(menu.click("login.btnRetrieveAccountName"));
+	settle(2);
+	CHECK(menu.text("sErrorLocTextHeader") == "HEADER_accountretrieved");
+	CHECK(menu.text("sErrorLocText") == "TEXT_accountretrieved");
+	const auto mails = online.emulator.mails();
+	CHECK(mails.size() == 1 && mails[0].to == "tester@example.invalid" && mails[0].account == "tester" && !mails[0].password);
+	CHECK(menu.click("MessageHandler.btnOk"));
+	menu.run(1);
+
+	// An account nobody has: the error popup with the game's text.
+	field("mcAccountName", "nobody");
+	CHECK(menu.click("login.btnRetrieveAccountPassword"));
+	settle(2);
+	CHECK(menu.text("sErrorLocTextHeader") == "HEADER_retrieveaccounterror");
+	CHECK(menu.text("sErrorLocText") == menu.strings.text("LOCERROR_accountnotfound"));
+	CHECK(online.emulator.mails().size() == 1);
+	CHECK(menu.click("MessageHandler.btnOk"));
+	menu.run(1);
+
+	// BACK: the login page, which still logs in.
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(menu.text("login._currentframe") == frame);
+	CHECK(menu.player.evaluate("login.btnRetrieveAccountName").isUndefined());
+	CHECK(menu.click("login.mcAccountName.mcInput.inputField"));
+	menu.type("tester");
+	CHECK(menu.click("login.mcPassword.mcInput.inputField"));
+	menu.type("secret");
+	CHECK(menu.click("login.btnLogin"));
+	settle(3);
+	CHECK(bindings.loggedIn() && bindings.accountName() == "tester");
+	CHECK(menu.text("login.ScrollTainer.m_mcContainer.contents.holder_list.holder_list.row0.cell0.text") == "Tester");
+	for (const std::string& line : log) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
+	for (const std::string& e : menu.player.scriptErrors()) {
+		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
+	}
+	CHECK(menu.player.scriptErrors().empty());
+	call(*menu.player.interpreter(), menu.player.natives(), "dice.bf2.Profile", "logout");
+	bindings.finishJobs();
 }
 
 TEST(MenuBindings_StartGame)
@@ -1952,7 +2125,7 @@ const NativeKind kUnboundNatives[] = {
 	{"online", "dice.bf2.Profile", {"createOnlineAccount", "loginOnlineAccount", "loginOnlineAccountWithEmail",
 		"loginOnlineAccountWithNick", "searchUniquePlayer", "searchPlayer", "setComparePlayer", "clearComparePlayer",
 		"setStatPlayer", "getStatPlayer", "getStatPlayerName", "isMyProfile", "setActivePlayer", "newGamespyProfile",
-		"retrieveAccountName", "retrievePassword", "getAccountInfo", "getAccountInfoEmail",
+		"getAccountInfo", "getAccountInfoEmail",
 		"getAccountBirthDate", "getAccountInfoParentalEmail", "getAccountInfoCountryIndex", "getAccountInfoAllowEAEmail",
 		"getAccountInfoAllowThirdPartyEmail", "updateAccountInfo", "updatePassword", "hasRetailerWeapon",
 		"hasRetailerRankup"}},

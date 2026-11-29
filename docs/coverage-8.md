@@ -172,7 +172,7 @@ There is no zlib (gameswf's "TU_CONFIG_LINK_TO_ZLIB is 0") and no statically lin
   - nobody has hand-checked a SwiffPlayer label before this pass.
 - **A cross-check on the natives.** NativeTable.cpp lists all 702 native members. A src binding was found for about 418 of them (60%), by literal member name or by the settings key the rewrite composes (`"VideoSettings.TerrainQuality"`). This is a lower bound, because bindings built from other strings aren't found.
   - Complete or nearly so: dice.bf2.Sound, Locale, MessageHandler, List, EndOfRound (58 / 61) and ControlSettings (20 / 24).
-  - Unbound, almost all online: BuddySystem (0 / 12); dice.General (0 / 13: the server lists' revisions, filters and HTTP downloads); Mod (1 / 13: mod switching); Multiplay 22 / 80 (favourites, the map list, the server ids); Profile 54 / 93 (the online account, search and compare); PlayerStats 2 / 5 (the leaderboards).
+  - Unbound, almost all online: BuddySystem (0 / 12); dice.General (0 / 13: the server lists' revisions, filters and HTTP downloads); Mod (1 / 13: mod switching); Multiplay 22 / 80 (favourites, the map list, the server ids); Profile 54 / 93 (the online account, search and compare; since bound: the account pages, prepareCreateMasterAccount, getTermsOfService, createMasterAccount, createSubAccount, disableSubAccount and getFirstCountry in 8c39bf2, and RETRIEVE DETAILS' retrieveAccountName and retrievePassword; still unbound: CHANGE DETAILS' getAccountInfo* / updateAccountInfo / updatePassword and the GameSpy-era calls); PlayerStats 2 / 5 (the leaderboards).
   - Also unbound: Cursor (0 / 3) and Singleplay (0 / 3: chooseMission / get- / setBotSkills). The README's menu walk does reach Singleplay, so either they are bound through strings the check doesn't see or the menu manages without them. This wasn't traced.
 
 ### 1d. SwiffPlayer.dll: the second pass (folded into `uncited.py`)
@@ -234,7 +234,7 @@ SwiffPlayer's (d) runs (first pass, identifier rule). None of them was in an ear
 
 | # | Run | Size | What it is | Assessment |
 |---|---|---|---|---|
-| 1 | `0x100f31c0`..`0x100ffe2d` | 39.1 KB | two country-table builders (`United States`, `US`, …, ≈ 230 names) | the online account's country (Profile.createOnlineAccount is unbound); online |
+| 1 | `0x100f31c0`..`0x100ffe2d` | 39.1 KB | two country-table builders (`United States`, `US`, …, ≈ 230 names) | the online account's country (Profile.createOnlineAccount is unbound; the bound createMasterAccount takes its countries from FESL's GetCountryList, 8c39bf2); online |
 | 2 | `0x10014ef0`..`0x10016247` | 4.8 KB | the control id → `HEADER_<action>` name map (HEADER_forward = 3, …) | the controls screen's action names. The rewrite binds mapInput / getMappedString differently (MenuBindings.cpp:2093), so probably replaced. Not verified. |
 | 3 | `0x100760a0`, `0x10077c90` | 4.1 / 3.9 KB | server-browser rows (`images/list/ServerMod.png`, the mod, PB, ranked and password icons) | the server list's icons; partly online. Check against the rewrite's LAN list. |
 | 4 | `0x1000acd0`..`0x1000c276` | 4.0 KB | `BF2.HTTPRequest.Post`, the `drivers\etc\hosts` check, ghttp saves | online (news, HTTP) |

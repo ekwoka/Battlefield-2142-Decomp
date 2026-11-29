@@ -53,11 +53,31 @@ const char* feslErrorName(long code)
 	case 99: return "system error";
 	case 101: return "no such account";
 	case 122: return "wrong password";
+	// 0x004a1d70 case 0x11 takes it, as 21, for SendAccountName's
+	// LOCERROR_emailnotfound (OpenSpy has no such code).
+	case 142: return "no account with that email";
 	case 160: return "the name is taken";
 	case 163: return "no more soldiers";
 	case 182: return "no error";
 	default: return "error";
 	}
+}
+
+std::string feslLogValue(const std::string& key, const std::string& value)
+{
+	// The secrets: passwords, the CD key (RegisterGame's code), the
+	// remembered login, session keys and GameSpy's ticket.
+	static const char* const secrets[] = {"password", "encryptedInfo", "code", "lkey", "ticket", "challenge", "sessionKey"};
+	for (const char* secret : secrets) {
+		if (key == secret) {
+			return "***";
+		}
+	}
+	if ((key == "email" || key == "parentalEmail") && !value.empty()) {
+		const size_t at = value.find('@');
+		return value.substr(0, at == 0 ? 0 : 1) + "***" + (at == std::string::npos ? std::string() : value.substr(at));
+	}
+	return value;
 }
 
 std::string feslEscape(const std::string& value)
@@ -395,11 +415,21 @@ std::optional<FeslMessage> FeslClient::request(uint32_t type, std::vector<std::p
 	}
 	const std::string txn = message.fields.front().second;
 	const std::string what = std::string(type == kFeslSystem ? "fsys " : "acct ") + txn + " (TID " + std::to_string(tid) + ")";
-	const auto report = [&](const std::string& outcome) {
-		if (onLog) {
-			onLog("fesl: " + what + " -> " + outcome);
+	// On a failure, what was sent too (the values as feslLogValue shows them).
+	const auto report = [&](const std::string& outcome, bool failed = true) {
+		if (!onLog) {
+			return;
+		}
+		onLog("fesl: " + what + " -> " + outcome);
+		if (failed) {
+			std::string sent;
+			for (size_t i = fields.empty() ? 0 : 1; i < fields.size(); ++i) {
+				sent += std::string(sent.empty() ? "" : ", ") + fields[i].first + "=" + feslLogValue(fields[i].first, fields[i].second);
+			}
+			onLog("fesl: " + what + " sent: " + (sent.empty() ? std::string("no fields") : sent));
 		}
 	};
+	m_lastTimedOut = false;
 	if (!send(message)) {
 		report("not sent: the connection is closed");
 		return std::nullopt;
@@ -440,11 +470,13 @@ std::optional<FeslMessage> FeslClient::request(uint32_t type, std::vector<std::p
 			}
 		}
 		if (found) {
-			report(outcome(*found));
+			report(outcome(*found), found->isError());
 			return found;
 		}
 		if (std::chrono::steady_clock::now() >= deadline) {
-			report("no reply in " + std::to_string(timeoutMilliseconds / 1000) + " s");
+			m_lastTimedOut = true;
+			report("no reply in " + (timeoutMilliseconds % 1000 ? std::to_string(timeoutMilliseconds) + " ms"
+																: std::to_string(timeoutMilliseconds / 1000) + " s"));
 			return std::nullopt;
 		}
 		if (receive(100) < 0) {
@@ -554,6 +586,18 @@ std::optional<FeslMessage> FeslClient::disableSubAccount(const std::string& sold
 std::optional<FeslMessage> FeslClient::getAccount(int timeoutMilliseconds)
 {
 	return request(kFeslAccount, {{"TXN", "GetAccount"}}, timeoutMilliseconds); // 0x00802490
+}
+
+std::optional<FeslMessage> FeslClient::sendAccountName(const std::string& email, int timeoutMilliseconds)
+{
+	// 0x00802110: the TXN 0x008017e0 names (0x00b45eec), then "email".
+	return request(kFeslAccount, {{"TXN", "SendAccountName"}, {"email", email}}, timeoutMilliseconds);
+}
+
+std::optional<FeslMessage> FeslClient::sendPassword(const std::string& name, int timeoutMilliseconds)
+{
+	// 0x00802150: the TXN (0x00b45f88), then "name" (0x00924080, Login's).
+	return request(kFeslAccount, {{"TXN", "SendPassword"}, {"name", name}}, timeoutMilliseconds);
 }
 
 void FeslClient::goodbye()

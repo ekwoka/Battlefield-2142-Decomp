@@ -25,6 +25,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 namespace net = dice::hfe::net;
@@ -223,13 +224,18 @@ TEST(Online_EmulatorAccountCreation)
 		&& accounts[1].countryCode == "SE" && accounts[1].dobYear == 1990 && accounts[1].soldiers.size() == 1);
 
 	// The log: a line per request and its outcome, never the password.
-	bool sawAdd = false, sawExists = false;
+	// A refusal is followed by what was sent, the secrets hidden.
+	bool sawAdd = false, sawExists = false, sawSent = false;
 	for (const std::string& line : lines) {
 		CHECK(line.find("pa ss") == std::string::npos && line.find("ss%25word") == std::string::npos);
+		CHECK(line.find("newbie@") == std::string::npos);
 		sawAdd = sawAdd || line == "fesl: acct AddAccount (TID 6) -> ok";
 		sawExists = sawExists || line.find("fesl: acct AddAccount (TID 4) -> error 160 (the name is taken)") == 0;
+		sawSent = sawSent
+			|| line == "fesl: acct AddAccount (TID 4) sent: name=tester, password=***, email=n***@example.invalid, DOBDay=1, "
+					   "DOBMonth=2, DOBYear=1990, zipCode=, countryCode=SE, eaMailFlag=0, thirdPartyMailFlag=0";
 	}
-	CHECK(sawAdd && sawExists);
+	CHECK(sawAdd && sawExists && sawSent);
 	for (const std::string& line : lines) {
 		std::fprintf(stderr, "  %s\n", line.c_str());
 	}
@@ -240,6 +246,94 @@ TEST(Online_EmulatorAccountCreation)
 	CHECK(again && again->soldiers == std::vector<std::string> {"Rookie"});
 	CHECK(session.loginSoldier("Rookie", &error));
 	session.logout();
+}
+
+// RETRIEVE DETAILS against the emulator: SendAccountName and SendPassword
+// on a connection made for them (Hello first), an account found (its
+// mail recorded) or not (21), a failure logged with the fields sent but
+// the address hidden, and OpenSpy's silence as a timeout.
+TEST(Online_EmulatorRetrieveDetails)
+{
+	net::OpenSpyEmulator emulator;
+	std::string error;
+	net::OpenSpyEmulatorOptions options = emulatorOptions();
+	options.accounts[0].email = "Tester.Person@example.invalid";
+	std::vector<std::string> served;
+	std::mutex servedMutex;
+	emulator.onLog = [&](const std::string& line) {
+		std::lock_guard<std::mutex> lock(servedMutex);
+		if (line.rfind("fesl: ", 0) == 0 && line.find(" ", 6) == std::string::npos && line != "fesl: MemCheck") {
+			served.push_back(line); // the requests ("fesl: Hello"; the memory check answered when it comes)
+		}
+	};
+	CHECK(emulator.start(options, &error));
+	net::OnlineSession session;
+	session.setEndpoints(emulator.endpoints());
+	std::vector<std::string> lines;
+	session.onLog = [&lines](const std::string& line) { lines.push_back(line); };
+
+	net::FeslFailure failure;
+	CHECK(session.retrieveAccountName("tester.person@EXAMPLE.invalid", &error, &failure) && failure.txn.empty());
+	CHECK(!session.retrieveAccountName("nobody@example.invalid", &error, &failure));
+	CHECK(failure.txn == "SendAccountName" && failure.code == 21 && failure.fields.size() == 1
+		&& failure.fields[0].first == "Account.EmailAddress" && !failure.timedOut);
+	CHECK(session.retrievePassword("Tester", &error, &failure));
+	CHECK(!session.retrievePassword("nobody", &error, &failure) && failure.txn == "SendPassword" && failure.code == 21);
+	const auto mails = emulator.mails();
+	CHECK(mails.size() == 2);
+	if (mails.size() == 2) {
+		CHECK(mails[0].to == "Tester.Person@example.invalid" && mails[0].account == "tester" && !mails[0].password);
+		CHECK(mails[1].to == "Tester.Person@example.invalid" && mails[1].account == "tester" && mails[1].password);
+	}
+	// One connection, one Hello, then the four requests.
+	{
+		std::lock_guard<std::mutex> lock(servedMutex);
+		CHECK(served == std::vector<std::string>({"fesl: Hello", "fesl: SendAccountName", "fesl: SendAccountName",
+							"fesl: SendPassword", "fesl: SendPassword"}));
+		for (const std::string& line : served) {
+			std::fprintf(stderr, "  served %s\n", line.c_str());
+		}
+	}
+
+	// A line per request and outcome; the failures' fields, the address
+	// hidden but for its first letter.
+	bool sawOk = false, sawMissing = false, sawSent = false, sawName = false;
+	for (const std::string& line : lines) {
+		CHECK(line.find("nobody@") == std::string::npos && line.find("tester.person") == std::string::npos);
+		sawOk = sawOk || line == "fesl: acct SendAccountName (TID 2) -> ok";
+		sawMissing = sawMissing || line.find("fesl: acct SendAccountName (TID 3) -> error 21 (invalid field), Account.EmailAddress") == 0;
+		sawSent = sawSent || line == "fesl: acct SendAccountName (TID 3) sent: email=n***@example.invalid";
+		sawName = sawName || line == "fesl: acct SendPassword (TID 5) sent: name=nobody";
+	}
+	CHECK(sawOk && sawMissing && sawSent && sawName);
+	for (const std::string& line : lines) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
+	session.logout();
+
+	// OpenSpy's handlers answer nothing: a timeout, the connection kept.
+	emulator.stop();
+	options.answerRetrievals = false;
+	CHECK(emulator.start(options, &error));
+	net::OnlineSession silent;
+	silent.setEndpoints(emulator.endpoints());
+	silent.setRetrievalTimeout(300);
+	CHECK(!silent.retrievePassword("tester", &error, &failure));
+	CHECK(failure.txn == "SendPassword" && failure.code == 0 && failure.timedOut);
+	CHECK(emulator.mails().empty());
+	silent.logout();
+}
+
+// A failed request's fields as its log line shows them.
+TEST(Online_FeslLogValues)
+{
+	CHECK(net::feslLogValue("password", "hunter2") == "***" && net::feslLogValue("code", "ABCD-EFGH") == "***");
+	CHECK(net::feslLogValue("encryptedInfo", "x") == "***" && net::feslLogValue("lkey", "abc") == "***");
+	CHECK(net::feslLogValue("email", "user@example.com") == "u***@example.com");
+	CHECK(net::feslLogValue("parentalEmail", "mum@example.com") == "m***@example.com");
+	CHECK(net::feslLogValue("email", "no-at-sign") == "n***" && net::feslLogValue("email", "@x.y") == "***@x.y");
+	CHECK(net::feslLogValue("email", "").empty());
+	CHECK(net::feslLogValue("name", "newbie") == "newbie" && net::feslLogValue("DOBYear", "1990") == "1990");
 }
 
 TEST(Online_GpRefusesBadTickets)

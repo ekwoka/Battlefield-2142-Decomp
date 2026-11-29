@@ -44,6 +44,10 @@ struct FeslFailure {
 	std::string txn;
 	long code = 0;
 	std::vector<std::pair<std::string, long>> fields;
+	// No reply in the request's time with the connection open (retail's
+	// SDK completes such a transaction with -0x66, 0x00833450, which
+	// 0x004a1730 makes LOCERROR_servertimeout).
+	bool timedOut = false;
 };
 
 class OnlineSession {
@@ -74,6 +78,18 @@ public:
 	bool createSoldier(const std::string& soldier, std::string* error = nullptr, FeslFailure* failure = nullptr);
 	// DisableSubAccount and GetSubAccounts.
 	bool disableSoldier(const std::string& soldier, std::string* error = nullptr, FeslFailure* failure = nullptr);
+	// The login page's RETRIEVE DETAILS (EAOnlineManager 0x004a36f0 and
+	// 0x004a37b0): connects (and says Hello) unless connected, then
+	// SendAccountName with the address or SendPassword with the account
+	// name. True when the service took it (it mails the details).
+	bool retrieveAccountName(const std::string& email, std::string* error = nullptr, FeslFailure* failure = nullptr)
+	{
+		return retrieve(false, email, error, failure);
+	}
+	bool retrievePassword(const std::string& name, std::string* error = nullptr, FeslFailure* failure = nullptr)
+	{
+		return retrieve(true, name, error, failure);
+	}
 	// All three with the configured credentials (or the ones given).
 	bool login(const std::string& name, const std::string& password, const std::string& soldier, std::string* error = nullptr);
 	void keepAlive();
@@ -81,6 +97,9 @@ public:
 	// Services other than the configured ones (tests' emulators).
 	void setEndpoints(const OnlineEndpoints& endpoints) { m_endpoints = endpoints; }
 	void setCdKey(const std::string& key) { m_cdKey = key; }
+	// How long RETRIEVE DETAILS waits for its reply (retail's 10 s,
+	// 0x004a2770; shorter in tests).
+	void setRetrievalTimeout(int milliseconds) { m_retrievalTimeout = milliseconds; }
 
 	const FeslAccount& account() const { return m_account; }
 	OnlineIdentity identity() const;
@@ -92,6 +111,9 @@ private:
 	void log(const std::string& text) const;
 	OnlineEndpoints endpoints() const;
 	bool connectFesl(std::string* error);
+	// The connection and its Hello unless connected (m_mutex held).
+	bool ensureConnected(std::string* error, FeslFailure* failure);
+	bool retrieve(bool password, const std::string& value, std::string* error, FeslFailure* failure);
 	// GameSpyPreAuth and GameSpy Presence for a soldier logged in to FESL.
 	bool presence(OnlineIdentity identity, std::string* error, FeslFailure* failure);
 	std::string m_tos;
@@ -103,6 +125,7 @@ private:
 	OnlineIdentity m_identity;
 	std::optional<OnlineEndpoints> m_endpoints;
 	std::optional<std::string> m_cdKey;
+	int m_retrievalTimeout = 10000;
 	std::thread m_keepAlive;
 	std::atomic<bool> m_running {false};
 };
