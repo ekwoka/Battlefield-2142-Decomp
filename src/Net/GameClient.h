@@ -270,6 +270,10 @@ public:
 	std::function<void(const PlayerMove&)> onMoveSent;
 	// The index the next move goes up with (0x005836b0's count).
 	int32_t nextMove() const { return m_moveIndex; }
+	// The look's mouse movement (PIMouseLookX / PIMouseLookY units) given to
+	// setInput and not yet in a move: what the next move will turn. A
+	// replay's is always 0 (its moves are the recording's).
+	float pendingLook(int axis) const { return m_look[axis == 0 ? 0 : 1]; }
 
 	// The join's stages, in the order a server takes us through them (for
 	// the log; each reported once, with the ms since connect()): the

@@ -7503,6 +7503,26 @@ int runGame(Options& options, Session& session)
 			bool fire = false;
 			int stance = 0;
 		} remoteLook;
+		// On foot the view's yaw is the predicted soldier's look: its body's
+		// yaw and the look's twist (0x005890a0 turns the soldier's camera by
+		// +0x25c and +0x278; the movement reads its direction back from that
+		// camera, 0x00589000 in 0x0058a6d0), and the turn not yet in a move
+		// on top. A free sum of the mouse's turns drifted from the server's:
+		// the spawn point's and a revive's heading, and 0x0058a6d0 turning
+		// the body by the turn as well while the twist is at its 40-degree
+		// limit (T4: the server's look 17 degrees past the turns sent after
+		// the first standing turn, 90 after the revive), so W walked off the
+		// view's forward. In a replay it follows the recorded moves.
+		const auto followPredictedLook = [&session, &prediction, &remoteLook] {
+			if (!session.client || !prediction.active() || !session.client->world().hasControlObject()
+				|| session.client->world().controlObject().vehicle != 0) {
+				return false;
+			}
+			const float pending = session.client->pendingLook(0) * net::kDegreesPerMouseLookUnit;
+			remoteLook.yaw = std::remainder(prediction.lookYaw() + pending, 360.0f);
+			remoteLook.started = true;
+			return true;
+		};
 		// The seated players' guns on a joined client (RemoteGuns.h).
 		client::RemoteSeatGuns remoteSeatGuns;
 		// What the HUD shows (HudWorld.h): this round, or the server's game.
@@ -7546,7 +7566,8 @@ int runGame(Options& options, Session& session)
 				battery = prediction.battery();
 				return prediction.active();
 			};
-			remoteHud->ownLook = [&ownFeet, &remoteLook, &session](physics::Vec3& feet, float& yaw, float& pitch) {
+			remoteHud->ownLook = [&ownFeet, &remoteLook, &session, &followPredictedLook](physics::Vec3& feet, float& yaw, float& pitch) {
+				followPredictedLook();
 				if (!session.client || !session.client->world().hasControlObject() || !remoteLook.started) {
 					return false;
 				}
@@ -7650,7 +7671,7 @@ int runGame(Options& options, Session& session)
 				}
 				return driven;
 			});
-			playerCamera.setRemote([&session, &ghostObjects, &objects, &templates, &remoteLook, &ownFeet, &prediction, &round](
+			playerCamera.setRemote([&session, &ghostObjects, &objects, &templates, &remoteLook, &ownFeet, &prediction, &round, &followPredictedLook](
 									   PlayerCamera::Remote& me) {
 				if (!session.client || !session.client->world().hasControlObject()) {
 					return false;
@@ -7694,6 +7715,7 @@ int runGame(Options& options, Session& session)
 					|| control.vehicle != 0) {
 					return false;
 				}
+				followPredictedLook();
 				if (!remoteLook.started && ghost->hasAngles) {
 					remoteLook.yaw = ghost->yaw;
 					remoteLook.started = true;

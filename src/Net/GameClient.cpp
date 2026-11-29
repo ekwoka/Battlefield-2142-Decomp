@@ -515,6 +515,9 @@ bool GameClient::carriesLoadComplete(const std::vector<uint8_t>& datagram)
 void GameClient::setInput(const PlayerInput& input)
 {
 	m_world.setInput(input);
+	if (m_replay) {
+		return; // the recording's moves turn the soldier, not ours
+	}
 	m_look[0] += input.get(kPIMouseLookX);
 	m_look[1] += input.get(kPIMouseLookY);
 }

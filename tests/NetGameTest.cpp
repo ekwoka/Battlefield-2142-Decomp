@@ -866,6 +866,8 @@ TEST(NetGame_MouseLookAddsUpUntilAMove)
 	for (int i = 0; i < 3; ++i) {
 		client.setInput(frame); // three frames, no tick
 	}
+	// What the next move will turn (the view adds it to the predicted look).
+	CHECK(std::fabs(client.pendingLook(0) - 3.0f) < 1e-5f && std::fabs(client.pendingLook(1) + 1.5f) < 1e-5f);
 	client.simulatedTick();
 	client.simulatedTick(); // a second tick in the same frame
 	CHECK(sent.size() == 2);
@@ -883,6 +885,7 @@ TEST(NetGame_MouseLookAddsUpUntilAMove)
 	client.setInput(frame);
 	client.simulatedTick();
 	CHECK(sent.size() == 2 && sent[0].axes[net::kPIMouseLookX] == 37 && sent[1].axes[net::kPIMouseLookX] == 38);
+	CHECK(std::fabs(client.pendingLook(0)) < 1e-4f); // 0.75 sent in all
 
 	client.selectKit(2, {1, 0, 0, 0});
 	client.selectKit(2, {1, 0, 0, 0}); // the same again: nothing
