@@ -127,6 +127,7 @@ public:
 		net::Vec3f lastErrorPosition, lastErrorVelocity;
 		float lastErrorYaw = 0;
 		float lastErrorTwist = 0; // the look's twist (+0x278), the server's minus ours
+		float lastErrorPitch = 0; // the aim.s pitch (+0x270), the server.s minus ours
 	};
 	const Stats& stats() const { return m_stats; }
 

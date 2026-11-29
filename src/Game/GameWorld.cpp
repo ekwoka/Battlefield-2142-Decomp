@@ -10430,7 +10430,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 	const float eye = state.pose == SoldierPose::Prone ? 0.35f : state.pose == SoldierPose::Crouch ? 1.1f : 1.6f;
 	const physics::Mat3 turnTo = physics::Mat3::fromYawPitchRoll({state.yaw, -state.aimPitch, 0});
 	const physics::Vec3 feet {soldier->position().x, soldier->position().y, soldier->position().z};
-	const physics::Vec3 muzzle = feet + physics::Vec3 {0, eye, 0} + turnTo.transform({0, 0, 0.5f});
+	const physics::Vec3 muzzle = state.hasEye ? state.eye : feet + physics::Vec3 {0, eye, 0} + turnTo.transform({0, 0, 0.5f});
 	if (state.remoteFire && !remote.weaponName.empty()) {
 		int soundMode = -1; // the fire mode the Fire sound plays (GameAudio::weapons)
 		const auto round = [&](WeaponSoundEvent::Kind kind) {
@@ -10501,7 +10501,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			input.pulses |= 1;
 			round(WeaponSoundEvent::Fire);
 			++remote.shots;
-			fireRemoteRound(remote, object, muzzle, turnTo, state.velocity);
+			fireRemoteRound(remote, object, muzzle, turnTo, state.velocity, state.hasEye ? state.deviation : 0.0f);
 			remote.nextRound = arm.roundsPerMinute > 0 ? 60.0f / static_cast<float>(arm.roundsPerMinute) : 0.1f;
 			remote.burstLeft = std::max(0, remote.burstLeft - 1);
 			if (arm.magSize > 0 && remote.rounds > 0) {
@@ -10596,7 +10596,7 @@ void GameWorld::removeRemoteSoldier(uint32_t object)
 // networked, and the client's copy has no soldier deviation state here:
 // the rounds fly straight along the aim.
 void GameWorld::fireRemoteRound(RemoteSoldier& remote, uint32_t object, const physics::Vec3& muzzle,
-	const physics::Mat3& turn, const physics::Vec3& velocity)
+	const physics::Mat3& turn, const physics::Vec3& velocity, float deviation)
 {
 	const FireArmSettings& arm = remote.fireArm;
 	if (arm.projectileTemplate.empty()) {
@@ -10614,7 +10614,15 @@ void GameWorld::fireRemoteRound(RemoteSoldier& remote, uint32_t object, const ph
 	if (!settings) {
 		return;
 	}
-	const physics::Vec3 direction = turn.transform({0, 0, 1});
+	physics::Vec3 direction = turn.transform({0, 0, 1});
+	if (deviation > 0.01f) {
+		// The main round's stray (0x005f5540, as GameWorld::fire's).
+		const physics::Vec3 right = turn.transform({1, 0, 0}), up = turn.transform({0, 1, 0});
+		const float alongUp = m_gaussian.next(m_random) * deviation;
+		const float alongRight = m_gaussian.next(m_random) * deviation;
+		direction = deviateVelocity(direction, right, up, 1, 1, alongUp, alongRight);
+		direction = direction * (1 / std::sqrt(physics::lengthSquared(direction)));
+	}
 	Projectile p;
 	p.visual = true;
 	p.origin = muzzle;

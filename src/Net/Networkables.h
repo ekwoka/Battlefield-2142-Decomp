@@ -212,6 +212,11 @@ struct NetworkableState {
 	Quat orientation;
 	bool hasAngles = false;      // Soldier: degrees
 	float yaw = 0, pitch = 0, roll = 0, aimPitch = 0;
+	// aimPitch here is up positive, as the game's look; the wire carries the
+	// soldier's +0x270 itself, down positive: 0x0058a6d0 adds PIMouseLookY
+	// x 5 to it (the mouse moved down is positive) and 0x005890a0 pitches
+	// the camera by it. T6: the first look's moves summed +11.45 degrees of
+	// PIMouseLookY and the record said +11.45 while the view looked down.
 	bool hasHealth = false;      // Soldier: a fraction of maxHitPoints; others: hit points
 	float health = 0;
 	int team = -1;               // ControlPoint mask 1

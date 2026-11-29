@@ -3290,6 +3290,63 @@ TEST(RagDoll_RemoteSoldierAnimated)
 // its lagging rounds don't undo our shots, settled they're taken; our
 // reload fills the magazine without the server's old count taking it back,
 // and the server's reload done ends ours. The rounds are visual.
+// Our own soldier's visual rounds leave from the camera's eye along the
+// look the view has (the body's yaw plus the twist, the aim's pitch), as a
+// soldier's firearm fires from his camera (0x005f1a20 -> 0x005f1bcd), not
+// from a standing eye along the body's yaw. T6: they went 13 degrees off
+// the view on average (up to the twist's 40), and down as the recoil climbed.
+TEST(RagDoll_OwnSoldierRoundsLeaveAlongTheView)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Game game(gameDir);
+	game.start();
+	world::Object* ghost = game.objects.create(game.templates.find("us_light_soldier"), {5, 0, 5});
+	const uint32_t id = ghost->id();
+	game::GameWorld::RemoteSoldierState state;
+	state.weapon = "eu_ar_rifle";
+	state.remoteFire = true;
+	state.predicted = true;
+	state.player = 0;
+	state.rounds = 30;
+	state.fireMode = game::kFireAutomatic;
+	state.yaw = 130; // the look: the body at 100, the head 30 ahead
+	state.aimPitch = 12;
+	state.hasEye = true;
+	state.eye = {5, 1.62f, 5};
+	game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+	state.firing = true;
+	game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+	const float yaw = 130 * 3.14159265f / 180, pitch = 12 * 3.14159265f / 180;
+	const physics::Vec3 view {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
+	int rounds = 0;
+	for (const game::Projectile& p : game.world->projectiles()) {
+		if (!p.alive || !p.visual) {
+			continue;
+		}
+		++rounds;
+		CHECK(std::fabs(p.origin.x - 5) < 1e-4f && std::fabs(p.origin.y - 1.62f) < 1e-4f && std::fabs(p.origin.z - 5) < 1e-4f);
+		const physics::Vec3 v = p.velocity * (1 / std::sqrt(physics::lengthSquared(p.velocity)));
+		CHECK(physics::dot(v, view) > std::cos(0.1f * 3.14159265f / 180)); // along the view, no deviation given
+	}
+	CHECK(rounds == 1);
+	// With the crosshair's deviation it strays about the view, a degree or so.
+	state.deviation = 2;
+	for (int i = 0; i < 10; ++i) {
+		game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+	}
+	float widest = 0;
+	for (const game::Projectile& p : game.world->projectiles()) {
+		if (p.alive && p.visual) {
+			const physics::Vec3 v = p.velocity * (1 / std::sqrt(physics::lengthSquared(p.velocity)));
+			widest = std::max(widest, std::acos(std::min(1.0f, physics::dot(v, view))) * 57.29578f);
+		}
+	}
+	CHECK(widest > 0.05f && widest < 5);
+}
+
 TEST(RagDoll_OwnSoldierWeaponPredicted)
 {
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");

@@ -2750,6 +2750,18 @@ TEST(NetHost_JoinedAbilityBar)
 	}, 6000));
 	CHECK(hud.abilityBar(bar) && bar.healFlag && !bar.repairFlag && !bar.ammoFlag);
 	CHECK(bar.sinceHeal < 0); // no ticks come: the vehicle branch stays off
+	{
+		// A block without a record after it (a retail server's, when none of
+		// our moves came; T5): the last block's state is gone, the record's
+		// kept (RemoteWorld::lastRecordState) for a frame that took both.
+		net::GhostBlock none;
+		none.present = true;
+		none.tick = client.world().serverTick();
+		net::RemoteWorld copy = client.world();
+		copy.apply(none);
+		CHECK(!copy.controlState() && copy.lastRecordState() && copy.lastRecordState()->hasOwn
+			&& copy.lastRecordState()->own.flag168 && !copy.controlInLastBlock());
+	}
 	CHECK(bar.replenishingType == 0 && bar.active && bar.targets.size() == 1);
 	const float health = round.hitPoints(mine.soldier) / 100.0f;
 	std::fprintf(stderr, "  joined bar: target %.3f (host %.3f), battery %.3f (host %.3f)\n",

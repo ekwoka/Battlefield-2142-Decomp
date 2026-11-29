@@ -844,6 +844,24 @@ TEST(NetGame_LoopbackSession)
 // 144 Hz window lost most of it, T1's 330 ms frame sent one 55-degree turn
 // in nine moves (985-995, all at 36398-36401 ms). The SelectKit goes only
 // when the kit or unlocks change (0x004c1e30).
+// The joined view's pitch on foot is the predicted soldier's with the look
+// not yet sent on top: the window's own sum knew neither the server's
+// recoil nor its clamp (T6: 4.6 degrees after one burst, 30 after several).
+TEST(NetGame_ViewPitchIsThePredictedSoldiers)
+{
+	net::MoveInputState state;
+	state.pitch = -9.3f; // a record's: looking down 9.3 degrees, the server's kicks in it
+	net::PlayerInput up;
+	up.set(net::kPIMouseLookY, -0.5f); // a move looking up 2.5 degrees
+	CHECK(std::fabs(net::soldierInputFromMove(up.toMove(1), state).aimPitch - -6.8f) < 1e-4f);
+	CHECK(std::fabs(net::predictedViewPitch(state.pitch, 0) - -6.8f) < 1e-4f);
+	// The mouse moved down 1.5 degrees since (0.3 units held for the next move).
+	CHECK(std::fabs(net::predictedViewPitch(state.pitch, 0.3f) - -8.3f) < 1e-4f);
+	// The soldier's limit (0x005890a0).
+	CHECK(net::predictedViewPitch(84, -1) == dice::hfe::game::kSoldierLookPitchLimit);
+	CHECK(net::predictedViewPitch(-84, 1) == -dice::hfe::game::kSoldierLookPitchLimit);
+}
+
 TEST(NetGame_MouseLookAddsUpUntilAMove)
 {
 	LoopbackServer server;
@@ -1416,6 +1434,47 @@ TEST(NetGame_NetworkableRoundTrips)
 	// 0x005bf200: hasMobilePhysics turns a DestroyableObject into a SimpleObject.
 	CHECK(net::networkableKindForTemplateType("DestroyableObject") == net::NetworkableKind::DestroyableObject);
 	CHECK(net::networkableKindForTemplateType("DestroyableObject", false, true) == net::NetworkableKind::SimpleObject);
+}
+
+// A soldier's aim pitch on the wire is the soldier's +0x270 itself, down
+// positive: 0x0058a6d0 adds PIMouseLookY x 5 to it, a mouse moved down
+// being positive (T6: the first look's moves summed +11.45 degrees of
+// PIMouseLookY, the view looking down, and the record said +11.45). The
+// game's aimPitch is up positive, so looking 11.45 degrees down goes up
+// as the twist's +11.45 does (the same 12-bit field of +-90 degrees).
+TEST(NetGame_SoldierAimPitchIsDownPositiveOnTheWire)
+{
+	const net::Vec3f ref {0, 0, 0};
+	net::NetworkableHints h;
+	h.kind = net::NetworkableKind::Soldier;
+	h.soldierItemSlots = 6;
+	const auto encoded = [&](uint32_t mask, float twist, float aimPitch) {
+		net::NetworkableState s;
+		s.mask = mask;
+		s.pitch = twist;
+		s.aimPitch = aimPitch;
+		net::BitWriter out;
+		net::encodeNetworkable(out, h, &ref, s);
+		return out;
+	};
+	const net::BitWriter twist = encoded(0x4, 11.45f, 0), down = encoded(0x10, 0, -11.45f), up = encoded(0x10, 0, 11.45f);
+	CHECK(twist.bits() == down.bits() && twist.bits() == up.bits());
+	if (twist.bits() != down.bits() || twist.bits() != up.bits()) {
+		return;
+	}
+	const auto differing = [](const net::BitWriter& a, const net::BitWriter& b) {
+		net::BitReader ra(a.data().data(), a.data().size()), rb(b.data().data(), b.data().size());
+		int n = 0;
+		for (size_t i = 0; i < a.bits(); ++i) {
+			n += ra.read(1) != rb.read(1);
+		}
+		return n;
+	};
+	CHECK(differing(twist, down) == 2); // only the mask's two bits: the field is the same +11.45
+	CHECK(differing(twist, up) > 2);
+	net::BitReader in(down.data().data(), down.data().size());
+	net::NetworkableState back;
+	CHECK(net::decodeNetworkable(in, h, ref, back) && near(back.aimPitch, -11.45f, 0.05f));
 }
 
 TEST(NetGame_RemoteWorldMovesGhosts)
