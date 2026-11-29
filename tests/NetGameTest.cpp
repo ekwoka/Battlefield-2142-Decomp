@@ -379,10 +379,12 @@ TEST(NetGame_RemoteWorldFromEvents)
 	ghosts.control = control;
 	net::GhostUpdate removal;
 	removal.kind = 3;
-	removal.ghost = 101;
+	removal.ghost = 100;
+	ghosts.updates.push_back(removal);
+	removal.ghost = 101; // a part of its tree: it has a parent (0x0057fce0 leaves it)
 	ghosts.updates.push_back(removal);
 	world.apply(ghosts);
-	CHECK(world.object(40)->position.x == 9 && !world.object(101) && world.serverTick() == 30);
+	CHECK(world.object(40)->position.x == 9 && !world.object(100) && world.object(101) && world.serverTick() == 30);
 
 	world.apply(net::makePostRemote(0, 1, net::int32Payload(1)));
 	CHECK(world.gameState() == 1);
@@ -2108,6 +2110,127 @@ TEST(NetGame_RemoteWorldEnterOwnSoldier)
 	enter.values = {3, 950, 1};
 	world.apply(enter);
 	CHECK(world.player(3)->vehicleGhost == 0);
+}
+
+// A retail server takes the vehicle we enter out of the ghost updates (T6:
+// kind 3 for the walker's ghost 1058 in the block of the first record
+// naming it; the record carries its state from then on). 0x0057fce0 hides
+// no object that is the root of the local player's control object, nor
+// one with a parent (a seat, a seated soldier) or whose owning player is
+// dead; the others go out of sight as before. We hid the walker we drove:
+// no vehicle HUD, no seat camera, our soldier left standing unposed.
+TEST(NetGame_RemoteWorldKeepsOurVehicleOutOfScope)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	world.setNetworkableHints([](uint32_t id) {
+		net::NetworkableHints h;
+		h.kind = id == 7 ? net::NetworkableKind::Soldier : net::NetworkableKind::Unknown;
+		return h;
+	});
+	net::CreatePlayerInfo me;
+	me.id = 3;
+	me.name = "Walker";
+	world.apply(net::makeCreatePlayer(me));
+	net::CreatePlayerInfo other;
+	other.id = 4;
+	other.name = "Other";
+	other.remote = true;
+	world.apply(net::makeCreatePlayer(other));
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 300;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	car.ghost = 310; // another car, out of our scope
+	world.apply(net::makeCreateObject(car));
+	net::CreateObjectInfo soldier;
+	soldier.templateId = 7;
+	soldier.ghost = 897;
+	world.apply(net::makeCreateObject(soldier));
+	soldier.ghost = 898; // his
+	world.apply(net::makeCreateObject(soldier));
+	net::GameEvent pickup; // the spawns' (player, kit, soldier): alive
+	pickup.type = net::kEvHandlePickup;
+	pickup.values = {3, 0, 897};
+	world.apply(pickup);
+	pickup.values = {4, 0, 898};
+	world.apply(pickup);
+	CHECK(world.player(4)->alive && world.player(4)->soldierGhost == 898);
+	net::GameEvent enter;
+	enter.type = net::kEvEnterVehicle;
+	enter.values = {3, 300, 0}; // we drive the first car
+	world.apply(enter);
+	enter.values = {4, 311, 0}; // he sits in the other's gunner seat
+	world.apply(enter);
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 30;
+	net::ControlObjectRecord control;
+	control.ghost = 300;
+	control.position = {9, 8, 7};
+	ghosts.control = control;
+	for (const uint16_t ghost : {300, 301, 310, 311, 898}) {
+		net::GhostUpdate removal;
+		removal.kind = 3;
+		removal.ghost = ghost;
+		ghosts.updates.push_back(removal);
+	}
+	world.apply(ghosts);
+	CHECK(world.controlObject().vehicle == 300);
+	CHECK(world.object(300) && world.object(301)); // ours and its seat
+	CHECK(!world.object(310));                     // another vehicle goes
+	CHECK(world.object(311) && world.object(898)); // a seat, a seated soldier: their parents
+	CHECK(world.keptOutOfScope() == 4);
+	// On foot again, his soldier goes out of sight as any other.
+	net::GameEvent exit;
+	exit.type = net::kEvExitVehicle;
+	exit.values = {4, 0};
+	world.apply(exit);
+	ghosts.updates.resize(1);
+	ghosts.updates[0].ghost = 898;
+	world.apply(ghosts);
+	CHECK(!world.object(898));
+}
+
+// The player's own state sends a firearm's heat (8 bits) only for one with
+// heatAddWhenFire (0x005c1360 reads the template's +0x2cc); the weapon's
+// index is its place in the control object's whole list (0x005a98b0). T6's
+// walker driver (minigun, rockets, active defence: 0, 1, 2) sends 185 bits,
+// read as 97 without the heat.
+TEST(NetGame_OwnStateHeatByWeapon)
+{
+	net::PlayerOwnState own;
+	for (int g = 0; g < 3; ++g) {
+		own.weapons[g].active = true;
+		own.weapons[g].index = g;
+		own.weapons[g].ammo = g == 0 ? 900 : g == 1 ? 80 : 1;
+		own.weapons[g].magazines = 1;
+		own.weapons[g].heat = g == 1 ? 3 : 0;
+	}
+	own.hasCharge = true;
+	own.spawnTick = 7040;
+	own.health = 1;
+	std::vector<std::pair<int, int>> asked;
+	net::PlayerOwnStateHints hints;
+	hints.weaponHeatOf = [&asked](int group, int index) {
+		asked.push_back({group, index});
+		return index != 2; // the active defence has no heat
+	};
+	net::BitWriter out;
+	net::encodePlayerOwnState(out, hints, own);
+	CHECK(out.bits() == 185);
+	net::BitReader in(out.data().data(), out.data().size());
+	net::PlayerOwnState back;
+	asked.clear();
+	CHECK(net::decodePlayerOwnState(in, hints, back) && in.position() == 185);
+	CHECK(asked.size() == 3 && asked[1] == std::make_pair(1, 1) && asked[2] == std::make_pair(2, 2));
+	CHECK(back.weapons[0].ammo == 900 && back.weapons[1].ammo == 80 && back.weapons[2].ammo == 1 && back.weapons[1].heat == 3);
+	// Without the hints the record reads short (the soldier's layout).
+	net::BitReader again(out.data().data(), out.data().size());
+	net::PlayerOwnState wrong;
+	net::decodePlayerOwnState(again, net::PlayerOwnStateHints {}, wrong);
+	CHECK(again.position() != 185);
 }
 
 // The level, map list, settings and round flow (data blocks 2, 5, 0;

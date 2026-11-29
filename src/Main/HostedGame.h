@@ -545,7 +545,8 @@ private:
 	std::vector<net::NetworkableState> statesOf(const Ghost& ghost, size_t part, unsigned mode) const;
 	net::NetworkableState soldierState(uint32_t soldier, const world::ObjectTemplate& t, const net::NetworkableHints& h,
 		unsigned mode) const;
-	net::PlayerOwnState ownState(int player) const;
+	// `hints`: which groups send their firearm's heat (net::firearmSendsHeat).
+	net::PlayerOwnState ownState(int player, net::PlayerOwnStateHints* hints = nullptr) const;
 	const Ghost* ghostOf(uint16_t ghost, size_t& part) const;
 	mutable std::map<uint16_t, uint32_t> m_ghostIndex; // ghostOf's: first id -> m_ghosts' key
 	mutable size_t m_ghostIndexSize = ~size_t {0};

@@ -1821,7 +1821,7 @@ bool decodePlayerOwnState(BitReader& in, const PlayerOwnStateHints& h, PlayerOwn
 			w.value1fc = static_cast<int>(in.read(2));
 			w.ammo = static_cast<int>(in.read(loopBits(0x400))) - 1;
 			w.magazines = static_cast<int>(in.read(loopBits(0x200))) - 1;
-			if (h.weaponHeat[g]) {
+			if (h.heat(g, w.index)) {
 				w.heat = static_cast<int>(static_cast<float>(in.read(8)) * (1.0f / 255.0f) * 6.0f);
 			}
 		}
@@ -1872,7 +1872,7 @@ void encodePlayerOwnState(BitWriter& out, const PlayerOwnStateHints& h, const Pl
 			out.write(static_cast<uint32_t>(w.value1fc) & 3, 2);
 			out.write(static_cast<uint32_t>(std::clamp(w.ammo + 1, 0, 0x3ff)), loopBits(0x400));
 			out.write(static_cast<uint32_t>(std::clamp(w.magazines + 1, 0, 0x1ff)), loopBits(0x200));
-			if (h.weaponHeat[g]) {
+			if (h.heat(g, w.index)) {
 				out.write(static_cast<uint32_t>(std::lround(std::clamp(w.heat / 6.0f, 0.0f, 1.0f) * 255.0f)), 8);
 			}
 		}

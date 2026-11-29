@@ -503,11 +503,10 @@ NetworkableHints networkableHintsFrom(const world::ObjectTemplateManager& templa
 
 bool firearmSendsHeat(const world::ObjectTemplate& firearm)
 {
-	// The template's +0x2c8 is ObjectTemplate.maxResetSpeed's (0x00521fab:
-	// the setter 0x005220a3 -> 0x00522125, the only writer), whatever the
-	// class: 0x005c1360 tests its y.
-	const std::string key = !setting(firearm, "maxResetSpeed").empty() ? "maxResetSpeed" : "setMaxResetSpeed";
-	return vec3Setting(firearm, key.c_str()).y > 0;
+	// 0x005c1360 tests the firearm template's +0x2cc: GenericFireArm's
+	// heatAddWhenFire (0x004e15c8; RotationalBundle's maxResetSpeed y sits
+	// at the same offset of another class).
+	return std::atof(setting(firearm, "heatAddWhenFire").c_str()) > 0;
 }
 
 GhostTemplateNode ghostTemplateFrom(const world::ObjectTemplateManager& templates, const world::ObjectTemplate& t,

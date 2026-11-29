@@ -242,7 +242,7 @@ bool GameClient::update()
 		}
 		// Paced, the session lasts as long as it was recorded (a server gone
 		// silent stays silent until the recording's end).
-		if (m_replayNext >= m_replayRecords.size()
+		if (m_replayNext >= m_replayRecords.size() && !holdCaptureEnd
 			&& (!m_replayPaced || m_replayRecords.empty() || elapsed >= m_replayRecords.back().milliseconds - first)) {
 			m_replay = false;
 			// A recording that ends with the server's refusal ends refused.

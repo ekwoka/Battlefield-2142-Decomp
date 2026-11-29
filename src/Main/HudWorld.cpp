@@ -652,13 +652,15 @@ HudWorld::Weapon RemoteHudWorld::heldWeapon() const
 		if (me.seat >= 0 && static_cast<size_t>(me.seat) < seats.size()) {
 			const auto& seat = seats[static_cast<size_t>(me.seat)];
 			w.weapon = m_round.templates().find(seat.weapon);
-			// The server's PIFire group's active weapon (its place in the group):
-			// our own state's, a followed player's from his seat's ghost.
+			// The server's PIFire group's active weapon: our own state's (its
+			// place in the seat's whole list, 0x005a98b0), a followed
+			// player's from his seat's ghost (its place in the group).
 			const net::ControlState* state = m_world.controlState();
-			const int active = viewedPlayer >= 0 ? viewedSeatWeapon(0)
-				: state && state->hasOwn            ? state->own.weapons[0].index
-													: -1;
-			if (active >= 0) {
+			const int own = viewedPlayer < 0 && state && state->hasOwn ? state->own.weapons[0].index : -1;
+			const int active = viewedPlayer >= 0 ? viewedSeatWeapon(0) : -1;
+			if (own >= 0 && static_cast<size_t>(own) < seat.weapons.size()) {
+				w.weapon = m_round.templates().find(seat.weapons[static_cast<size_t>(own)].weapon);
+			} else if (active >= 0) {
 				int place = 0;
 				for (const auto& candidate : seat.weapons) {
 					if (candidate.group == 0 && place++ == active) {
@@ -903,11 +905,20 @@ HudWorld::Weapon RemoteHudWorld::seatGroupWeapon(int group) const
 	if (index < 0 || static_cast<size_t>(me.seat) >= seats.size()) {
 		return w;
 	}
-	int place = 0;
-	for (const auto& candidate : seats[static_cast<size_t>(me.seat)].weapons) {
-		if (candidate.group == group && place++ == index) {
-			w.weapon = m_round.templates().find(candidate.weapon);
-			break;
+	const auto& list = seats[static_cast<size_t>(me.seat)].weapons;
+	if (!viewed) {
+		// Our own state's index is the weapon's place in the seat's whole
+		// list (0x005a98b0).
+		if (static_cast<size_t>(index) < list.size()) {
+			w.weapon = m_round.templates().find(list[static_cast<size_t>(index)].weapon);
+		}
+	} else {
+		int place = 0;
+		for (const auto& candidate : list) {
+			if (candidate.group == group && place++ == index) {
+				w.weapon = m_round.templates().find(candidate.weapon);
+				break;
+			}
 		}
 	}
 	if (w.weapon && !viewed) {

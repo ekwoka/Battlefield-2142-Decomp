@@ -698,6 +698,38 @@ SpawnGroupInfo* RemoteWorld::spawnGroupByGhost(uint16_t ghost)
 	return nullptr;
 }
 
+// 0x0057fce0's kind 3: the object is hidden (0x0057bb10) only when it has
+// no parent (+0x34) and, with an owning player (its networkable's +0x18),
+// that player is alive (slot 0x60); without one, unless it is the root of
+// the local player's control object (slot 0x4c, 0x006f1d70). Either way
+// the ghost goes (0x0067a010). A retail server takes our control object out
+// of the updates as we enter it (T6: the walker's ghost 1058, kind 3 in the
+// block of the first record naming it), which hid the walker we drove.
+bool RemoteWorld::hiddenOutOfScope(const RemoteObject& o) const
+{
+	if (o.part > 0) {
+		return false; // a seat: the vehicle is its parent
+	}
+	if (o.kind == NetworkableKind::Soldier) {
+		for (const auto& [id, p] : m_players) {
+			if (p.soldierGhost == o.ghost) {
+				// Seated, the soldier's parent is the seat (0x0058a6d0).
+				return p.alive && p.vehicleGhost == 0;
+			}
+		}
+	}
+	if (m_hasControl && m_localPlayer >= 0) {
+		const auto control = m_objects.find(m_control.ghost);
+		const uint16_t root = control == m_objects.end() ? m_control.ghost
+			: control->second.rootGhost                  ? control->second.rootGhost
+														 : m_control.ghost;
+		if (root == o.ghost) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void RemoteWorld::apply(const GhostBlock& ghosts)
 {
 	if (!ghosts.present) {
@@ -753,6 +785,11 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 		if (u.kind == 3) {
 			// Out of the client's scope: hidden, kept for its return.
 			if (auto it = m_objects.find(u.ghost); it != m_objects.end()) {
+				if (!hiddenOutOfScope(it->second)) {
+					// Only the ghost goes (0x0067a010); the object stays.
+					++m_keptOutOfScope;
+					continue;
+				}
 				m_hidden[u.ghost] = std::move(it->second);
 				m_objects.erase(it);
 			}
@@ -954,6 +991,12 @@ void RemoteWorld::decodeControl()
 	in.limit(m_control.restBits);
 	ControlState state;
 	PlayerOwnStateHints hints;
+	if (m_ownStateHeat) {
+		// Read after the record's groups (decodeControlState fills them first).
+		hints.weaponHeatOf = [this, &state](int group, int index) {
+			return m_ownStateHeat(m_control.ghost, state.groups, group, index);
+		};
+	}
 	const bool decoded = decodeControlState(in, layout, second, m_control.position, hints, state, &m_historySlots);
 	if (onProblem && (!decoded || in.position() != m_control.restBits)) {
 		onProblem(decoded ? "control length" : "control undecoded",

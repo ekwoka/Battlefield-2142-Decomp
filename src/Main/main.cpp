@@ -249,6 +249,7 @@ struct Options {
 	std::string netCapture;      // --net-capture <file>: the datagrams, for --net-replay
 	std::string netReplay;       // --net-replay <file>: play a capture into the client (offline, nothing sent)
 	int netReplaySession = 1;    // --net-replay-session <n>: the capture's nth connect (a menu run may hold several)
+	bool netReplayHold = false;  // --net-replay-hold: at the recording's end the replay stays connected (to look at its end)
 	uint32_t profileId = 0xffffffff; // the soldier's profile from --login
 	bool fesl = false;           // --fesl: greet the account service (no login)
 	bool scoreboard = false;     // --scoreboard: show it (as Tab does)
@@ -363,6 +364,8 @@ bool parseOptions(int argc, char** argv, Options& options)
 			options.view = options.screenshot.empty();
 		} else if (arg == "--net-replay-session" && hasValue) {
 			options.netReplaySession = std::max(1, std::atoi(argv[++i]));
+		} else if (arg == "--net-replay-hold") {
+			options.netReplayHold = true;
 		} else if (arg == "--servers") {
 			options.servers = true;
 		} else if (arg == "--simulate" && hasValue) {
@@ -4752,6 +4755,7 @@ int runGame(Options& options, Session& session)
 				std::printf("replaying session %zu: %zu datagrams\n", n, records.size());
 			}
 			client.playCapture(std::move(records), true, clientOptions);
+			client.holdCaptureEnd = options.netReplayHold;
 		} else if (!options.demo.empty()) {
 			net::DemoHeader header;
 			std::vector<net::DemoRecord> records;
@@ -7460,6 +7464,51 @@ int runGame(Options& options, Session& session)
 			});
 		}
 		std::map<uint16_t, uint32_t> ghostObjects; // ghost -> object
+		if (session.client) {
+			// Which of our control object's active weapons send their heat in
+			// our own state (0x005c1360: heatAddWhenFire): a seat's by the
+			// weapon's index in the seat's list (0x005a98b0), the soldier's
+			// the kit's firearm in hand (the record's mask 0x2000, group 0).
+			session.client->world().setOwnStateHeat([&session, &templates, &round, &ghostObjects](uint16_t ghost,
+														 const std::vector<net::NetworkableState>& groups, int group, int index) {
+				const net::RemoteWorld& w = session.client->world();
+				const net::RemoteObject* o = w.object(ghost);
+				if (!o) {
+					return false;
+				}
+				const world::ObjectTemplate* firearm = nullptr;
+				if (o->kind == net::NetworkableKind::Soldier) {
+					const int slot = !groups.empty() && (groups.front().mask & 0x2000) ? groups.front().weapon : o->weapon;
+					const net::RemoteObject* kit = w.object(w.controlObject().kit);
+					const world::ObjectTemplate* kitTemplate = kit ? templates.findById(kit->templateId) : nullptr;
+					if (group != 0 || !kitTemplate) {
+						return false;
+					}
+					const int wanted = slot > 0 ? slot : 3;
+					for (const world::ChildTemplate& child : kitTemplate->children()) {
+						const world::ObjectTemplate* t = templates.find(child.name);
+						if (t && t->typeName() == "GenericFireArm") {
+							const auto item = t->settings().find("itemIndex");
+							if (item != t->settings().end() && std::atoi(item->second.c_str()) == wanted) {
+								firearm = t;
+							}
+						}
+					}
+				} else {
+					const auto vehicle = ghostObjects.find(o->rootGhost ? o->rootGhost : ghost);
+					if (vehicle == ghostObjects.end() || index < 0) {
+						return false;
+					}
+					const std::vector<game::GameWorld::SeatLayout> seats = round.vehicleSeats(vehicle->second);
+					if (o->part < 0 || static_cast<size_t>(o->part) >= seats.size()
+						|| static_cast<size_t>(index) >= seats[static_cast<size_t>(o->part)].weapons.size()) {
+						return false;
+					}
+					firearm = templates.find(seats[static_cast<size_t>(o->part)].weapons[static_cast<size_t>(index)].weapon);
+				}
+				return firearm && net::firearmSendsHeat(*firearm);
+			});
+		}
 		// A joined game's own soldier, predicted from our moves and corrected
 		// by the server's records (Prediction.h).
 		host::SoldierPrediction prediction(round);
@@ -7541,6 +7590,7 @@ int runGame(Options& options, Session& session)
 				if (session.client) {
 					session.client->onMoveSent = nullptr;
 					session.client->sendOnTicks = false;
+					session.client->world().setOwnStateHeat(nullptr);
 				}
 			}
 		} unhook {session};

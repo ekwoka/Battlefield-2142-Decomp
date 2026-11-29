@@ -241,6 +241,16 @@ public:
 	}
 	// The layout used for a template (nullptr without setGhostTemplates).
 	const std::vector<GhostPartLayout>* ghostLayout(uint32_t templateId);
+	// Whether the control object's active weapon of a group sends its heat
+	// in the player's own state (PlayerOwnStateHints::weaponHeatOf: the
+	// firearm's heatAddWhenFire, 0x005c1360), asked as the record is read:
+	// the record's ghost (a soldier or a seat), the record's groups decoded
+	// so far (a soldier's weapon in hand, mask 0x2000), the group and the
+	// weapon's index in the control object's list. Without it no group
+	// sends heat (a walker's or a tank's driver's record then reads short).
+	using OwnStateHeat = std::function<bool(uint16_t ghost, const std::vector<NetworkableState>& groups, int group,
+		int index)>;
+	void setOwnStateHeat(OwnStateHeat heat) { m_ownStateHeat = std::move(heat); }
 	// Each disagreement with the server's records (NetDiagnostics.h): an
 	// object of a template we don't have, an update of a ghost never made,
 	// a ghost state or control-object record we can't decode or whose
@@ -296,6 +306,10 @@ public:
 	uint32_t controlStates() const { return m_controlStates; }
 	// Of them, those written against a history slot (relative records).
 	uint32_t relativeControlStates() const { return m_relativeStates; }
+	// Out-of-scope removals (kind 3) whose object stayed: our control
+	// object's vehicle or soldier, a seat, a seated or dead player's
+	// soldier (0x0057fce0 hides none of them).
+	uint32_t keptOutOfScope() const { return m_keptOutOfScope; }
 	uint32_t serverTick() const { return m_tick; }
 
 	// The game status (PostRemote category 0, id 1; game logic +0x40,
@@ -566,6 +580,7 @@ private:
 
 	std::function<std::string(uint32_t)> m_resolver;
 	std::function<NetworkableHints(uint32_t)> m_hints;
+	OwnStateHeat m_ownStateHeat;
 	std::function<GhostTemplateNode(uint32_t)> m_ghostTemplates;
 	std::map<uint32_t, std::shared_ptr<const std::vector<GhostPartLayout>>> m_layouts;
 	// A ghost's layout: its template's ghosts and which of them it is.
@@ -586,6 +601,8 @@ private:
 	bool m_hasControl = false;
 	ControlObjectRecord m_control;
 	void decodeControl();
+	bool hiddenOutOfScope(const RemoteObject& object) const;
+	uint32_t m_keptOutOfScope = 0;
 	ControlState m_controlState;
 	std::array<std::vector<MotionHistory>, 8> m_historySlots; // the ghost manager's +0x20f4
 	uint32_t m_relativeStates = 0;

@@ -37,6 +37,7 @@
 #include "GameProtocol.h"
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <vector>
 #include <cstdint>
@@ -443,11 +444,20 @@ struct PlayerOwnState {
 };
 struct PlayerOwnStateHints {
 	bool controlObject = true;     // the control object has a PlayerControlObject on its parent chain
-	// Per weapon group: the selected firearm answers interface 0x94c0 slot 0x30
-	// (0x005c1360: its template's vector at +0x2c8, set by 0x00522125, has y
-	// > 0: ObjectTemplate.maxResetSpeed, see net::firearmSendsHeat; no
-	// shipped firearm sets it, so the rewrite's sides pass false).
+	// Per weapon group: the selected firearm answers interface 0x94c0 slot
+	// 0x30 (0x005c1360: its template's +0x2cc over 0, GenericFireArm's
+	// heatAddWhenFire; see net::firearmSendsHeat): the walkers' and the
+	// tanks' guns, the stationary and handheld machine guns.
 	bool weaponHeat[3] {};
+	// When set, asked instead for each active group as it is read, with the
+	// group's weapon's index as just read (0x005a98b0: its place in the
+	// control object's whole weapon list, interface 0xc4c5 slot 0x74; T6's
+	// walker driver: 0 the minigun, 1 the rockets, 2 the active defence).
+	std::function<bool(int group, int index)> weaponHeatOf;
+	bool heat(int group, int index) const
+	{
+		return weaponHeatOf ? weaponHeatOf(group, index) : weaponHeat[group];
+	}
 };
 bool decodePlayerOwnState(BitReader& in, const PlayerOwnStateHints& hints, PlayerOwnState& out);
 void encodePlayerOwnState(BitWriter& out, const PlayerOwnStateHints& hints, const PlayerOwnState& state);
