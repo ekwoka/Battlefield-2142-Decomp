@@ -265,6 +265,20 @@ TEST(WorldConsole_TemplateIdsAsARetailServerNumbersThem)
 	world::createSunlight(templates);
 	CHECK(world::loadObjectTemplates(console, files, "Objects/", false) > 0);
 	world::createSunlight(templates); // a second level load finds it
+	// T1 / T2 (Fall_of_Berlin gpm_coop 16): the sky's two templates (Init.con
+	// runs sky.con), the static objects, then 0x004d2250's spawners of the two
+	// destroyables placed (crate01_dest_c's object first), then the game
+	// mode's templates: its four control points are 5674-5677 (ghosts
+	// 1464-1467), two above what they were without the spawners.
+	const std::string level = "Levels/Fall_of_Berlin/";
+	files.setMountingAllowed(true);
+	files.mountArchive(level + "server.zip", level);
+	files.setMountingAllowed(false);
+	CHECK(console.run(level + "sky.con", {}, out));
+	CHECK(console.run(level + "StaticObjects.con", {}, out));
+	CHECK(world::createDynamicObjectSpawners(templates, objects) == 2);
+	CHECK(world::createDynamicObjectSpawners(templates, objects) == 0); // one per template
+	CHECK(console.run(level + "GameModes/gpm_coop/16/GamePlayObjects.con", {"host"}, out));
 	templates.setLoading(false);
 	const auto id = [&templates](const char* name) {
 		const world::ObjectTemplate* t = templates.find(name);
@@ -289,4 +303,11 @@ TEST(WorldConsole_TemplateIdsAsARetailServerNumbersThem)
 	CHECK(id("Unl_AV_Rifle_Projectile") == 5302);
 	CHECK(id("Unl_c4_Projectile") == 5414 && id("Unl_Grenade_EMP_Projectile") == 5444);
 	CHECK(id("Unl_Grenade_Frag_Projectile") == 5446 && id("commander_emp_strike") == 5494);
+	CHECK(id("skydome") == 5619 && id("flaresprite") == 5620);
+	CHECK(id("crate01_dest_c_dynamic_objectSpawner") == 5621 && id("barrel_big_dest_c_dynamic_objectSpawner") == 5622);
+	const world::ObjectTemplate* spawner = templates.find("crate01_dest_c_dynamic_objectSpawner");
+	CHECK(spawner && spawner->typeName() == "ObjectSpawner");
+	CHECK(id("CPNAME_BR_SP16_Streets_Mech") == 5623);
+	CHECK(id("CPNAME_BR_SP16_Streets") == 5674 && id("CPNAME_BR_SP16_Roadblock") == 5675);
+	CHECK(id("CPNAME_BR_SP16_Crossroads") == 5676 && id("CPNAME_BR_SP16_Square") == 5677);
 }

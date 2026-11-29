@@ -5114,6 +5114,10 @@ int runGame(Options& options, Session& session)
 			levelObjects.insert(object->id());
 		}
 		loadingStep(0.8f);
+		// 0x004d2250, between the static objects and the game mode's: an
+		// ObjectSpawner template of each destroyable's (network-shared ids
+		// before the GamePlayObjects' templates).
+		world::createDynamicObjectSpawners(templates, objects);
 		// v_arg1 is "host" on the server (a local game hosts) and "client"
 		// otherwise; spawners and control points only exist on the host
 		// (on a server's game they come as its ghosts).

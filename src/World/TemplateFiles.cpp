@@ -2,11 +2,14 @@
 
 #include "Console/Console.h"
 #include "IO/File/FileManager.h"
+#include "Object.h"
 #include "ObjectTemplateManager.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <map>
+#include <set>
 
 namespace dice::hfe::world {
 
@@ -73,5 +76,113 @@ size_t loadObjectTemplates(Console& console, const io::FileManager& files, const
 }
 
 void createSunlight(ObjectTemplateManager& templates) { templates.create("LightSource", "sunlight"); }
+
+namespace {
+
+std::string settingOf(const ObjectTemplate& t, const char* key)
+{
+	const auto it = t.settings().find(key);
+	return it == t.settings().end() ? std::string() : it->second;
+}
+
+std::string lowered(std::string s)
+{
+	std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return s;
+}
+
+} // namespace
+
+int physicsTypeOf(const ObjectTemplate& t)
+{
+	const std::string type = lowered(settingOf(t, "physicsType"));
+	if (!type.empty()) {
+		static const char* const kNames[] = {"none", "point", "rotationalpoint", "mesh", "mechlegs"};
+		for (int i = 0; i < 5; ++i) {
+			if (type == kNames[i]) {
+				return i;
+			}
+		}
+		return std::atoi(type.c_str());
+	}
+	if (std::atoi(settingOf(t, "hasResponsePhysics").c_str()) != 0) {
+		return 3;
+	}
+	if (std::atoi(settingOf(t, "hasRotationalPointPhysics").c_str()) != 0) {
+		return 2;
+	}
+	if (std::atoi(settingOf(t, "hasPointPhysics").c_str()) != 0) {
+		return 1;
+	}
+	return 0;
+}
+
+bool hasMovingPhysicsNode(const ObjectTemplate& t)
+{
+	const std::string typeName = lowered(t.typeName());
+	const auto flag = [&t](const char* key, bool fallback) {
+		const std::string v = settingOf(t, key);
+		return v.empty() ? fallback : std::atoi(v.c_str()) != 0;
+	};
+	const bool mobilePhysics = flag("hasMobilePhysics", typeName == "engine" || typeName == "dynamicbundle"); // +0xf1 bit 2
+	const bool collisionPhysics = flag("hasCollisionPhysics", typeName == "dynamicbundle"); // +0xf1 bit 4
+	const int physicsType = physicsTypeOf(t);
+	return collisionPhysics && mobilePhysics && physicsType >= 1 && physicsType <= 3;
+}
+
+size_t createDynamicObjectSpawners(ObjectTemplateManager& templates, const ObjectManager& objects)
+{
+	constexpr uint32_t kDestroyableObject = 0xc4d0;
+	constexpr uint32_t kDestroyableWindowsBundle = 0xc4dc;
+	constexpr uint32_t kObjectSpawner = 0x94a1;
+	ObjectTemplate* const active = templates.active();
+	std::set<uint32_t> done; // by template id (the map 0x004d0bd0 fills)
+	size_t made = 0;
+	// The object manager's objects (slot 0xb4) in id order; those being
+	// removed (slot 0x38, +0x155) are not in ours. Only roots (+0x17 bit 0):
+	// the level's objects are.
+	for (const auto& object : objects.objects()) {
+		const ObjectTemplate* t = object->objectTemplate();
+		if (!t || done.count(t->id())) {
+			continue;
+		}
+		if (t->classId() != kDestroyableObject && t->classId() != kDestroyableWindowsBundle && !hasMovingPhysicsNode(*t)) {
+			continue;
+		}
+		done.insert(t->id());
+		// Class manager slot 0x60 (0x94a1, name + "_dynamic_objectSpawner"),
+		// then the spawner's settings (its interface at +0x23c): the
+		// template, distance 10 (slot 0x48), min / max spawn delay 0 (0x28,
+		// 0x30), maxNrOfObjectSpawned 1 (0x70), nrOfObjectToSpawn 1 (0x60).
+		// A DestroyableObject's respawnDelay (+0x29c, 0 in every shipped
+		// template) is the delay (slot 0x20) and its +0x2a0 (1, no script
+		// property) the number to spawn.
+		// A later level load finds the one it made (as "sunlight").
+		const std::string name = t->name() + "_dynamic_objectSpawner";
+		if (templates.find(name)) {
+			continue;
+		}
+		ObjectTemplate* spawner = templates.create(kObjectSpawner, name);
+		if (!spawner) {
+			continue;
+		}
+		++made;
+		auto& s = spawner->settings();
+		s["objectTemplate.team0"] = t->name();
+		s["distance"] = "10";
+		s["minSpawnDelay"] = "0";
+		s["maxSpawnDelay"] = "0";
+		s["maxNrOfObjectSpawned"] = "1";
+		s["nrOfObjectToSpawn"] = "1";
+		if (t->classId() == kDestroyableObject) {
+			if (const std::string delay = settingOf(*t, "respawnDelay"); !delay.empty()) {
+				s["minSpawnDelay"] = delay;
+				s["maxSpawnDelay"] = delay;
+			}
+		}
+	}
+	templates.setActive(active);
+	return made;
+}
 
 } // namespace dice::hfe::world

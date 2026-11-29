@@ -1,6 +1,7 @@
 #include "GhostLayout.h"
 
 #include "World/ObjectTemplateManager.h"
+#include "World/TemplateFiles.h"
 
 #include <algorithm>
 #include <cctype>
@@ -269,34 +270,6 @@ int engineTypeOf(const std::string& text)
 	return std::atoi(text.c_str());
 }
 
-// ObjectTemplate.physicsType (template +0xf4; 0x006bf540 / 0x006bf5d0
-// take None 0, Point 1, RotationalPoint 2, Mesh 3, MechLegs 4 or a digit;
-// 0 by default, 0x005f7d90). hasPointPhysics, hasRotationalPointPhysics and
-// hasResponsePhysics set it too (0x005f6e20: 1, 2, 3).
-int physicsTypeOf(const world::ObjectTemplate& t)
-{
-	const std::string type = lower(setting(t, "physicsType"));
-	if (!type.empty()) {
-		static const char* const kNames[] = {"none", "point", "rotationalpoint", "mesh", "mechlegs"};
-		for (int i = 0; i < 5; ++i) {
-			if (type == kNames[i]) {
-				return i;
-			}
-		}
-		return std::atoi(type.c_str());
-	}
-	if (std::atoi(setting(t, "hasResponsePhysics").c_str()) != 0) {
-		return 3;
-	}
-	if (std::atoi(setting(t, "hasRotationalPointPhysics").c_str()) != 0) {
-		return 2;
-	}
-	if (std::atoi(setting(t, "hasPointPhysics").c_str()) != 0) {
-		return 1;
-	}
-	return 0;
-}
-
 bool contains(const std::vector<std::string>& list, const std::string& name)
 {
 	const std::string l = lower(name);
@@ -432,7 +405,7 @@ NetworkableHints networkableHintsFrom(const world::ObjectTemplateManager& templa
 	};
 	const bool mobilePhysics = flag("hasMobilePhysics", typeName == "engine" || typeName == "dynamicbundle"); // +0xf1 bit 2
 	const bool collisionPhysics = flag("hasCollisionPhysics", typeName == "dynamicbundle"); // template +0xf1 bit 4
-	const int physicsType = physicsTypeOf(t);
+	const int physicsType = world::physicsTypeOf(t);
 	h.kind = networkableKindForTemplateType(t.typeName(), hasParent, mobilePhysics);
 	// The physics node (object +0x50, made by template slot 29, 0x005f6ba0):
 	// with collision and mobile physics, Point / RotationalPoint / Mesh give

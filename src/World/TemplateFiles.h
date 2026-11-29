@@ -32,4 +32,32 @@ class ObjectTemplateManager;
 // Objects/ templates start at 3, as a retail server numbers them.
 void createSunlight(ObjectTemplateManager& templates);
 
+class ObjectManager;
+class ObjectTemplate;
+
+// ObjectTemplate.physicsType (template +0xf4; 0x006bf540 / 0x006bf5d0
+// take None 0, Point 1, RotationalPoint 2, Mesh 3, MechLegs 4 or a digit;
+// 0 by default, 0x005f7d90). hasPointPhysics, hasRotationalPointPhysics and
+// hasResponsePhysics set it too (0x005f6e20: 1, 2, 3).
+int physicsTypeOf(const ObjectTemplate& t);
+
+// Whether an object of the template gets a physics node that moves (object
+// +0x50, template slot 29 0x005f6ba0; the node's slot 0x164): collision and
+// mobile physics (Engine's constructor 0x006291d0 sets the latter,
+// DynamicBundle's 0x0060fea0 both) and a physicsType of Point,
+// RotationalPoint or Mesh.
+bool hasMovingPhysicsNode(const ObjectTemplate& t);
+
+// 0x004d2250, which the level load (0x004d3450) runs after the level's
+// StaticObjects.con and before its GamePlayObjects.con, on every machine:
+// each root object made so far whose template is a DestroyableObject
+// (0xc4d0) or DestroyableWindowsBundle (0xc4dc), or which has a moving
+// physics node, gets an ObjectSpawner (0x94a1) "<template>_dynamic_objectSpawner"
+// (the suffix at 0x0092a228), one per template in the order the objects
+// were made. The spawners take network-shared ids: Fall_of_Berlin's and
+// Cerbere_Landing's barrel_big_dest_c and crate01_dest_c put their
+// control points two ids up (T1, T4); Suez_Canal places neither. Returns
+// the number of spawner templates made.
+size_t createDynamicObjectSpawners(ObjectTemplateManager& templates, const ObjectManager& objects);
+
 } // namespace dice::hfe::world
