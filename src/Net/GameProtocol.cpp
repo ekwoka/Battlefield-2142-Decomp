@@ -1442,6 +1442,29 @@ GameEvent makePostRemote(uint32_t category, uint32_t id, const std::string& payl
 	return e;
 }
 
+GameEvent makeCommanderStrikeStatus(const CommanderStrikeStatus& status)
+{
+	std::string payload(16, '\0');
+	std::memcpy(payload.data(), &status.target.x, 4);
+	std::memcpy(payload.data() + 4, &status.target.y, 4);
+	std::memcpy(payload.data() + 8, &status.target.z, 4);
+	payload[12] = status.accepted ? 1 : 0;
+	return makePostRemote(2, status.tool == CommanderToolUse::OrbitalStrike ? 0x2c : 0x2b, payload);
+}
+
+bool parseCommanderStrikeStatus(const PostRemoteInfo& info, CommanderStrikeStatus& status)
+{
+	if (info.category != 2 || (info.id != 0x2b && info.id != 0x2c) || info.payload.size() != 16) {
+		return false;
+	}
+	status.tool = info.id == 0x2c ? CommanderToolUse::OrbitalStrike : CommanderToolUse::Artillery;
+	status.accepted = info.payload[12] != 0;
+	std::memcpy(&status.target.x, info.payload.data(), 4);
+	std::memcpy(&status.target.y, info.payload.data() + 4, 4);
+	std::memcpy(&status.target.z, info.payload.data() + 8, 4);
+	return true;
+}
+
 std::string int32Payload(int32_t value)
 {
 	std::string bytes(4, '\0');

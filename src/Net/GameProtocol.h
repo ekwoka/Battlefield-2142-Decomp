@@ -572,6 +572,15 @@ struct PostRemoteInfo {
 bool parsePostRemote(const GameEvent& e, PostRemoteInfo& out);
 GameEvent makePostRemote(uint32_t category, uint32_t id, const std::string& payload = {}, float delay = 0);
 std::string int32Payload(int32_t value);
+// Retail strike status is private to the commander (HUD 2/0x2b or
+// 2/0x2c). The accepted byte follows the three target coordinates.
+struct CommanderStrikeStatus {
+	CommanderToolUse::Tool tool;
+	bool accepted;
+	Vec3f target;
+};
+GameEvent makeCommanderStrikeStatus(const CommanderStrikeStatus& status);
+bool parseCommanderStrikeStatus(const PostRemoteInfo& info, CommanderStrikeStatus& status);
 // Category 2/id 0x56 from the squad object. Its x86 payload aligns the double at +4.
 GameEvent makeSquadOrderPoints(bool progress, double value);
 bool parseSquadOrderPoints(const PostRemoteInfo& info, bool& progress, double& value);

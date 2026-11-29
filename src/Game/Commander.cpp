@@ -378,6 +378,52 @@ GameWorld::CommanderAbilityState GameWorld::abilityState(int team, CommanderAbil
 	return state;
 }
 
+namespace {
+
+// Retail initializes the HUD's EMP and artillery durations at 0x008f5d30
+// and 0x008f5d10. The server and AI keep the asset intervals independently.
+constexpr std::array<float, 2> kStrikeInterfaceReload {120, 90};
+
+bool isCommanderStrike(GameWorld::CommanderAbility ability)
+{
+	return ability == GameWorld::CommanderAbility::OrbitalStrike || ability == GameWorld::CommanderAbility::Artillery;
+}
+
+} // namespace
+
+GameWorld::CommanderAbilityState GameWorld::commanderInterfaceState(int team, CommanderAbility ability) const
+{
+	CommanderAbilityState state = abilityState(team, ability);
+	if ((team == 1 || team == 2) && isCommanderStrike(ability)) {
+		const auto index = static_cast<size_t>(ability);
+		const double left = m_commanders[team].strikeInterfaceReadyAt[index] - m_time;
+		state.timeUntilReady = static_cast<float>(std::max(0.0, left));
+		state.reloaded = std::clamp(1.0f - state.timeUntilReady / kStrikeInterfaceReload[index], 0.0f, 1.0f);
+		state.ready = state.available && left <= 0;
+	}
+	return state;
+}
+
+bool GameWorld::useCommanderAbility(int team, CommanderAbility ability, float x, float z)
+{
+	if (isCommanderStrike(ability) && commanderInterfaceState(team, ability).timeUntilReady > 0) {
+		return false;
+	}
+	if (!commanderAction(team, ability, x, z)) {
+		return false;
+	}
+	noteCommanderStrikeAccepted(team, ability);
+	return true;
+}
+
+void GameWorld::noteCommanderStrikeAccepted(int team, CommanderAbility ability)
+{
+	if ((team == 1 || team == 2) && isCommanderStrike(ability)) {
+		const auto index = static_cast<size_t>(ability);
+		m_commanders[team].strikeInterfaceReadyAt[index] = m_time + kStrikeInterfaceReload[index];
+	}
+}
+
 // The server's side of the commander's tool event (vtable 0x0091e42c,
 // handler 0x0050ee10): only the team's commander may use them, or the
 // game itself (a sender that is no player: AIDLL's IBFCommander, byAi).

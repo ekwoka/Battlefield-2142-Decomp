@@ -521,7 +521,7 @@ private:
 	};
 	std::map<std::tuple<int, int, int>, OrderSent> m_ordersSent; // (team, squad, store)
 	void trackOrders();
-	void commanderTool(int player, const net::CommanderToolUse& use);
+	void commanderTool(int client, int player, const net::CommanderToolUse& use);
 	net::GameEvent requestEvent(int team, int squad, int kind, const physics::Vec3& at) const;
 	std::vector<std::pair<float, int>> m_mapVotes; // (seconds left, map) passed, waiting the 5 s
 	std::vector<std::pair<int, uint32_t>> m_kickLater; // (client, reason) after the poll
