@@ -369,9 +369,33 @@ std::vector<HudWorld::ControlPointInfo> RemoteHudWorld::controlPointList() const
 				}
 			}
 		}
+		bool matched = false;
 		for (const auto& [id, group] : m_world.spawnGroups()) {
 			if (group.ghost == o.ghost) {
 				cp.id = id;
+				matched = true;
+			}
+		}
+		// A retail server's group: its ghost is its own networkable
+		// (0x00632e50 sends its netId, 0x202 + n), so the group at this
+		// point is the one whose map bytes are this point's, within a byte
+		// or two (the spawn points sit round the flag).
+		if (!matched && mapSize[0] > 0 && mapSize[1] > 0) {
+			const auto toByte = [](float v, float origin, float size) {
+				return std::clamp((v - origin) / size * 255.0f, 0.0f, 255.0f);
+			};
+			const float bx = toByte(cp.position.x, mapOrigin[0], mapSize[0]);
+			const float bz = toByte(cp.position.z, mapOrigin[1], mapSize[1]);
+			float best = 3.5f;
+			for (const auto& [id, group] : m_world.spawnGroups()) {
+				if (!group.hasPoints || m_world.object(group.ghost)) {
+					continue;
+				}
+				const float d = std::max(std::abs(group.mapX - bx), std::abs(group.mapZ - bz));
+				if (d < best) {
+					best = d;
+					cp.id = id;
+				}
 			}
 		}
 		out.push_back(cp);

@@ -3574,3 +3574,50 @@ TEST(Host_RemoteSeatGunsStrayByTheClientsDeviation)
 		CHECK(!p.alive || (std::fabs(p.velocity.x) < 1e-3f && std::fabs(p.velocity.y) < 1e-3f));
 	}
 }
+
+// A retail server's control point spawn group names its place only in its
+// map bytes (its ghost is the group's own networkable, 0x00632e50 sends
+// its netId): the joined spawn screen's point takes the group whose bytes
+// are the point's, so clicking it asks for that group (6/6), not 1000 +
+// the point's ghost, which no server spawns at.
+TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
+{
+	using namespace dice::hfe;
+	net::RemoteWorld world;
+	world.setNetworkableHints([](uint32_t templateId) {
+		net::NetworkableHints h;
+		h.kind = templateId == 77 ? net::NetworkableKind::ControlPoint : net::NetworkableKind::Unknown;
+		return h;
+	});
+	net::CreateObjectInfo point;
+	point.templateId = 77;
+	point.ghost = 1530;
+	point.team = 2;
+	point.hasPosition = true;
+	point.position = {100, 10, -200};
+	world.apply(net::makeCreateObject(point));
+	const auto group = [&world](int id, int team, int x, int z, uint16_t ghost) {
+		net::SpawnGroupInfo g;
+		g.id = id;
+		g.team = team;
+		g.hasPoints = true;
+		g.mapX = x;
+		g.mapZ = z;
+		g.ghost = ghost;
+		world.apply(net::makeCreateSpawnGroup(g));
+	};
+	// Map origin -512, size 1024: x 100 -> 152.4, z -200 -> 77.7.
+	group(1, 2, 54, 131, 0x203);
+	group(3, 2, 153, 78, 0x205);
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	game::GameWorld round(templates, objects);
+	std::map<uint16_t, uint32_t> ghostObjects;
+	host::RemoteHudWorld hud(world, round, ghostObjects);
+	auto points = hud.controlPointList();
+	CHECK(points.size() == 1 && points[0].id == 1000 + 1530); // no map yet: unmatched
+	hud.mapOrigin[0] = hud.mapOrigin[1] = -512;
+	hud.mapSize[0] = hud.mapSize[1] = 1024;
+	points = hud.controlPointList();
+	CHECK(points.size() == 1 && points[0].id == 3);
+}

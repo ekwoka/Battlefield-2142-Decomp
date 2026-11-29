@@ -7488,6 +7488,12 @@ int runGame(Options& options, Session& session)
 		std::optional<host::RemoteHudWorld> remoteHud;
 		if (session.client) {
 			remoteHud.emplace(session.client->world(), round, ghostObjects);
+			if (const terrain::Heightmap* ground = heightmaps.primary(); ground && ground->loaded()) {
+				remoteHud->mapOrigin[0] = ground->originX();
+				remoteHud->mapOrigin[1] = ground->originZ();
+				remoteHud->mapSize[0] = ground->worldWidth();
+				remoteHud->mapSize[1] = ground->worldDepth();
+			}
 			// The vehicles' turrets as their ghosts turn them, for the seated
 			// players' mounts and hands (GameWorld::animateRemoteSeated).
 			round.setRemotePartPose([&session, &ghostObjects](uint32_t object, const std::string& part, world::Vec3& offset,
