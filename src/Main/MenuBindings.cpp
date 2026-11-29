@@ -18,6 +18,7 @@
 #include "Net/ServerQuery.h"
 #include "Net/Socket.h"
 #include "UI/Player/Natives.h"
+#include "UI/Player/Player.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1081,6 +1082,41 @@ void MenuBindings::accountLoggedIn(const AccountReply& reply)
 		soldiers += " " + s;
 	}
 	log("logged in to account " + m_account.name + "; soldiers:" + soldiers);
+}
+
+void MenuBindings::adoptLogin(const std::string& account, const std::vector<std::string>& soldiers,
+	const std::string& soldier, const AccountReply& login)
+{
+	// accountLoggedIn's state, the remembered password left as it was.
+	const LocalAccount* before = localAccount(account);
+	const std::string remembered = before ? before->remembered : std::string();
+	m_transactionName = account;
+	m_transactionRemember = false;
+	AccountReply reply = login;
+	reply.soldiers = soldiers;
+	accountLoggedIn(reply);
+	if (LocalAccount* local = localAccount(account)) {
+		local->remembered = remembered;
+		saveProfiles();
+	}
+	// finishSoldierLogin's.
+	m_transactionName = soldier;
+	m_soldier = soldier;
+	m_soldierLogin = reply;
+	log("playing as " + m_soldier + " (the command line's login)");
+	takeProfile(m_account.name, m_soldier);
+	m_adoptedLoginPending = true;
+}
+
+void MenuBindings::showAdoptedLogin(ui::Player& player)
+{
+	avm1::Interpreter* vm = player.interpreter();
+	if (!m_adoptedLoginPending || !vm || !avm1::toBoolean(player.evaluate("login._visible"))) {
+		return;
+	}
+	m_adoptedLoginPending = false;
+	avm1::Value result;
+	vm->callMethod(player.root(), "gotoPage", {avm1::Value("start"), avm1::Value("")}, &result);
 }
 
 void MenuBindings::finishSoldierLogin()

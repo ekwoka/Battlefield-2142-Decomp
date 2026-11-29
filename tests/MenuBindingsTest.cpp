@@ -129,6 +129,31 @@ TEST(MenuBindings_ErrorCodes)
 	CHECK(std::string(menu::profileErrorKey(39)) == "LOCERROR_unhandled");
 }
 
+// A login made on the command line before the menu (--login with --menu):
+// the menu starts logged in to the account as that soldier, its login (the
+// profile, the name checksum and the ticket) the one a join shows the
+// server. T3 (--online --login --menu) logged in and quit before the menu.
+TEST(MenuBindings_CommandLineLoginCarriesIntoTheMenu)
+{
+	Fake fake;
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, fake.services());
+	avm1::Interpreter vm;
+	menu::AccountReply login;
+	login.profileId = 4242;
+	login.nameChecksum = 0x1234abcd;
+	login.loginTicket = "ticket";
+	bindings.adoptLogin("tester", {"Viper", "Cobra"}, "Cobra", login);
+	CHECK(bindings.loggedIn() && bindings.accountName() == "tester" && bindings.soldierName() == "Cobra");
+	CHECK(vm.toNumber(call(vm, natives, "dice.bf2.Profile", "getLoginStatus")) == 2);
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Profile", "isConnected")));
+	CHECK(vm.toString(call(vm, natives, "dice.bf2.Profile", "getActivePlayer")) == "Cobra");
+	CHECK(natives.listRows("soldiers").size() == 2);
+	CHECK(bindings.soldierLogin().profileId == 4242 && bindings.soldierLogin().nameChecksum == 0x1234abcd
+		&& bindings.soldierLogin().loginTicket == "ticket");
+	CHECK(fake.logins == 0); // nothing logged in again
+}
+
 // The natives' states without a movie: the polling protocols the pages use.
 TEST(MenuBindings_Natives)
 {
@@ -762,6 +787,36 @@ TEST(MenuBindings_LoginPageSubpagesAndBack)
 		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
 	}
 	CHECK(menu.player.scriptErrors().empty());
+}
+
+// The shipped menu with a command-line login (--login with --menu): once it
+// shows its login page, it goes on to the main page as that soldier, as
+// after its own soldier login, the account connected.
+TEST(MenuBindings_AdoptedLoginOpensTheMainPage)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Fake fake;
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), fake.services());
+	menu::AccountReply login;
+	login.profileId = 4242;
+	bindings.adoptLogin("tester", {"Ghost", "Viper"}, "Ghost", login);
+	CHECK(menu.load(gameDir));
+	bool left = false;
+	for (int i = 0; i < 90 && !left; ++i) {
+		menu.run(1 / 30.0);
+		const bool onLogin = avm1::toBoolean(menu.player.evaluate("login._visible"));
+		bindings.showAdoptedLogin(menu.player);
+		left = onLogin;
+	}
+	CHECK(left);
+	menu.run(3);
+	bindings.showAdoptedLogin(menu.player); // once only
+	CHECK(menu.text("start._visible") == "true" && menu.text("login._visible") != "true");
+	CHECK(menu.text("bIsConnected") == "true" && bindings.soldierName() == "Ghost" && fake.logins == 0);
 }
 
 // The shipped menu's account pages against the local emulator (through

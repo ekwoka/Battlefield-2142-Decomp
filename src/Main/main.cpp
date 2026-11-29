@@ -281,6 +281,8 @@ struct Options {
 	// The login's results for the game connection (Net/OnlineSession.h).
 	std::string onlineSoldier, onlineTicket;
 	uint32_t onlineNameChecksum = 0;
+	std::string onlineAccount;               // --login's account (for --menu: the menu starts logged in)
+	std::vector<std::string> onlineSoldiers; // and its soldiers
 	std::string dumpTemplate;    // --dump-template: print a template's tree and settings
 	std::string cameraMode = "first"; // --camera-mode first|third: the player's initial/debug view
 	bool zoom = false;           // --zoom: a screenshot's soldier zooms in after its burst
@@ -3105,6 +3107,8 @@ int main(int argc, char** argv)
 			std::printf("login failed: %s\n", error.c_str());
 			return 1;
 		}
+		options.onlineAccount = account->displayName.empty() ? credentials.account : account->displayName;
+		options.onlineSoldiers = account->soldiers;
 		std::printf("logged in as %s (user %ld); soldiers:", account->displayName.c_str(), account->userId);
 		for (const std::string& s : account->soldiers) {
 			std::printf(" %s", s.c_str());
@@ -3124,7 +3128,10 @@ int main(int argc, char** argv)
 		if (options.playerName.empty()) {
 			options.playerName = identity.soldier;
 		}
-		if (options.connect.empty() && options.probe.empty()) {
+		// Nothing to join or probe: done, unless the menu follows (--menu),
+		// which then starts logged in as this soldier (T3 logged in and
+		// quit here before the menu opened).
+		if (options.connect.empty() && options.probe.empty() && options.menu.empty()) {
 			onlineSession.logout();
 			return 0;
 		}
@@ -4425,6 +4432,7 @@ int runGame(Options& options, Session& session)
 		menu.setTickHook([&session](ui::Player& player) {
 			if (session.menuBindings) {
 				dice::hfe::menu::updateSingleplayBotCount(player, *session.menuBindings);
+				session.menuBindings->showAdoptedLogin(player); // --login before --menu
 			}
 		});
 		menuBindings->setMaps(scanMenuMaps(options));
@@ -4477,6 +4485,14 @@ int runGame(Options& options, Session& session)
 		menuBindings->menuHost = &session.menuHost;
 		menuBindings->gameModeName = [&session](const std::string& mode) { return session.menuHost.gameModeName(mode); };
 		menuBindings->setPlayerName(options.playerName);
+		// --login before the menu: it starts logged in as that soldier.
+		if (!options.onlineSoldier.empty()) {
+			dice::hfe::menu::AccountReply login;
+			login.profileId = static_cast<long>(options.profileId);
+			login.nameChecksum = options.onlineNameChecksum;
+			login.loginTicket = options.onlineTicket;
+			menuBindings->adoptLogin(options.onlineAccount, options.onlineSoldiers, options.onlineSoldier, login);
+		}
 #if BF2142_HAS_RENDERER
 		menuBindings->capsLock = [] { return capsLockOn(); };
 #endif

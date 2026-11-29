@@ -82,6 +82,7 @@ class Console;
 namespace dice::hfe::ui {
 class NativeRegistry;
 class CreditsScroller;
+class Player;
 }
 namespace dice::hfe::input {
 class ControlMaps;
@@ -561,6 +562,16 @@ public:
 	std::string defaultLoginName() const { return !m_lastUser.empty() || m_local.empty() ? m_lastUser : m_local.front().name; }
 	// The soldier's online login (profile id 0 when offline or not logged in).
 	const AccountReply& soldierLogin() const { return m_soldierLogin; }
+	// A login made before the menu (the command line's --login): the menu
+	// starts logged in to this account as this soldier, as after its own
+	// account and soldier logins (getLoginStatus 2; the soldier's login
+	// goes to a server the menu joins). A remembered password is kept.
+	void adoptLogin(const std::string& account, const std::vector<std::string>& soldiers, const std::string& soldier,
+		const AccountReply& login);
+	// An adopted login's menu leaves its login page for the main one (once,
+	// when the movie first shows it: its root's gotoPage("start", ""), the
+	// page a soldier's login goes on to). Call each menu tick.
+	void showAdoptedLogin(ui::Player& player);
 	size_t serverCount() const { return m_servers.size(); }
 	// The last server the menu joined ("" before).
 	const std::string& joinedHost() const { return m_joinHost; }
@@ -704,6 +715,7 @@ private:
 	} m_account;
 	std::string m_soldier, m_namePrefix;
 	AccountReply m_soldierLogin;
+	bool m_adoptedLoginPending = false; // adoptLogin: the login page still to leave
 	std::shared_ptr<Job> m_transaction; // the running login
 	// The running transaction: a login (account, soldier) or one of the
 	// account pages' (prepareCreateMasterAccount, createMasterAccount,
