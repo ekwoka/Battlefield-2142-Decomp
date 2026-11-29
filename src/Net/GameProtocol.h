@@ -531,10 +531,6 @@ struct SpawnGroupInfo {
 // Retail's spawn group networkables occupy 0x202..0x281: CP compact IDs
 // 1..0x3f map to 0x202+id; mobile IDs 0xc0..0xff map to 0x202+id-0x80.
 uint16_t spawnGroupNetId(int id);
-// The group's 6-bit state mask (T3): pointFlag at 0x10, map bytes at 0x01,
-// and squad+1 at 0x20. Other retail fields are preserved only when traced.
-bool encodeSpawnGroupState(BitWriter& out, const SpawnGroupInfo& info, uint32_t mask = 0x31);
-bool decodeSpawnGroupState(BitReader& in, SpawnGroupInfo& info);
 bool parseSpawnGroup(const GameEvent& e, SpawnGroupInfo& out);
 GameEvent makeCreateSpawnGroup(const SpawnGroupInfo& info);
 GameEvent makeRemoveSpawnGroup(int id, uint16_t netId);

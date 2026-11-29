@@ -1235,37 +1235,6 @@ uint16_t spawnGroupNetId(int id)
 	return 0;
 }
 
-bool encodeSpawnGroupState(BitWriter& out, const SpawnGroupInfo& info, uint32_t mask)
-{
-	if (mask & ~0x31u) return false;
-	out.write(mask, 6);
-	if (mask & 0x10u) out.write(info.pointFlag ? 1u : 0u, 1);
-	if (mask & 0x01u) {
-		out.write(static_cast<uint32_t>(info.mapX) & 0xffu, 8);
-		out.write(static_cast<uint32_t>(info.mapZ) & 0xffu, 8);
-	}
-	if (mask & 0x20u) out.write(static_cast<uint32_t>(std::clamp(info.squad + 1, 0, 255)), 8);
-	return true;
-}
-
-bool decodeSpawnGroupState(BitReader& in, SpawnGroupInfo& info)
-{
-	const uint32_t mask = in.read(6);
-	if (in.bad()) return false;
-	if (mask & 0x10u) info.pointFlag = in.read(1) != 0;
-	if (mask & 0x02u) info.unused14 = in.read(4) != 0;
-	if (mask & 0x04u) in.read(1);
-	if (mask & 0x08u) in.read(1);
-	if (mask & 0x01u) {
-		info.mapX = static_cast<int>(in.read(8));
-		info.mapZ = static_cast<int>(in.read(8));
-	}
-	if (mask & 0x20u) info.squad = static_cast<int>(in.read(8)) - 1;
-	if (in.bad()) return false;
-	info.active = info.hasPoints && !info.pointFlag;
-	return true;
-}
-
 bool parseSpawnGroup(const GameEvent& e, SpawnGroupInfo& out)
 {
 	out = {};
@@ -1377,8 +1346,9 @@ void applySpawnGroupState(const SpawnGroupState& state, SpawnGroupInfo& group)
 		group.mapZ = state.mapZ;
 	}
 	if (state.mask & 0x20) {
-		group.value4c = state.value4c;
+		group.squad = state.value4c;
 	}
+	group.active = group.hasPoints && !group.pointFlag;
 }
 
 GameEvent makeSquadOrderPoints(bool progress, double value)

@@ -1144,7 +1144,8 @@ TEST(NetGame_SpawnGroupGhostState)
 	group.mapZ = 20;
 	group.netId = 515;
 	world.apply(net::makeCreateSpawnGroup(group));
-	// Only the team and the place changed.
+	// Retail 0x10 supplies points while retail 0x08 marks the group inactive.
+	// Exercise the wire bits directly, independently of the encoder.
 	net::SpawnGroupState change;
 	change.mask = 0x02 | 0x01;
 	change.team = 2;
@@ -1170,6 +1171,23 @@ TEST(NetGame_SpawnGroupGhostState)
 		CHECK(g.team == 2 && g.mapX == 54 && g.mapZ == 131 && g.netId == 515);
 	}
 	CHECK(world.object(515) == nullptr);
+	const auto updateFlag = [&](uint32_t tick, uint32_t mask, bool set) {
+		net::BitWriter bits;
+		bits.write(mask, 6);
+		bits.write(set ? 1 : 0, 1);
+		ghosts.tick = tick;
+		ghosts.updates[0].state = bits.data();
+		ghosts.updates[0].stateBits = bits.bits();
+		world.apply(ghosts);
+	};
+	updateFlag(11, 0x10, true);
+	CHECK(world.spawnGroup(1) && world.spawnGroup(1)->hasPoints && world.spawnGroup(1)->active);
+	updateFlag(12, 0x08, true);
+	CHECK(world.spawnGroup(1) && world.spawnGroup(1)->hasPoints && !world.spawnGroup(1)->active);
+	updateFlag(13, 0x08, false);
+	CHECK(world.spawnGroup(1) && world.spawnGroup(1)->hasPoints && world.spawnGroup(1)->active);
+	updateFlag(14, 0x10, false);
+	CHECK(world.spawnGroup(1) && !world.spawnGroup(1)->hasPoints && !world.spawnGroup(1)->active);
 }
 
 // Data block 2's level: the directory (GSLevelDirectory, "Levels/") and
@@ -2509,20 +2527,22 @@ TEST(Net_SquadRequestSpawnGroupAndTeamEvents)
 	CHECK(mobileGot.id == 0xc0 && mobileGot.netId == 0x242);
 	CHECK(net::spawnGroupNetId(0x40) == 0);
 	CHECK(net::spawnGroupNetId(0xbf) == 0);
-	net::SpawnGroupInfo stateInfo;
+	net::SpawnGroupState stateInfo;
+	stateInfo.mask = 0x01 | 0x08 | 0x10 | 0x20;
 	stateInfo.mapX = 18;
 	stateInfo.mapZ = 229;
-	stateInfo.squad = 3;
+	stateInfo.value4c = 3;
 	stateInfo.hasPoints = true;
 	stateInfo.pointFlag = false;
 	net::BitWriter groupState;
-	CHECK(net::encodeSpawnGroupState(groupState, stateInfo));
+	net::writeSpawnGroupState(groupState, stateInfo);
 	net::BitReader groupStateInput(groupState.data().data(), groupState.data().size());
 	groupStateInput.limit(groupState.bits());
-	net::SpawnGroupInfo stateBack;
-	stateBack.hasPoints = true;
-	CHECK(net::decodeSpawnGroupState(groupStateInput, stateBack));
+	net::SpawnGroupState decodedState;
+	CHECK(net::readSpawnGroupState(groupStateInput, decodedState));
 	CHECK(groupStateInput.position() == groupState.bits());
+	net::SpawnGroupInfo stateBack;
+	net::applySpawnGroupState(decodedState, stateBack);
 	CHECK(stateBack.mapX == 18 && stateBack.mapZ == 229 && stateBack.squad == 3 && stateBack.active);
 
 	net::RemoteWorld world;
@@ -2532,9 +2552,8 @@ TEST(Net_SquadRequestSpawnGroupAndTeamEvents)
 	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->position.x == -512 && world.spawnGroup(0x3f)->position.z == -256);
 	// A group update is keyed by its own reserved netId and survives when its
 	// former carrier object is absent from RemoteWorld.
-	stateInfo.netId = 0x241;
 	net::BitWriter movingGroup;
-	CHECK(net::encodeSpawnGroupState(movingGroup, stateInfo));
+	net::writeSpawnGroupState(movingGroup, stateInfo);
 	net::GhostBlock groupBlock;
 	groupBlock.present = true;
 	groupBlock.tick = 1;
@@ -2559,7 +2578,7 @@ TEST(Net_SquadRequestSpawnGroupAndTeamEvents)
 	stateInfo.mapX = 80;
 	stateInfo.mapZ = 90;
 	net::BitWriter newestGroupState;
-	CHECK(net::encodeSpawnGroupState(newestGroupState, stateInfo));
+	net::writeSpawnGroupState(newestGroupState, stateInfo);
 	groupBlock.updates[0].state = newestGroupState.data();
 	groupBlock.updates[0].stateBits = newestGroupState.bits();
 	groupBlock.tick = 3;

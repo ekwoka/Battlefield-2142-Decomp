@@ -2988,9 +2988,18 @@ std::vector<uint8_t> HostedGame::encodeGhost(const GhostNow& now, const net::Gho
 		hints.kind = net::NetworkableKind::Player;
 		net::encodeNetworkable(out, hints, nullptr, s);
 	} else if (now.spawnGroup) {
-		const uint32_t mask = masks[0] & 0x31u;
-		written[0] = mask;
-		net::encodeSpawnGroupState(out, now.spawnGroupState, mask);
+		const net::SpawnGroupInfo& group = now.spawnGroupState;
+		net::SpawnGroupState state;
+		state.mask = masks[0] & 0x3f;
+		state.hasPoints = group.hasPoints;
+		state.team = group.team;
+		state.unused14 = group.unused14;
+		state.pointFlag = group.pointFlag;
+		state.mapX = group.mapX;
+		state.mapZ = group.mapZ;
+		state.value4c = group.squad;
+		written[0] = state.mask;
+		net::writeSpawnGroupState(out, state);
 	} else if (now.layout) {
 		std::vector<net::NetworkableState> states = now.states;
 		for (size_t g = 0; g < states.size() && g < net::kGhostMaskGroups; ++g) {
@@ -3136,7 +3145,10 @@ void HostedGame::snapshotGhosts()
 		net::GhostMasks changed {};
 		if (!had || before->second.spawnGroup.mapX != group.mapX || before->second.spawnGroup.mapZ != group.mapZ) changed[0] |= 0x01;
 		if (!had || before->second.spawnGroup.squad != group.squad) changed[0] |= 0x20;
-		if (!had || before->second.spawnGroup.pointFlag != group.pointFlag) changed[0] |= 0x10;
+		if (!had || before->second.spawnGroup.team != group.team) changed[0] |= 0x02;
+		if (!had || before->second.spawnGroup.unused14 != group.unused14) changed[0] |= 0x04;
+		if (!had || before->second.spawnGroup.pointFlag != group.pointFlag) changed[0] |= 0x08;
+		if (!had || before->second.spawnGroup.hasPoints != group.hasPoints) changed[0] |= 0x10;
 		if (changed[0]) {
 			for (auto& [clientId, client] : m_clients) {
 				(void)clientId;
