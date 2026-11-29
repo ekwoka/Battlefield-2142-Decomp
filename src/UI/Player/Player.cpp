@@ -372,59 +372,75 @@ void Player::gotoFrame(Clip& clip, int frame, bool play)
 		enterFrame(clip, frame, true);
 		return;
 	}
-	// Back: what the timeline holds at `frame`, replayed from the start.
-	std::map<int, PlaceRecord> state;
-	for (int i = 0; i <= frame; ++i) {
-		for (const SwfTag& tag : clip.timeline->frames[static_cast<size_t>(i)].controls) {
-			if (isRemove(tag)) {
-				state.erase(removedDepth(tag, m_swf));
-				continue;
-			}
-			const PlaceRecord r = parsePlaceObject(tag, m_swf);
-			auto it = state.find(r.depth);
-			if (r.hasCharacter && (it == state.end() || !r.move || it->second.character != r.character)) {
-				PlaceRecord fresh = r;
-				if (it != state.end() && r.move) {
-					if (!fresh.hasMatrix) {
-						fresh.hasMatrix = it->second.hasMatrix;
-						fresh.matrix = it->second.matrix;
+	// Back, as SwiffPlayer's goto (0x100d05a0) does it. It works out what the
+	// timeline holds at the current frame and at `frame` (0x100d15d0: per
+	// depth, the PlaceObject tag that last placed or replaced there, then the
+	// moves after it), keeps an object only when the same tag placed it in
+	// both, and removes the rest (0x100dfcf0) to be placed afresh. So the
+	// same character placed at a depth by another tag (one button symbol on
+	// two pages of a clip) comes back as a new object, with that tag's name,
+	// clip events and onClipEvent(load) settings.
+	const auto stateAt = [&clip, this](int last) {
+		std::map<int, PlaceRecord> state;
+		for (int i = 0; i <= last; ++i) {
+			for (const SwfTag& tag : clip.timeline->frames[static_cast<size_t>(i)].controls) {
+				if (isRemove(tag)) {
+					state.erase(removedDepth(tag, m_swf));
+					continue;
+				}
+				const PlaceRecord r = parsePlaceObject(tag, m_swf);
+				auto it = state.find(r.depth);
+				if (r.hasCharacter) {
+					// A place or a replace (types 0 and 2, set by the
+					// PlaceObject2 reader near 0x100b5182) starts over.
+					PlaceRecord fresh = r;
+					if (it != state.end() && r.move) {
+						if (!fresh.hasMatrix) {
+							fresh.hasMatrix = it->second.hasMatrix;
+							fresh.matrix = it->second.matrix;
+						}
+						if (!fresh.hasColour) {
+							fresh.hasColour = it->second.hasColour;
+							fresh.colour = it->second.colour;
+						}
+						if (!fresh.hasName) {
+							fresh.hasName = it->second.hasName;
+							fresh.name = it->second.name;
+						}
 					}
-					if (!fresh.hasColour) {
-						fresh.hasColour = it->second.hasColour;
-						fresh.colour = it->second.colour;
+					fresh.move = false;
+					state[r.depth] = fresh;
+				} else if (it != state.end()) {
+					// A move (type 1) adds to the depth's record; on an
+					// empty depth it is dropped.
+					PlaceRecord& s = it->second;
+					if (r.hasMatrix) {
+						s.hasMatrix = true;
+						s.matrix = r.matrix;
 					}
-					if (!fresh.hasName) {
-						fresh.hasName = it->second.hasName;
-						fresh.name = it->second.name;
+					if (r.hasColour) {
+						s.hasColour = true;
+						s.colour = r.colour;
 					}
-				}
-				fresh.move = false;
-				state[r.depth] = fresh;
-			} else if (it != state.end()) {
-				PlaceRecord& s = it->second;
-				if (r.hasMatrix) {
-					s.hasMatrix = true;
-					s.matrix = r.matrix;
-				}
-				if (r.hasColour) {
-					s.hasColour = true;
-					s.colour = r.colour;
-				}
-				if (r.hasRatio) {
-					s.hasRatio = true;
-					s.ratio = r.ratio;
-				}
-				if (r.hasName) {
-					s.hasName = true;
-					s.name = r.name;
-				}
-				if (r.hasClipDepth) {
-					s.hasClipDepth = true;
-					s.clipDepth = r.clipDepth;
+					if (r.hasRatio) {
+						s.hasRatio = true;
+						s.ratio = r.ratio;
+					}
+					if (r.hasName) {
+						s.hasName = true;
+						s.name = r.name;
+					}
+					if (r.hasClipDepth) {
+						s.hasClipDepth = true;
+						s.clipDepth = r.clipDepth;
+					}
 				}
 			}
 		}
-	}
+		return state;
+	};
+	const std::map<int, PlaceRecord> now = stateAt(clip.frame);
+	const std::map<int, PlaceRecord> state = stateAt(frame);
 	std::vector<std::shared_ptr<DisplayObject>> current;
 	for (const auto& [depth, child] : clip.children) {
 		if (depth < kDepthOffset && child->placedByTimeline) {
@@ -433,7 +449,9 @@ void Player::gotoFrame(Clip& clip, int frame, bool play)
 	}
 	for (const auto& child : current) {
 		const auto it = state.find(child->depth);
-		if (it == state.end() || it->second.character != child->character) {
+		const auto was = now.find(child->depth);
+		if (it == state.end() || was == now.end() || was->second.tag != it->second.tag ||
+			it->second.character != child->character) {
 			remove(*child);
 		} else {
 			applyPlace(*child, it->second, false);

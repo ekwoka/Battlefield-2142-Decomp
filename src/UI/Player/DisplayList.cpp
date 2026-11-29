@@ -106,6 +106,7 @@ void MovieClip::remove(uint16_t depth) { m_displayList.erase(depth); }
 PlaceRecord parsePlaceObject(const SwfTag& tag, const std::vector<uint8_t>& swf)
 {
 	PlaceRecord r;
+	r.tag = tag.headerOffset;
 	swf::BitReader in(swf.data() + tag.offset, tag.length);
 	if (tag.code == kPlaceObject) {
 		r.hasCharacter = true;

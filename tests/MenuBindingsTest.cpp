@@ -372,6 +372,95 @@ TEST(MenuBindings_MainMenu)
 	CHECK(menu.player.scriptErrors().empty());
 }
 
+// The login page's CREATE NEW ACCOUNT (the terms page) and RETRIEVE DETAILS,
+// each left by its DECLINE/BACK button: the clip goes back to its "online"
+// frame, where the login page's buttons come back where they were, with
+// their labels, and work. (The terms page's ACCEPT and the retrieve page's
+// two buttons are the login page's button symbol at the login page's
+// depths; the backward goto has to place them anew, as SwiffPlayer does.)
+TEST(MenuBindings_LoginPageSubpagesAndBack)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Fake fake;
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), fake.services());
+	CHECK(menu.load(gameDir));
+	menu.run(3);
+
+	using Layout = std::map<std::string, std::string>;
+	const auto layout = [&menu] {
+		Layout out;
+		for (const auto& c : menu.player.clickables()) {
+			if (c.target.find(".login.") != std::string::npos) {
+				char where[64];
+				std::snprintf(where, sizeof(where), "%.0f,%.0f %.0fx%.0f", c.x, c.y, c.width, c.height);
+				out[c.target] = where;
+			}
+		}
+		return out;
+	};
+	const auto labels = [&menu] {
+		return menu.text("login.btnLogin.label") + "|" + menu.text("login.btnCreateAccount.label") + "|" +
+			menu.text("login.BUTTON_retrievedetails.label");
+	};
+	const Layout loginPage = layout();
+	const std::string loginLabels = labels();
+	const std::string frame = menu.text("login._currentframe");
+	CHECK(loginPage.count("_level0.login.btnCreateAccount") == 1);
+	CHECK(loginPage.count("_level0.login.BUTTON_retrievedetails") == 1);
+
+	// The terms page, declined.
+	CHECK(menu.click("login.btnCreateAccount"));
+	menu.run(3);
+	CHECK(layout().count("_level0.login.btnAccept") == 1);
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(menu.text("login._currentframe") == frame);
+	CHECK(layout() == loginPage);
+	CHECK(labels() == loginLabels);
+	CHECK(menu.player.evaluate("login.btnAccept").isUndefined());
+
+	// The retrieve page, left by its BACK.
+	CHECK(menu.click("login.BUTTON_retrievedetails"));
+	menu.run(3);
+	CHECK(layout().count("_level0.login.btnRetrieveAccountName") == 1);
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(menu.text("login._currentframe") == frame);
+	CHECK(layout() == loginPage);
+	CHECK(labels() == loginLabels);
+	CHECK(menu.player.evaluate("login.btnRetrieveAccountName").isUndefined());
+	CHECK(menu.player.evaluate("login.HEADER_retrieveaccount").isUndefined());
+
+	// Both again, then the page still logs in: the soldier list.
+	CHECK(menu.click("login.btnCreateAccount"));
+	menu.run(3);
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(menu.click("login.BUTTON_retrievedetails"));
+	menu.run(3);
+	CHECK(menu.click("login.btnCancel"));
+	menu.run(3);
+	CHECK(layout() == loginPage);
+	CHECK(menu.click("login.mcAccountName.mcInput.inputField"));
+	menu.type("tester");
+	CHECK(menu.click("login.mcPassword.mcInput.inputField"));
+	menu.type("secret");
+	CHECK(menu.click("login.btnLogin"));
+	menu.run(0.5);
+	bindings.finishJobs();
+	menu.run(3);
+	CHECK(bindings.loggedIn() && bindings.accountName() == "tester");
+	CHECK(menu.text("login.ScrollTainer.m_mcContainer.contents.holder_list.holder_list.row0.cell0.text") == "Ghost");
+	for (const std::string& e : menu.player.scriptErrors()) {
+		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
+	}
+	CHECK(menu.player.scriptErrors().empty());
+}
+
 TEST(MenuBindings_StartGame)
 {
 	Fake fake;

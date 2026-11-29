@@ -449,6 +449,120 @@ TEST(SwfPlayer_QueuedFramesDropRepeatsAndAreCapped)
 	CHECK(text(player, "box._currentframe") == "2");
 }
 
+namespace {
+
+// A movie whose sprite "pages" shows one symbol (sprite 7) at depth 1 on
+// two pages: frame 1 places it as "first" at x 0, frame 2 removes it and
+// places it again as "second" at x 100, frame 3 adds nothing. Each
+// placement's onClipEvent(load) sets the clip's `label` to its name. (The
+// menu's login clip places one button symbol at the same depth on its
+// login and terms pages like this.)
+std::vector<uint8_t> pagesMovie()
+{
+	const auto labelOnLoad = [](const char* label) {
+		Asm a;
+		a.push({"label", label}).op(0x1d).end();
+		Bits b;
+		b.u16(0); // reserved
+		b.u32(kClipEventLoad);
+		b.u32(kClipEventLoad);
+		b.u32(static_cast<uint32_t>(a.bytes.size()));
+		b.raw(a.bytes);
+		b.u32(0);
+		return b.bytes;
+	};
+	std::vector<uint8_t> tags;
+	tag(tags, 2, squareShape(1, 0xff0000));
+	{
+		std::vector<uint8_t> inner;
+		tag(inner, 26, placeObject(1, 1, nullptr, 0, 0));
+		tag(inner, 1, {});
+		tag(inner, 0, {});
+		Bits b;
+		b.u16(7);
+		b.u16(1);
+		b.raw(inner);
+		tag(tags, 39, b.bytes);
+	}
+	{
+		std::vector<uint8_t> inner;
+		tag(inner, 26, placeObject(1, 7, "first", 0, 0, labelOnLoad("first")));
+		tag(inner, 12, Asm().op(0x07).end().bytes); // stop
+		tag(inner, 1, {});
+		tag(inner, 28, {1, 0}); // RemoveObject2 depth 1
+		tag(inner, 26, placeObject(1, 7, "second", 2000, 0, labelOnLoad("second")));
+		tag(inner, 1, {});
+		tag(inner, 1, {});
+		tag(inner, 0, {});
+		Bits b;
+		b.u16(8);
+		b.u16(3);
+		b.raw(inner);
+		tag(tags, 39, b.bytes);
+	}
+	tag(tags, 26, placeObject(1, 8, "pages", 0, 0));
+	tag(tags, 1, {});
+	tag(tags, 0, {});
+
+	Bits header;
+	header.raw({'F', 'W', 'S', 7, 0, 0, 0, 0});
+	header.rect(0, 1024 * 20, 0, 768 * 20);
+	header.u16(30 << 8);
+	header.u16(1);
+	std::vector<uint8_t> movie = header.bytes;
+	movie.insert(movie.end(), tags.begin(), tags.end());
+	const uint32_t size = static_cast<uint32_t>(movie.size());
+	for (int i = 0; i < 4; ++i) {
+		movie[4 + static_cast<size_t>(i)] = static_cast<uint8_t>(size >> (8 * i));
+	}
+	return movie;
+}
+
+} // namespace
+
+// SwiffPlayer's backward goto (0x100d05a0) keeps an object only when the
+// same PlaceObject tag placed it at both frames. The same symbol placed at
+// that depth by another tag comes back as a new object with that tag's
+// name, position and onClipEvent(load); a goto between two frames of one
+// placement keeps the object.
+TEST(SwfPlayer_BackwardGotoReplacesAnotherPlacement)
+{
+	Player player;
+	CHECK(player.load(pagesMovie()));
+	player.tick();
+	player.tick();
+	auto* pages = dynamic_cast<player::Clip*>(player.evaluate("pages").asObject().get());
+	CHECK(pages != nullptr);
+	if (!pages) {
+		return;
+	}
+	CHECK(text(player, "pages.first.label") == "first");
+
+	player.gotoFrame(*pages, 1, false);
+	player.tick();
+	const auto second = pages->childAt(1);
+	CHECK(second && second->name == "second");
+	CHECK(text(player, "pages.second.label") == "second");
+	CHECK(text(player, "pages.second._x") == "100");
+
+	// Frame 3 back to frame 2: the same placement, the same object.
+	player.gotoFrame(*pages, 2, false);
+	player.gotoFrame(*pages, 1, false);
+	player.tick();
+	CHECK(pages->childAt(1) == second);
+
+	// Back to frame 1: "first" again, a new object from frame 1's tag.
+	player.gotoFrame(*pages, 0, false);
+	player.tick();
+	const auto first = pages->childAt(1);
+	CHECK(first && first != second && first->name == "first");
+	CHECK(second->removed);
+	CHECK(text(player, "pages.first.label") == "first");
+	CHECK(text(player, "pages.first._x") == "0");
+	CHECK(player.evaluate("pages.second").isUndefined());
+	CHECK(player.scriptErrors().empty());
+}
+
 // Masks cut triangles to a rectangle, interpolating what they carry.
 TEST(SwfPlayer_MaskClipping)
 {
