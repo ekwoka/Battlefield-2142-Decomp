@@ -320,11 +320,6 @@ public:
 	// The spawn group the local player asked for (6/6), -1 none.
 	int chosenSpawn = -1;
 	int chosenSpawnMarker = -1;
-	// The level's map (the primary terrain's origin and size, x and z): a
-	// retail server's spawn group names its place only in map bytes
-	// (CreateSpawnGroup, 0x006329c0: (position - origin) / size x 255), its
-	// ghost being the group's own networkable, not the control point's.
-	float mapOrigin[2] = {0, 0}, mapSize[2] = {0, 0};
 	bool requestedSpawn = false;
 	// Our soldier's ability battery as the prediction has it (the control
 	// record's, filled between records); false: none.

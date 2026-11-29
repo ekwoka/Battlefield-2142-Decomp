@@ -1139,7 +1139,7 @@ TEST(NetGame_SpawnGroupGhostState)
 	group.team = 1;
 	group.mapX = 10;
 	group.mapZ = 20;
-	group.ghost = 515;
+	group.netId = 515;
 	world.apply(net::makeCreateSpawnGroup(group));
 	// Only the team and the place changed.
 	net::SpawnGroupState change;
@@ -1164,7 +1164,7 @@ TEST(NetGame_SpawnGroupGhostState)
 	CHECK(groups.count(1) == 1);
 	if (groups.count(1)) {
 		const net::SpawnGroupInfo& g = groups.at(1);
-		CHECK(g.team == 2 && g.mapX == 54 && g.mapZ == 131 && g.ghost == 515);
+		CHECK(g.team == 2 && g.mapX == 54 && g.mapZ == 131 && g.netId == 515);
 	}
 	CHECK(world.object(515) == nullptr);
 }
@@ -2791,7 +2791,7 @@ TEST(NetGame_SpawnGroupForTeam)
 		g.id = id;
 		g.team = team;
 		g.hasPoints = points;
-		g.ghost = static_cast<uint16_t>(500 + id);
+		g.netId = static_cast<uint16_t>(500 + id);
 		world.apply(net::makeCreateSpawnGroup(g));
 	};
 	group(192, 1, false);
