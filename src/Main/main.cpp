@@ -8227,6 +8227,14 @@ int runGame(Options& options, Session& session)
 					const world::ObjectTemplate* t = car ? templates.findById(car->templateId) : nullptr;
 					if (carPrediction.active() && carPrediction.vehicleTemplate() == t) {
 						carPrediction.reconcile(record.lastMove, state->groups.front(), record.position);
+						if (g_predictionTrace) {
+							const net::NetworkableState& g = state->groups.front();
+							const net::Vec3f p = carPrediction.position();
+							std::printf("predict vehicle %.3f move %d (next %d) server %.3f/%.3f/%.3f v %.2f/%.2f/%.2f now %.3f/%.3f/%.3f "
+										"correction %.3f\n",
+								gameLogic.elapsed, record.lastMove, client.nextMove(), g.position.x, g.position.y, g.position.z,
+								g.velocity.x, g.velocity.y, g.velocity.z, p.x, p.y, p.z, carPrediction.stats().lastCorrection);
+						}
 					} else if (!t || !carPrediction.start(t, record.lastMove, state->groups.front(), record.position)) {
 						carPrediction.stop();
 					}
@@ -10516,6 +10524,13 @@ int runGame(Options& options, Session& session)
 							"correction mean %.4f m, max %.4f m, %u over 1 cm; %u of %u records with a mode-3 state\n",
 					st.steps, st.replayed, st.records, st.unknownMoves, st.records ? st.sumCorrection / st.records : 0.0,
 					st.maxCorrection, st.corrections, world.controlStates(), world.controlRecords());
+				const host::VehiclePrediction::Stats& vt = carPrediction.stats();
+				if (vt.steps || vt.records) {
+					std::printf("  vehicle prediction%s: %u moves stepped, %u replayed, %u records (%u for moves not remembered), "
+								"correction mean %.4f m, max %.4f m, %u over 1 cm\n",
+						carPrediction.active() ? " (driving)" : "", vt.steps, vt.replayed, vt.records, vt.unknownMoves,
+						vt.records ? vt.sumCorrection / vt.records : 0.0, vt.maxCorrection, vt.corrections);
+				}
 			}
 			for (const auto& player : round.playerList()) {
 				const auto fired = round.playerRounds(player.id, false, false);
