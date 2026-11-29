@@ -47,6 +47,7 @@
 //     "joining server" popup.
 #pragma once
 
+#include "Net/Fesl.h"
 #include "Net/GameConnection.h"
 #include "Net/ServerBrowser.h"
 #include "Stats/Stats.h"
@@ -84,8 +85,16 @@ enum ProfileError : int {
 	kProfileErrorNone = 0,
 	kProfileErrorNoConnection = 2,
 	kProfileErrorTimeout = 3,
+	kProfileErrorInvalidParameter = 5,
 	kProfileErrorPasswordWrong = 8,
+	kProfileErrorPasswordsNotIdentical = 9,
+	kProfileErrorPasswordInvalid = 13,
+	kProfileErrorAccountNameExists = 14,
 	kProfileErrorAccountNotFound = 15,
+	kProfileErrorBirthDateInvalid = 27,
+	kProfileErrorCountryRequired = 28,
+	kProfileErrorNoMoreSoldiers = 32,
+	kProfileErrorSoldierNameExists = 34,
 	kProfileErrorAccountDisabled = 20,
 	kProfileErrorAccountBanned = 21,
 	kProfileErrorSystem = 38,
@@ -95,6 +104,12 @@ enum ProfileError : int {
 int profileErrorFromFesl(long code);
 // The localization key of an index ("" for none).
 const char* profileErrorKey(int error);
+// The key for a field error of AddAccount / AddSubAccount (0x004a0fe0):
+// "LOCERROR_" + the field (accountname, password, email, zip, country,
+// birthdate, parentalemail) + what is wrong (invalid, tooshort, toolong,
+// mustbeginwithletter, required, containsdisallowedtext, exists);
+// Account.BirthDate with 15 is LOCERROR_underage.
+std::string profileFieldErrorKey(const std::string& field, long code);
 
 // What the account service answered. `reached` is false when it could not
 // be reached at all; `error` is FESL's errorCode (0 for success).
@@ -105,6 +120,13 @@ struct AccountReply {
 	long profileId = 0;                // the soldier's profile (soldier login)
 	uint32_t nameChecksum = 0;         // of the soldier's name (0x00579410)
 	std::string loginTicket;           // GameSpy Presence's, the auth a game server is shown
+	// Which request failed (AddAccount, AddSubAccount, ...) and its field
+	// errors (errorContainer.N).
+	std::string failedRequest;
+	std::vector<std::pair<std::string, long>> fieldErrors;
+	// prepareCreateMasterAccount's: GetTos's text as shown, GetCountryList's.
+	std::string termsOfService;
+	std::vector<net::FeslCountry> countries;
 };
 
 // A level the menu can start: its folder name, a game mode it has and a
@@ -154,6 +176,17 @@ MapPlayers playersForMap(const GameSetup& setup, int mapSize);
 struct MenuServices {
 	// Whether the account service can be reached.
 	std::function<bool()> checkOnline;
+	// Why it can't, when there is more to say than "unreachable" (the
+	// real services without --online). Optional.
+	std::function<std::string()> unreachableReason;
+	// The account pages (net::OnlineSession): the creation page's terms
+	// and countries (the connection made if need be), a new account
+	// (logged in, no soldiers), a new soldier (logged in as it), a soldier
+	// removed (`soldiers` what is left).
+	std::function<AccountReply()> prepareAccount;
+	std::function<AccountReply(const net::FeslNewAccount& account)> createAccount;
+	std::function<AccountReply(const std::string& soldier)> createSoldier;
+	std::function<AccountReply(const std::string& soldier)> disableSoldier;
 	// Logs in to an EA account and lists its soldiers.
 	std::function<AccountReply(const std::string& name, const std::string& password)> loginAccount;
 	// Picks a soldier of the account logged in last.
@@ -588,6 +621,18 @@ private:
 	void startAccountLogin(const std::string& name, const std::string& password, bool remember);
 	void finishAccountLogin();
 	void finishSoldierLogin();
+	enum class Transaction { None, Account, Soldier, Prepare, CreateAccount, CreateSoldier, DisableSoldier };
+	void bindAccountPages();
+	// A finished online check's answer taken (and logged).
+	void takeOnlineCheck();
+	// Starts a transaction of the account pages on a worker.
+	void startTransaction(Transaction kind, const std::string& name, std::function<AccountReply()> work);
+	// The finished transaction's reply (empty when none ran); sets the
+	// last error from it, with the account pages' own mapping.
+	std::optional<AccountReply> takeTransaction();
+	void finishAccountPage(Transaction kind);
+	// The account logged in (a login, a new account).
+	void accountLoggedIn(const AccountReply& reply);
 	void startServerQuery();
 	bool finishServerQuery();
 	void showServers();
@@ -628,11 +673,24 @@ private:
 	std::string m_soldier, m_namePrefix;
 	AccountReply m_soldierLogin;
 	std::shared_ptr<Job> m_transaction; // the running login
-	enum class Transaction { None, Account, Soldier } m_transactionKind = Transaction::None;
+	// The running transaction: a login (account, soldier) or one of the
+	// account pages' (prepareCreateMasterAccount, createMasterAccount,
+	// createSubAccount, disableSubAccount).
+	Transaction m_transactionKind = Transaction::None;
 	bool m_transactionRemember = false;
 	std::string m_transactionName, m_transactionPassword;
 	int m_lastError = 0;
 	long m_lastFeslError = 0;
+	// Error 5's field errors (EAOnlineManager +0x110), the first shown;
+	// #MIN_AGE# of LOCERROR_underage (+0xf4).
+	std::vector<std::string> m_fieldErrors;
+	std::string m_minimumAge;
+	// The account page's: GetTos's text, GetCountryList's countries, the
+	// new account's country (an index into them, -1 none).
+	std::string m_termsOfService;
+	std::vector<net::FeslCountry> m_countries;
+	int m_accountCountry = -1;
+	int m_newAccountCountry = -1;
 
 	std::vector<LocalAccount> m_local;
 	std::string m_lastUser;

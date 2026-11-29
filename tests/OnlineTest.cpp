@@ -168,6 +168,80 @@ TEST(Online_EmulatorLoginChain)
 	CHECK(!session.loggedIn());
 }
 
+// The menu's account pages against the emulator: the terms and countries,
+// a new account (logged in, no soldiers), a soldier made and played (GP
+// too), another account's name refused, a soldier removed, and the new
+// account's login from the login page afterwards.
+TEST(Online_EmulatorAccountCreation)
+{
+	net::OpenSpyEmulator emulator;
+	std::string error;
+	CHECK(emulator.start(emulatorOptions(), &error));
+	net::OnlineSession session;
+	session.setEndpoints(emulator.endpoints());
+	std::vector<std::string> lines;
+	session.onLog = [&lines](const std::string& line) { lines.push_back(line); };
+
+	CHECK(session.prepareAccountCreation(&error));
+	CHECK(session.countries().size() == 8 && session.countries()[0].isoCode == "US" && session.countries()[0].registrationAgeLimit == 13);
+	CHECK(session.termsOfService().find("LOCAL OPENSPY EMULATOR\nAccounts made here") == 0);
+	CHECK(session.termsOfService().find("( http://127.0.0.1/ )") != std::string::npos);
+
+	net::FeslNewAccount account;
+	account.name = "newbie";
+	account.password = "pa ss%word";
+	account.email = "newbie@example.invalid";
+	account.dobDay = 1;
+	account.dobMonth = 2;
+	account.dobYear = 1990;
+	account.countryCode = "SE";
+	// The name of an existing account, then no email.
+	net::FeslFailure failure;
+	account.name = "tester";
+	CHECK(!session.createAccount(account, &error, &failure) && failure.txn == "AddAccount" && failure.code == 160);
+	account.name = "newbie";
+	account.email.clear();
+	CHECK(!session.createAccount(account, &error, &failure) && failure.code == 21 && failure.fields.size() == 1
+		&& failure.fields[0].first == "Account.EmailAddress");
+	account.email = "newbie@example.invalid";
+	const auto created = session.createAccount(account, &error, &failure);
+	CHECK(created && created->displayName == "newbie" && created->soldiers.empty() && created->userId == 1002);
+
+	// A soldier: made, logged in, GameSpy Presence too.
+	CHECK(!session.createSoldier("Tester", &error, &failure) && failure.txn == "AddSubAccount" && failure.code == 160);
+	CHECK(session.createSoldier("Rookie", &error, &failure));
+	const net::OnlineIdentity id = session.identity();
+	CHECK(id.valid() && id.soldier == "Rookie" && id.loginTicket.size() == 24 && emulator.gpLogins() == 1);
+	CHECK(session.account().soldiers == std::vector<std::string> {"Rookie"});
+	CHECK(session.createSoldier("Second2", &error));
+	CHECK(session.account().soldiers.size() == 2);
+	CHECK(!session.disableSoldier("Nobody", &error, &failure) && failure.code == 101);
+	CHECK(session.disableSoldier("Second2", &error));
+	CHECK(session.account().soldiers == std::vector<std::string> {"Rookie"});
+	const auto accounts = emulator.accounts();
+	CHECK(accounts.size() == 2 && accounts[1].name == "newbie" && accounts[1].password == "pa ss%word"
+		&& accounts[1].countryCode == "SE" && accounts[1].dobYear == 1990 && accounts[1].soldiers.size() == 1);
+
+	// The log: a line per request and its outcome, never the password.
+	bool sawAdd = false, sawExists = false;
+	for (const std::string& line : lines) {
+		CHECK(line.find("pa ss") == std::string::npos && line.find("ss%25word") == std::string::npos);
+		sawAdd = sawAdd || line == "fesl: acct AddAccount (TID 6) -> ok";
+		sawExists = sawExists || line.find("fesl: acct AddAccount (TID 4) -> error 160 (the name is taken)") == 0;
+	}
+	CHECK(sawAdd && sawExists);
+	for (const std::string& line : lines) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
+
+	// Later, from the login page.
+	session.logout();
+	const auto again = session.loginAccount("newbie", "pa ss%word", &error);
+	CHECK(again && again->soldiers == std::vector<std::string> {"Rookie"});
+	CHECK(session.loginSoldier("Rookie", &error));
+	session.logout();
+}
+
 TEST(Online_GpRefusesBadTickets)
 {
 	net::OpenSpyEmulator emulator;

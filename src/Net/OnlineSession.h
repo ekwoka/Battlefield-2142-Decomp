@@ -38,8 +38,17 @@ struct OnlineIdentity {
 	bool valid() const { return profileId > 0; }
 };
 
+// Which request of a sequence failed and how (FESL's errorCode, 0 when
+// the service wasn't reached or didn't answer, and its field errors).
+struct FeslFailure {
+	std::string txn;
+	long code = 0;
+	std::vector<std::pair<std::string, long>> fields;
+};
+
 class OnlineSession {
 public:
+	OnlineSession();
 	~OnlineSession();
 	// Step 1. `error` says what failed; `feslError` the errorCode (0 when
 	// the service wasn't reached or answered oddly).
@@ -47,6 +56,24 @@ public:
 		long* feslError = nullptr);
 	// Steps 2 and 3 (the first soldier when `soldier` is empty).
 	bool loginSoldier(const std::string& soldier, std::string* error = nullptr, long* feslError = nullptr);
+
+	// The menu's account pages (Fesl.h; EAOnlineManager 0x004a3ff0,
+	// 0x004a3870, 0x004a3c00, 0x004a3620). The connection stays open from
+	// the preparation on (pings answered) as the retail client keeps it.
+	// Connects (and says Hello) unless connected, and fetches the terms
+	// and the countries unless it has them.
+	bool prepareAccountCreation(std::string* error = nullptr, FeslFailure* failure = nullptr);
+	const std::string& termsOfService() const { return m_tos; }
+	const std::vector<FeslCountry>& countries() const { return m_countries; }
+	// AddAccount, Login and RegisterGame on the prepared connection; the
+	// new account is logged in (no soldiers yet).
+	std::optional<FeslAccount> createAccount(const FeslNewAccount& account, std::string* error = nullptr,
+		FeslFailure* failure = nullptr);
+	// AddSubAccount, then the new soldier logged in (LoginSubAccount,
+	// GetSubAccounts, GetAccount, GameSpyPreAuth, GameSpy Presence).
+	bool createSoldier(const std::string& soldier, std::string* error = nullptr, FeslFailure* failure = nullptr);
+	// DisableSubAccount and GetSubAccounts.
+	bool disableSoldier(const std::string& soldier, std::string* error = nullptr, FeslFailure* failure = nullptr);
 	// All three with the configured credentials (or the ones given).
 	bool login(const std::string& name, const std::string& password, const std::string& soldier, std::string* error = nullptr);
 	void keepAlive();
@@ -63,6 +90,12 @@ public:
 
 private:
 	void log(const std::string& text) const;
+	OnlineEndpoints endpoints() const;
+	bool connectFesl(std::string* error);
+	// GameSpyPreAuth and GameSpy Presence for a soldier logged in to FESL.
+	bool presence(OnlineIdentity identity, std::string* error, FeslFailure* failure);
+	std::string m_tos;
+	std::vector<FeslCountry> m_countries;
 	mutable std::mutex m_mutex;
 	FeslClient m_fesl;
 	GpClient m_gp;

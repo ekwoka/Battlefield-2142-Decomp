@@ -15,6 +15,8 @@
 #include "Main/MenuSingleplayBots.h"
 #include "Main/SettingsObjects.h"
 #include "Net/Demo.h"
+#include "Net/OnlineConfig.h"
+#include "Net/OpenSpyEmulator.h"
 #include "TestMain.h"
 #include "UI/Player/Player.h"
 
@@ -206,6 +208,159 @@ TEST(MenuBindings_JoinFails)
 	CHECK(vm.toNumber(call(vm, natives, "dice.MessageHandler", "getLastType")) == 3);
 	CHECK(vm.toString(call(vm, natives, "dice.MessageHandler", "getLastText")) == "serverfull");
 	CHECK(bindings.joinOutcome() == "refused: server full");
+}
+
+namespace {
+
+// The configured services pointed at a local emulator for a test's
+// length (MenuServices::openSpy() reads them).
+struct EmulatorServices {
+	net::OpenSpyEmulator emulator;
+	net::OnlineConfig saved = net::onlineConfig();
+	bool started = false;
+	explicit EmulatorServices(const std::vector<net::EmulatorAccount>& accounts = {})
+	{
+		net::OpenSpyEmulatorOptions options;
+		options.accounts = accounts;
+		std::string error;
+		started = emulator.start(options, &error);
+		net::OnlineConfig config = saved;
+		config.online = false;
+		config.endpoints = emulator.endpoints();
+		net::setOnlineConfig(config);
+	}
+	~EmulatorServices() { net::setOnlineConfig(saved); }
+};
+
+double thisYear()
+{
+	const std::time_t now = std::time(nullptr);
+	return std::localtime(&now)->tm_year + 1900;
+}
+
+} // namespace
+
+// The account pages' natives (0x1004a020, 0x1004b5d0, 0x1004b970,
+// 0x1004baa0) through MenuServices::openSpy() against the local
+// emulator: the checks made before sending, the service's refusals as
+// the game's errors, a new account logged in, soldiers made and removed.
+TEST(MenuBindings_AccountPagesNatives)
+{
+	EmulatorServices online({net::OpenSpyEmulator::account("tester:secret@Tester")});
+	CHECK(online.started);
+	NativeRegistry natives;
+	natives.setLocalizer([](const std::string& key) {
+		return key == "LOCERROR_underage" ? std::string("At least #MIN_AGE#.") : key;
+	});
+	menu::MenuBindings bindings(natives, menu::MenuServices::openSpy());
+	std::vector<std::string> log;
+	bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+	avm1::Interpreter vm;
+	const auto profile = [&](const char* member, std::vector<avm1::Value> args = {}) {
+		return call(vm, natives, "dice.bf2.Profile", member, std::move(args));
+	};
+	const auto complete = [&] {
+		bindings.finishJobs();
+		return avm1::toBoolean(profile("isTransactionComplete"));
+	};
+	const auto lastError = [&] { return vm.toNumber(profile("getLastError")); };
+
+	CHECK(!avm1::toBoolean(call(vm, natives, "dice.bf2.Logic", "useEreg2")));
+	profile("prepareCreateMasterAccount");
+	CHECK(complete() && lastError() == 0);
+	CHECK(vm.toString(profile("getTermsOfService")).find("LOCAL OPENSPY EMULATOR") == 0);
+
+	// (name, password, again, remember, email, year, month, day, zip,
+	// country, parental email, EA mail, third-party mail)
+	const auto create = [&](const std::string& name, const std::string& password, const std::string& again, double year, double month,
+							double day, double country, const std::string& parental = "") {
+		profile("createMasterAccount",
+			{avm1::Value(name), avm1::Value(password), avm1::Value(again), avm1::Value(true), avm1::Value(name + "@example.invalid"),
+				avm1::Value(year), avm1::Value(month), avm1::Value(day), avm1::Value("12345"), avm1::Value(country),
+				avm1::Value(parental), avm1::Value(false), avm1::Value(true)});
+		return complete() ? lastError() : -1;
+	};
+	const double adult = thisYear() - 30;
+	CHECK(create("newbie", "password", "password", adult, 5, 6, 0) == 13);
+	CHECK(create("newbie", "secret1", "secret2", adult, 5, 6, 0) == 9);
+	CHECK(create("newbie", "secret1", "secret1", adult, 5, 6, -1) == 28);
+	CHECK(create("newbie", "secret1", "secret1", adult, 2, 30, 0) == 27);
+	CHECK(create("newbie", "secret1", "secret1", 1999, 2, 29, 0) == 27);
+	CHECK(create("kid", "secret1", "secret1", thisYear() - 10, 1, 1, 0) == 5);
+	CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_tooyoungtoregister");
+	CHECK(create("teen", "secret1", "secret1", thisYear() - 15, 1, 1, 0) == 5);
+	CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_parentalemailrequired");
+	// The service's: a name in use.
+	CHECK(create("tester", "secret1", "secret1", adult, 1, 1, 0) == 14);
+	CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_accountnameexists");
+	CHECK(!avm1::toBoolean(profile("isConnected")));
+
+	// Accounts: one born on a leap day, then another on the same
+	// connection (logged in as the last).
+	CHECK(create("newbie", "secret1", "secret1", 2000, 2, 29, 0) == 0);
+	CHECK(bindings.accountName() == "newbie");
+	CHECK(create("rookie", "secret1", "secret1", adult, 1, 1, 2) == 0);
+	CHECK(avm1::toBoolean(profile("isConnected")) && avm1::toBoolean(profile("isOnline")));
+	CHECK(vm.toNumber(profile("getLoginStatus")) == 2 && bindings.accountName() == "rookie");
+	CHECK(natives.listRows("soldiers").empty());
+	CHECK(vm.toString(profile("getLastOnlineUser")) == "rookie");
+
+	// Soldiers: one in use elsewhere, then four, then no more.
+	profile("createSubAccount", {avm1::Value("Tester")});
+	CHECK(complete() && lastError() == 34);
+	CHECK(vm.toString(profile("getLastErrorString")) == "LOCERROR_soldiernameexists");
+	for (const char* soldier : {"Alpha", "Bravo", "Charlie", "Delta"}) {
+		profile("createSubAccount", {avm1::Value(soldier)});
+		CHECK(complete() && lastError() == 0);
+		CHECK(bindings.soldierName() == soldier && vm.toString(profile("getActivePlayer")) == soldier);
+	}
+	CHECK(natives.listRows("soldiers").size() == 4 && bindings.soldierLogin().loginTicket.size() == 24);
+	profile("createSubAccount", {avm1::Value("Echo")});
+	CHECK(complete() && lastError() == 32);
+	CHECK(vm.toString(profile("getLastErrorString")) == "TEXT_youcantcreateanymoresoldiers");
+
+	// One removed: the list follows.
+	profile("disableSubAccount", {avm1::Value("Bravo")});
+	CHECK(complete() && lastError() == 0);
+	const auto rows = natives.listRows("soldiers");
+	CHECK(rows.size() == 3 && rows[0][0] == "Alpha" && rows[1][0] == "Charlie");
+	profile("disableSubAccount", {avm1::Value("Nobody")});
+	CHECK(complete() && lastError() == 15);
+	CHECK(natives.listRows("soldiers").size() == 3);
+
+	const auto accounts = online.emulator.accounts();
+	CHECK(accounts.size() == 3 && accounts.back().name == "rookie" && accounts.back().countryCode == "GB"
+		&& accounts.back().soldiers.size() == 3);
+	for (const std::string& line : log) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
+	profile("logout");
+	bindings.finishJobs();
+}
+
+// Without --online the sign-in's "unreachable" says why: a public host is
+// refused (nothing is contacted), the local emulator isn't running.
+TEST(MenuBindings_UnreachableSaysOnline)
+{
+	const net::OnlineConfig saved = net::onlineConfig();
+	net::OnlineConfig config = saved;
+	config.online = false;
+	config.endpoints.fesl = {"fesl.openspy.net", 18301};
+	net::setOnlineConfig(config);
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, menu::MenuServices::openSpy());
+	std::vector<std::string> log;
+	bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+	avm1::Interpreter vm;
+	call(vm, natives, "dice.bf2.Profile", "checkOnlineStatus", {avm1::Value(true)});
+	bindings.finishJobs();
+	CHECK(!avm1::toBoolean(call(vm, natives, "dice.bf2.Profile", "isOnline")));
+	CHECK(log.size() == 1 && log[0].find("account service unreachable: fesl.openspy.net") == 0
+		&& log[0].find("needs --online") != std::string::npos);
+	net::setOnlineConfig(saved);
+	for (const std::string& line : log) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
 }
 
 namespace {
@@ -455,6 +610,102 @@ TEST(MenuBindings_LoginPageSubpagesAndBack)
 	menu.run(3);
 	CHECK(bindings.loggedIn() && bindings.accountName() == "tester");
 	CHECK(menu.text("login.ScrollTainer.m_mcContainer.contents.holder_list.holder_list.row0.cell0.text") == "Ghost");
+	for (const std::string& e : menu.player.scriptErrors()) {
+		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
+	}
+	CHECK(menu.player.scriptErrors().empty());
+}
+
+// The shipped menu's account pages against the local emulator (through
+// MenuServices::openSpy()): CREATE NEW EA ACCOUNT on the login page, the
+// terms, the form with a country from GetCountryList, then the soldier
+// page with CREATE NEW SOLDIER enabled, a soldier made, and the main page
+// as that soldier.
+TEST(MenuBindings_CreateAccountPages)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	EmulatorServices online;
+	CHECK(online.started);
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), menu::MenuServices::openSpy());
+	std::vector<std::string> log;
+	bindings.onLog = [&log](const std::string& line) { log.push_back(line); };
+	CHECK(menu.load(gameDir));
+	// The pages poll the workers from their update manager.
+	const auto settle = [&](double seconds) {
+		menu.run(0.3);
+		bindings.finishJobs();
+		menu.run(seconds);
+	};
+	const auto field = [&](const std::string& name, const std::string& text) {
+		CHECK(menu.click("login." + name + ".mcInput.inputField"));
+		for (const char ch : text) {
+			// '.' by its own key (46, its code, is Delete).
+			const int key = ch == '.' ? 0xbe : std::toupper(static_cast<unsigned char>(ch));
+			menu.player.keyDown(key, static_cast<uint8_t>(ch));
+			menu.player.keyUp(key);
+		}
+		menu.run(0.1);
+	};
+	settle(3);
+
+	// The terms (GetTos's, made text) and ACCEPT.
+	CHECK(menu.click("login.btnCreateAccount"));
+	settle(2);
+	const std::string terms = menu.text("login.mcTosScroll.m_mcContainer.contents.mcTerms.m_mcLabel.labelTextField.text");
+	std::fprintf(stderr, "terms shown: %s\n", terms.c_str());
+	CHECK(terms.find("LOCAL OPENSPY EMULATOR") != std::string::npos);
+	CHECK(menu.click("login.btnAccept"));
+	settle(2);
+
+	// The form: the third country (GetCountryList's United Kingdom).
+	CHECK(menu.click("login.mcCountry.mcSelectBox"));
+	settle(1);
+	const std::string countries = "login.mcCountry.m_mcContainer.contents.holder_list.holder_list.";
+	CHECK(menu.text(countries + "row0.cell0.text") == "United States");
+	CHECK(menu.click(countries + "row2"));
+	settle(0.5);
+	field("mcAccountName", "newbie");
+	field("mcPassword", "secret1");
+	field("mcPasswordRetype", "secret1");
+	field("mcEmail", "newbie@example.invalid");
+	field("mcBirthYear", "1990");
+	field("mcBirthMonth", "5");
+	field("mcBirthDay", "17");
+	field("mcZip", "12345");
+	CHECK(menu.click("login.btnCreate"));
+	settle(3);
+
+	// The soldier page of the new account: no soldiers, CREATE NEW
+	// SOLDIER enabled (the page enables it when _root.bIsOnline, which the
+	// form's success sets, and Profile.isOnline() hold).
+	CHECK(bindings.loggedIn() && bindings.accountName() == "newbie");
+	CHECK(menu.text("bIsOnline") == "true");
+	CHECK(menu.text("login.btnCreateSoldier.isEnabled") == "true");
+	CHECK(menu.player.natives().listRows("soldiers").empty());
+	const auto accounts = online.emulator.accounts();
+	CHECK(accounts.size() == 1);
+	if (accounts.size() == 1) {
+		CHECK(accounts[0].name == "newbie" && accounts[0].password == "secret1" && accounts[0].countryCode == "GB");
+		CHECK(accounts[0].dobYear == 1990 && accounts[0].dobMonth == 5 && accounts[0].dobDay == 17);
+		CHECK(accounts[0].email == "newbie@example.invalid" && accounts[0].zipCode == "12345");
+	}
+
+	// A soldier: made, logged in, and the main page.
+	CHECK(menu.click("login.btnCreateSoldier"));
+	settle(2);
+	field("mcSoldier", "Rookie");
+	CHECK(menu.click("login.btnCreateSoldier"));
+	settle(5);
+	CHECK(bindings.soldierName() == "Rookie" && bindings.soldierLogin().loginTicket.size() == 24);
+	CHECK(menu.text("start._visible") == "true");
+	CHECK(online.emulator.accounts().at(0).soldiers.size() == 1 && online.emulator.gpLogins() == 1);
+	for (const std::string& line : log) {
+		std::fprintf(stderr, "  %s\n", line.c_str());
+	}
 	for (const std::string& e : menu.player.scriptErrors()) {
 		std::fprintf(stderr, "mainMenu script error: %s\n", e.c_str());
 	}
@@ -1683,7 +1934,7 @@ const NativeKind kUnboundNatives[] = {
 	// sponsors, demo and logo downloads.
 	{"online", "dice.General", {"getHostVersion", "cacheExtendedServerInfo", "setEquipmentIndex", "getHttpFile",
 		"getHttpFileAsync", "isDownloading", "getDownloadedContent"}},
-	{"online", "dice.bf2.Logic", {"getEANews", "getNextNewsTicker", "getBFWebsiteUrl", "useEreg2", "launchEreg2"}},
+	{"online", "dice.bf2.Logic", {"getEANews", "getNextNewsTicker", "getBFWebsiteUrl", "launchEreg2"}},
 	{"online", "dice.bf2.Multiplay", {"setBrowser", "getBrowser", "setFilter", "sort",
 		"updateFilter", "setHighestPing", "getSponsorText", "getSponsorLogoUrl", "isDownloadingDemo", "getDownloadingHostname",
 		"getDownloadingUrl", "getDownloadingDate", "getDownloadingProgress", "downloadDemo", "stopDownloadDemo",
@@ -1691,8 +1942,7 @@ const NativeKind kUnboundNatives[] = {
 	{"online", "dice.bf2.Profile", {"createOnlineAccount", "loginOnlineAccount", "loginOnlineAccountWithEmail",
 		"loginOnlineAccountWithNick", "searchUniquePlayer", "searchPlayer", "setComparePlayer", "clearComparePlayer",
 		"setStatPlayer", "getStatPlayer", "getStatPlayerName", "isMyProfile", "setActivePlayer", "newGamespyProfile",
-		"getFirstCountry", "prepareCreateMasterAccount", "getTermsOfService", "createMasterAccount", "createSubAccount",
-		"disableSubAccount", "retrieveAccountName", "retrievePassword", "getAccountInfo", "getAccountInfoEmail",
+		"retrieveAccountName", "retrievePassword", "getAccountInfo", "getAccountInfoEmail",
 		"getAccountBirthDate", "getAccountInfoParentalEmail", "getAccountInfoCountryIndex", "getAccountInfoAllowEAEmail",
 		"getAccountInfoAllowThirdPartyEmail", "updateAccountInfo", "updatePassword", "hasRetailerWeapon",
 		"hasRetailerRankup"}},

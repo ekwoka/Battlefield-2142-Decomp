@@ -773,6 +773,28 @@ started with `--require-login` checks a joining player as a retail server
 does (name checksum, profile, ValidatePlayer; the CD key is asked about
 but, as in retail, a bad one is only logged) before making it.
 
+The menu's own account pages work against it too: CREATE NEW ACCOUNT on
+the login page fetches the terms and the country list (GetTos,
+GetCountryList), the form sends AddAccount and logs the new account in,
+and the soldier page then creates (AddSubAccount, then the soldier is
+logged in and played) and deletes (DisableSubAccount) soldiers, at most
+four, as the retail client does. The emulator keeps what is made in
+memory until it stops. For example, with `bf2142 --openspy-emulator` in
+one terminal:
+
+```
+bf2142 --game "source/Battlefield 2142" --menu --view --log account.log
+```
+
+Every FESL request the menu sends is logged with its outcome
+(`online: fesl: acct AddAccount (TID 4) -> ok`, `... -> error 160 (the
+name is taken)`), never the values sent, so passwords, session keys and the
+CD key stay out of the log. Without `--online`, a sign-in that finds no
+service says so: `account service unreachable: nothing answers at
+127.0.0.1:18300; without --online the menu signs in to the local emulator
+(bf2142 --openspy-emulator), and the real account service needs --online`
+(or, for a public host in the configuration, that it was refused).
+
 ### Credentials
 
 Nothing is stored in the repository. `--login` with no value, the menu's
@@ -803,8 +825,12 @@ because of `--online`; do it yourself, once you are happy with the local
 run above.
 
 1. Make an OpenSpy account and a soldier (in the retail game's login
-   page, or on openspy.net), then write `bf2142-online.cfg` as above (or
-   export the `BF2142_*` variables).
+   page, on openspy.net, or in the rewrite's menu:
+   `bf2142 --game "source/Battlefield 2142" --online --menu --view --log account.log`,
+   CREATE NEW ACCOUNT, then CREATE NEW SOLDIER; the account pages have only
+   been tried against the local emulator, so send `account.log` back if
+   anything fails), then write `bf2142-online.cfg` as above (or export the
+   `BF2142_*` variables).
 2. Log in only (FESL, the soldier, GameSpy Presence):
    ```
    bf2142 --game "source/Battlefield 2142" --online --login 2>&1 | tee login.log

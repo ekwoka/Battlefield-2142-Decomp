@@ -31,6 +31,33 @@
 // not the later Nu* one (NuLogin, NuGetPersonas, NuLoginPersona) nor
 // GetTelemetryToken, which OpenSpy keeps for other games.
 //
+// The menu's account pages (EAOnlineManager's request queue, run by
+// 0x004a2770 through the request writers of vtable 0x009c0718):
+//   prepareCreateMasterAccount (0x004a3ff0): connect and Hello, GetTos
+//     (0x008021c0, no fields; "tos" back) unless it has one, GetCountryList
+//     (0x00802190; countryList.N.description / ISOCode /
+//     parentalControlAgeLimit (18 without) / registrationAgeLimit (13
+//     without), read until a description is missing, 0x00801c40) unless
+//     it has one;
+//   createMasterAccount (0x004a3870): AddAccount (0x00801fa0: name,
+//     password, email, DOBDay, DOBMonth, DOBYear, zipCode, countryCode,
+//     parentalEmail only when given, eaMailFlag, thirdPartyMailFlag), Login
+//     (returnEncryptedInfo=1), RegisterGame (0x00802350: code (the CD key),
+//     game=GAME-BF2142, platform=pc, name, password), then entitlement
+//     checks on other services the rewrite leaves out;
+//   createSubAccount (0x004a3c00): AddSubAccount (0x00802090: name),
+//     LoginSubAccount, GetSubAccounts, GetAccount (0x00802490), GameSpyPreAuth;
+//   disableSubAccount (0x004a3620): DisableSubAccount (0x008020d0: name),
+//     GetSubAccounts.
+// A failed request carries errorCode, and for invalid fields (21)
+// errorContainer.N.fieldName / fieldError (0x00801ac0). OpenSpy answers a
+// successful AddSubAccount with errorCode=182, which the client takes as
+// no error (0x004a1730), and GetTos as an fsys message.
+//
+// Values are written as 0x008097d0 does: in quotes when they hold a space
+// or a comma, and control characters, '"', '%', '=' and DEL as %xx
+// (lower-case hex digits, the table 0x009c17a0).
+//
 // OpenSpy's FESL reads one message per socket read (FESLPeer.cpp
 // on_stream_read parses a single header), so the client never writes two
 // messages back to back: an answer to a ping or memory check is followed
@@ -41,6 +68,7 @@
 #include "TlsSocket.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -66,18 +94,55 @@ struct FeslMessage {
 	std::string text(const std::string& key) const;
 	long number(const std::string& key, long otherwise = 0) const;
 	std::string txn() const { return get("TXN"); }
-	bool isError() const { return find("errorCode") != nullptr; }
+	long errorCode() const { return number("errorCode"); }
+	// errorCode set to something other than 0 or 182 (OpenSpy's "no error",
+	// which 0x004a1730 maps to none).
+	bool isError() const
+	{
+		const long code = errorCode();
+		return find("errorCode") != nullptr && code != 0 && code != 182;
+	}
 	// A list's values: name.0, name.1, ... (count from name.[]).
 	std::vector<std::string> list(const std::string& name) const;
+	// errorContainer.N.fieldName and its fieldError (a number, 0 when it
+	// isn't one, as 0x00807c60 reads it).
+	std::vector<std::pair<std::string, long>> fieldErrors() const;
 };
 
 std::vector<uint8_t> encodeFesl(const FeslMessage& message);
 // Takes the complete messages off the front of `buffer`. Sets `bad` when
-// a header cannot be right (the stream cannot be followed after it).
+// a header cannot be right (the stream cannot be followed after it). A
+// quoted value that runs over several lines (OpenSpy's GetTos sends its
+// text unencoded) is kept whole.
 std::vector<FeslMessage> takeFeslMessages(std::vector<uint8_t>& buffer, bool* bad = nullptr);
 std::string feslUnquote(const std::string& value);
+// A value as the client writes it (0x008097d0).
+std::string feslEscape(const std::string& value);
+// A number as 0x00807c60 reads one: optional '-' or '+', '$' for hex,
+// digits until the first that isn't one (0 for none).
+long feslNumber(const std::string& value);
 // errorCode values (OpenSpy's FESL_ERROR).
 const char* feslErrorName(long code);
+
+// A country of GetCountryList (0x00801c40).
+struct FeslCountry {
+	std::string description, isoCode;
+	int parentalControlAgeLimit = 18;
+	int registrationAgeLimit = 13;
+};
+std::vector<FeslCountry> feslCountries(const FeslMessage& reply);
+// GetTos's text as the menu shows it (0x004a0360): what follows <body...>,
+// without line breaks, <br> made one, a link's text followed by
+// " ( <its http:// address> ) ", the other tags dropped.
+std::string feslTermsText(const std::string& tos);
+
+// AddAccount's fields (0x00801fa0).
+struct FeslNewAccount {
+	std::string name, password, email;
+	int dobDay = 0, dobMonth = 0, dobYear = 0;
+	std::string zipCode, countryCode, parentalEmail;
+	bool eaMailFlag = false, thirdPartyMailFlag = false;
+};
 
 struct FeslAccount {
 	std::string displayName;
@@ -98,17 +163,34 @@ public:
 	// Each sends one request and waits for its reply (answering pings and
 	// memory checks meanwhile); empty on a timeout or a closed connection.
 	std::optional<FeslMessage> hello(int timeoutMilliseconds = 10000);
-	std::optional<FeslMessage> login(const std::string& name, const std::string& password, int timeoutMilliseconds = 10000);
+	// `returnEncryptedInfo`: the login page's (0); account creation's (1).
+	std::optional<FeslMessage> login(const std::string& name, const std::string& password, int timeoutMilliseconds = 10000,
+		bool returnEncryptedInfo = false);
 	std::optional<FeslMessage> subAccounts(int timeoutMilliseconds = 10000);
 	std::optional<FeslMessage> loginSubAccount(const std::string& soldier, int timeoutMilliseconds = 10000);
 	std::optional<FeslMessage> gameSpyPreAuth(int timeoutMilliseconds = 10000);
+	std::optional<FeslMessage> termsOfService(int timeoutMilliseconds = 10000);
+	std::optional<FeslMessage> countryList(int timeoutMilliseconds = 10000);
+	std::optional<FeslMessage> addAccount(const FeslNewAccount& account, int timeoutMilliseconds = 10000);
+	std::optional<FeslMessage> registerGame(const std::string& cdKey, const std::string& name, const std::string& password,
+		int timeoutMilliseconds = 10000);
+	std::optional<FeslMessage> addSubAccount(const std::string& soldier, int timeoutMilliseconds = 10000);
+	std::optional<FeslMessage> disableSubAccount(const std::string& soldier, int timeoutMilliseconds = 10000);
+	std::optional<FeslMessage> getAccount(int timeoutMilliseconds = 10000);
 	void goodbye();
 	// Answers what the server sent meanwhile (pings); false once closed.
 	bool pump(int timeoutMilliseconds = 0);
 
+	// Sends a request (its values escaped as the client does) and waits
+	// for the reply with its TXN and TID (of either type when the TID
+	// matches: OpenSpy answers GetTos as fsys).
 	std::optional<FeslMessage> request(uint32_t type, std::vector<std::pair<std::string, std::string>> fields,
 		int timeoutMilliseconds);
 	bool connected() const { return m_connected; }
+	// A line per request sent and per outcome ("fesl: acct AddAccount
+	// (TID 3) -> ok"): the TXN, the TID and the answer's error and field
+	// errors, never a value sent (passwords, keys) or a session key.
+	std::function<void(const std::string&)> onLog;
 
 private:
 	bool send(const FeslMessage& message);

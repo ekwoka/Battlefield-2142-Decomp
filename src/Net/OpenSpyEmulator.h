@@ -9,7 +9,15 @@
 //     GetSubAccounts ("subAccounts.N" quoted), LoginSubAccount (lkey,
 //     profileId, userId; 101 for another name), GameSpyPreAuth (challenge
 //     and ticket, handle_gamespy_preauth.cpp), Goodbye; pings every
-//     `pingSeconds`.
+//     `pingSeconds`. And the menu's account pages, kept in memory:
+//     GetTos (an fsys reply with the text in quotes, unencoded, as
+//     handle_get_tos.cpp sends it), GetCountryList (description quoted,
+//     ISOCode, no count nor age limits), AddAccount (21 with
+//     Account.EmailAddress for no email, 160 for a name in use; userId,
+//     profileId), RegisterGame (always fine), AddSubAccount (logged in;
+//     160 for a nick in use; success as errorCode=182), DisableSubAccount
+//     (101 for none of the account's; an empty reply), GetAccount (the
+//     account's fields as handle_get_account.cpp lists them).
 //   - GP (gpcm, TCP): \lc\1 with a 10-letter challenge on connecting
 //     (GPPeer.cpp), the pre-authenticated login by the ticket
 //     (Auth_PreAuth_Token_GPHash: the response checked with the ticket's
@@ -35,6 +43,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -54,6 +63,9 @@ struct EmulatorAccount {
 	std::string name, password;
 	long userId = 0, profileId = 0; // the account's own profile
 	std::vector<EmulatorSoldier> soldiers;
+	// AddAccount's.
+	std::string email, countryCode, zipCode;
+	int dobDay = 0, dobMonth = 0, dobYear = 0;
 };
 
 struct OpenSpyEmulatorOptions {
@@ -63,6 +75,9 @@ struct OpenSpyEmulatorOptions {
 	std::vector<std::string> cdKeys; // empty: every key is fine (OpenSpy)
 	std::vector<ServerEntry> servers; // what the master lists
 	int pingSeconds = 120;            // FESL_PING_TIME
+	// GetTos's text (OpenSpy sends a file's).
+	std::string termsOfService = "<html>\n<body bgcolor=\"#000000\">LOCAL OPENSPY EMULATOR<br>Accounts made here live in memory and "
+								 "nothing leaves this machine.<br>See <a href=\"http://127.0.0.1/\">the README</a>.</body>\n</html>";
 };
 
 class OpenSpyEmulator {
@@ -81,6 +96,8 @@ public:
 	// Counters (tests).
 	int gpLogins() const { return m_gpLogins; }
 	int validations() const { return m_validations; }
+	// The accounts as they are now (with those made since the start).
+	std::vector<EmulatorAccount> accounts() const;
 
 	// A soldier named in "account:password@soldier" form with ids made up.
 	static EmulatorAccount account(const std::string& spec, long userId = 1001, long profileId = 2001);
@@ -97,6 +114,10 @@ private:
 	const EmulatorSoldier* soldier(long profileId, const EmulatorAccount** owner = nullptr) const;
 
 	OpenSpyEmulatorOptions m_options;
+	// The options' accounts and the ones made since (a deque: connections
+	// keep pointers to them).
+	std::deque<EmulatorAccount> m_accounts;
+	long m_nextUserId = 1, m_nextProfileId = 1;
 	struct Listeners;
 	std::unique_ptr<Listeners> m_listeners;
 	std::vector<std::unique_ptr<Connection>> m_connections;

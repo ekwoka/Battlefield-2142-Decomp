@@ -2779,8 +2779,11 @@ void runMenuScript(ui::Player& menu, const std::string& script, const std::funct
 			menu.keyUp(code);
 		} else if (op == "type") {
 			for (const unsigned char c : arg) {
-				menu.keyDown(static_cast<uint32_t>(std::toupper(c)), c);
-				menu.keyUp(static_cast<uint32_t>(std::toupper(c)));
+				// '.', '-' and ',' by their own keys: their codes (46, 45,
+				// 44) are Delete, Insert and Print Screen.
+				const uint32_t key = c == '.' ? 190 : c == '-' ? 189 : c == ',' ? 188 : static_cast<uint32_t>(std::toupper(c));
+				menu.keyDown(key, c);
+				menu.keyUp(key);
 			}
 		} else if (op == "call") {
 			// call:<clip path>.<method>[,<arg>...]: a method of a clip, for
