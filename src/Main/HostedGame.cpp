@@ -3464,8 +3464,9 @@ net::GhostBlock HostedGame::ghostsFor(int id, size_t budgetBits)
 			control.position = {body->position().x, body->position().y, body->position().z};
 		}
 		control.ghost = me.vehicle ? ghostOfObject(me.vehicle, me.seat) : ghostOfObject(me.soldier);
+		// The soldier's kit (0x00580830: the soldier's, seated or not).
+		control.kit = ghostOfObject(me.kit);
 		if (me.vehicle) {
-			control.vehicle = ghostOfObject(me.vehicle);
 			first.push_back(ghostOfObject(me.vehicle));
 		}
 		first.push_back(ghostOfObject(me.soldier));

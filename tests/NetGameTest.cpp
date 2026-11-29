@@ -238,7 +238,7 @@ TEST(NetGame_GhostBlockRoundTrip)
 	control.lastMove = 55;
 	control.position = {100, 50, -25};
 	control.ghost = 12;
-	control.vehicle = 40;
+	control.kit = 40; // the soldier's kit (0x00580830)
 	control.rest = {0xab, 0x01};
 	control.restBits = 9;
 	ghosts.control = control;
@@ -260,7 +260,7 @@ TEST(NetGame_GhostBlockRoundTrip)
 	net::GhostBlock back;
 	CHECK(net::readGhostBlock(in, back) && back.present && back.tick == 9000 && back.control);
 	if (back.control) {
-		CHECK(back.control->lastMove == 55 && back.control->ghost == 12 && back.control->vehicle == 40);
+		CHECK(back.control->lastMove == 55 && back.control->ghost == 12 && back.control->kit == 40);
 		CHECK(back.control->position.x == 100 && back.control->restBits == 9 && back.control->rest[0] == 0xab);
 	}
 	CHECK(back.updates.size() == 2);
@@ -2517,8 +2517,10 @@ TEST(NetGame_ControlRecordOfNoBodyLeavesThePlayerDead)
 	world.apply(net::makeCreateObject(soldier));
 	ghosts.tick = 11;
 	ghosts.control->ghost = 300;
+	ghosts.control->kit = 673; // the soldier's kit (live: HandlePickup's), not a vehicle
 	world.apply(ghosts);
 	CHECK(world.player(0) && world.player(0)->alive && world.player(0)->soldierGhost == 300);
+	CHECK(world.controlObject().kit == 673 && world.controlObject().vehicle == 0);
 }
 
 // --play's spawn group: one the server offers our team with points (as

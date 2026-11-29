@@ -153,8 +153,8 @@ void walkGhosts(BitReader& in, PayloadReport& r, unsigned lengthBits)
 	if (block.control) {
 		const ControlObjectRecord& c = *block.control;
 		r.text += format("      @%zu control: length %zu, last move %d, position %.3f %.3f %.3f, ghost %u, second %u, "
-						 "vehicle %u, %zu bits of state\n",
-			c.bitOffset, c.length, c.lastMove, c.position.x, c.position.y, c.position.z, c.ghost, c.second, c.vehicle,
+						 "kit %u, %zu bits of state\n",
+			c.bitOffset, c.length, c.lastMove, c.position.x, c.position.y, c.position.z, c.ghost, c.second, c.kit,
 			c.restBits);
 	}
 	for (const GhostUpdate& u : block.updates) {

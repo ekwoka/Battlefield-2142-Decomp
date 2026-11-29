@@ -682,6 +682,15 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 	if (ghosts.control) {
 		m_hasControl = true;
 		m_control = *ghosts.control;
+		// In a vehicle the record's ghost is the seat's (0x00580830 writes
+		// the control object's ghost): its object's root is the vehicle.
+		// The soldier's own ghost (or one we have no object for) is on foot.
+		m_control.vehicle = 0;
+		if (auto seat = m_objects.find(m_control.ghost);
+			seat != m_objects.end() && seat->second.kind != NetworkableKind::Soldier && seat->second.kind != NetworkableKind::Unknown
+			&& seat->second.kind != NetworkableKind::FreeCamera && seat->second.kind != NetworkableKind::OverheadCamera) {
+			m_control.vehicle = seat->second.rootGhost ? seat->second.rootGhost : m_control.ghost;
+		}
 		++m_controlRecords;
 		if (auto it = m_objects.find(m_control.ghost); it != m_objects.end()) {
 			it->second.position = m_control.position;

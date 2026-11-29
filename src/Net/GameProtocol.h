@@ -757,6 +757,14 @@ struct ControlObjectRecord {
 	Vec3f position;
 	uint16_t ghost = 0;
 	uint16_t second = 0;
+	// The soldier's kit's ghost (0x00580830: with a soldier on the record's
+	// object, 0x0057f060 -- the object itself or a seat's occupant -- its
+	// +0x18c interface's slot 0x58 object; the reader 0x00580cd0 skips the
+	// state when its own soldier's kit is another). Live: the kit of
+	// HandlePickup / CreateKit, never a vehicle.
+	uint16_t kit = 0;
+	// Not on the wire: the vehicle the record's ghost (a seat) belongs to,
+	// its root ghost; 0 on foot. RemoteWorld sets it from its objects.
 	uint16_t vehicle = 0;
 	std::vector<uint8_t> rest; // the bits after these fields, packed from bit 0
 	size_t restBits = 0;

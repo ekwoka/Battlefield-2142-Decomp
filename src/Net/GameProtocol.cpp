@@ -1591,7 +1591,7 @@ bool readGhostBlock(BitReader& in, GhostBlock& block, unsigned lengthBits)
 			record.second = static_cast<uint16_t>(in.read(16));
 		}
 		if (in.read(1) == 1 && in.read(1) == 1) {
-			record.vehicle = static_cast<uint16_t>(in.read(16));
+			record.kit = static_cast<uint16_t>(in.read(16));
 		}
 		const size_t used = in.position() - start;
 		if (in.bad() || used > length) {
@@ -1640,10 +1640,10 @@ void writeGhostBlock(BitWriter& out, const GhostBlock& block, unsigned lengthBit
 		if (r.second) {
 			body.write(r.second, 16);
 		}
-		body.write(r.vehicle ? 1 : 0, 1);
-		if (r.vehicle) {
+		body.write(r.kit ? 1 : 0, 1);
+		if (r.kit) {
 			body.write(1, 1);
-			body.write(r.vehicle, 16);
+			body.write(r.kit, 16);
 		}
 		writeBits(body, r.rest, r.restBits);
 		out.write(static_cast<uint32_t>(body.bits()), 12);
