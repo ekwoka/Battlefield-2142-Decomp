@@ -5926,13 +5926,14 @@ TEST(GameWorld_UnlockAllAppliesNoFirearmReplacement)
 		}
 		return std::string();
 	};
-	range.world->unlockAllByDefault = true;
 	const int all = range.world->addPlayer("All", 2, true);
+	range.world->setUnlocks(all, {}, true);
 	range.world->setKit(all, "EU_Assault", "us_light_soldier");
 	CHECK(range.world->spawnSoldier(all));
 	CHECK(fiveSlot(all) == "eu_ar_rocket");
 	// Picked on the customise screen, the Gauss rifle's choice still swaps it.
 	const int picked = range.world->addPlayer("Picked", 2, true);
+	range.world->setUnlocks(picked, {}, true);
 	range.world->setKit(picked, "EU_Assault", "us_light_soldier");
 	range.world->setChosenUnlocks(picked, {"UnlockRocket", "UnlockGaussRifle"});
 	CHECK(range.world->spawnSoldier(picked));
