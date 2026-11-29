@@ -143,6 +143,32 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 				CHECK(level.world->setSoldierPosition(info.soldier, silo.position + physics::Vec3 {10.0f * team, 0, 0}));
 			}
 		}
+		if (!gunship) {
+			// The transport's half: two players hold the gunship's seats. Of
+			// the eight bots three take the Titan's guns (half of them) and
+			// the gunship's gunner goes before the transport's riders
+			// (titanAircraft), so a gunship crewed by bots leaves the
+			// transport two riders, in the gunner seats it keeps on board: no
+			// pod, unless the gunship happened to take off before its gunner
+			// reached it.
+			for (auto& [team, t] : teams) {
+				for (int seat = 0; seat < 2; ++seat) {
+					const int id = level.world->addPlayer("Gunship" + std::to_string(team) + std::to_string(seat), team, false);
+					CHECK(level.world->spawnSoldier(id));
+					game::GameWorld::PlayerInfo info;
+					physics::Vec3 entry;
+					CHECK(level.world->playerInfo(id, info) && level.world->entryPoint(t.gunship, entry));
+					CHECK(level.world->setSoldierPosition(info.soldier, entry));
+					game::SoldierInput use;
+					use.use = true;
+					level.world->setInput(id, use);
+					level.run(1 / 30.0f);
+					level.world->setInput(id, {});
+					level.run(1 / 30.0f);
+					CHECK(level.world->playerInfo(id, info) && info.vehicle == t.gunship && info.seat == seat);
+				}
+			}
+		}
 		bool departed[3] = {};
 		level.afterTick = [&] {
 			bots.update(1 / 30.0f);

@@ -1512,21 +1512,35 @@ TEST(ArmouredRounds_DefuserRemovesMotionMines)
 				input.turn = 0;
 			}
 		};
+		// A half turn as a mouse makes it, the look read back each tick:
+		// standing, the head twists at most 40 degrees (0x005890a0) and the
+		// body takes the rest, so one tick's 180 degrees isn't a half turn.
+		const auto turnAround = [&] {
+			game::GameWorld::PlayerInfo me;
+			field.world->playerInfo(engineer, me);
+			const float target = me.yaw + 180;
+			for (int i = 0; i < 60; ++i) {
+				field.world->playerInfo(engineer, me);
+				const float off = std::remainder(target - me.yaw, 360.0f);
+				if (std::fabs(off) < 0.01f) {
+					break;
+				}
+				game::SoldierInput turn;
+				turn.turn = std::clamp(off, -30.0f, 30.0f);
+				press(turn, 1);
+			}
+		};
 		// One of his own laid behind him: the mines take the alternate slot 6.
 		const int full = rounds();
 		game::SoldierInput input;
 		input.selectItem = 6;
 		press(input, 10);
-		input = {};
-		input.turn = 180;
-		press(input, 1);
+		turnAround();
 		input = {};
 		input.fire = true;
 		press(input, 1);
 		press({}, 20);
-		input = {};
-		input.turn = 180;
-		press(input, 1);
+		turnAround();
 		const int laid = rounds();
 		std::fprintf(stderr, "  motion mines: %d, %d after laying one\n", full, laid);
 		CHECK(full > 0 && laid == full - 1);
