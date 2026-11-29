@@ -5148,6 +5148,21 @@ int runGame(Options& options, Session& session)
 		// ObjectSpawner template of each destroyable's (network-shared ids
 		// before the GamePlayObjects' templates).
 		world::createDynamicObjectSpawners(templates, objects);
+		if (session.client) {
+			// And takes those objects out (slot 0x30, on every machine): a
+			// server's spawners make them again as its ghosts. A joined
+			// client kept its own beside them (T4: 36 props twice).
+			// (A local game's host keeps its static ones: its props aren't
+			// spawned by the spawners.)
+			const std::vector<uint32_t> gone = world::dynamicLevelObjects(objects);
+			for (const uint32_t id : gone) {
+				objects.remove(id);
+				levelObjects.erase(id);
+			}
+			if (options.verbose) {
+				std::printf("%zu destroyable level objects left to the server's ghosts\n", gone.size());
+			}
+		}
 		// v_arg1 is "host" on the server (a local game hosts) and "client"
 		// otherwise; spawners and control points only exist on the host
 		// (on a server's game they come as its ghosts).
@@ -10328,6 +10343,19 @@ int runGame(Options& options, Session& session)
 					std::printf(" score %d kills %d deaths %d%s%s\n", p.score, p.kills, p.deaths,
 						p.squad ? (" squad " + std::to_string(p.squad) + (p.squadLeader ? " (leader)" : "")).c_str() : "",
 						p.commander ? " commander" : "");
+					if (options.verbose) {
+						// What is drawn of him: his soldier ghost's object here,
+						// whether it is posed (animated) or a body, his kit's.
+						const auto body = p.soldierGhost ? ghostObjects.find(p.soldierGhost) : ghostObjects.end();
+						const world::Object* o = body != ghostObjects.end() ? objects.find(body->second) : nullptr;
+						const auto kit = p.kitGhost ? ghostObjects.find(p.kitGhost) : ghostObjects.end();
+						std::printf("    %s ghost %u%s%s, vehicle ghost %u, kit ghost %u%s: %s%s%s%s\n", p.alive ? "alive" : "dead",
+							p.soldierGhost, soldier ? "" : " (not held)", soldier && !soldier->hasPosition ? " (not placed)" : "",
+							p.vehicleGhost, p.kitGhost, p.kitGhost && kit == ghostObjects.end() ? " (no object)" : "",
+							o && o->objectTemplate() ? o->objectTemplate()->name().c_str() : "no object",
+							o && o->hidden() ? " hidden" : "", o && round.isRemoteSoldier(o->id()) ? " posed" : "",
+							soldier && soldier->ragdoll ? " ragdoll" : "");
+					}
 				}
 				const host::SoldierPrediction::Stats& st = prediction.stats();
 				std::printf("  prediction: %u moves stepped, %u replayed, %u records (%u for moves not remembered), "
@@ -10343,19 +10371,6 @@ int runGame(Options& options, Session& session)
 					: player.vehicle ? " (seat " + std::to_string(player.seat + 1) + ")" : "";
 				std::printf("  %-8s %s %-6s at %.2f/%.2f/%.2f kills %d deaths %d, %d rounds fired, %d hit%s%s%s\n",
 					player.name.c_str(), player.team == 1 ? "PAC" : "EU ", player.alive ? "alive" : "dead", player.position.x,
-					if (options.verbose) {
-						// What is drawn of him: his soldier ghost's object here,
-						// whether it is posed (animated) or a body, his kit's.
-						const auto body = p.soldierGhost ? ghostObjects.find(p.soldierGhost) : ghostObjects.end();
-						const world::Object* o = body != ghostObjects.end() ? objects.find(body->second) : nullptr;
-						const auto kit = p.kitGhost ? ghostObjects.find(p.kitGhost) : ghostObjects.end();
-						std::printf("    %s ghost %u%s%s, vehicle ghost %u, kit ghost %u%s: %s%s%s%s\n", p.alive ? "alive" : "dead",
-							p.soldierGhost, soldier ? "" : " (not held)", soldier && !soldier->hasPosition ? " (not placed)" : "",
-							p.vehicleGhost, p.kitGhost, p.kitGhost && kit == ghostObjects.end() ? " (no object)" : "",
-							o && o->objectTemplate() ? o->objectTemplate()->name().c_str() : "no object",
-							o && o->hidden() ? " hidden" : "", o && round.isRemoteSoldier(o->id()) ? " posed" : "",
-							soldier && soldier->ragdoll ? " ragdoll" : "");
-					}
 					player.position.y, player.position.z, player.kills, player.deaths,
 					fired.empty() ? 0 : fired[0].count, hit.empty() ? 0 : hit[0].count, player.ai ? "  " : "",
 					player.ai ? bots.behaviour(player.id).c_str() : "", seated.c_str());

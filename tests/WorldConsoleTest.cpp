@@ -278,6 +278,17 @@ TEST(WorldConsole_TemplateIdsAsARetailServerNumbersThem)
 	CHECK(console.run(level + "StaticObjects.con", {}, out));
 	CHECK(world::createDynamicObjectSpawners(templates, objects) == 2);
 	CHECK(world::createDynamicObjectSpawners(templates, objects) == 0); // one per template
+	// The objects it then takes out (a joined client's: the server ghosts
+	// them): every placed one of the two, nothing else.
+	{
+		const std::vector<uint32_t> dynamic = world::dynamicLevelObjects(objects);
+		size_t props = 0;
+		for (const auto& object : objects.objects()) {
+			const std::string name = object->objectTemplate() ? object->objectTemplate()->name() : "";
+			props += name == "crate01_dest_c" || name == "barrel_big_dest_c";
+		}
+		CHECK(!dynamic.empty() && dynamic.size() == props);
+	}
 	CHECK(console.run(level + "GameModes/gpm_coop/16/GamePlayObjects.con", {"host"}, out));
 	templates.setLoading(false);
 	const auto id = [&templates](const char* name) {

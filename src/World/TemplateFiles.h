@@ -60,4 +60,12 @@ bool hasMovingPhysicsNode(const ObjectTemplate& t);
 // the number of spawner templates made.
 size_t createDynamicObjectSpawners(ObjectTemplateManager& templates, const ObjectManager& objects);
 
+// The objects 0x004d2250 takes out of the level on every machine (each
+// one's slot 0x30 with 1, after its spawner's template is made): the same
+// roots createDynamicObjectSpawners makes spawners for, every one of them
+// (not one a template). A server's spawners make them again, its ghosts
+// (T4: 17 barrel_big_dest_c, 19 crate01_dest_c); a client keeps none of
+// its own beside them.
+std::vector<uint32_t> dynamicLevelObjects(const ObjectManager& objects);
+
 } // namespace dice::hfe::world

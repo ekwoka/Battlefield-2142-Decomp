@@ -130,10 +130,33 @@ bool hasMovingPhysicsNode(const ObjectTemplate& t)
 	return collisionPhysics && mobilePhysics && physicsType >= 1 && physicsType <= 3;
 }
 
+namespace {
+
+constexpr uint32_t kDestroyableObject = 0xc4d0;
+constexpr uint32_t kDestroyableWindowsBundle = 0xc4dc;
+
+// 0x004d2250's test: a DestroyableObject, a DestroyableWindowsBundle, or a
+// moving physics node.
+bool dynamicTemplate(const ObjectTemplate& t)
+{
+	return t.classId() == kDestroyableObject || t.classId() == kDestroyableWindowsBundle || hasMovingPhysicsNode(t);
+}
+
+} // namespace
+
+std::vector<uint32_t> dynamicLevelObjects(const ObjectManager& objects)
+{
+	std::vector<uint32_t> ids;
+	for (const auto& object : objects.objects()) {
+		if (object->objectTemplate() && dynamicTemplate(*object->objectTemplate())) {
+			ids.push_back(object->id());
+		}
+	}
+	return ids;
+}
+
 size_t createDynamicObjectSpawners(ObjectTemplateManager& templates, const ObjectManager& objects)
 {
-	constexpr uint32_t kDestroyableObject = 0xc4d0;
-	constexpr uint32_t kDestroyableWindowsBundle = 0xc4dc;
 	constexpr uint32_t kObjectSpawner = 0x94a1;
 	ObjectTemplate* const active = templates.active();
 	std::set<uint32_t> done; // by template id (the map 0x004d0bd0 fills)
@@ -146,7 +169,7 @@ size_t createDynamicObjectSpawners(ObjectTemplateManager& templates, const Objec
 		if (!t || done.count(t->id())) {
 			continue;
 		}
-		if (t->classId() != kDestroyableObject && t->classId() != kDestroyableWindowsBundle && !hasMovingPhysicsNode(*t)) {
+		if (!dynamicTemplate(*t)) {
 			continue;
 		}
 		done.insert(t->id());
