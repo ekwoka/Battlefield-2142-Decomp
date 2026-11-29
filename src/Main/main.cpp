@@ -247,6 +247,7 @@ struct Options {
 	bool netStrict = false;      // --net-strict: each problem on stderr as found, a summary at the end
 	std::string netCapture;      // --net-capture <file>: the datagrams, for --net-replay
 	std::string netReplay;       // --net-replay <file>: play a capture into the client (offline, nothing sent)
+	int netReplaySession = 1;    // --net-replay-session <n>: the capture's nth connect (a menu run may hold several)
 	uint32_t profileId = 0xffffffff; // the soldier's profile from --login
 	bool fesl = false;           // --fesl: greet the account service (no login)
 	bool scoreboard = false;     // --scoreboard: show it (as Tab does)
@@ -355,6 +356,8 @@ bool parseOptions(int argc, char** argv, Options& options)
 			options.netReplay = argv[++i];
 			options.connect = "replay";
 			options.view = options.screenshot.empty();
+		} else if (arg == "--net-replay-session" && hasValue) {
+			options.netReplaySession = std::max(1, std::atoi(argv[++i]));
 		} else if (arg == "--servers") {
 			options.servers = true;
 		} else if (arg == "--simulate" && hasValue) {
@@ -3176,7 +3179,7 @@ int main(int argc, char** argv)
 			} else {
 				std::printf("still connected after %zu data packets\n", received);
 			}
-			connection.disconnect();
+			connection.disconnect(net::kLeaveReason);
 			return 0;
 		}
 		case net::ConnectResult::Outcome::Refused:
@@ -3309,11 +3312,7 @@ int main(int argc, char** argv)
 			// The server's next level, on the same connection.
 			session.levelChange = false;
 			const auto& level = session.client->world().level();
-			std::string directory = level.levelDirectory;
-			while (!directory.empty() && (directory.back() == '/' || directory.back() == '\\')) {
-				directory.pop_back();
-			}
-			const std::string wanted = directory.substr(directory.find_last_of("/\\") + 1);
+			const std::string wanted = level.name(); // the directory + the map name (0x00515650)
 			options.level = wanted;
 			for (const dice::hfe::menu::MenuMap& installed : scanMenuMaps(options)) {
 				if (installed.level.size() == wanted.size() &&
@@ -4668,6 +4667,11 @@ int runGame(Options& options, Session& session)
 			session.netDiagnostics->captureTo(options.netCapture);
 		}
 		client.setDiagnostics(session.netDiagnostics.get());
+		// One line per stage of the join, with the ms since the connect.
+		client.onJoinStage = [](net::GameClient::JoinStage stage, uint32_t ms, const std::string& detail) {
+			std::printf("join: %6u ms %s%s%s\n", ms, net::GameClient::joinStageName(stage), detail.empty() ? "" : ": ",
+				detail.c_str());
+		};
 		client.answerLoadAfterLevel = true; // LoadComplete once our level has loaded (0x004b5eb0 case 2)
 		if (!options.netReplay.empty()) {
 			std::vector<net::CaptureRecord> records;
@@ -4676,7 +4680,27 @@ int runGame(Options& options, Session& session)
 				session.client.reset();
 				return 1;
 			}
-			std::printf("capture %s: %zu datagrams\n", options.netReplay.c_str(), records.size());
+			// Its sessions: each starts with a connect request (type 1) we sent.
+			std::vector<size_t> starts;
+			for (size_t r = 0; r < records.size(); ++r) {
+				if (records[r].outgoing && !records[r].datagram.empty() && (records[r].datagram[0] & 0x0f) == 1
+					&& (r == 0 || !records[r - 1].outgoing || (records[r - 1].datagram[0] & 0x0f) != 1)) {
+					starts.push_back(r);
+				}
+			}
+			std::printf("capture %s: %zu datagrams, %zu sessions\n", options.netReplay.c_str(), records.size(), starts.size());
+			if (starts.size() > 1 || options.netReplaySession > 1) {
+				const size_t n = static_cast<size_t>(options.netReplaySession);
+				if (n > starts.size()) {
+					std::printf("%s: no session %zu\n", options.netReplay.c_str(), n);
+					session.client.reset();
+					return 1;
+				}
+				const size_t end = n < starts.size() ? starts[n] : records.size();
+				records = std::vector<net::CaptureRecord>(records.begin() + static_cast<std::ptrdiff_t>(starts[n - 1]),
+					records.begin() + static_cast<std::ptrdiff_t>(end));
+				std::printf("replaying session %zu: %zu datagrams\n", n, records.size());
+			}
 			client.playCapture(std::move(records), true, clientOptions);
 		} else if (!options.demo.empty()) {
 			net::DemoHeader header;
@@ -4814,22 +4838,54 @@ int runGame(Options& options, Session& session)
 		}
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
 		// Until the level block (data block 2: the level to load; a map
-		// list without one is a fallback).
+		// list without one is a fallback). A server silent for 10 s ends it
+		// as the original's time-out does (0x0068f280, event 10).
+		bool silent = false;
 		while (std::chrono::steady_clock::now() < deadline && !client.world().hasLevel()) {
 			if (!client.update() && client.state() != net::GameClient::State::Connecting &&
 				client.state() != net::GameClient::State::Connected) {
 				break;
 			}
+			if (client.silent()) {
+				silent = true;
+				break;
+			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
 		const auto maps = client.world().mapList();
+		const net::ConnectResult& connectResult = client.connectResult();
+		std::string failure;
+		std::string failureKey = "connection"; // LOCERROR_connection (activate reason 3)
+		int failureCode = 0;
 		if (client.state() == net::GameClient::State::Refused) {
-			std::printf("%s:%u refused: %s\n", host.c_str(), port, net::refusalReason(client.connectResult().reason));
+			std::printf("%s:%u refused: %s (0x%x)\n", host.c_str(), port, net::refusalReason(connectResult.reason),
+				connectResult.reason);
+			failure = std::string("refused: ") + net::refusalReason(connectResult.reason);
+			failureKey = dice::hfe::menu::MenuBindings::joinFailureKey(connectResult);
+			failureCode = static_cast<int>(connectResult.reason);
+		} else if (client.state() == net::GameClient::State::Connecting
+			|| (client.state() == net::GameClient::State::Failed && connectResult.outcome != net::ConnectResult::Outcome::Accepted)) {
+			failure = "no answer to the connect";
+			failureKey = dice::hfe::menu::MenuBindings::joinFailureKey(connectResult);
+		} else if (client.state() != net::GameClient::State::Connected) {
+			failure = client.disconnectReason() != 0 || client.state() == net::GameClient::State::Disconnected
+				? std::string("the server disconnected us: ") + net::disconnectReason(client.disconnectReason())
+				: std::string("the connection failed");
+		} else if (!client.world().hasLevel() && maps.empty() && (options.demo.empty() || options.level.empty())) {
+			// Connected, but the server never named a level: no game to load
+			// (the browser's map is not a substitute).
+			char text[256];
+			std::snprintf(text, sizeof text, "%s from the server after the accept in %.1f s%s; stopped at \"%s\", waiting for %s",
+				client.packetsReceived() == 0 ? "no data" : "no level",
+				client.joinElapsed() / 1000.0, silent ? " (nothing at all for 10 s: the connection timed out)" : "",
+				net::GameClient::joinStageName(client.joinStage()), client.waitingFor().c_str());
+			failure = text;
 		}
-		if (client.state() != net::GameClient::State::Connected ||
-			(maps.empty() && options.level.empty() && !client.world().hasLevel())) {
-			std::printf("%s:%u: no game (%s)\n", host.c_str(), port,
-				client.state() == net::GameClient::State::Connected ? "no map list" : "not connected");
+		if (!failure.empty()) {
+			std::printf("%s:%u: no game: %s\n", host.c_str(), port, failure.c_str());
+			if (session.joinRequested && session.menuBindings) {
+				session.menuBindings->joinFailed(failureKey, failureCode, failure);
+			}
 			session.client.reset();
 			if (session.joinRequested) {
 				session.joinRequested = false;
@@ -4845,11 +4901,7 @@ int runGame(Options& options, Session& session)
 		std::string wanted = options.level;
 		if (client.world().hasLevel()) {
 			const auto& level = client.world().level();
-			std::string directory = level.levelDirectory;
-			while (!directory.empty() && (directory.back() == '/' || directory.back() == '\\')) {
-				directory.pop_back();
-			}
-			wanted = directory.substr(directory.find_last_of("/\\") + 1);
+			wanted = level.name(); // the directory ("Levels/") + the map name (0x00515650)
 			if (!level.gameMode.empty()) {
 				options.gameMode = level.gameMode;
 			}

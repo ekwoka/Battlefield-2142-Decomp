@@ -395,7 +395,7 @@ MenuServices MenuServices::openSpy()
 		}
 		net::ConnectResult result = connection.connect(host, port, {}, 6000);
 		if (result.outcome == net::ConnectResult::Outcome::Accepted) {
-			connection.disconnect();
+			connection.disconnect(net::kLeaveReason); // as the game leaves (0x004b3890)
 		}
 		return result;
 	};
@@ -469,16 +469,34 @@ void MenuBindings::pollJoin()
 	if (r.outcome == net::ConnectResult::Outcome::Accepted) {
 		return;
 	}
-	const char* key = "connectionfailed";
-	if (r.outcome == net::ConnectResult::Outcome::Refused) {
-		switch (r.reason) {
-		case 0x11: key = "invalidsrvpassword"; break;
-		case 0x16: key = "banned"; break;
-		case 0x1e: key = "serverfull"; break;
-		default: break;
-		}
+	raiseMessage(3, joinFailureKey(r), static_cast<int>(r.reason));
+}
+
+const char* MenuBindings::joinFailureKey(const net::ConnectResult& result)
+{
+	if (result.outcome != net::ConnectResult::Outcome::Refused) {
+		return "connectionfailed"; // no answer: 0x0068ea90's 4, which 0x004b4d10 makes 0
 	}
-	raiseMessage(3, key, static_cast<int>(r.reason));
+	// The refusal's reason -> 0x004b4d10's result -> 0x00404780's activate
+	// reason (SwiffHost 0xd8) -> mainMenu's checkForMessages key.
+	switch (result.reason) {
+	case 0x11: return "invalidsrvpassword"; // 2 -> 0xb
+	case 0x1e: return "invalidsrvpassword"; // 3 -> 0xc (the reserved slots' password)
+	case 0x17: return "olderversion";       // 4 -> 8
+	case 0x18: return "newerversion";       // 5 -> 9
+	case 2: return "serverfull";            // 6 -> 0xd
+	case 0x1f: return "srvpunkbuster";      // 7 -> 0xe
+	case 0x16: return "banned";             // 9 -> 2
+	case 0x25: return "toohighrank";        // 10 -> 0x1f
+	default: return "connectionfailed";     // 0 -> 0xf (0x24, the mod switch, is not handled here)
+	}
+}
+
+void MenuBindings::joinFailed(const std::string& key, int code, const std::string& why)
+{
+	m_joinReported = true;
+	log(m_joinHost + ":" + std::to_string(m_joinPort) + ": " + why);
+	raiseMessage(3, key, code);
 }
 
 void MenuBindings::raiseMessage(int type, const std::string& text, int code)
@@ -2170,18 +2188,39 @@ bool MenuBindings::joinServer(const std::string& host, int port)
 	// The map the browser listed for it (the level to load).
 	m_joinMap = {};
 	int maxPlayers = 0;
+	const net::ServerEntry* listed = nullptr;
 	for (const auto* servers : {&m_servers, &m_lanServers, &m_favouriteServers}) {
 		for (const Server& server : *servers) {
 			if (server.entry.ip == host && server.gamePort == m_joinPort && m_joinMap.level.empty()) {
 				m_joinMap = {field(server.entry, "mapname"), field(server.entry, "gametype"), fieldNumber(server.entry, "mapsize")};
 				maxPlayers = fieldNumber(server.entry, "maxplayers");
+				listed = &server.entry;
 			}
 		}
 	}
 	setCurrentGame(m_joinMap, maxPlayers);
 	log("joining " + host + ":" + std::to_string(port));
+	// What kind of server it is, as the browser has it (for the log).
+	if (listed) {
+		const auto flag = [listed](const char* name) {
+			const std::string v = field(*listed, name);
+			return v.empty() ? std::string("?") : v == "0" ? std::string("no") : std::string("yes");
+		};
+		log("joining: \"" + field(*listed, "hostname") + "\", " + field(*listed, "mapname") + " "
+			+ field(*listed, "gametype") + ", " + field(*listed, "numplayers") + "/" + field(*listed, "maxplayers")
+			+ " players, version " + field(*listed, "gamever") + ", ranked " + flag("bf2142_ranked") + ", pure "
+			+ flag("bf2142_pure") + ", PunkBuster " + flag("bf2142_anticheat") + ", password " + flag("password")
+			+ ", reserved slots " + field(*listed, "bf2142_reservedslots"));
+	} else {
+		log("joining: not in the browser's lists (no server info)");
+	}
+	m_joinReported = false;
 	if (onJoin) {
+		// The game makes the one connection (as the original does: no
+		// probe of our own beside it) and reports a failure with joinFailed.
+		m_joinProbe.reset();
 		onJoin(m_joinHost, m_joinPort);
+		return true;
 	}
 	if (m_services.connectServer) {
 		const auto connect = m_services.connectServer;

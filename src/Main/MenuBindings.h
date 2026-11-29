@@ -52,10 +52,13 @@
 //     isCustomPackMap, customMapLink.
 //   Joining: Multiplay.joinServer(serverAddress) (0x10043ed0) is false
 //     when the address cannot be used (the menu then shows
-//     TEXT_servererror). Here it calls onJoin and tries the server's
-//     handshake; a refusal or no answer comes back as a type 3 message
-//     (LOCERROR_serverfull, ..._connectionfailed) that replaces the menu's
-//     "joining server" popup.
+//     TEXT_servererror). Here it calls onJoin, and the game makes the one
+//     connection (the original's 0x00404780 -> 0x004b4d10) and reports a
+//     failure with joinFailed; without onJoin (no game) it tries the
+//     server's handshake itself. A refusal, no answer or a server gone
+//     silent comes back as a type 3 message (joinFailureKey:
+//     LOCERROR_srvpunkbuster, ..._connectionfailed, ..._connection) that
+//     replaces the menu's "joining server" popup.
 #pragma once
 
 #include "Net/Fesl.h"
@@ -241,7 +244,7 @@ public:
 	void fillAwardProgress(const std::string& id);
 
 	// Called when the menu joins a server (host and game port). The game
-	// takes over from here; the handshake probe (connectServer) runs after.
+	// takes over from here (no probe of the menu's own: see joinFailed).
 	std::function<void(const std::string& host, uint16_t port)> onJoin;
 	// Logic.quit.
 	std::function<void()> onQuit;
@@ -566,6 +569,16 @@ public:
 	const MenuMap& joinedMap() const { return m_joinMap; }
 	// The outcome of the last handshake probe ("" while none finished).
 	std::string joinOutcome() const;
+	// The menu's message (a LOCERROR_ key without the prefix) for a join
+	// that failed with this connect result, as the original picks it: the
+	// refusal's reason -> 0x004b4d10's result -> 0x00404780's activate
+	// reason -> mainMenu's checkForMessages (e.g. 0x1f srvpunkbuster).
+	static const char* joinFailureKey(const net::ConnectResult& result);
+	// The game's join failed (after onJoin): logs `why` and shows the
+	// message `key` (type 3) when the menu comes back, e.g. "connection"
+	// (LOCERROR_connection, activate reason 3, 0x004b52e0's answer to the
+	// connection's time-out, event 10) for a server that went silent.
+	void joinFailed(const std::string& key, int code, const std::string& why);
 	// Waits for the jobs running now (tests).
 	void finishJobs();
 

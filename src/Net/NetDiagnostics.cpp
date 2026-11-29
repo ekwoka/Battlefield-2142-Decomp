@@ -194,12 +194,12 @@ PayloadReport describePayload(const std::vector<uint8_t>& payload, bool fromServ
 		if (left >= 8) {
 			r.problems.push_back(format("bits left: %zu after the ghost block (ended at bit %zu of %zu)", left, r.endBit,
 				payload.size() * 8));
-		} else if (left > 0) {
-			const uint32_t pad = in.read(static_cast<unsigned>(left));
-			if (pad != 0) {
-				r.problems.push_back(format("padding not zero: %zu bits 0x%x after bit %zu", left, pad, r.endBit));
-			}
 		}
+		// The last byte's bits past the end are not a problem whatever they
+		// hold: the original's bit writer (0x00687290) keeps the bits above
+		// what it writes in the last byte, and its packet buffer (0x5c1
+		// bytes, reused for every packet) holds the earlier packets' bytes,
+		// so a retail server's padding is often not zero.
 	}
 	return r;
 }

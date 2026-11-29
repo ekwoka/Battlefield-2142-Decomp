@@ -849,6 +849,131 @@ TEST(NetGame_NoServerAnswer)
 	CHECK(client.connectResult().outcome == net::ConnectResult::Outcome::NoAnswer);
 }
 
+namespace {
+
+// A server that accepts the connect and then sends nothing more (as two
+// community servers did after our menu's second connection), or only
+// answers pings with pongs.
+struct MuteServer {
+	net::UdpServerSocket socket;
+	net::UdpServerSocket::Address client;
+	bool accepted = false;
+	bool pongs = false;
+	uint32_t leaveReason = 0xffffffff; // the client's disconnect (type 5)
+	size_t pings = 0;
+
+	void pump(int milliseconds)
+	{
+		std::vector<uint8_t> datagram;
+		net::UdpServerSocket::Address from;
+		if (socket.receiveFrom(datagram, from, milliseconds) <= 0 || datagram.empty()) {
+			return;
+		}
+		net::BitReader in(datagram.data(), datagram.size());
+		const uint32_t type = in.read(4);
+		in.read(8);
+		if (type == 1 && !accepted) {
+			accepted = true;
+			client = from;
+			net::BitWriter accept;
+			accept.write(2, 4);
+			accept.write(0, 8);
+			accept.write(1, 8); // connection 1
+			accept.write(12345, 32);
+			accept.write(0, 1);
+			socket.sendTo(from, accept.data());
+		} else if (type == 5) {
+			leaveReason = in.read(32);
+		} else if (type == 7) {
+			++pings;
+			net::ConnectedPacket ping;
+			if (pongs && net::readConnectedPacket(datagram, ping)) {
+				socket.sendTo(from, net::pongPacket(0, net::NotifyState {}, ping.time, 1000));
+			}
+		}
+	}
+};
+
+} // namespace
+
+// Accepted, then nothing: the client says where the join stopped and
+// times out once nothing came for its silence limit (the original's 10 s,
+// 0x0068f280 -> event 10), never taking a level from anywhere else.
+TEST(NetGame_JoinStallsAfterAccept)
+{
+	MuteServer server;
+	CHECK(server.socket.bind(0));
+	net::GameClient client;
+	client.silenceLimitMs = 500;
+	std::vector<net::GameClient::JoinStage> stages;
+	client.onJoinStage = [&stages](net::GameClient::JoinStage stage, uint32_t, const std::string&) { stages.push_back(stage); };
+	CHECK(client.connect("127.0.0.1", server.socket.port()));
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+	while (std::chrono::steady_clock::now() < deadline && !client.silent()) {
+		client.update();
+		server.pump(5);
+	}
+	CHECK(server.accepted && client.state() == net::GameClient::State::Connected);
+	CHECK(client.silent());
+	CHECK(client.joinStage() == net::GameClient::JoinStage::Accepted);
+	CHECK(client.packetsReceived() == 0 && !client.world().hasLevel() && client.world().mapList().empty());
+	CHECK(client.waitingFor().find("challenge") != std::string::npos);
+	CHECK(stages.size() == 2 && stages[0] == net::GameClient::JoinStage::ConnectSent
+		&& stages[1] == net::GameClient::JoinStage::Accepted);
+	// Leaving says 0xd, as the game does (0x004b3890): a retail server
+	// takes a disconnect's reason as its game's event code, and 0 is data.
+	client.disconnect();
+	for (int i = 0; i < 20 && server.leaveReason == 0xffffffff; ++i) {
+		server.pump(20);
+	}
+	CHECK(server.leaveReason == net::kLeaveReason);
+}
+
+// Accepted, then only pongs: the connection is alive (no time-out) but
+// the join never gets past the accept.
+TEST(NetGame_JoinOnlyPongs)
+{
+	MuteServer server;
+	server.pongs = true;
+	CHECK(server.socket.bind(0));
+	net::GameClient client;
+	client.silenceLimitMs = 500;
+	CHECK(client.connect("127.0.0.1", server.socket.port()));
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+	bool everSilent = false;
+	while (std::chrono::steady_clock::now() < deadline) {
+		client.update();
+		server.pump(5);
+		everSilent = everSilent || client.silent();
+	}
+	CHECK(server.accepted && server.pings > 3);
+	CHECK(!everSilent && client.state() == net::GameClient::State::Connected);
+	CHECK(client.joinStage() == net::GameClient::JoinStage::Accepted && client.packetsReceived() == 0);
+	CHECK(!client.world().hasLevel());
+}
+
+// Data block 2's level: the directory (GSLevelDirectory, "Levels/") and
+// the map name make the folder (0x00515650; the client loads levelDir +
+// mapName), as a retail server sends it.
+TEST(NetGame_LevelPath)
+{
+	net::RemoteWorld::LevelInfo level;
+	level.levelDirectory = "Levels/";
+	level.mapName = "Suez_Canal";
+	CHECK(level.path() == "Levels/Suez_Canal/" && level.name() == "Suez_Canal");
+	level.levelDirectory = "levels/suez_canal/"; // an older recording of the rewrite's host
+	CHECK(level.path() == "levels/suez_canal/" && level.name() == "suez_canal");
+	// The signed 32s are a sign and 31 bits (0x0050a460): E2's block from a
+	// retail server, "20 00 00 00 11 00 00 00 00" after the strings, is 16
+	// players, commanders and ordinal 4.
+	net::RemoteWorld::LevelInfo decoded;
+	const std::string retail = std::string("\x08\x00gpm_coop\x07\x00Levels/\x0a\x00Suez_Canal", 31)
+		+ std::string("\x20\x00\x00\x00\x11\x00\x00\x00\x00", 9);
+	CHECK(net::RemoteWorld::decodeLevel(retail, decoded));
+	CHECK(decoded.mapName == "Suez_Canal" && decoded.maxPlayers == 16 && decoded.commander && decoded.seed == 4);
+	CHECK(decoded.path() == "Levels/Suez_Canal/");
+}
+
 // --- Ghost networkable state (Networkables.h)
 
 namespace {

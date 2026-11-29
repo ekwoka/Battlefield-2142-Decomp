@@ -424,6 +424,13 @@ public:
 		int32_t maxPlayers = 0;
 		bool commander = false;
 		int32_t seed = 0;
+		// The level's folder: the directory (a server's GSLevelDirectory,
+		// "Levels/" by default, 0x00407e60) and the map name, as the client
+		// loads them. A directory that already ends with the map's folder
+		// (older recordings of the rewrite's host) is taken as it is.
+		std::string path() const;
+		// The level's folder name (the map, as installed folders are named).
+		std::string name() const;
 	};
 	bool hasLevel() const { return m_levels > 0; }
 	const LevelInfo& level() const { return m_level; }

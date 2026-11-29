@@ -1585,6 +1585,43 @@ std::string RemoteWorld::serverName() const
 	return readString(in, name) ? name : std::string();
 }
 
+namespace {
+
+std::string trimSlashes(std::string text)
+{
+	while (!text.empty() && (text.back() == '/' || text.back() == '\\')) {
+		text.pop_back();
+	}
+	return text;
+}
+
+std::string lastComponent(const std::string& path)
+{
+	const std::string trimmed = trimSlashes(path);
+	const size_t slash = trimmed.find_last_of("/\\");
+	return slash == std::string::npos ? trimmed : trimmed.substr(slash + 1);
+}
+
+bool sameNoCase(const std::string& a, const std::string& b)
+{
+	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+		return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+	});
+}
+
+} // namespace
+
+std::string RemoteWorld::LevelInfo::path() const
+{
+	if (mapName.empty() || sameNoCase(lastComponent(levelDirectory), mapName)) {
+		return trimSlashes(levelDirectory) + "/";
+	}
+	const std::string directory = trimSlashes(levelDirectory);
+	return (directory.empty() ? std::string() : directory + "/") + mapName + "/";
+}
+
+std::string RemoteWorld::LevelInfo::name() const { return lastComponent(path()); }
+
 bool RemoteWorld::decodeLevel(const std::string& data, LevelInfo& level)
 {
 	level = {};

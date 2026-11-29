@@ -5797,11 +5797,39 @@ Connecting takes four steps:
    not part of the rewrite), a 4-byte key, the password
    (32 bytes) and the mod directory (32 bytes).
 2. The server checks them (`0x00689d30`). It may refuse with type 3: a
-   reason (password `0x11`, banned `0x16`, full `0x1e`, different mod
-   `0x24`...) and an optional message.
+   reason (password `0x11`, banned `0x16`, full `0x1e`, PunkBuster
+   required `0x1f` (its PB server is on, `0x008c72a0`, and the client's
+   bit is 0), different mod `0x24`...) and an optional message.
 3. Or it accepts with type 2 (`0x00689400`): the connection id, its clock
    and the anti-cheat's bit, which the rewrite ignores.
 4. The client confirms with type 4. Type 5 disconnects, with a reason.
+
+The game client connects once (`0x00404780` → `0x004b4d10` → the
+connection's slot 5, `0x0068f0b0`): host, port, the password, 5 s for the
+three tries, the key "" and GSClPunkBuster. Its result picks the menu's
+activate reason (SwiffHost `0xd8`), which mainMenu's checkForMessages
+shows: refusal `0x11` → `0xb` and `0x1e` → `0xc` (both
+LOCERROR_invalidsrvpassword), `0x17` → 8 olderversion, `0x18` → 9
+newerversion, 2 → `0xd` serverfull, `0x1f` → `0xe` srvpunkbuster, `0x16`
+→ 2 banned, `0x25` → `0x1f` toohighrank, anything else (no answer
+included) → `0xf` connectionfailed. Once connected, a client that hears
+nothing for 10 s (`0x0068f280`: the connection's last receipt plus `+0xac`,
+10000 from `0x0068d730`) posts event 10, which `0x004b52e0` answers with
+activate reason 3, LOCERROR_connection; pongs count as heard. The server's
+kicks come to the client as disconnect reasons that `0x004b52e0` maps the
+same way: `0x16` banned, `0x1b` modifiedcontent (the content check),
+`0x15` kicked and so on.
+
+A client leaving sends type 5 with reason `0xd` (`0x004b3890`, three
+times by `0x0068e520`). The reason matters: the server (`0x00689a50`)
+hands it to its game as the connection's event code (`0x006896c0`)
+before posting `0xd`, and code 0 is "data arrived". With no data behind
+it, `0x006a9d80` leaves the packet's pointer and length unset and
+`0x00688b80` reads from them. The rewrite used to send 0 and, from the
+menu, also opened a second "probe" connection that it closed that way.
+Twice in live tests (S1, E3) the server then went silent for our real
+connection within about 2 s. Joined directly, with one connection, the
+same server answered (E1, E2).
 
 Connected packets (types 7 ping, 8 pong, 15 data) carry a Tribes-style
 "notify" header (`0x006aa980`): the sender's sequence (6 bits), the last

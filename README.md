@@ -400,6 +400,9 @@ pushing a stick. A gamepad reads as an Xbox 360 pad.
 | `--net-log <file>` | Log every datagram in and out, hex and decoded. |
 | `--net-strict` | Report every decode problem on stderr as it happens, with a summary at the end. |
 | `--net-capture <file>` / `--net-replay <file>` | Record a session's datagrams / replay a recording into the client offline (nothing is sent). |
+| `--net-replay-session <n>` | With `--net-replay`: replay the capture's nth connection (a menu run that joined several servers holds one per join; the first by default). |
+
+Every join prints one `join:` line per stage, with the milliseconds since the connect: connect sent, accepted, the server's first data, its CD-key challenge, our response, its settings, our player info, the level and our player. A join that stalls says at which stage and what it was waiting for, and gives up as the original does once the server has sent nothing for 10 s. When joining from the menu, the log also has the browser's line for the server (name, map, players, ranked, pure, PunkBuster, password).
 
 **Online services** (see [Networking (OpenSpy)](#networking-openspy))
 

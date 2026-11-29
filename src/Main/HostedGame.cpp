@@ -447,7 +447,7 @@ void HostedGame::sendLevel(int id)
 	block(5, net::RemoteWorld::encodeMapList(maps, current));
 	net::RemoteWorld::LevelInfo level;
 	level.gameMode = m_setup.gameMode;
-	level.levelDirectory = "levels/" + m_setup.level + "/";
+	level.levelDirectory = "Levels/"; // GSLevelDirectory (0x00407e60); the client adds the map name
 	level.mapName = m_setup.level;
 	level.maxPlayers = m_setup.mapSize;
 	level.commander = true;

@@ -229,8 +229,59 @@ TEST(MenuBindings_JoinFails)
 	bindings.finishJobs();
 	CHECK(vm.toNumber(call(vm, natives, "dice.MessageHandler", "getNumMessages")) == 1);
 	CHECK(vm.toNumber(call(vm, natives, "dice.MessageHandler", "getLastType")) == 3);
-	CHECK(vm.toString(call(vm, natives, "dice.MessageHandler", "getLastText")) == "serverfull");
-	CHECK(bindings.joinOutcome() == "refused: server full");
+	// 0x1e -> 0x004b4d10's 3 -> activate reason 0xc, which mainMenu shows
+	// as LOCERROR_invalidsrvpassword (the reserved slots' password).
+	CHECK(vm.toString(call(vm, natives, "dice.MessageHandler", "getLastText")) == "invalidsrvpassword");
+	CHECK(bindings.joinOutcome().rfind("refused: server full", 0) == 0);
+}
+
+// The original's messages for a failed join (0x004b4d10 -> 0x00404780's
+// activate reason -> mainMenu's checkForMessages).
+TEST(MenuBindings_JoinFailureKeys)
+{
+	const auto refused = [](uint32_t reason) {
+		net::ConnectResult r;
+		r.outcome = net::ConnectResult::Outcome::Refused;
+		r.reason = reason;
+		return std::string(menu::MenuBindings::joinFailureKey(r));
+	};
+	CHECK(refused(0x1f) == "srvpunkbuster");
+	CHECK(refused(0x11) == "invalidsrvpassword");
+	CHECK(refused(0x16) == "banned");
+	CHECK(refused(2) == "serverfull");
+	CHECK(refused(0x17) == "olderversion" && refused(0x18) == "newerversion");
+	CHECK(refused(9) == "connectionfailed");
+	CHECK(std::string(menu::MenuBindings::joinFailureKey(net::ConnectResult {})) == "connectionfailed");
+	CHECK(std::string(net::refusalReason(0x1f)) == "PunkBuster required");
+}
+
+// With a game to make the connection (onJoin), the menu makes none of its
+// own (the original connects once, 0x00404780); the game reports a
+// failure with joinFailed.
+TEST(MenuBindings_JoinMakesOneConnection)
+{
+	Fake fake;
+	menu::MenuServices services = fake.services();
+	int probes = 0;
+	services.connectServer = [&probes](const std::string&, uint16_t) {
+		++probes;
+		return net::ConnectResult {};
+	};
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, services);
+	std::vector<std::string> lines;
+	bindings.onLog = [&lines](const std::string& line) { lines.push_back(line); };
+	int joins = 0;
+	bindings.onJoin = [&joins](const std::string&, uint16_t) { ++joins; };
+	avm1::Interpreter vm;
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Multiplay", "joinServer", {avm1::Value("10.0.0.9 17567 29900")})));
+	bindings.finishJobs();
+	CHECK(joins == 1 && probes == 0);
+	CHECK(vm.toNumber(call(vm, natives, "dice.MessageHandler", "getNumMessages")) == 0);
+	bindings.joinFailed("connection", 0, "no data from the server after the accept");
+	CHECK(vm.toNumber(call(vm, natives, "dice.MessageHandler", "getNumMessages")) == 1);
+	CHECK(vm.toString(call(vm, natives, "dice.MessageHandler", "getLastText")) == "connection");
+	CHECK(!lines.empty() && lines.back() == "10.0.0.9:17567: no data from the server after the accept");
 }
 
 namespace {

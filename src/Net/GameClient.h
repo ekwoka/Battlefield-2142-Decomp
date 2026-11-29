@@ -256,6 +256,29 @@ public:
 	// The index the next move goes up with (0x005836b0's count).
 	int32_t nextMove() const { return m_moveIndex; }
 
+	// The join's stages, in the order a server takes us through them (for
+	// the log; each reported once, with the ms since connect()): the
+	// connect sent, accepted (or refused / no answer), the server's first
+	// data packet, its CD-key challenge (event 1), our response queued
+	// (event 2), its settings (data block 0), our player info (data block
+	// 1), the level (data block 2) and our player made (CreatePlayer).
+	enum class JoinStage { ConnectSent, Accepted, FirstData, Challenge, ChallengeAnswered, Settings, PlayerInfoSent, Level, OurPlayer };
+	static const char* joinStageName(JoinStage stage);
+	std::function<void(JoinStage stage, uint32_t milliseconds, const std::string& detail)> onJoinStage;
+	// The furthest stage reached, and what a server sends next after it.
+	JoinStage joinStage() const { return m_joinStage; }
+	std::string waitingFor() const;
+	// Ms since connect() / since anything came from the server.
+	uint32_t joinElapsed() const;
+	uint32_t sinceHeard() const { return m_connection.sinceHeard(); }
+	// The original's client time-out: nothing from the server for 10 s
+	// (0x0068f280 -> event 10, which 0x004b52e0 answers with activate
+	// reason 3, LOCERROR_connection).
+	static constexpr uint32_t kSilenceLimitMs = 10000;
+	uint32_t silenceLimitMs = kSilenceLimitMs;
+	// Connected, and nothing from the server for silenceLimitMs.
+	bool silent() const { return m_state == State::Connected && sinceHeard() > silenceLimitMs; }
+
 	// Counters for diagnostics.
 	size_t packetsReceived() const { return m_packetsReceived; }
 	size_t packetsSent() const { return m_packetsSent; }
@@ -283,6 +306,11 @@ private:
 	void sendPlayerInfo();
 	uint32_t m_levelsAnswered = 0;
 	uint32_t m_levelsLoaded = 0;
+	void reach(JoinStage stage, const std::string& detail = {});
+	void resetJoin();
+	JoinStage m_joinStage = JoinStage::ConnectSent;
+	uint32_t m_stagesReached = 0;
+	std::chrono::steady_clock::time_point m_joinStart = std::chrono::steady_clock::now();
 
 	GameConnection m_connection;
 	GameClientOptions m_options;
