@@ -7225,6 +7225,86 @@ TEST(Vehicles_AdsSpikesPixelsOptIn)
 	SDL_Quit();
 }
 
+TEST(Vehicles_CommanderGunshipExteriorPixelsOptIn)
+{
+	const char* output = std::getenv("BF2142_RENDER_TEST_DIR");
+	if (!output || !gameDir()) return;
+	std::filesystem::create_directories(output);
+	CHECK(SDL_Init(SDL_INIT_VIDEO));
+	{
+		Garage g(gameDir(), "mods/bf2142", true);
+		CHECK(g.loaded && g.templates.find("as_ag"));
+		if (!g.loaded || !g.templates.find("as_ag")) return;
+		const uint32_t ship = g.start("as_ag", {0, 3, 8});
+		CHECK(g.enter(ship));
+		anim::AnimationSystems systems(nullptr);
+		PlayerCamera camera(*g.world, systems, nullptr);
+		camera.tick(1 / 30.0f);
+		PlayerCamera::Cockpit cockpit;
+		CHECK(camera.cockpit(cockpit, ship) && cockpit.subGeometry == 0);
+
+		std::string error;
+		auto gpu = render::GpuContext::create(nullptr, error);
+		if (!gpu) { std::fprintf(stderr, "%s\n", error.c_str()); CHECK(gpu); return; }
+		terrain::HeightmapCluster noTerrain;
+		scene::LightSettings lights;
+		lights.fogStartEndAndBase = {1000, 2000, 1, 0};
+		scene::SkySettings sky;
+		scene::WaterSettings water;
+		render::LevelSources sources {g.files, g.templates, g.objects, g.geometries,
+			noTerrain, nullptr, lights, sky, water, "", ""};
+		bool overhead = false;
+		sources.overheadView = [&](render::OverheadView& view) {
+			view.x = g.objects.find(ship)->position().x;
+			view.z = g.objects.find(ship)->position().z;
+			return overhead;
+		};
+		int cockpitSelections = 0;
+		sources.geometryFor = [&](uint32_t object, const std::string& part, bool playerView, int& geometry, int& lod) {
+			if (!playerView || !camera.cockpit(cockpit, object) || !PlayerCamera::cockpitCovers(cockpit, part)) return false;
+			++cockpitSelections;
+			geometry = cockpit.subGeometry;
+			lod = cockpit.lod;
+			return true;
+		};
+		sources.hiddenInView = [&](uint32_t object) { return camera.hides(object); };
+
+		render::LevelRenderer renderer(*gpu);
+		renderer.build(sources);
+		auto target = gpu->createOffscreenTarget(800, 600);
+		const auto frame = [&] {
+			renderer.syncObjects();
+			auto* commands = SDL_AcquireGPUCommandBuffer(gpu->device());
+			renderer.draw(commands, target.color, target, {}, lights);
+			CHECK(SDL_SubmitGPUCommandBuffer(commands));
+			std::vector<uint8_t> pixels;
+			CHECK(gpu->readPixels(target, pixels));
+			return pixels;
+		};
+		frame();
+		CHECK(cockpitSelections > 0);
+		cockpitSelections = 0;
+		overhead = true;
+		const auto occupied = frame();
+		CHECK(cockpitSelections == 0);
+		const auto geometryFor = std::exchange(sources.geometryFor, {});
+		const auto hiddenInView = std::exchange(sources.hiddenInView, {});
+		CHECK(occupied == frame()); // same exterior with no player-camera overrides
+		g.objects.find(ship)->setHidden(true);
+		CHECK(occupied != frame()); // the hull contributes pixels at retail camera height
+		g.objects.find(ship)->setHidden(false);
+		sources.geometryFor = geometryFor;
+		sources.hiddenInView = hiddenInView;
+		overhead = false;
+		frame();
+		CHECK(cockpitSelections > 0);
+		CHECK(render::writePng(std::string(output) + "/commander-gunship-exterior.png",
+			target.width, target.height, occupied));
+		gpu->releaseTarget(target);
+	}
+	SDL_Quit();
+}
+
 TEST(Vehicles_ProjectilePixelsOptIn)
 {
 	const char* output = std::getenv("BF2142_RENDER_TEST_DIR");

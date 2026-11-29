@@ -1165,9 +1165,21 @@ TEST(Hud_CommanderMapOverhead)
 	manager.set("CommanderShow", 1);
 	auto quads = manager.frame(0);
 	CHECK(!quads.empty() && quads[0].x0 == 100 && quads[0].y0 == 0 && quads[0].x1 == 700 && quads[0].y1 == 600);
-	// Its own zoom index: two steps to the overhead view.
+	// The intermediate step is a 2.3x textured map centred on the
+	// selected point, before the second step enables the live camera.
 	CHECK(manager.commanderMapZoom() == 0);
+	float x = 0, z = 0;
+	CHECK(manager.mapWorldAt(550, 300, x, z));
+	CHECK(std::abs(x - 256) < 1);
+	manager.setMapFocus(100, 0);
 	manager.cycleMapZoom();
+	quads = manager.frame(2);
+	CHECK(manager.commanderMapZoom() == 1 && !manager.overhead());
+	CHECK(quads.size() == 2 && quads[0].color[3] == 1);
+	CHECK(manager.mapWorldAt(400, 300, x, z));
+	CHECK(std::abs(x - 100) < 1 && std::abs(z) < 1);
+	CHECK(manager.mapWorldAt(550, 300, x, z));
+	CHECK(std::abs(x - (100 + 256 / 2.3f)) < 1);
 	manager.cycleMapZoom();
 	CHECK(manager.commanderMapZoom() == 2 && manager.mapZoom() == 1);
 	// 60 m across the node's 600 pixels, over the origin: the mark 10 m
