@@ -6,6 +6,7 @@
 #include "PlayerAuth.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <random>
 
 namespace dice::hfe::net {
@@ -57,6 +58,11 @@ const char* GameClient::joinStageName(JoinStage stage)
 
 std::string GameClient::waitingFor() const
 {
+	// CreatePlayer comes before the level block, so past our player info
+	// the level is still what a stalled join waits for until it comes.
+	if (m_joinStage >= JoinStage::PlayerInfoSent && m_state == State::Connected && !m_world.hasLevel()) {
+		return m_joinStage == JoinStage::OurPlayer ? "the level (data block 2), after our player" : "the level (data block 2)";
+	}
 	switch (m_joinStage) {
 	case JoinStage::ConnectSent: return "the server's accept (type 2)";
 	case JoinStage::Accepted: return "the server's first data packet: its CD-key challenge (event 1)";
@@ -69,6 +75,19 @@ std::string GameClient::waitingFor() const
 	case JoinStage::OurPlayer: return "nothing: joined";
 	}
 	return "?";
+}
+
+std::string GameClient::joinFailure(bool silent) const
+{
+	if (m_state != State::Connected || m_world.hasLevel()) {
+		return {};
+	}
+	char text[384];
+	std::snprintf(text, sizeof text, "%s from the server after the accept in %.1f s%s; stopped at \"%s\", waiting for %s",
+		m_packetsReceived == 0 ? "no data" : "no level", joinElapsed() / 1000.0,
+		silent ? " (nothing at all for 10 s: the connection timed out)" : "", joinStageName(m_joinStage),
+		waitingFor().c_str());
+	return text;
 }
 
 uint32_t GameClient::joinElapsed() const

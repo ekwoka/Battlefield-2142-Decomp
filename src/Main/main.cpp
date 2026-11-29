@@ -4837,8 +4837,8 @@ int runGame(Options& options, Session& session)
 			client.connect(host, port, clientOptions);
 		}
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-		// Until the level block (data block 2: the level to load; a map
-		// list without one is a fallback). A server silent for 10 s ends it
+		// Until the level block (data block 2: the level to load; nothing else
+		// names one, 0x004b5eb0 case 2). A server silent for 10 s ends it
 		// as the original's time-out does (0x0068f280, event 10).
 		bool silent = false;
 		while (std::chrono::steady_clock::now() < deadline && !client.world().hasLevel()) {
@@ -4871,15 +4871,11 @@ int runGame(Options& options, Session& session)
 			failure = client.disconnectReason() != 0 || client.state() == net::GameClient::State::Disconnected
 				? std::string("the server disconnected us: ") + net::disconnectReason(client.disconnectReason())
 				: std::string("the connection failed");
-		} else if (!client.world().hasLevel() && maps.empty() && (options.demo.empty() || options.level.empty())) {
+		} else if (!client.world().hasLevel() && (options.demo.empty() || options.level.empty())) {
 			// Connected, but the server never named a level: no game to load
-			// (the browser's map is not a substitute).
-			char text[256];
-			std::snprintf(text, sizeof text, "%s from the server after the accept in %.1f s%s; stopped at \"%s\", waiting for %s",
-				client.packetsReceived() == 0 ? "no data" : "no level",
-				client.joinElapsed() / 1000.0, silent ? " (nothing at all for 10 s: the connection timed out)" : "",
-				net::GameClient::joinStageName(client.joinStage()), client.waitingFor().c_str());
-			failure = text;
+			// (neither the browser's map nor the server's map list is a
+			// substitute: the original loads only the level block's level).
+			failure = client.joinFailure(silent);
 		}
 		if (!failure.empty()) {
 			std::printf("%s:%u: no game: %s\n", host.c_str(), port, failure.c_str());

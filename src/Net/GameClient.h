@@ -278,6 +278,12 @@ public:
 	uint32_t silenceLimitMs = kSilenceLimitMs;
 	// Connected, and nothing from the server for silenceLimitMs.
 	bool silent() const { return m_state == State::Connected && sinceHeard() > silenceLimitMs; }
+	// Why a connected join has no game to load, empty once the level block
+	// (data block 2) came. The original loads only the level that block
+	// names (0x004b5eb0 case 2); the server's settings and map list are no
+	// substitute, so a join with them and no level fails as any other stall
+	// does (`silent`: it ended on the time-out).
+	std::string joinFailure(bool silent) const;
 
 	// Counters for diagnostics.
 	size_t packetsReceived() const { return m_packetsReceived; }

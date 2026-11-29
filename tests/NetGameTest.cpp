@@ -952,6 +952,49 @@ TEST(NetGame_JoinOnlyPongs)
 	CHECK(!client.world().hasLevel());
 }
 
+// The server's settings, its map list and our player, then no level block
+// (live: a community server's join from the menu, L2): the join is a
+// failure that names the level as what it waited for, not a reason to
+// load the map list's map.
+TEST(NetGame_JoinWithMapListButNoLevelFails)
+{
+	LoopbackServer server;
+	CHECK(server.start());
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.cdKey = "TEST-KEY";
+	options.profileId = 1234;
+	CHECK(client.connect("127.0.0.1", server.port(), options));
+	CHECK(runUntil(client, server, [&] { return countType(server.received, net::kEvChallengeResponse) == 1; }));
+	CHECK(client.joinFailure(false).find("waiting for") != std::string::npos);
+	const char rawSettings[] = "\x0b\0Test Server\x01\0\0\0";
+	const std::string settings(rawSettings, sizeof(rawSettings) - 1);
+	const char rawMaps[] = "\x01\0\0\0\x0a\0suez_canal\x08\0gpm_coop\x10\0";
+	const std::string maps(rawMaps, sizeof(rawMaps) - 1);
+	net::CreatePlayerInfo me;
+	me.id = 0;
+	me.team = 2;
+	me.name = "Tester";
+	server.send({net::makeDataBlockStart(0, static_cast<uint32_t>(settings.size())), net::makeDataBlockChunk(settings),
+		net::makeDataBlockStart(5, static_cast<uint32_t>(maps.size())), net::makeDataBlockChunk(maps),
+		net::makeCreatePlayer(me)});
+	CHECK(runUntil(client, server, [&] { return client.world().localPlayer() == 0 && !client.world().mapList().empty(); }));
+	CHECK(client.world().serverName() == "Test Server" && !client.world().hasLevel());
+	const std::string failure = client.joinFailure(true);
+	CHECK(failure.find("no level") == 0);
+	CHECK(failure.find("timed out") != std::string::npos);
+	CHECK(failure.find("waiting for the level (data block 2)") != std::string::npos);
+	// The level block ends the wait: no failure.
+	net::RemoteWorld::LevelInfo level;
+	level.gameMode = "gpm_coop";
+	level.levelDirectory = "Levels/";
+	level.mapName = "suez_canal";
+	const std::string levelBlock = net::RemoteWorld::encodeLevel(level);
+	server.send({net::makeDataBlockStart(2, static_cast<uint32_t>(levelBlock.size())), net::makeDataBlockChunk(levelBlock)});
+	CHECK(runUntil(client, server, [&] { return client.world().hasLevel(); }));
+	CHECK(client.joinFailure(true).empty());
+}
+
 // Data block 2's level: the directory (GSLevelDirectory, "Levels/") and
 // the map name make the folder (0x00515650; the client loads levelDir +
 // mapName), as a retail server sends it.
