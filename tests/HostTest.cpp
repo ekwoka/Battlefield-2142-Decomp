@@ -557,6 +557,17 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 		camera->settings()["height"] = "260";
 		camera->settings()["networkableInfo"] = "GhostAlwaysWithPrediction";
 	}
+	templates.registerType(3, "SimpleObject");
+	templates.registerType(4, "RemoteControlledObject");
+	templates.registerType(5, "GenericFireArm");
+	auto* station = templates.create("SimpleObject", "emp_station");
+	auto* control = templates.create("RemoteControlledObject", "emp_control");
+	control->settings()["rcType"] = "RCOrbitalStrike";
+	control->settings()["minTimeBetweenActivation"] = "5";
+	auto* fireArm = templates.create("GenericFireArm", "emp_firearm");
+	fireArm->settings()["fire.fireLaunchDelay"] = "2";
+	station->children().push_back({control->name(), {}, {}});
+	station->children().push_back({fireArm->name(), {}, {}});
 	dice::hfe::world::ObjectManager objects;
 	dice::hfe::game::GameWorld round(templates, objects);
 	dice::hfe::game::GameLogic logic;
@@ -730,6 +741,37 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 	a.commanderTool(net::CommanderToolUse::Supplies, 10, 20);
 	CHECK(pumpUntil(step, [&] { return tools.size() == 2; }));
 	CHECK(tools.size() == 2 && !std::get<2>(tools[1]));
+
+	// Only the requesting commander gets strike status. A refusal must
+	// produce a reply too, without scheduling or starting a strike timer.
+	const auto strikeStatuses = [](const std::vector<net::PostRemoteInfo>& messages) {
+		std::vector<net::CommanderStrikeStatus> statuses;
+		for (const auto& message : messages) {
+			if (net::CommanderStrikeStatus status; net::parseCommanderStrikeStatus(message, status)) {
+				statuses.push_back(status);
+			}
+		}
+		return statuses;
+	};
+	a.commanderTool(net::CommanderToolUse::OrbitalStrike, 75, -25);
+	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesA).size() == 1; }));
+	const auto refused = strikeStatuses(messagesA);
+	CHECK(refused.size() == 1 && refused[0].tool == net::CommanderToolUse::OrbitalStrike && !refused[0].accepted);
+	CHECK(round.strikes().empty());
+	objects.create(station, {0, 0, 0})->setTeam(team);
+	for (int i = 0; i < 35; ++i) {
+		step();
+	}
+	b.commanderTool(net::CommanderToolUse::OrbitalStrike, -100, -100);
+	a.commanderTool(net::CommanderToolUse::OrbitalStrike, 75, -25);
+	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesA).size() == 2; }));
+	const auto replies = strikeStatuses(messagesA);
+	CHECK(replies.size() == 2 && replies[1].accepted && replies[1].target.x == 75 && replies[1].target.z == -25);
+	CHECK(strikeStatuses(messagesB).empty());
+	CHECK(round.strikes().size() == 1);
+	using Ability = dice::hfe::game::GameWorld::CommanderAbility;
+	CHECK(round.abilityState(team, Ability::OrbitalStrike).timeUntilReady > 0);
+	CHECK(round.abilityState(team, Ability::OrbitalStrike).timeUntilReady <= 5);
 
 	// B makes squad 1 by naming it and invites a bot: the invite only marks
 	// the bot's mask (0x004c3190; no AI path answers it), so he stays out

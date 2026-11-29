@@ -1760,7 +1760,7 @@ void HostedGame::event(int id, const net::GameEvent& e)
 	case net::kEvTitan: {
 		net::CommanderToolUse use;
 		if (net::parseCommanderToolUse(e, use)) {
-			commanderTool(player, use);
+			commanderTool(id, player, use);
 		}
 		return;
 	}
@@ -1881,7 +1881,7 @@ int HostedGame::playerOfGhost(uint32_t id) const
 // The commander's tools from a client: only the team's commander's
 // (0x0050ee10 / 0x0050eb90 / 0x00511220 / 0x0050f1f0 check the sender's
 // player slot 0x128), for his own team.
-void HostedGame::commanderTool(int player, const net::CommanderToolUse& use)
+void HostedGame::commanderTool(int client, int player, const net::CommanderToolUse& use)
 {
 	game::GameWorld::PlayerInfo me;
 	if (!m_round->playerInfo(player, me) || me.team != use.team || m_round->commander(me.team) != player) {
@@ -1915,6 +1915,10 @@ void HostedGame::commanderTool(int player, const net::CommanderToolUse& use)
 		}
 		break;
 	}
+	}
+	if (use.tool == net::CommanderToolUse::Artillery || use.tool == net::CommanderToolUse::OrbitalStrike) {
+		const net::Vec3f target = done ? net::Vec3f {use.x, m_round->strikes().back().target.y, use.z} : net::Vec3f {};
+		sendTo(client, net::makeCommanderStrikeStatus({use.tool, done, target}));
 	}
 	if (onLog) {
 		onLog("player " + std::to_string(player) + " uses commander tool " + std::to_string(static_cast<int>(use.tool))

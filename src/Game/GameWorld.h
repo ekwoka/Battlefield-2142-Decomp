@@ -2467,6 +2467,10 @@ public:
 	};
 	CommanderAbilityState abilityState(int team, CommanderAbility ability) const;
 	bool abilityReady(int team, CommanderAbility ability) const { return abilityState(team, ability).ready; }
+	// The human commander's strike controls have their own reload times.
+	CommanderAbilityState commanderInterfaceState(int team, CommanderAbility ability) const;
+	bool useCommanderAbility(int team, CommanderAbility ability, float x, float z);
+	void noteCommanderStrikeAccepted(int team, CommanderAbility ability);
 	// Uses a tool at a point of the map (x, z; the ground's height is
 	// found); false when it isn't ready. The orbital strike and the
 	// artillery fire their asset's weapon from orbitalBombardmentHeight
@@ -5116,6 +5120,7 @@ private:
 		double pickAt = -1;   // when the best applicant is offered command (event 7), -1: not due
 		double lastUse[kCommanderAbilities] = {-1e9, -1e9, -1e9, -1e9, -1e9}; // when each tool was used
 		float minTime[kCommanderAbilities] = {};  // its recharge then (minTimeBetweenActivation...)
+		std::array<double, 2> strikeInterfaceReadyAt {}; // EMP and artillery, indexed by CommanderAbility
 		physics::Vec3 uavAt;
 		// The UAV's drone (the UAV manager DAT_00a6a090, slots +4/+8): its
 		// object and the circle it flies.

@@ -646,6 +646,67 @@ TEST(Commander_OrbitalStrike)
 	CHECK(world.abilityState(2, Ability::OrbitalStrike).available && world.abilityState(2, Ability::OrbitalStrike).armor == 0.5f);
 }
 
+TEST(Commander_RemasterHumanStrikeCooldowns)
+{
+	REMASTER_ONLY();
+	Field field("mods/Project_Remaster_v17_Final");
+	CHECK(field.loaded);
+	if (!field.loaded) {
+		return;
+	}
+	auto& world = *field.world;
+	world.setCommanderEnabled(true);
+	const int boss = world.addPlayer("Boss", 2, false);
+	CHECK(world.setCommander(2, boss));
+	CHECK(!world.useCommanderAbility(2, Ability::OrbitalStrike, 0, 50));
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).timeUntilReady == 0);
+	const uint32_t emp = field.place("commander_emp_strike", 2, -200, -200);
+	field.place("commander_orbital_strike_64", 2, -220, -200);
+	field.place("commander_emp_strike", 1, 200, 200);
+
+	CHECK(world.useCommanderAbility(2, Ability::OrbitalStrike, 0, 50));
+	CHECK(world.useCommanderAbility(2, Ability::Artillery, 50, 50));
+	CHECK(world.abilityState(2, Ability::OrbitalStrike).timeUntilReady == 5);
+	CHECK(world.abilityState(2, Ability::Artillery).timeUntilReady == 5);
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).timeUntilReady == 120);
+	CHECK(world.commanderInterfaceState(2, Ability::Artillery).timeUntilReady == 90);
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).reloaded == 0);
+	CHECK(world.commanderInterfaceState(1, Ability::OrbitalStrike).ready);
+
+	field.run(5);
+	CHECK(world.abilityReady(2, Ability::OrbitalStrike) && world.abilityReady(2, Ability::Artillery));
+	CHECK(!world.useCommanderAbility(2, Ability::OrbitalStrike, 0, 60));
+	CHECK(!world.useCommanderAbility(2, Ability::Artillery, 50, 60));
+	CHECK(world.commanderAction(2, Ability::OrbitalStrike, 0, 60, true));
+	CHECK(world.commanderAction(2, Ability::Artillery, 50, 60, true));
+
+	menu::SquadRequests requests(world);
+	const int leader = world.addPlayer("Squad leader", 2, false);
+	CHECK(world.joinSquad(leader, 1));
+	CHECK(world.storeSquadRequest(2, 1, 1, {0, 0, 70}));
+	CHECK(requests.answer(boss, 1, 1, true) == menu::SquadRequests::Answer::Unavailable);
+	CHECK(world.squadRequest(2, 1, 1));
+	field.run(55);
+	CHECK(std::fabs(world.commanderInterfaceState(2, Ability::OrbitalStrike).reloaded - 0.5f) < 0.001f);
+	world.setHitPoints(emp, 0);
+	CHECK(!world.commanderInterfaceState(2, Ability::OrbitalStrike).available);
+	world.setHitPoints(emp, 1000);
+	CHECK(!world.commanderInterfaceState(2, Ability::OrbitalStrike).ready);
+	field.run(29.9f);
+	CHECK(!world.commanderInterfaceState(2, Ability::Artillery).ready);
+	field.run(0.1f);
+	CHECK(world.commanderInterfaceState(2, Ability::Artillery).ready);
+	CHECK(world.useCommanderAbility(2, Ability::Artillery, 50, 70));
+	field.run(29.9f);
+	CHECK(!world.commanderInterfaceState(2, Ability::OrbitalStrike).ready);
+	CHECK(requests.answer(boss, 1, 1, true) == menu::SquadRequests::Answer::Unavailable);
+	field.run(0.1f);
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).ready);
+	CHECK(requests.answer(boss, 1, 1, true) == menu::SquadRequests::Answer::Accepted);
+	CHECK(!world.squadRequest(2, 1, 1));
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).timeUntilReady == 120);
+}
+
 TEST(Commander_Artillery)
 {
 	Field field;

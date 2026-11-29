@@ -1558,7 +1558,7 @@ void updateCommander(hud::HudManager& hud, const host::HudWorld& world, const ga
 	for (const Tool& tool : {Tool {Ability::OrbitalStrike, "OrbitalStrike", "OrbitalStrike"},
 			 Tool {Ability::Artillery, "Artillery", "Artillery"}, Tool {Ability::Uav, "UAV", "MinimapUAV"},
 			 Tool {Ability::Satellite, "Satellite", "MinimapSatellite"}, Tool {Ability::Supplies, "Supply", "Supply"}}) {
-		const auto state = round.abilityState(me.team, tool.ability);
+		const auto state = round.commanderInterfaceState(me.team, tool.ability);
 		if (tool.ability == Ability::Satellite) {
 			hud.setSatelliteSweep(state.satelliteSweep);
 		}
@@ -5386,20 +5386,54 @@ int runGame(Options& options, Session& session)
 			default: return net::CommanderToolUse::Artillery;
 			}
 		};
-		// A tool used where the commander says: on the server of a joined
-		// game (its recharge kept here as the exe's client keeps it), else
-		// in the round.
-		const auto useTool = [&](Ability ability, float x, float z) {
+		struct PendingStrike {
+			int team;
+			int squad;
+			uint32_t sentAt;
+			float x, z;
+		};
+		std::map<Ability, PendingStrike> pendingStrikes;
+		const auto isStrike = [](Ability ability) {
+			return ability == Ability::OrbitalStrike || ability == Ability::Artillery;
+		};
+		const auto strikePending = [&](Ability ability) {
+			const auto pending = pendingStrikes.find(ability);
+			// Allow retry if a server never sends a status.
+			return pending != pendingStrikes.end() && pending->second.team == myTeam()
+				&& round.ticks() - pending->second.sentAt < 5 * 30;
+		};
+		const auto tellRequestLeader = [&](net::GameClient& server, int team, int squad, const std::string& voice) {
+			for (const auto& p : g_remoteHud->playerList()) {
+				if (p.team == team && p.squad == squad && p.squadLeader && voices.message(voice) >= 0) {
+					server.radioMessage(14, voices.message(voice), p.id);
+				}
+			}
+		};
+		const auto acceptJoinedRequest = [&](net::GameClient& server, int team, int squad, int kind) {
+			const std::string tool = dice::hfe::menu::SquadRequests::toolName(kind);
+			for (const auto& other : g_remoteHud->squadRequests(team)) {
+				if (other.kind == kind) {
+					server.answerRequest(other.squad, kind);
+					tellRequestLeader(server, team, other.squad, tool + (other.squad == squad ? "_accept" : "_deny"));
+				}
+			}
+			std::printf("request of squad %d (%s) accepted\n", squad, tool.c_str());
+		};
+		const auto useTool = [&](Ability ability, float x, float z, int squad = -1) {
 			if (net::GameClient* server = joinedServer()) {
-				const auto state = round.abilityState(myTeam(), ability);
-				if (!state.available || !state.ready) {
+				const int team = myTeam();
+				if (!round.commanderInterfaceState(team, ability).ready || strikePending(ability)) {
 					return false;
 				}
 				server->commanderTool(toolOf(ability), x, z);
-				round.noteCommanderUse(myTeam(), ability, x, z);
+				if (isStrike(ability)) {
+					pendingStrikes.insert_or_assign(ability, PendingStrike {team, squad, round.ticks(), x, z});
+				} else {
+					round.noteCommanderUse(team, ability, x, z);
+				}
 				return true;
 			}
-			return round.commanderAction(myTeam(), ability, x, z);
+			return round.useCommanderAbility(myTeam(), ability, x, z);
 		};
 		bindMethod(console, "Commander.commanderResign", ConsoleAccess::Anyone, [&] {
 			if (net::GameClient* server = joinedServer()) {
@@ -5412,8 +5446,9 @@ int runGame(Options& options, Session& session)
 		// (commanderToolRefusal: 0x007d73a0.. on arming, 0x007d88d0.. on
 		// use); a use that goes ahead plays "mapAction".
 		const auto toolRefused = [&](Ability tool) {
-			const auto state = round.abilityState(myTeam(), tool);
-			const std::string why = dice::hfe::menu::commanderToolRefusal(static_cast<int>(tool), state.available, state.ready);
+			const auto state = round.commanderInterfaceState(myTeam(), tool);
+			const std::string why = dice::hfe::menu::commanderToolRefusal(static_cast<int>(tool), state.available,
+				state.ready && !strikePending(tool));
 			if (!why.empty()) {
 				round.hearRadio(hudLocal(), 2, why);
 			}
@@ -5691,35 +5726,25 @@ int runGame(Options& options, Session& session)
 					return;
 				}
 				const std::string tool = dice::hfe::menu::SquadRequests::toolName(kind);
-				const auto tell = [&](int toSquad, const std::string& voice) {
-					for (const auto& p : g_remoteHud->playerList()) {
-						if (p.team == me.team && p.squad == toSquad && p.squadLeader && voices.message(voice) >= 0) {
-							server->radioMessage(14, voices.message(voice), p.id); // TCPlayer
-						}
-					}
-				};
 				if (!accept) {
 					server->answerRequest(squad, kind);
-					tell(squad, tool + "_deny");
+					tellRequestLeader(*server, me.team, squad, tool + "_deny");
 					std::printf("request of squad %d (%s) denied\n", squad, tool.c_str());
 					return;
 				}
 				const Ability ability = game::GameWorld::requestAbility(kind);
-				if (!useTool(ability, request->position.x, request->position.z)) {
+				if (!useTool(ability, request->position.x, request->position.z, squad)) {
 					round.hearRadio(me.id, 2, tool + "_unavailable");
 					std::printf("request of squad %d (%s): the tool is unavailable\n", squad, tool.c_str());
 					return;
 				}
+				if (isStrike(ability)) {
+					return; // answer the squad when the server accepts the strike
+				}
 				if (g_hudSound) {
 					g_hudSound("mapAction");
 				}
-				for (const auto& other : standing) {
-					if (other.kind == kind) {
-						server->answerRequest(other.squad, kind);
-						tell(other.squad, tool + (other.squad == squad ? "_accept" : "_deny"));
-					}
-				}
-				std::printf("request of squad %d (%s) accepted\n", squad, tool.c_str());
+				acceptJoinedRequest(*server, me.team, squad, kind);
 				return;
 			}
 			const int request = g_nametags ? g_nametags->selectedRequest() : -1;
@@ -6772,7 +6797,7 @@ int runGame(Options& options, Session& session)
 				// 0x13 place_UAV again (neither has a case in 0x00646cb0, so
 				// neither shows).
 				const bool used = !toolRefused(*armedTool) && useTool(*armedTool, worldX, worldZ);
-				if (used && g_hudSound) {
+				if (used && g_hudSound && !(joinedServer() && isStrike(*armedTool))) {
 					g_hudSound("mapAction");
 				}
 				if (used && *armedTool == Ability::Uav) {
@@ -8968,6 +8993,33 @@ int runGame(Options& options, Session& session)
 			}
 			std::vector<net::PostRemoteInfo> offers;
 			for (const net::PostRemoteInfo& message : client.world().takeMessages()) {
+				if (net::CommanderStrikeStatus status; net::parseCommanderStrikeStatus(message, status)) {
+					const Ability ability = status.tool == net::CommanderToolUse::OrbitalStrike ? Ability::OrbitalStrike : Ability::Artillery;
+					const net::RemotePlayer* me = client.world().player(client.world().localPlayer());
+					const auto pending = pendingStrikes.find(ability);
+					const bool matches = pending != pendingStrikes.end() && me && pending->second.team == me->team
+						&& (!status.accepted || (pending->second.x == status.target.x && pending->second.z == status.target.z));
+					const int squad = matches ? pending->second.squad : -1;
+					if (matches) {
+						pendingStrikes.erase(pending);
+					}
+					if (me && me->commander) {
+						const int kind = ability == Ability::OrbitalStrike ? 1 : 0;
+						if (status.accepted) {
+							round.noteCommanderStrikeAccepted(me->team, ability);
+							if (matches && g_hudSound) {
+								g_hudSound("mapAction");
+							}
+							if (squad >= 0) {
+								acceptJoinedRequest(client, me->team, squad, kind);
+							}
+						} else if (matches) {
+							const std::string tool = dice::hfe::menu::SquadRequests::toolName(kind);
+							round.hearRadio(me->id, 2, tool + (squad >= 0 ? "_unavailable" : "_in_use"));
+						}
+					}
+					continue;
+				}
 				if (message.category == 2 && message.id == 0x23) {
 					offers.push_back(message);
 				}
@@ -11535,7 +11587,8 @@ int runGame(Options& options, Session& session)
 			return shownCamera().cockpit(cockpit) ? cockpit.vehicle : 0;
 		};
 		// Inside a vehicle in first person its cockpit geometry (0x00612880).
-		sources.geometryFor = [&shownCamera, &round, &objects](uint32_t object, const std::string& source, int& geometry, int& lod) {
+		sources.geometryFor = [&shownCamera, &round, &objects](uint32_t object, const std::string& source,
+			bool playerView, int& geometry, int& lod) {
 			// A kit on the ground: its template's geometry.dropGeom.
 			const world::Object* kit = round.isDroppedKit(object) ? objects.find(object) : nullptr;
 			if (kit && kit->objectTemplate()) {
@@ -11570,7 +11623,7 @@ int runGame(Options& options, Session& session)
 				return true;
 			}
 			PlayerCamera::Cockpit cockpit;
-			if (!shownCamera().cockpit(cockpit, object) || !PlayerCamera::cockpitCovers(cockpit, source)) {
+			if (!playerView || !shownCamera().cockpit(cockpit, object) || !PlayerCamera::cockpitCovers(cockpit, source)) {
 				return false;
 			}
 			geometry = cockpit.subGeometry;
@@ -11826,13 +11879,19 @@ int runGame(Options& options, Session& session)
 				}
 				return true;
 			};
-			viewer.onPlayerInput = [&round, &session, &scoreboardHeld, &options, &playerCamera, &remoteLook, &prediction, lastAimPitch = 0.0f,
+			viewer.onPlayerInput = [&round, &session, &scoreboardHeld, &options, &playerCamera, &remoteLook, &prediction,
+										&commanderScreen, &commanderKeyWas, &hudPlayer, &hudLocal, lastAimPitch = 0.0f,
 										toggleCameraWas = false, cameraWas = 0, autoReloadTick = 0, stance = ProneToggle{},
 										stanceSteps = 0u](const ViewerOptions::PlayerInput& raw) mutable {
 				scoreboardHeld = options.scoreboard || raw.scoreboard;
 				if (!session.client) {
 					return;
 				}
+				if (raw.commanderScreen && !commanderKeyWas) {
+					game::GameWorld::PlayerInfo me;
+					commanderScreen = !commanderScreen && hudPlayer(hudLocal(), me) && me.commander;
+				}
+				commanderKeyWas = raw.commanderScreen;
 				ViewerOptions::PlayerInput in = raw;
 				itemListInput(in); // the HUD's pass first (0x00755d50)
 				// The look as we turn it (the server's angles lag behind).
@@ -11906,9 +11965,21 @@ int runGame(Options& options, Session& session)
 				session.client->setInput(net::playerInputFrom(input, lastAimPitch));
 				lastAimPitch = input.aimPitch;
 			};
-			viewer.wantsPointer = [&session] { return g_deploymentOpen || (session.client && !session.client->world().hasControlObject()); };
-			viewer.onClick = [&session, &hudManager](float x, float y) {
+			viewer.wantsPointer = [&session, &commanderScreen] {
+				return commanderScreen || g_deploymentOpen || (session.client && !session.client->world().hasControlObject());
+			};
+			viewer.onClick = [&session, &hudManager, &commanderScreen, &commanderClick, &mapMenuPoint](float x, float y) {
 				if (!session.client) {
+					return;
+				}
+				if (commanderScreen) {
+					if (g_mapMenu != 0) {
+						hudManager.click(x, y);
+						g_mapMenu = 0;
+						mapMenuPoint.reset();
+					} else if (!commanderClick(x, y)) {
+						hudManager.click(x, y);
+					}
 					return;
 				}
 				const int point = hudManager.mapMarkerAt(x, y);
@@ -11930,7 +12001,11 @@ int runGame(Options& options, Session& session)
 			};
 			// The right button's alternate commands and the pointer's moves
 			// (the roses' mouse-over) as in a local round.
-			viewer.onRightClick = [&hudManager](float x, float y) { hudManager.click(x, y, true); };
+			viewer.onRightClick = [&hudManager, &commanderScreen, &mapRightClick](float x, float y) {
+				if (!commanderScreen || !mapRightClick(x, y)) {
+					hudManager.click(x, y, true);
+				}
+			};
 			viewer.onRelease = [&hudManager, &kitMenu](float x, float y) {
 				hudManager.release(x, y); // the kit screen's drop slots
 				kitMenu.endDrag();
