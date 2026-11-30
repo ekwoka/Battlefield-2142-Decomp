@@ -2862,6 +2862,7 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 			if (!bot.hasGoal || bot.goalOrder != -1 || horizontal2(bot.goal - at) > 0.01f) {
 				bot.goalAt = m_time;
 				bot.goalReached = false;
+				bot.orderChanged = true; // a new order object's +4 (0x1008b471 / 0x1008b012 / 0x1008aeb2)
 			}
 			bot.goal = bot.orderPosition = at;
 			bot.vehicleApproach = false;
@@ -2883,6 +2884,7 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 			if (!bot.hasGoal || bot.goalOrder != -1 || horizontal2(bot.goal - at) > 0.01f) {
 				bot.goalAt = m_time;
 				bot.goalReached = false;
+				bot.orderChanged = true; // a new order object's +4 (0x1008b471 / 0x1008b012 / 0x1008aeb2)
 			}
 			bot.goal = bot.orderPosition = at;
 			bot.vehicleApproach = false;
@@ -3156,6 +3158,7 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 	bot.goalAt = m_time;
 	bot.goalReached = false;
 	bot.hasGoal = true;
+	bot.orderChanged = true; // the order object's +4
 	if (!point) {
 		bot.goal = orderAt; // an order off the areas: its point (and radius)
 		return;
@@ -3260,6 +3263,114 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 	}
 }
 
+// A behaviour's re-pick flag as its urgency (BB vtable slot 9) writes it,
+// the BB's per-bot +0x18 byte. The urgencies that write one:
+//   - a choice that changed (compared with the per-bot store +8, setne) or
+//     was dropped (the pattern still held one, its slot 8): BBChange
+//     (0x1006d45e, 0x1006c797), BBChangeLandingCraft (0x1006fa3f,
+//     0x1006f4a0, 0x1006fb54, 0x1006fbdb), BBAmmoAssist (0x10072304,
+//     0x10072215), BBRevive (0x10082d50, 0x10082c37), BBAvoid (0x10065173,
+//     0x100650aa);
+//   - BBMoveTo: with an urgency the order's changed mark (0x10066c88), else
+//     whether it held a goal (0x10066c42);
+//   - BBFire / BBFire3d: no kept target (bot.forcePick);
+//   - the rest only on an early exit from a non-zero urgency (MedicAssist
+//     0x100702fb, RepairVehicle 0x10073414, BridgeRepair 0x100846ce, Flee
+//     0x10085c7b, DefuseMines 0x10086900), which the urgency's drop to 0
+//     already picks anew on (urgencyChanged).
+// BBMedicAssist writes no flag for a new target (only BBAmmoAssist does).
+bool BotManager::repickFlag(Bot& bot, const ai::BehaviourSetup& behaviour, float urgencyNow, size_t index)
+{
+	const std::string& p = behaviour.pattern;
+	int64_t& stored = bot.arbitration.choice[index];
+	const auto keyed = [&](int64_t key) {
+		const int64_t now = urgencyNow > 0 ? key : ai::Arbitration::kNoChoice;
+		const bool changed = now != stored;
+		stored = now;
+		return changed;
+	};
+	if (p.rfind("BBPFire", 0) == 0 || p == "BBPHeliFire3d") {
+		return bot.forcePick;
+	}
+	if (p == "BBPChange" || p == "BBPChangeLandingCraft") {
+		return keyed((static_cast<int64_t>(bot.vehicleTarget) << 8) | static_cast<int64_t>(bot.seatTarget + 2));
+	}
+	if (p == "BBPAmmoAssist") {
+		return keyed(bot.assistTarget);
+	}
+	if (p == "BBPRevive") {
+		return keyed(bot.target);
+	}
+	if (p.rfind("BBPAvoidCollision", 0) == 0) {
+		return keyed(bot.avoidObject);
+	}
+	if (p.rfind("BBPGotoWaypoint", 0) == 0) {
+		if (urgencyNow > 0) {
+			stored = 1;
+			return bot.orderChanged;
+		}
+		const bool held = stored != ai::Arbitration::kNoChoice;
+		stored = ai::Arbitration::kNoChoice;
+		return held;
+	}
+	return false;
+}
+
+// After a pick, the winner's plan (0x100cd090 -> its pattern's maker): a
+// maker keeps the running plan when it is its own (+0x10), unfinished and
+// for the same choice (+0x20), else builds a new one. What a new plan
+// starts afresh here:
+//   - BBPAvoidCollision* (0x10065360, 0x10065dd0, 0x10066440) build anew
+//     on every pick: a new spot to step to;
+//   - BBPChange / BBPChangeLandingCraft: the get-in plan's req_pickup is a
+//     radio statement of each new plan (0x1006ef2b: type 2, channel 6);
+//   - BBPRevive: a new crouch-then-fire (0x100dda20, its press not made);
+//   - BBPGotoWaypoint*: a new plan looks at the goal (the Turn,
+//     0x100d0fc0); its own running plan, on the order's changed mark
+//     (cleared, 0x10066e40), is kept while the new goal lies within 4 x
+//     the squad member's speed (its +0x30, 0x100bf500; 0x10116448 = 4) of
+//     the plan's (0x10066f1e..0x10066f5a), else built anew with a Turn
+//     (0x10067063). A new plan of its own leaves the mark set (the fresh
+//     plan's path, 0x1006720f, doesn't clear it): the next think picks
+//     again and keeps it.
+void BotManager::newPlan(Bot& bot, const GameWorld::PlayerInfo& self, const std::string& lastPattern, bool planDone, int64_t choice)
+{
+	const std::string& p = bot.pattern;
+	const bool own = p == lastPattern && !planDone;
+	if (p.rfind("BBPAvoidCollision", 0) == 0) {
+		bot.avoidUntil = -1e9f;
+	} else if (p == "BBPChange" || p == "BBPChangeLandingCraft") {
+		if (!own || choice != bot.changePlanKey) {
+			bot.pickupAsked = false;
+		}
+		bot.changePlanKey = choice;
+	} else if (p == "BBPRevive") {
+		// Its own choice (bot.target is Fire's too, written in the same think).
+		if (!own || choice != bot.revivePlanBody) {
+			bot.reviveShock = false;
+		}
+		bot.revivePlanBody = choice;
+	} else if (p.rfind("BBPGotoWaypoint", 0) == 0) {
+		if (!own) {
+			bot.look.pattern.clear();
+			bot.turnGoal = bot.goal;
+		} else if (bot.orderChanged) {
+			bot.orderChanged = false;
+			float speed = 0;
+			if (auto squad = m_squads.find({self.team, self.squad}); squad != m_squads.end()) {
+				if (const SquadMember* member = memberOf(squad->second, self.id)) {
+					speed = member->speed;
+				}
+			}
+			const float keep = 4 * speed;
+			if (horizontal2(bot.goal - bot.turnGoal) > keep * keep) {
+				bot.look.pattern.clear();
+				bot.turnGoal = bot.goal;
+			}
+		}
+	}
+}
+
 // Bot::think (0x10099280): the weights, the urgencies of the behaviours
 // weighted above 0 (in the order of their priority levels; a behaviour
 // not evaluated keeps its last urgency, as the BBs store them per bot),
@@ -3286,6 +3397,8 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 	const std::vector<float> weights = ai::behaviourWeights(setup.behaviours, bot.arbitration, sinceLast,
 		personality != m_settings.modifiers.end() ? personality->second : standard, m_settings.modifiers, m_settings.curves);
 	bot.arbitration.urgency.resize(setup.behaviours.size(), 0.0f);
+	bot.arbitration.force.resize(setup.behaviours.size(), 0);
+	bot.arbitration.choice.resize(setup.behaviours.size(), ai::Arbitration::kNoChoice);
 	// Lower priority values first (bot+0x68: a list per level).
 	std::vector<size_t> order(setup.behaviours.size());
 	for (size_t i = 0; i < order.size(); ++i) {
@@ -3299,9 +3412,13 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 			defaultIndex = static_cast<int>(i);
 		}
 		if (weights[i] > 0) {
+			bot.forcePick = false;
 			bot.arbitration.urgency[i] = urgency(bot, setup.behaviours[i], weights[i], self, players);
+			bot.arbitration.force[i] = repickFlag(bot, setup.behaviours[i], bot.arbitration.urgency[i], i);
 		}
 	}
+	const std::string lastPattern = bot.pattern;
+	const bool planDone = bot.arbitration.replan;
 	const int running = ai::arbitrate(bot.arbitration, defaultIndex);
 	bot.behaviour = running >= 0 ? setup.behaviours[static_cast<size_t>(running)].name : setup.defaultBehaviour;
 	const bool wasIdle = bot.pattern.rfind("BBPIdle", 0) == 0;
@@ -3309,6 +3426,9 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 	if (const bool idle = bot.pattern.rfind("BBPIdle", 0) == 0; idle != wasIdle) {
 		// The Idle statement made (0x100d2830) or freed (0x100d28a0).
 		++(idle ? bot.idleStarts : bot.idleEnds);
+	}
+	if (bot.arbitration.picked && running >= 0) {
+		newPlan(bot, self, lastPattern, planDone, bot.arbitration.choice[static_cast<size_t>(running)]);
 	}
 	if (bot.pattern.rfind("BBPFire", 0) != 0) {
 		// The fire plan's end (AIDLL 0x100d4e20: vt+0x20c(0), vt+0x254(0)).
@@ -4313,6 +4433,7 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 	}
 	const float forward = gunning ? self.yaw + gunYaw : self.yaw;
 	float bestScore = 0, currentScore = 0;
+	bool seen = false;
 	int bestTarget = -1, bestSlot = 0;
 	for (const Known& known : bot.known) {
 		if (!known.everSeen) {
@@ -4404,6 +4525,7 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 		const float score = std::max(0.0f, 1 - distance / (1.2f * maxRange)) * best * freshness * 5 * threat(known.player);
 		if (known.player == bot.target) {
 			currentScore = score;
+			seen = true; // 0x1007719c / 0x100771e7: the current target among the candidates
 		}
 		if (score > bestScore) {
 			bestScore = score;
@@ -4411,12 +4533,16 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 			bestSlot = slot;
 		}
 	}
+	// The re-pick flag: no target kept (0x100773bf, 0x100773f5).
+	bot.forcePick = true;
 	if (bestScore <= 0) {
+		bot.forcePick = !seen;
 		bot.target = -1;
 		bot.planTarget = -1;
 		return 0;
 	}
 	if (bot.target >= 0 && currentScore > 0 && bestScore <= currentScore * 1.2f) {
+		bot.forcePick = false;
 		// Keep the current target, with the weapon that scores best on it
 		// (a sentry detonator scores nothing once its drone is out).
 		if (bestTarget == bot.target) {
@@ -5794,6 +5920,7 @@ float BotManager::fire3dUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 		return threat(other->id) * (m_settings.aiTemplates.empty() ? score : score * fire3dUnitScale(units[static_cast<size_t>(ownType)]));
 	};
 	float best = 0, currentScore = 0;
+	bool seen = false;
 	int bestTarget = -1;
 	bool currentInMemory = false;
 	for (const Known& known : bot.known) {
@@ -5840,6 +5967,7 @@ float BotManager::fire3dUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 			const float score = scoreOf(&other, at, 1.0f, alertAt);
 			if (other.id == bot.target) {
 				currentScore = score;
+				seen = true;
 			}
 			if (score > best) {
 				best = score;
@@ -5858,10 +5986,13 @@ float BotManager::fire3dUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 			bot.known.push_back(k);
 		}
 	}
+	// The re-pick flag: no target kept (0x1007ea09, 0x1007ea70).
 	if (best <= 0) {
+		bot.forcePick = !seen;
 		bot.target = -1;
 		return 0;
 	}
+	bot.forcePick = !(bot.target >= 0 && currentScore > 0 && best <= currentScore * 1.2f);
 	if (!(bot.target >= 0 && currentScore > 0 && best <= currentScore * 1.2f)) {
 		if (bestTarget != bot.target) {
 			bot.targetAcquired = m_time;
@@ -6618,6 +6749,7 @@ float BotManager::avoidUrgency(Bot& bot, const GameWorld::PlayerInfo& self, floa
 				if (100 > best) {
 					best = 100;
 					bot.avoidStatic = true;
+					bot.avoidObject = v.object;
 					bot.avoidFrom = v.position;
 					bot.avoidFor = std::max(1.0f, (reach - distance) * 0.2f + 0.5f);
 				}
@@ -6651,6 +6783,7 @@ float BotManager::avoidUrgency(Bot& bot, const GameWorld::PlayerInfo& self, floa
 		if (score > best) {
 			best = score;
 			bot.avoidStatic = false;
+			bot.avoidObject = v.object;
 			bot.avoidFrom = v.position;
 			bot.avoidVelocity = horizontal2(v.velocity) > 0 ? v.velocity : v.forward;
 			bot.avoidFor = hit;
@@ -6667,6 +6800,7 @@ float BotManager::avoidUrgency(Bot& bot, const GameWorld::PlayerInfo& self, floa
 	if (left > 0) {
 		bot.avoidGrenade = true;
 		bot.avoidStatic = true;
+		bot.avoidObject = -1; // the avoided object -1
 		bot.avoidFrom = bot.grenadeAt;
 		bot.avoidFor = left;
 		return 1000;

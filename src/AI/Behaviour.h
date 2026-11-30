@@ -22,6 +22,8 @@
 // or went from 0 to non-zero or back (0x100f7030 with 0x100ccdd0).
 #pragma once
 
+#include <climits>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -70,6 +72,17 @@ struct Arbitration {
 	bool replan = true;             // Bot +0x10: the next think picks anew
 	std::vector<float> latched;     // urgencies as of the last pick (the BB's per-bot +0x1c: 0x100ccd50, latched by 0x100ccd70)
 	std::vector<float> urgency;     // as computed this think (+0x10: 0x100ccd30; the BB base's destructor 0x100cccf0)
+	// Each behaviour's per-bot re-pick flag (the BB's +0x18 byte, read by
+	// slot 0x10 0x100ccdb0): its urgency set it this think (a new or
+	// dropped choice, see BotManager::think); any set one makes the
+	// arbiter pick anew (0x100f7030). The per-bot reset (slot 8,
+	// 0x100ccee0) sets it.
+	std::vector<char> force;
+	// Each behaviour's choice as of its last urgency (the BB's per-bot
+	// +8 store), kNoChoice for none.
+	std::vector<int64_t> choice;
+	static constexpr int64_t kNoChoice = INT64_MIN;
+	bool picked = false;            // the last arbitrate picked anew
 };
 
 // Weights for this think (above); `personality` and the inhibitor sets
@@ -79,7 +92,8 @@ std::vector<float> behaviourWeights(const std::vector<BehaviourSetup>& set, cons
 	const std::map<std::string, UrgencyCurve>& curves);
 
 // Whether the arbiter picks anew: the flag, or an urgency that changed
-// (0x100ccdd0 with 0.87 and 1.15).
+// (0x100ccdd0 with 0.87 and 1.15). A behaviour's re-pick flag (force)
+// also picks anew (0x100f7030: slot 0x14, then slot 0x10).
 bool urgencyChanged(float latched, float now, float low = 0.87f, float high = 1.15f);
 
 // Picks (latching the urgencies) when needed; returns the running index.
