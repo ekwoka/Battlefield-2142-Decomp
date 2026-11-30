@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace dice::hfe::render {
 
@@ -76,10 +78,26 @@ std::unique_ptr<GpuContext> GpuContext::create(SDL_Window* window, std::string& 
 		}
 		context->m_window = window;
 		context->m_colorFormat = SDL_GetGPUSwapchainTextureFormat(context->m_device, window);
-		// Which backend a slow machine runs (with BF2142_FRAME_STATS): nothing sets the
-		// swapchain's parameters, so SDL's defaults.
-		if (FrameStats::get().enabled()) {
-			std::printf("gpu: driver %s, present mode vsync (default), mailbox %s\n", SDL_GetGPUDeviceDriver(context->m_device),
+		// Which backend a slow machine runs (with BF2142_FRAME_STATS): the swapchain keeps
+		// SDL's defaults, vsync, unless BF2142_NO_VSYNC is set (not empty or 0), for measuring a frame's
+		// cost under the refresh interval: immediate, else mailbox, else vsync after all.
+		const char* presentMode = "vsync (default)";
+		const char* noVsync = std::getenv("BF2142_NO_VSYNC");
+		const bool askedNoVsync = noVsync && *noVsync && std::strcmp(noVsync, "0") != 0;
+		if (askedNoVsync) {
+			presentMode = "vsync (BF2142_NO_VSYNC: neither immediate nor mailbox supported)";
+			for (const auto& [mode, name] : {std::pair {SDL_GPU_PRESENTMODE_IMMEDIATE, "immediate (BF2142_NO_VSYNC)"},
+					 std::pair {SDL_GPU_PRESENTMODE_MAILBOX, "mailbox (BF2142_NO_VSYNC)"}}) {
+				if (SDL_WindowSupportsGPUPresentMode(context->m_device, window, mode)
+					&& SDL_SetGPUSwapchainParameters(context->m_device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode)) {
+					presentMode = name;
+					context->m_colorFormat = SDL_GetGPUSwapchainTextureFormat(context->m_device, window);
+					break;
+				}
+			}
+		}
+		if (askedNoVsync || FrameStats::get().enabled()) {
+			std::printf("gpu: driver %s, present mode %s, mailbox %s\n", SDL_GetGPUDeviceDriver(context->m_device), presentMode,
 				SDL_WindowSupportsGPUPresentMode(context->m_device, window, SDL_GPU_PRESENTMODE_MAILBOX) ? "supported" : "unsupported");
 		}
 	}
