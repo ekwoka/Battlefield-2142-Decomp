@@ -1676,11 +1676,15 @@ public:
 	// An armour's effect levels as its percent falls (0x00654730, the
 	// percent ceil(hit points / maxHitPoints x 100), of wreckHitPoints
 	// below 0): `levels` highest first, `before` and `now` the percents,
-	// `current` the group running (0: none). Stop: the hit points are above
-	// every level (the group running stops, none starts); Start `group`:
-	// a level was passed on the way down and the lowest at or above `now`
-	// differs from `current`.
+	// `current` the group running (kNoArmorEffect: none). Stop: the hit
+	// points are above every level (the group running stops, none starts);
+	// Start `group`: a level was passed on the way down and the lowest at
+	// or above `now` differs from `current`.
 	enum class ArmorEffectStep { Keep, Stop, Start };
+	// No group started. Retail keeps the group's pointer (+0x184, null for
+	// none; 0x006549a0), so a level-0 group (a wreck's explosion) is never
+	// taken for none.
+	static constexpr int kNoArmorEffect = std::numeric_limits<int>::min();
 	static ArmorEffectStep armorEffectStep(const std::vector<int>& levels, int before, int now, int current, int& group);
 	static int armorPercent(float hitPoints, float maxHitPoints, float wreckHitPoints);
 	// Whether a hit is "spectacular" (0x006525f0, called by the armour's
@@ -2727,7 +2731,7 @@ public:
 		// The wreck's end (0x00652380): the armour drains below 0 towards
 		// -wreckHitPoints; the explosions at their levels (addArmorEffect);
 		// ECGameLogicGLTitanCoreExplosion (event 0x14) at -38 %.
-		int effectLevel = 0;      // the armour effect group last started (0: none)
+		int effectLevel = kNoArmorEffect; // the armour effect group last started
 		bool coreExplosion = false;
 		// Its name tag's data (the Nametag component, object +0x8c):
 		// nametag.healthActivationLevel (template +0x24, 100 by default,
@@ -3343,7 +3347,7 @@ private:
 			// cell's id): e_healing_node at 99, e_titan_consol at 0 and
 			// e_bluespark_loop at -1.
 			float effectHitPoints = 0;
-			int effectLevel = 0;
+			int effectLevel = kNoArmorEffect;
 			bool effectsAttached = false, effectsSeen = false;
 			bool synced = false; // a joined client's: its hit points from the host (setRemoteRepairCells)
 		};
@@ -3374,7 +3378,7 @@ private:
 		// points last seen (+0x254), the level started (+0x184), the last
 		// damage's spectacular flag (+0x250) and whether some follow it.
 		float effectHitPoints = 0;
-		int effectLevel = 0;
+		int effectLevel = kNoArmorEffect;
 		bool spectacular = false;
 		bool effectsAttached = false;
 		bool effectsSeen = false; // effectHitPoints set (its first look: the template's armor.hitPoints)
@@ -3620,7 +3624,7 @@ private:
 	static constexpr uint32_t kArmorEffectTag = 0x7d000000u;
 	struct StaticArmorState {
 		float hitPoints = 0;
-		int level = 0;
+		int level = kNoArmorEffect;
 		bool attached = false;
 		bool seen = false;
 	};
@@ -5290,7 +5294,7 @@ private:
 		};
 		std::vector<ArmorEffect> effects;
 		float effectHitPoints = 0;
-		int effectLevel = 0;
+		int effectLevel = kNoArmorEffect;
 	};
 	// A Titan mesh's collision LOD as a candidate of its own (Titan::
 	// vehicleParts).

@@ -1849,7 +1849,7 @@ GameWorld::ArmorEffectStep GameWorld::armorEffectStep(const std::vector<int>& le
 		return ArmorEffectStep::Keep;
 	}
 	if (levels.front() < now) {
-		return current != 0 ? ArmorEffectStep::Stop : ArmorEffectStep::Keep;
+		return current != kNoArmorEffect ? ArmorEffectStep::Stop : ArmorEffectStep::Keep;
 	}
 	int lowest = levels.front();
 	bool passed = false;
@@ -1944,7 +1944,7 @@ void GameWorld::armorEffectsAfter(const ArmorEffectList& list, ArmorEffectState 
 	if (state.attached) {
 		stopArmorEffects(anchor);
 	}
-	state.level = 0;
+	state.level = kNoArmorEffect;
 	if (step == ArmorEffectStep::Stop) {
 		return;
 	}
