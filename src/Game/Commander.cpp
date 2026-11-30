@@ -692,21 +692,6 @@ bool GameWorld::uavArea(int team, physics::Vec3& at, float& radius) const
 
 bool GameWorld::satelliteScanActive(int team) const { return abilityState(team, CommanderAbility::Satellite).active; }
 
-std::vector<int> GameWorld::scannedPlayers(int viewer) const
-{
-	std::vector<int> players;
-	const Player* p = findPlayer(viewer);
-	if (!p || (p->team != 1 && p->team != 2) || commander(p->team) != viewer || !satelliteScanActive(p->team)) {
-		return players;
-	}
-	for (const auto& owned : m_players) {
-		if (owned->alive && owned->team != p->team && (owned->team == 1 || owned->team == 2)) {
-			players.push_back(owned->id);
-		}
-	}
-	return players;
-}
-
 std::vector<uint32_t> GameWorld::supplyCrates() const
 {
 	std::vector<uint32_t> objects;

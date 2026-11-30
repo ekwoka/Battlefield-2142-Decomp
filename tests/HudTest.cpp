@@ -1255,6 +1255,34 @@ TEST(Hud_CommanderMapSatelliteSweep)
 	CHECK(!sweep());
 }
 
+TEST(Hud_CommanderSatelliteContactsCrossFadeAndStayPrivate)
+{
+	hud::HudManager manager(nullptr);
+	manager.setMap("map.dds", -300, -300, 600, 600);
+	std::vector<hud::HudManager::SatelliteTarget> targets {{1, -130, 20}, {2, 230, -100}};
+	std::vector<hud::HudManager::MapMarker> marks;
+	const auto sample = [&](int team, double now, std::optional<float> progress) {
+		manager.setSatelliteSweep(progress);
+		marks.clear();
+		return manager.appendSatelliteContacts(marks, team, now, targets);
+	};
+	CHECK(!sample(2, 0, 0.0f) && marks.empty());
+	CHECK(!sample(2, 1, 0.2f) && marks.empty()); // line at -150
+	CHECK(sample(2, 2, 0.3f) && marks.size() == 1);
+	if (marks.size() == 1) {
+		CHECK(marks[0].texture == "Ingame/Player/Icons/Minimap/mini_SatelliteObject.dds");
+		CHECK(marks[0].x == -130 && marks[0].z == 20 && marks[0].size == 16 && marks[0].id == -1);
+		CHECK(marks[0].color[0] == 1 && marks[0].color[1] == 0 && marks[0].color[2] == 0 && marks[0].color[3] == 1);
+	}
+	targets[0].z = 40;
+	CHECK(!sample(2, 2.1, 0.3f) && marks.size() == 1 && marks[0].z == 40);
+	CHECK(sample(2, 8, 0.8f) && marks.size() == 2); // skipped frames still cross
+	CHECK(!sample(2, 10, 0.9f) && marks.size() == 2 && marks[0].color[3] == 0.5f);
+	CHECK(!sample(2, 11, std::nullopt) && marks.size() == 1 && marks[0].x == 230);
+	CHECK(!sample(0, 11.2, std::nullopt) && marks.empty()); // command lost
+	CHECK(!sample(2, 11.3, std::nullopt) && marks.empty()); // no stale contacts
+}
+
 // A picture without a texture is a fill in its colour (the commander
 // screen's black borders); setPictureNodeCenterPoint's point (about the
 // screen's centre) is the rotation's pivot.

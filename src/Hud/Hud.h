@@ -290,6 +290,13 @@ public:
 	const std::string& mapLayer() const { return m_mapLayer; }
 	void setMapMarkers(std::vector<MapMarker> markers) { m_mapMarkers = std::move(markers); }
 	void setSatelliteSweep(std::optional<float> progress) { m_satelliteSweep = progress; }
+	bool satelliteSweepActive() const { return m_satelliteSweep.has_value(); }
+	struct SatelliteTarget {
+		uint32_t object;
+		float x, z;
+	};
+	bool appendSatelliteContacts(std::vector<MapMarker>& markers, int commanderTeam, double now,
+		const std::vector<SatelliteTarget>& targets);
 	struct UavTarget {
 		uint32_t object;
 		MapMarker marker;
@@ -537,6 +544,9 @@ private:
 	float m_mapFocus[2] = {0, 0};
 	std::vector<MapMarker> m_mapMarkers;
 	std::optional<float> m_satelliteSweep;
+	std::optional<float> m_previousSatelliteSweep;
+	std::map<uint32_t, double> m_satelliteContacts;
+	int m_satelliteTeam = 0;
 	std::map<uint32_t, double> m_uavContacts;
 	int m_uavTeam = 0;
 	struct Hit {

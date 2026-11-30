@@ -2507,10 +2507,6 @@ public:
 	// The team's UAV while it is up: where, and how far it reveals.
 	bool uavArea(int team, physics::Vec3& at, float& radius) const;
 	bool satelliteScanActive(int team) const;
-	// The enemies a running satellite scan shows: to the team's commander
-	// only (0x0057dc90), empty for anyone else. (revealedPlayers holds the
-	// UAV's and the drones' for the whole team.)
-	std::vector<int> scannedPlayers(int viewer) const;
 	// Strikes on their way, for the HUD and the map.
 	struct Strike {
 		CommanderAbility ability;
