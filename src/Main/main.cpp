@@ -5617,6 +5617,7 @@ int runGame(Options& options, Session& session)
 		// order.
 		dice::hfe::menu::SquadRequests squadRequests(round);
 		bool uavWasUp = false;
+		int uavTeam = 0; // the team whose UAV uavWasUp watched
 		struct OrderMarker {
 			int kind = -1;
 			physics::Vec3 at;
@@ -11811,13 +11812,19 @@ int runGame(Options& options, Session& session)
 				// The minimap's UAV (0x00788600): its time run out or its
 				// asset gone, the local player hears "uav_offline" (game
 				// slot 0x58).
+				// Retail arms this only from its own team's 2/0x29 (0x005a2570)
+				// and clears it silently (0x00753605): no myTeam() fallback, and
+				// a team change or an unknown local player says nothing.
 				physics::Vec3 uavAt;
 				float uavRadius = 0;
-				const bool uavUp = round.uavArea(myTeam(), uavAt, uavRadius);
-				if (uavWasUp && !uavUp) {
+				game::GameWorld::PlayerInfo me;
+				const int team = hudPlayer(hudLocal(), me) && (me.team == 1 || me.team == 2) ? me.team : 0;
+				const bool uavUp = team != 0 && round.uavArea(team, uavAt, uavRadius);
+				if (uavWasUp && !uavUp && team == uavTeam) {
 					round.hearRadio(round.localPlayer(), 1, "uav_offline");
 				}
 				uavWasUp = uavUp;
+				uavTeam = team;
 			}
 			{
 				// The squad's orders in the world (the order object
