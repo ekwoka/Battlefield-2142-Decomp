@@ -10204,7 +10204,13 @@ TEST(Vehicles_WalkerRocketWireFollowsTheSeatCamera)
 			const physics::Vec3 eye {sight.position[0], sight.position[1], sight.position[2]};
 			const float sx = std::sin(sight.yaw), sz = std::cos(sight.yaw);
 			float off = 0, out = 0;
+			// A chase view drawn from behind and above, looking 15 degrees down at
+			// the walker (the first third-person camera): retail steers by the seat
+			// Camera object (0x005e2e20, slot 0x78), so the rockets don't dive.
+			const float down = 15 * 3.14159265f / 180;
+			const physics::Vec3 chase {std::sin(sight.yaw) * std::cos(down), -std::sin(down), std::cos(sight.yaw) * std::cos(down)};
 			for (int i = 0; i < 30; ++i) {
+				g.world->setCamera(eye - physics::Vec3 {std::sin(sight.yaw), 0, std::cos(sight.yaw)} * 10 + physics::Vec3 {0, 4, 0}, chase);
 				g.world->setPlayerInput(aim);
 				g.world->tick(dt);
 				for (const auto& p : g.world->projectiles()) {
@@ -10216,7 +10222,7 @@ TEST(Vehicles_WalkerRocketWireFollowsTheSeatCamera)
 			}
 			std::fprintf(stderr, "  %s %s rocket: sight yaw %.1f, %.0f m out, %.1f m off the camera line\n", mod, walker,
 				sight.yaw * 180 / 3.14159265f, out, off);
-			CHECK(out > 30);
+			CHECK(out > 85);
 			// The pods' rounds cross the line as the follow ends (0.35 s): turned, they
 			// end where an untouched walker's do.
 			if (!turned) straight = off;
