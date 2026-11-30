@@ -698,7 +698,10 @@ const LevelRenderer::GpuMesh* LevelRenderer::mesh(const LevelSources& sources, c
 		submesh.blended = material.alphaMode == 1 || submesh.glow;
 		submesh.additive = submesh.glow || (submesh.blended && geometry->hasAdditiveAlpha);
 		gpuMesh->glow = gpuMesh->glow || submesh.glow;
-		if (submesh.additive) {
+		// Every alpha-mode-1 material scrolls, blended or added (RendDX9
+		// 0x100c3880 / 0x100c5030 copy the template's +0x26c/+0x270 for
+		// mode 1 whatever hasAdditiveAlpha): the motion mine bait's layer.
+		if (material.alphaMode == 1) {
 			submesh.uvScroll[0] = geometry->simpleUVTranslation[0];
 			submesh.uvScroll[1] = geometry->simpleUVTranslation[1];
 		}
@@ -2558,7 +2561,14 @@ void LevelRenderer::syncPlaced(const TickBlend& blend)
 		}
 		const std::string& geometry = placed.objectTemplate->geometry();
 		const size_t before = m_stats.meshes;
-		const GpuMesh* gpuMesh = mesh(*m_sources, geometry);
+		// A geometry the mesh lacks leaves the render object's 0 (the
+		// setter 0x100c3260 ignores an index past the count).
+		int geometryIndex = placed.geometryIndex;
+		const GpuMesh* gpuMesh = mesh(*m_sources, geometry, geometryIndex);
+		if (!gpuMesh && geometryIndex > 0) {
+			geometryIndex = 0;
+			gpuMesh = mesh(*m_sources, geometry, geometryIndex);
+		}
 		uploaded = uploaded || m_stats.meshes != before;
 		if (!gpuMesh) {
 			continue;
@@ -2585,6 +2595,7 @@ void LevelRenderer::syncPlaced(const TickBlend& blend)
 		}
 		instance.local = instance.world;
 		instance.geometry = geometry;
+		instance.shownGeometry = geometryIndex; // an explicit geometry keeps its LOD 0
 		instance.placed = true;
 		if (gpuMesh->bundled) {
 			auto parts = m_placedParts.find(placed.objectTemplate);
