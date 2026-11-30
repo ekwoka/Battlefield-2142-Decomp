@@ -121,15 +121,17 @@ bool urgencyChanged(float latched, float now, float low, float high)
 int arbitrate(Arbitration& state, int defaultIndex)
 {
 	state.latched.resize(state.urgency.size(), 0.0f);
+	state.force.resize(state.urgency.size(), 0);
 	bool pick = state.replan || state.running < 0;
 	for (size_t i = 0; i < state.urgency.size() && !pick; ++i) {
-		pick = urgencyChanged(state.latched[i], state.urgency[i]);
+		pick = urgencyChanged(state.latched[i], state.urgency[i]) || state.force[i];
 	}
+	state.picked = pick;
 	if (pick) {
 		float best = 0;
 		int chosen = -1;
 		for (size_t i = 0; i < state.urgency.size(); ++i) {
-			state.latched[i] = state.urgency[i];
+			state.latched[i] = state.urgency[i]; // the flags stay: only the next urgency rewrites them
 			if (state.urgency[i] > best) {
 				best = state.urgency[i];
 				chosen = static_cast<int>(i);

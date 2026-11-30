@@ -1514,6 +1514,22 @@ private:
 		bool orderRegoal = false;
 		int idlePassenger = -1;      // BBPIdle2d's +0xc: whom the driver waits for (0x1006b1f0)
 		bool pickupAsked = false;    // the get-in plan's +0x14: req_pickup said
+		// The behaviours' re-pick flags (Arbitration::force) as the running
+		// urgency sets them: Fire's when it keeps no target (0x100773bf,
+		// 0x100773f5; Fire3d 0x1007ea09, 0x1007ea70).
+		bool forcePick = false;
+		// Plans built anew on a pick (each pattern's maker, its slot 1 via
+		// 0x100cd090): the get-in plan's choice (BBPChange 0x1006dac0 keeps a
+		// plan whose +0x20 is its choice), the revive plan's body (0x10082f10),
+		// the goto plan's goal its Turn looked at (0x10066d80, 0x10067063).
+		int64_t changePlanKey = ai::Arbitration::kNoChoice;
+		int64_t revivePlanBody = ai::Arbitration::kNoChoice;
+		physics::Vec3 turnGoal;
+		// The order's changed mark (the order object's +4, bot vt+0x34): set
+		// with a new goal, cleared by the goto plan's maker when its own plan
+		// runs (0x10066e40).
+		bool orderChanged = false;
+		int64_t avoidObject = ai::Arbitration::kNoChoice; // the object Avoid avoids (its per-bot +8; -1 a grenade)
 		int pilotWeapon = -1;        // BBPHeliFire3d's +0x14: the pilot's weapon (0x100dd4a0)
 		// UseFlareOnMissileLock (0x100d1e80): armed (+0x28), its time (+0x20), the last lock reacted to.
 		bool flareArmed = false;
@@ -1600,6 +1616,8 @@ private:
 	void think(Bot& bot, const GameWorld::PlayerInfo& self, const std::vector<GameWorld::PlayerInfo>& players);
 	void act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& input, float seconds);
 	// Urgencies (BB slot 9) of the behaviours in the set.
+	bool repickFlag(Bot& bot, const ai::BehaviourSetup& behaviour, float urgencyNow, size_t index);
+	void newPlan(Bot& bot, const GameWorld::PlayerInfo& self, const std::string& lastPattern, bool planDone, int64_t choice);
 	float urgency(Bot& bot, const ai::BehaviourSetup& behaviour, float weight, const GameWorld::PlayerInfo& self,
 		const std::vector<GameWorld::PlayerInfo>& players);
 	float fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const std::vector<GameWorld::PlayerInfo>& players);

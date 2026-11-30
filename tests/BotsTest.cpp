@@ -59,6 +59,12 @@ struct BotManagerTestAccess {
 		return manager.seatValue(bot(manager, self.id), self, vehicle, 0, true);
 	}
 	static void time(BotManager& manager, float t) { manager.m_time = t; }
+	static bool repick(BotManager& manager, int id, const ai::BehaviourSetup& b, float u, size_t i) {
+		return manager.repickFlag(bot(manager, id), b, u, i);
+	}
+	static void newPlan(BotManager& manager, const GameWorld::PlayerInfo& self, const std::string& last, bool done, int64_t choice) {
+		manager.newPlan(bot(manager, self.id), self, last, done, choice);
+	}
 	static bool flare(BotManager& manager, const GameWorld::PlayerInfo& self) {
 		SoldierInput input;
 		manager.useFlareOnLock(bot(manager, self.id), self, input);
@@ -1162,6 +1168,114 @@ TEST(Bots_ArbiterHysteresis)
 	CHECK(ai::arbitrate(nothing, 2) == 2);
 	CHECK(ai::urgencyChanged(1, 0.87f) == false && ai::urgencyChanged(1, 0.86f) && ai::urgencyChanged(1, 1.16f));
 	CHECK(ai::urgencyChanged(0, 0) == false && ai::urgencyChanged(0, 0.1f) && ai::urgencyChanged(0.1f, 0));
+}
+
+// A behaviour's re-pick flag (the BB's +0x18, slot 0x10 0x100ccdb0) picks
+// anew within the hysteresis band (0x100f7030); the pick (0x100f6f10)
+// latches every urgency and leaves the flags to the next urgencies.
+TEST(Bots_ArbiterRepickFlag)
+{
+	ai::Arbitration state;
+	state.urgency = {0, 1.0f, 0.95f, 0};
+	CHECK(ai::arbitrate(state, 2) == 1 && state.picked);
+	state.urgency = {0, 0.9f, 1.0f, 0}; // both within [0.87, 1.15] of their latched values
+	CHECK(ai::arbitrate(state, 2) == 1 && !state.picked);
+	state.force = {0, 0, 1, 0};
+	CHECK(ai::arbitrate(state, 2) == 2 && state.picked && near(state.latched[1], 0.9f));
+	CHECK(ai::arbitrate(state, 2) == 2 && state.picked); // the flag stays until an urgency rewrites it
+	state.force = {0, 0, 0, 0};
+	CHECK(ai::arbitrate(state, 2) == 2 && !state.picked);
+}
+
+// The urgencies' flags and the plans built anew on a pick (each pattern's
+// maker through 0x100cd090).
+TEST(Bots_RepickFlagsAndNewPlans)
+{
+	Field field;
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	using BotManagerTestAccess = game::BotManagerTestAccess;
+	game::GameWorld::PlayerInfo self;
+	self.id = 7;
+	self.team = 2;
+	auto& bot = BotManagerTestAccess::bot(bots, self.id);
+	bot.arbitration.choice.assign(4, ai::Arbitration::kNoChoice);
+	ai::BehaviourSetup change, move, avoid, fire;
+	change.pattern = "BBPChange";
+	move.pattern = "BBPGotoWaypointInfantery";
+	avoid.pattern = "BBPAvoidCollisionInfantery";
+	fire.pattern = "BBPFireInfantery";
+	// BBChange: a new choice (0x1006d45e) or one dropped (0x1006c797).
+	bot.vehicleTarget = 40;
+	bot.seatTarget = -1;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, change, 5, 0));
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, change, 5, 0));
+	bot.vehicleTarget = 41;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, change, 5, 0));
+	CHECK(BotManagerTestAccess::repick(bots, self.id, change, 0, 0));
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, change, 0, 0));
+	// BBMoveTo: the order's changed mark while it has an urgency
+	// (0x10066c88), its goal dropped otherwise (0x10066c42).
+	bot.orderChanged = true;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, move, 1, 1));
+	bot.orderChanged = false;
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, move, 1, 1));
+	CHECK(BotManagerTestAccess::repick(bots, self.id, move, 0, 1));
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, move, 0, 1));
+	// BBAvoid: another object to avoid (0x10065173).
+	bot.avoidObject = 12;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, avoid, 100, 2));
+	bot.avoidObject = -1;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, avoid, 1000, 2));
+	// BBFire: what its urgency set (no kept target).
+	bot.forcePick = true;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, fire, 0, 3));
+	bot.forcePick = false;
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, fire, 50, 3));
+
+	// Avoid builds anew on every pick: a new spot to step to.
+	bot.pattern = avoid.pattern;
+	bot.avoidUntil = 100;
+	BotManagerTestAccess::newPlan(bots, self, avoid.pattern, false, 12);
+	CHECK(bot.avoidUntil < 0);
+	// The get-in plan: req_pickup again for a new choice or a new plan, not
+	// for its own plan kept.
+	bot.pattern = change.pattern;
+	bot.pickupAsked = true;
+	BotManagerTestAccess::newPlan(bots, self, "BBPIdleInfantery", false, 5);
+	CHECK(!bot.pickupAsked);
+	bot.pickupAsked = true;
+	BotManagerTestAccess::newPlan(bots, self, change.pattern, false, 5);
+	CHECK(bot.pickupAsked);
+	BotManagerTestAccess::newPlan(bots, self, change.pattern, false, 6);
+	CHECK(!bot.pickupAsked);
+	bot.pickupAsked = true;
+	BotManagerTestAccess::newPlan(bots, self, change.pattern, true, 6); // its plan done
+	CHECK(!bot.pickupAsked);
+	// Revive: a fresh crouch-then-fire for another body.
+	bot.pattern = "BBPRevive";
+	BotManagerTestAccess::newPlan(bots, self, "BBPRevive", false, 3);
+	bot.reviveShock = true;
+	bot.target = 9; // Fire's target, not Revive's body
+	BotManagerTestAccess::newPlan(bots, self, "BBPRevive", false, 3);
+	CHECK(bot.reviveShock);
+	BotManagerTestAccess::newPlan(bots, self, "BBPRevive", false, 4);
+	CHECK(!bot.reviveShock);
+	// MoveTo: a new plan looks at the goal; its own plan on a new order
+	// only when the goal moved past 4 x the member's speed (no squad: 0).
+	bot.pattern = move.pattern;
+	bot.goal = {10, 0, 0};
+	bot.look.pattern = move.pattern;
+	BotManagerTestAccess::newPlan(bots, self, "BBPIdleInfantery", false, 1);
+	CHECK(bot.look.pattern.empty() && bot.turnGoal.x == 10);
+	bot.look.pattern = move.pattern;
+	bot.orderChanged = true;
+	BotManagerTestAccess::newPlan(bots, self, move.pattern, false, 1);
+	CHECK(!bot.orderChanged && bot.look.pattern == move.pattern); // the same goal: kept
+	bot.goal = {11, 0, 0};
+	bot.orderChanged = true;
+	BotManagerTestAccess::newPlan(bots, self, move.pattern, false, 1);
+	CHECK(!bot.orderChanged && bot.look.pattern.empty() && bot.turnGoal.x == 11);
 }
 
 TEST(Bots_GotoUrgency)
