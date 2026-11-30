@@ -2755,7 +2755,7 @@ void GameWorld::fire(const Player& player, float aimPitch)
 	const Body* ride = player.vehicle ? findBody(player.vehicle) : nullptr;
 	const bool seated = ride && seatedSoldierView(player.id, seatView);
 	if (seated) {
-		seatedEye = seatView.position + physics::Vec3 {0, 0.6f - 0.52f, 0};
+		seatedEye = seatView.position + physics::Vec3 {0, soldierEyeAboveBody(SoldierPose::Crouch), 0};
 		carried = ride->reportedVelocity;
 	}
 	// fire.batchSize projectiles (FireComp 0x005f31d0), the first the main
@@ -4390,7 +4390,7 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 	}
 	float yaw = lookYaw(*shooter) * 3.14159265f / 180.0f;
 	float pitch = soldierLookPitch(shooter->input.aimPitch) * 3.14159265f / 180.0f;
-	physics::Vec3 eye = shooter->body.position + physics::Vec3 {0, 0.6f, 0};
+	physics::Vec3 eye = shooter->body.position + physics::Vec3 {0, soldierEyeAboveBody(shooter->input.pose), 0};
 	// The player's active camera (0x005e2e20: slot 0x1b4(1)): the round's
 	// own while it is the view (the projectile camera).
 	ProjectileCamera camera;
@@ -14716,7 +14716,7 @@ void GameWorld::stepAbilities(float seconds)
 			for (int pass = 0; pass < 2; ++pass) {
 				if (whileFiring) {
 					const float pitch = std::clamp(player.input.aimPitch + player.aimKickPitch, -89.0f, 89.0f) * 3.14159265f / 180.0f;
-					const physics::Vec3 eye = player.body.position + physics::Vec3 {0, 0.6f, 0};
+					const physics::Vec3 eye = player.body.position + physics::Vec3 {0, soldierEyeAboveBody(player.input.pose), 0};
 					const physics::Vec3 look {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
 					const physics::Vec3 end = eye + look * ability.radius;
 					applyAbility(ability, eye, player.team, seconds, 0, &scan->second, &player, false, false, nullptr, &end);

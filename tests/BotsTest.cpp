@@ -7270,7 +7270,7 @@ TEST(Bots_RevivedBotSaysThankYou)
 	field.world->tick(1 / 30.0f);
 	input = {};
 	input.fire = true;
-	input.aimPitch = -60;
+	input.aimPitch = -58; // down at the body (0.92 m out from the 1.47 m standing eye)
 	field.world->setPlayerInput(input);
 	for (int i = 0; i < 5; ++i) {
 		field.world->tick(1 / 30.0f);

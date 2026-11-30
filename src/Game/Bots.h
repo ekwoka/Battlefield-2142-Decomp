@@ -499,6 +499,10 @@ int chooseWeapon(const WeaponChoice& choice, const std::vector<WeaponOption>& we
 // 9995 s old at `now`.
 bool humanAttends(bool armed, float now, float lastSensed);
 
+// A bot's eye (Bots.cpp): on foot its soldier camera in its pose, where its
+// rounds leave; seated 1.6 m over the soldier.
+physics::Vec3 botEye(const GameWorld::PlayerInfo& self);
+
 // A strategic area for the explosive bonus's guard (0x10034a10 and
 // 0x10074ef0): whether the bot's team holds it (+0x70 + 4 team, 0 held),
 // its centre on the bot's map (vt+0x10), the team's spot (+0x7c + 8 team)

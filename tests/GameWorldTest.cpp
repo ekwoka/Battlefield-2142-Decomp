@@ -1046,7 +1046,7 @@ TEST(GameWorld_ExplosionsHurtAround)
 	CHECK(range.world->spawnPlayer(2) != nullptr);
 	game::SoldierInput fire;
 	fire.fire = true;
-	fire.aimPitch = -std::atan(1.6f / 19.0f) * 57.29578f;
+	fire.aimPitch = -std::atan(1.47f / 19.0f) * 57.29578f;
 	range.world->setPlayerInput(fire);
 	range.world->tick(1 / 30.0f);
 	range.world->setPlayerInput({});
@@ -2718,7 +2718,7 @@ TEST(GameWorld_DefibrillatorRevives)
 	range.world->tick(1 / 30.0f);
 	input = {};
 	input.fire = true;
-	input.aimPitch = -60; // down at the body
+	input.aimPitch = -58; // down at the body (0.92 m out from the 1.47 m standing eye)
 	range.world->setPlayerInput(input);
 	for (int i = 0; i < 5; ++i) {
 		range.world->tick(1 / 30.0f);
@@ -2825,7 +2825,7 @@ TEST(GameWorld_EnemyDefibrillatorDoesNothing)
 	range.world->tick(1 / 30.0f);
 	input = {};
 	input.fire = true;
-	input.aimPitch = -60; // down at the body
+	input.aimPitch = -58; // down at the body (0.92 m out from the 1.47 m standing eye)
 	range.world->setPlayerInput(input);
 	for (int i = 0; i < 5; ++i) {
 		range.world->tick(1 / 30.0f);
