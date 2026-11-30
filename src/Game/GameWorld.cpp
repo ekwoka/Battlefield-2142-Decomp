@@ -4261,9 +4261,12 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 		// mine bait, Bp1_Motion_Mine_Bait_Stationary's MagneticBait:
 		// disableWhenEmptyVehicle 0, so always on) is a magnet target as a
 		// vehicle's MagneticObject is (the same query, 0x004cf290: the
-		// registered target objects of the type), at the round.
+		// registered target objects of the type), at the round. Never a
+		// friendly one: ignoreFriendly (0x004cf337) tests only a target
+		// whose root has a control object (a vehicle, a soldier), and the
+		// bait's root is the bait round.
 		const auto baitAt = [&](const Projectile& q, physics::Vec3& at) -> const world::ObjectTemplate* {
-			if (&q == &p || !q.alive || !q.settings || (s.ignoreFriendly && q.team == p.team)) {
+			if (&q == &p || !q.alive || !q.settings) {
 				return nullptr;
 			}
 			const world::ObjectTemplate* round = m_templates.find(q.settings->name);
@@ -4352,8 +4355,7 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 			// the round's update 0x005b3e60 when the seek's target changes):
 			// the round becomes the bait owner's, of his side (its
 			// networkable's slots 0x4c / 0x5c from the target's 0x50 / 0x60).
-			// Of his side, the bait no longer counts for it (ignoreFriendly):
-			// the next tick it looks for that side's enemies.
+			// It keeps chasing the bait (never friendly, above).
 			if (bait && integer(*baitTarget, "switchPlayerOnLock", 0) != 0) {
 				p.player = bait->player;
 				p.team = bait->team;
