@@ -1460,6 +1460,16 @@ bool PlayerCamera::view(View& view, float aspect, bool cameraBone) const
 	view.pitch = std::clamp(me.aimPitch, -85.0f, 85.0f) * kDegrees;
 	view.fovY = aspectFov(m_fov.current, aspect);
 	view.roll = 0;
+	// The soldier camera is only a local pitch x yaw (0x005890a0) under the
+	// soldier, who sits on the chute's seat: the view banks and pitches with
+	// the canopy as it is steered.
+	if (const world::Object* canopy = chute ? m_round.objects().find(me.vehicle) : nullptr) {
+		const world::Vec3 turn = canopy->rotation();
+		const render::Mat4 frame = render::Mat4::yawPitchRoll(me.yaw - turn.x, -std::clamp(me.aimPitch, -85.0f, 85.0f), 0)
+			* render::Mat4::yawPitchRoll(turn.x, turn.y, turn.z);
+		anglesOf(frame, view.yaw, view.pitch);
+		view.roll = rollOf(frame);
+	}
 	// GSCameraShake: the view rides the animated camera bone (0x005edeb0).
 	// Retail rides it under a parachute too (first person in the Inside
 	// view); the rewrite doesn't pose the rig there.
