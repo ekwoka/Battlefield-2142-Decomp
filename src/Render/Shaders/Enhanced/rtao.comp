@@ -1,0 +1,86 @@
+#version 450
+// Ray-traced ambient occlusion (enhanced.rtao; not retail): per pixel of
+// the prepass's normalDepth, `rays` cosine-weighted rays `radius` metres
+// long, their directions from a blue-noise tile turned each frame; the
+// nearest hit, terrain (a heightfield) or BVH, occludes by its distance;
+// 1 - the mean occlusion is written for the denoiser (rtao_temporal.comp,
+// rtao_atrous.comp) or aoblur.frag. Enhanced/RayTracing/RtAo.cpp's rt::rtao
+// is the reference. With BMA (bma.x's mode) each ray starts at its tile's
+// mapped node (bma_map.comp) and, in the exact mode, searches the rest of
+// the tree nearer than what it found there. The moving objects' TLAS
+// (RtScene.h DynamicTlas) is searched whole after the static one.
+#extension GL_GOOGLE_include_directive : require
+#include "rt_layout.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+RT_BIND(0, 0, 0) uniform sampler2D normalDepth;
+RT_BUFFER(0, 1, 1) readonly buffer Nodes { RtNode nodes[]; };
+RT_BUFFER(0, 2, 2) readonly buffer Triangles { RtTriangle triangles[]; };
+RT_BUFFER(0, 3, 3) readonly buffer Instances { RtInstance instances[]; };
+RT_BUFFER(0, 4, 4) readonly buffer Mapping { uvec2 mapping[]; };
+RT_BUFFER(0, 5, 5) readonly buffer Heights { float heights[]; };
+RT_BUFFER(0, 6, 6) readonly buffer Noise { uint noise[]; };
+RT_BIND(1, 0, 1) uniform writeonly image2D aoOut;
+layout(std140, set = 2, binding = 0) uniform RtAo {
+	vec4 right;       // xyz: the view's axes in the world; w: the radius (metres)
+	vec4 up;          // w: the depth from which a pixel is sky
+	vec4 forward;     // w: BMA's threshold
+	vec4 eye;         // xyz: the camera; w: the TLAS's node count (as a float's bits)
+	vec4 projection;  // xy: 1 / the projection's scales, zw: the jitter
+	uvec4 size;       // xy: the target, z: rays per pixel, w: the frame
+	uvec4 bma;        // x: 0 off, 1 exact, 2 approximate; y: the tile, z: tiles across
+	vec4 terrain;     // the heightfield: x, z of its first sample, its cells' x and z size
+	vec4 terrainSize; // its samples across and down (0: none), its lowest and highest height
+	uvec4 moving;     // the moving objects: their count (0: none), TLAS root node, first instance
+};
+
+#define RT_NODES nodes
+#define RT_TRIANGLES triangles
+#define RT_INSTANCES instances
+#define RT_HEIGHTS heights
+#define RT_NOISE noise
+#include "rt_trace.glsl"
+#include "rt_terrain.glsl"
+#include "rt_ao.glsl"
+
+void main()
+{
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
+		return;
+	}
+	vec3 origin, normal;
+	if (!rtaoSurface(pixel, origin, normal)) {
+		imageStore(aoOut, pixel, vec4(1.0));
+		return;
+	}
+	uint tlasNodes = floatBitsToUint(eye.w);
+	uint rays = max(size.z, 1u);
+	uvec2 root = uvec2(RT_TLAS, 0u);
+	uvec2 start = root;
+	if (bma.x != 0u) {
+		start = mapping[uint(pixel.y) / bma.y * bma.z + uint(pixel.x) / bma.y];
+	}
+	float occluded = 0.0;
+	for (uint i = 0u; i < rays; ++i) {
+		vec3 d = rtaoDirection(normal, rtaoSample(pixel, i, rays, size.w));
+		float t = right.w;
+		bool blocked = rtHeightfield(terrain, terrainSize, origin, d, 0.0, right.w, t);
+		float tMax = blocked ? t : right.w;
+		RtHit hit = rtTrace(origin, d, 0.0, tMax, false, start, uvec2(RT_TLAS, RT_NONE), tlasNodes, true, moving);
+		if (bma.x == 1u && start != root) {
+			// The rest of the static tree; the moving objects were searched whole.
+			RtHit rest = rtTrace(origin, d, 0.0, hit.hit ? hit.t : tMax, false, root, start, tlasNodes, false, moving);
+			if (rest.hit) {
+				hit = rest;
+			}
+		}
+		if (hit.hit) {
+			blocked = true;
+			t = hit.t;
+		}
+		occluded += blocked ? rtaoFalloff(t, right.w) : 0.0;
+	}
+	imageStore(aoOut, pixel, vec4(1.0 - occluded / float(rays)));
+}

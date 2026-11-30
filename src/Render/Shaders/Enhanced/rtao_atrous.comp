@@ -1,0 +1,51 @@
+#version 450
+// RTAO's spatial filter (enhanced.rtao; not retail): one a-trous pass
+// (Dammertz et al. 2010), a 5 x 5 B3-spline kernel with its taps size.w
+// pixels apart, each weighted down by how far it lies off this pixel's
+// plane (share of the depth, edges.y) and by its normal's turn (edges.z), so
+// the AO blurs along a surface and not across its edges. Run twice, steps 1
+// and 2, over the temporal accumulation's mean.
+#extension GL_GOOGLE_include_directive : require
+#include "rt_layout.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+RT_BIND(0, 0, 0) uniform sampler2D normalDepth;
+RT_BIND(0, 1, 1) uniform sampler2D source; // .x: the AO
+RT_BIND(1, 0, 2) uniform writeonly image2D filtered;
+#include "rt_denoise.glsl"
+
+void main()
+{
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
+		return;
+	}
+	vec4 c = texelFetch(normalDepth, pixel, 0);
+	if (c.w >= up.w) {
+		imageStore(filtered, pixel, vec4(1.0));
+		return;
+	}
+	vec3 n = normalize(c.xyz);
+	vec3 p = rtViewPosition(pixel, c.w);
+	float tolerance = max(edges.y * c.w, 1e-4);
+	const float kernel[3] = float[3](0.375, 0.25, 0.0625);
+	int step = int(max(size.w, 1u));
+	ivec2 last = ivec2(size.xy) - 1;
+	float sum = 0.0, weight = 0.0;
+	for (int dy = -2; dy <= 2; ++dy) {
+		for (int dx = -2; dx <= 2; ++dx) {
+			ivec2 q = clamp(pixel + ivec2(dx, dy) * step, ivec2(0), last);
+			vec4 cq = texelFetch(normalDepth, q, 0);
+			if (cq.w >= up.w) {
+				continue;
+			}
+			float plane = abs(dot(n, rtViewPosition(q, cq.w) - p));
+			float w = kernel[abs(dx)] * kernel[abs(dy)] * exp(-plane / tolerance) *
+				pow(max(dot(n, normalize(cq.xyz)), 0.0), edges.z);
+			sum += w * texelFetch(source, q, 0).x;
+			weight += w;
+		}
+	}
+	imageStore(filtered, pixel, vec4(weight > 0.0 ? sum / weight : texelFetch(source, pixel, 0).x));
+}
