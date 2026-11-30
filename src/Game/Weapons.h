@@ -285,10 +285,11 @@ struct ProjectileSettings {
 	bool basicNode = false;
 	physics::Vec3 boxSize;
 	// projectileSubGeom (template +0x350): the mesh geometry the round
-	// draws; -1 (unset) leaves its render object's own, geometry 0 (the
-	// object's update 0x005b6500 sets it only when not -1; the bundled
-	// render object starts at 0, 0x100c35c0). The grenades and mines set
-	// 1, their third-person mesh; the motion mine bait doesn't.
+	// draws; -1 (unset) leaves the object's own, the exterior (the object's
+	// update 0x005b6500 sets it only when not -1). The exterior, not the
+	// render object's constructed 0 (0x100c35c0): the portable shield's and
+	// the spawn beacon's geometry 0 is a one-triangle placeholder, and
+	// neither sets this. The grenades and mines set 1.
 	int subGeometry = -1;
 	physics::Vec3 dragModifier {1, 1, 1};
 	// A ForceObject child that holds the round over the ground (the IFV's
