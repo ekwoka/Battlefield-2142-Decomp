@@ -173,6 +173,7 @@ TEST(Nametags_ShownDistanceSteps)
 	CHECK(nametags::shownDistance(300, 304) == 300);
 	CHECK(nametags::shownDistance(500, 509) == 500);
 	CHECK(nametags::shownDistance(500, 510) == 510);
+	CHECK(nametags::shownDistance(-1, 20.9f) == 20); // truncated, as 0x100f0be0 / 0x100ef120
 }
 
 // The projection into the 800 x 600 screen, and glueToEdge's circle.
