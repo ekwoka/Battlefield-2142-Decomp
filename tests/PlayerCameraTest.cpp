@@ -335,6 +335,8 @@ TEST(PlayerCamera_ParachuteStaysFirstPerson)
 	world::ObjectTemplate* chute = templates.create("Parachute", "parachute");
 	chute->settings()["seatInformation"] = "Parachute 0/-2/0 0/0/0";
 	world::ObjectTemplate* soldier = templates.create("Soldier", "infantry");
+	soldier->settings()["poseCameraPosition.0"] = "0/0.47/0.1";
+	soldier->settings()["poseCameraPosition.1"] = "0/-0.05/0.1";
 	const uint32_t vehicle = objects.create(chute, {0, 100, 0})->id();
 	const uint32_t rider = objects.create(soldier, {0, 100, 0})->id();
 	game::GameWorld round(templates, objects);
@@ -349,7 +351,8 @@ TEST(PlayerCamera_ParachuteStaysFirstPerson)
 	camera.tick(1 / 30.0f);
 	PlayerCamera::View eye;
 	CHECK(camera.insideView() && camera.view(eye, 4.0f / 3.0f)); // else the renderer falls back to third person
-	CHECK(eye.position[1] > 100);
+	// Seated (pose 1) at the hanging seat, not the standing eye up in the lines.
+	CHECK(std::fabs(eye.position[1] - 99.95f) < 0.001f);
 	camera.toggleMode();
 	CHECK(camera.firstPerson);
 	CHECK(!camera.selectView(2));
