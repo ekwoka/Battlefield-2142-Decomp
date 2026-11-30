@@ -23,6 +23,15 @@ namespace dice::hfe::game {
 
 namespace {
 
+bool isStrikeTool(GameWorld::CommanderAbility ability)
+{
+	return ability == GameWorld::CommanderAbility::OrbitalStrike || ability == GameWorld::CommanderAbility::Artillery;
+}
+
+} // namespace
+
+namespace {
+
 float number(const world::ObjectTemplate& t, const char* name, float fallback)
 {
 	const auto it = t.settings().find(name);
@@ -341,9 +350,20 @@ GameWorld::CommanderAbilityState GameWorld::abilityState(int team, CommanderAbil
 	const CommanderTeam& side = m_commanders[team];
 	const int index = static_cast<int>(ability);
 	float recharge = commanderRecharge(team, ability);
+	double last = side.lastUse[index];
 	// A use counts against the recharge it had then.
-	if (side.lastUse[index] > -1e8) {
+	if (last > -1e8) {
 		recharge = side.minTime[index];
+	} else if (isStrikeTool(ability)) {
+		// Before the first use: the strike controller (0x005a15c0) starts
+		// with its last fire at tick 0 and its launch time 60 ticks, and
+		// the tick restarts with the round (gameLogic::reset 0x004ce910).
+		// 0x005a1270 refuses while tick < interval - 60 ticks.
+		last = m_commanderRoundStart - 2.0;
+	} else if (ability == CommanderAbility::Supplies) {
+		// The supply manager's last drops start at 0.0 on the game clock
+		// (0x0043d4c0); 0x0043d6d0 refuses while less than 59.9 s since.
+		last = m_commanderRoundStart;
 	}
 	if (ability == CommanderAbility::Supplies) {
 		state.available = true;
@@ -356,7 +376,7 @@ GameWorld::CommanderAbilityState GameWorld::abilityState(int team, CommanderAbil
 		const float most = t ? number(*t, "armor.maxHitPoints", 0) : 0;
 		state.armor = most > 0 ? std::clamp(hitPoints(asset->object) / most, 0.0f, 1.0f) : 1.0f;
 	}
-	const float since = static_cast<float>(m_time - side.lastUse[index]);
+	const float since = static_cast<float>(m_time - last);
 	state.timeUntilReady = std::max(0.0f, recharge - since);
 	state.reloaded = recharge > 0 ? std::clamp(since / recharge, 0.0f, 1.0f) : 1.0f;
 	state.ready = state.available && state.timeUntilReady <= 0;
@@ -380,13 +400,20 @@ GameWorld::CommanderAbilityState GameWorld::abilityState(int team, CommanderAbil
 
 namespace {
 
-// Retail initializes the HUD's EMP and artillery durations at 0x008f5d30
-// and 0x008f5d10. The server and AI keep the asset intervals independently.
-constexpr std::array<float, 2> kStrikeInterfaceReload {120, 90};
+// The human commander's HUD keeps its own reload timers: EMP 120 s,
+// artillery 90 s, supply drop 60 s (0x008f5d30, 0x008f5d10, 0x008f5d50,
+// read into the HUD by 0x007ad150). The server and AI keep the asset
+// intervals independently. -1: a tool the HUD doesn't time (UAV, scan).
+constexpr std::array<float, 3> kInterfaceReload {120, 90, 60};
 
-bool isCommanderStrike(GameWorld::CommanderAbility ability)
+int interfaceTimer(GameWorld::CommanderAbility ability)
 {
-	return ability == GameWorld::CommanderAbility::OrbitalStrike || ability == GameWorld::CommanderAbility::Artillery;
+	switch (ability) {
+	case GameWorld::CommanderAbility::OrbitalStrike: return 0;
+	case GameWorld::CommanderAbility::Artillery: return 1;
+	case GameWorld::CommanderAbility::Supplies: return 2;
+	default: return -1;
+	}
 }
 
 } // namespace
@@ -394,11 +421,11 @@ bool isCommanderStrike(GameWorld::CommanderAbility ability)
 GameWorld::CommanderAbilityState GameWorld::commanderInterfaceState(int team, CommanderAbility ability) const
 {
 	CommanderAbilityState state = abilityState(team, ability);
-	if ((team == 1 || team == 2) && isCommanderStrike(ability)) {
-		const auto index = static_cast<size_t>(ability);
-		const double left = m_commanders[team].strikeInterfaceReadyAt[index] - m_time;
+	const int timer = interfaceTimer(ability);
+	if ((team == 1 || team == 2) && timer >= 0) {
+		const double left = m_commanders[team].interfaceReadyAt[timer] - m_time;
 		state.timeUntilReady = static_cast<float>(std::max(0.0, left));
-		state.reloaded = std::clamp(1.0f - state.timeUntilReady / kStrikeInterfaceReload[index], 0.0f, 1.0f);
+		state.reloaded = std::clamp(1.0f - state.timeUntilReady / kInterfaceReload[timer], 0.0f, 1.0f);
 		state.ready = state.available && left <= 0;
 	}
 	return state;
@@ -406,7 +433,7 @@ GameWorld::CommanderAbilityState GameWorld::commanderInterfaceState(int team, Co
 
 bool GameWorld::useCommanderAbility(int team, CommanderAbility ability, float x, float z)
 {
-	if (isCommanderStrike(ability) && commanderInterfaceState(team, ability).timeUntilReady > 0) {
+	if (interfaceTimer(ability) >= 0 && commanderInterfaceState(team, ability).timeUntilReady > 0) {
 		return false;
 	}
 	if (!commanderAction(team, ability, x, z)) {
@@ -416,11 +443,36 @@ bool GameWorld::useCommanderAbility(int team, CommanderAbility ability, float x,
 	return true;
 }
 
+// The server's success reply (PostRemote HUD 2/0x2b artillery, 2/0x2c EMP,
+// 2/0x53 supply drop; 0x00751e6f) starts that tool's timer.
 void GameWorld::noteCommanderStrikeAccepted(int team, CommanderAbility ability)
 {
-	if ((team == 1 || team == 2) && isCommanderStrike(ability)) {
-		const auto index = static_cast<size_t>(ability);
-		m_commanders[team].strikeInterfaceReadyAt[index] = m_time + kStrikeInterfaceReload[index];
+	const int timer = interfaceTimer(ability);
+	if ((team == 1 || team == 2) && timer >= 0) {
+		m_commanders[team].interfaceReadyAt[timer] = m_time + kInterfaceReload[timer];
+	}
+}
+
+// The round plays (gameLogic::reset's restart of the tick, 0x004ce910;
+// the HUD's game status 0/1 = 1, 0x0075b7ee -> 0x00753500, starts the
+// EMP, artillery and supply timers on every player's commander HUD).
+void GameWorld::startCommanderRound()
+{
+	m_commanderRoundStart = m_time;
+	for (int team = 1; team <= 2; ++team) {
+		noteCommanderAssigned(team);
+	}
+}
+
+// Made commander (HUD 2/0x21 for our player, 0x00756e07 -> 0x00756eb7..
+// 0x00756ed1): the HUD starts the artillery, supply and EMP timers at once,
+// so a new commander begins with all three reloading.
+void GameWorld::noteCommanderAssigned(int team)
+{
+	if (team == 1 || team == 2) {
+		for (size_t i = 0; i < kInterfaceReload.size(); ++i) {
+			m_commanders[team].interfaceReadyAt[i] = m_time + kInterfaceReload[i];
+		}
 	}
 }
 

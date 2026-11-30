@@ -13737,6 +13737,21 @@ matches the fire component's default alt-fire input 0x40 (0x005f2b2a), so
 its waiting launch 46 ticks later (launch delay 45 + 1, 0x005d3ab0). The
 orbital strike fires one extra salvo on the tick of its first. The joined
 client's `RemoteStrikes` follows the same schedule.
+The supply drop has a HUD timer too: 60 s (`0x008f5d50`), started by the
+2/0x53 reply. When our player is made commander (HUD 2/0x21,
+`0x00756eb7`..`0x00756ed1`), the HUD starts the EMP, artillery and supply
+timers at once. A new commander therefore begins with those three
+reloading, while the UAV and the satellite scan are ready.
+The game status Playing (HUD 0/1 = 1, `0x0075b7ee` → `0x00753500`) starts
+the same three timers on every player's HUD at round start. Native calls
+`startCommanderRound` where the status becomes Playing, and a joined client
+does so when the server's status turns to 1. The server refuses the tools
+from round start too, because `gameLogic::reset` (`0x004ce910`) restarts the
+tick. A strike controller (`0x005a15c0`) starts with its last fire at
+tick 0 and 60 launch ticks, so `0x005a1270` refuses a strike until its
+interval less 2 s has passed (113 s for the vanilla EMP). The supply
+manager's last drops start at 0.0 (`0x0043d4c0`), so the first drop waits
+59.9 s. A bot commander goes by these.
 
 The map tab's mini-map (`dice::meme::Bf2MiniMenuMapNode`: factory
 `0x007e8fb0`, constructor `0x007e8a90`, vtable `0x009bb688`; the HUD
