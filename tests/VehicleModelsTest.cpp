@@ -1670,6 +1670,24 @@ TEST(Vehicles_LandingGearGoesUpAndDown)
 	body.velocity = {0, 0, 5};
 	v->tick(body, ground, 1 / 30.0f, 0.8f);
 	CHECK(!gear.up);
+	// A roof 30 m up: the scene's ray meets it, so the gear comes down
+	// over it although the terrain is out of reach.
+	body.position = {0, 60, 0};
+	body.velocity = {0, 0, 30};
+	v->tick(body, ground, 1 / 30.0f, 0.8f);
+	CHECK(gear.up);
+	const float roof = 30;
+	v->setObjectRay([roof](const physics::Vec3& from, const physics::Vec3& to, float& fraction) {
+		if (from.y < roof || to.y > roof) {
+			return false;
+		}
+		fraction = (from.y - roof) / (from.y - to.y);
+		return true;
+	});
+	body.position = {0, roof + 2, 0};
+	body.velocity = {0, 0, 5};
+	v->tick(body, ground, 1 / 30.0f, 0.8f);
+	CHECK(!gear.up);
 }
 
 namespace {
