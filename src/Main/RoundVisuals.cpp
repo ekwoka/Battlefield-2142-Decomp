@@ -1,5 +1,6 @@
 #include "Main/RoundVisuals.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace dice::hfe::client {
@@ -91,7 +92,8 @@ void RoundVisuals::meshes(const std::vector<game::Projectile>& rounds, std::vect
 		if (!look.geometry) {
 			continue;
 		}
-		out.push_back({look.objectTemplate, round.position, roundFrame(round), round.serial});
+		out.push_back({look.objectTemplate, round.position, roundFrame(round), round.serial,
+			std::max(round.settings->subGeometry, 0)});
 	}
 }
 

@@ -11220,7 +11220,7 @@ int runGame(Options& options, Session& session)
 			const bool fromRound = round.projectileCamera(round.localPlayer(), view);
 			roundVisuals.meshes(round.projectiles(), roundMeshes, fromRound ? view.serial : 0);
 			for (const client::RoundVisuals::Mesh& mesh : roundMeshes) {
-				out.push_back({mesh.objectTemplate, mesh.position, mesh.rotation, mesh.serial});
+				out.push_back({mesh.objectTemplate, mesh.position, mesh.rotation, mesh.serial, mesh.geometryIndex});
 			}
 			armorMeshes.clear();
 			round.armorEffectMeshes(armorMeshes); // the armour effects' own meshes (the IFV cells' glow)

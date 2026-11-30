@@ -10544,6 +10544,10 @@ TEST(Weapons_MotionMineHasItsBox)
 	// A grenade stays a RotationalPoint.
 	const game::ProjectileSettings* frag = settingsOf("Unl_Grenade_Frag_Projectile");
 	CHECK(frag && frag->rotationalPoint && !frag->basicNode);
+	// projectileSubGeom: the grenade draws geometry 1; the bait leaves it unset (geometry 0).
+	CHECK(frag && frag->subGeometry == 1);
+	const game::ProjectileSettings* bait = settingsOf("Bp1_Motion_Mine_Bait_Stationary");
+	CHECK(bait && bait->subGeometry == -1);
 }
 
 // A gunship parked on a helipad laid on the terrain (Suez_Canal's EU pad:

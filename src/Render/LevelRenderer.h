@@ -222,6 +222,7 @@ struct LevelSources {
 		effects::Vec3 position;
 		effects::Mat3 rotation; // rows x, y, z
 		uint32_t key = 0;       // a round's serial: drawn between its last two ticks (0: as given)
+		int geometryIndex = -1; // the mesh's geometry (-1: the exterior)
 	};
 	std::function<void(std::vector<PlacedTemplate>& out)> placedTemplates;
 	// Filled by syncObjects: the moving objects' drawn positions this frame
@@ -397,7 +398,7 @@ private:
 		int alphaMode = 0; // the material's: 0 opaque, 1 blended, 2 alpha tested (RendDX9's +0x15c)
 		bool skadiReticle = false;
 		bool glow = false; // an "alpha_one" technique: BMadditive's defaultTechnique (MeshQueues.h glowFadeStep)
-		float uvScroll[2] = {0, 0}; // additive: simpleUVTranslation, per second
+		float uvScroll[2] = {0, 0}; // alpha mode 1: simpleUVTranslation, per second
 		// Where the texture lies in an atlas (the overgrowth's distant trees'
 		// textures, OvergrowthAtlas.tai): scale, then offset.
 		float uvAtlas[4] = {1, 1, 0, 0};

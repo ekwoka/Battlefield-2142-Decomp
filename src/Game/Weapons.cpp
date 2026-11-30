@@ -294,6 +294,7 @@ ProjectileSettings ProjectileSettings::fromTemplate(const world::ObjectTemplate&
 	s.detonateDistanceToTarget = number(t, "detonation.detonateDistanceToTarget", 0);
 	// The node's type (physicsType RotationalPoint, as every shipped round
 	// that sets the offset names it).
+	s.subGeometry = static_cast<int>(number(t, "projectileSubGeom", -1));
 	if (const auto type = t.settings().find("physicsType");
 		type != t.settings().end() && (sameText(type->second, "RotationalPoint") || type->second == "2")) {
 		s.collisionOffset = vector3(t, "centerOfCollisionOffset");
