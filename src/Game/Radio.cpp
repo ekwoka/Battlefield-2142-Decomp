@@ -511,8 +511,7 @@ int GameWorld::crosshairTarget(int id, float reach, physics::Vec3* point) const
 		candidates.push_back(c);
 	}
 	// From the soldier camera (seated counts as crouching, 0x005890a0).
-	const float eye = soldierEyeAboveBody(me->vehicle ? SoldierPose::Crouch : me->input.pose);
-	return viewTarget(me->body.position + physics::Vec3 {0, eye, 0}, viewForward(id), reach, me->team, me->vehicle,
+	return viewTarget(me->body.position + physics::Vec3 {0, me->eyeAboveBody, 0}, viewForward(id), reach, me->team, me->vehicle,
 		candidates, point);
 }
 

@@ -668,6 +668,7 @@ public:
 		// spawn point's +0x18a): the soldier starts lying down.
 		bool spawnedProne = false;
 		SoldierPose pose = SoldierPose::Stand; // on foot (the input's)
+		float eyeAboveBody = soldierEyeAboveBody(SoldierPose::Stand); // Player::eyeAboveBody
 		// Seated, the soldier's own look (0x0058a6d0): the body's turn from
 		// the seat (+0x25c) and the head's twist on it (+0x278), degrees.
 		float seatBodyYaw = 0, seatTwist = 0;
@@ -4105,6 +4106,10 @@ private:
 		bool radioFailArmed = true, radioUseArmed = true, triggerWas = false;
 		uint32_t firePresses = 0; // +0x250: the fire's presses (0x0059b260)
 		SoldierInput input;
+		// The soldier camera's height over the body, easing to the pose's
+		// each tick (easeSoldierEye; seated is crouching): its rounds and
+		// look leave from it.
+		float eyeAboveBody = soldierEyeAboveBody(SoldierPose::Stand);
 		std::vector<HitBone> hitBones;
 		bool spawnConfirmationRequired = false, spawnRequested = false;
 		int spawnChoice = -1;
