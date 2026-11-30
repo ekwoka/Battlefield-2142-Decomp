@@ -624,7 +624,13 @@ TEST(Commander_OrbitalStrike)
 			&& std::fabs(fired[0].at.y - world.terrainHeight(0, 50) - 500) < 1);
 	}
 	CHECK(world.takeStrikeFires().empty());
-	field.run(3);
+	// The firearm's second round (0x005c50e0 tries fire and alt fire,
+	// both input 0x40): 46 ticks after the first (launch delay 45 + 1).
+	field.run(0.6f);
+	const auto second = world.takeStrikeFires();
+	CHECK(second.size() == 1 && !second[0].first);
+	CHECK(world.strikes().empty());
+	field.run(2.4f);
 	// Its projectile (damage 3000) kills the soldier it lands on; its blast
 	// is an EMP (detonation.isEMPWeapon: the detonation hands it to the
 	// game logic's EMP, 0x005a7ab0), which hurts nobody.
@@ -721,10 +727,11 @@ TEST(Commander_Artillery)
 	const int target = field.soldier(2, 0, -60);
 	CHECK(world.commanderAction(1, Ability::Artillery, 0, -60));
 	// 16 rounds of 7 shells (fire.batchSize) a second (60 a minute), no
-	// launch delay.
-	CHECK(world.strikes().size() == 1 && world.strikes()[0].salvosLeft == 16);
+	// launch delay, and the alt-fire press's extra round on the first's
+	// tick (GameWorld::commanderAction).
+	CHECK(world.strikes().size() == 1 && world.strikes()[0].salvosLeft == 17);
 	field.run(0.1f);
-	CHECK(world.strikes()[0].salvosLeft == 15 && world.projectilesInFlight() == 7);
+	CHECK(world.strikes()[0].salvosLeft == 15 && world.projectilesInFlight() == 14);
 	// Each shell strays (SimpleDeviationComp, 0x005f5540): subProjectileDev
 	// 45 x 0.01 x the firearm's velocity 10 = 4.5 m/s, one standard
 	// deviation on each axis across its fall (the main one by the last
@@ -1393,10 +1400,11 @@ TEST(Commander_RemasterOrbitalStrikeBlastSound)
 			const auto heard = [&triggered](const std::string& name) {
 				return std::any_of(triggered.begin(), triggered.end(), [&name](const auto& event) { return event.name == name; });
 			};
-			// Each of the 16 seven-shell salvos starts seven independent moving loops.
+			// Each of the 16 seven-shell salvos, and the alt-fire press's extra
+			// one, starts seven independent moving loops.
 			CHECK(std::count_if(triggered.begin(), triggered.end(), [&](const auto& event) {
 				return event.name == falling;
-			}) == 16 * 7);
+			}) == 17 * 7);
 			CHECK(heard("S_e_exp_orbital_strike_Start"));
 			CHECK(heard("S_Impact_Artillery"));
 			// Remaster v17 creates this firearm event template but does not

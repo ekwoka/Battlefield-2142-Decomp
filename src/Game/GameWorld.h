@@ -2522,7 +2522,8 @@ public:
 		int team;
 		physics::Vec3 target;
 		float fireIn;      // seconds until the asset fires (its launch delay)
-		int salvosLeft;    // rounds of the burst still to fire
+		int salvosLeft;    // rounds still to fire: the burst and the extra one
+		float launchGap;   // from the extra round to the burst's first (-1 once past)
 	};
 	const std::vector<Strike>& strikes() const { return m_strikes; }
 	// Supply crates dropped by the commanders (their objects).

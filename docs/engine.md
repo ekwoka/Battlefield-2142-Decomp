@@ -13743,6 +13743,12 @@ In a joined game, the authority replies privately using PostRemote HUD
 (`0x005a0980`). The joined commander starts the timer on success, like
 `0x0075857e` → `0x007a9420` for EMP. The authoritative strike scheduler
 and the AI still use the asset's authored interval through `abilityState`.
+A strike's press (0x005a0e50, action 7 with no player: input 0x40) also
+matches the fire component's default alt-fire input 0x40 (0x005f2b2a), so
+0x005c50e0 makes two fire attempts. The EMP launches one round at once and
+its waiting launch 46 ticks later (launch delay 45 + 1, 0x005d3ab0). The
+orbital strike fires one extra salvo on the tick of its first. The joined
+client's `RemoteStrikes` follows the same schedule.
 
 The map tab's mini-map (`dice::meme::Bf2MiniMenuMapNode`: factory
 `0x007e8fb0`, constructor `0x007e8a90`, vtable `0x009bb688`; the HUD

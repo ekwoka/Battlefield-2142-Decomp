@@ -471,7 +471,19 @@ bool GameWorld::commanderAction(int team, CommanderAbility ability, float x, flo
 		}
 		const float delay = std::nearbyint(number(*fireArm, "fire.fireLaunchDelay", 0));
 		const int burst = std::max(1, integer(*fireArm, "fire.burstSize", 1));
-		m_strikes.push_back({ability, team, target, delay, burst});
+		// 0x005a0e50 presses fire (action 7) with no player, input 0x40.
+		// That matches the fire component's alt-fire input too: its
+		// default is 0x40 (0x005f2b2a). So 0x005c50e0 makes two fire
+		// attempts (0x005c5655, 0x005c56a1).
+		// - With a launch delay: the first starts the wait (0x005d4e37),
+		//   and the second launches at once (0x005d4ebd). The waiting
+		//   launch goes too, launchDelay ticks + 1 later (slot 0x14,
+		//   0x005d3ab0). The EMP fires twice, 46 ticks apart.
+		// - Without one: both launch on the same tick. The orbital
+		//   strike gets one extra salvo, then its burst.
+		const int launchTicks = static_cast<int>(number(*fireArm, "fire.fireLaunchDelay", 0) * 30);
+		const float launchGap = launchTicks > 0 ? (launchTicks + 0.5f) / 30.0f : 0.0f; // fires on tick launchTicks + 1
+		m_strikes.push_back({ability, team, target, delay, burst + 1, launchGap});
 		m_strikeFire.push_back({fireArm->name(), side.commander, 0, 0, DeviationBuildUp::fromTemplate(*fireArm), asset->object});
 		break;
 	}
@@ -769,7 +781,7 @@ void GameWorld::fireStrike(Strike& strike, StrikeFire& fire)
 	// (e_geb_emp_strike_dirt's rings, dust and shimmer pillar), as the
 	// round leaves (ObjectEffects::weaponFiredAt). Once per round of the
 	// burst, not per projectile of the batch.
-	m_strikeFires.push_back({fire.asset, fire.fireArm, from, strike.salvosLeft == std::max(1, integer(*t, "fire.burstSize", 1))});
+	m_strikeFires.push_back({fire.asset, fire.fireArm, from, strike.salvosLeft == std::max(1, integer(*t, "fire.burstSize", 1)) + 1});
 	if (m_strikeFires.size() > 16) {
 		m_strikeFires.erase(m_strikeFires.begin());
 	}
@@ -856,7 +868,11 @@ void GameWorld::stepCommander(float seconds)
 			--strike.salvosLeft;
 			const world::ObjectTemplate* t = m_templates.find(m_strikeFire[i].fireArm);
 			const float rate = t ? number(*t, "fire.roundsPerMinute", 600) : 600;
-			strike.fireIn += rate > 0 ? 60.0f / rate : 0.1f;
+			if (strike.launchGap >= 0) {
+				strike.fireIn = std::exchange(strike.launchGap, -1.0f); // counted from the extra round's tick
+			} else {
+				strike.fireIn += rate > 0 ? 60.0f / rate : 0.1f;
+			}
 		}
 		if (strike.salvosLeft <= 0) {
 			m_strikes.erase(m_strikes.begin() + static_cast<long>(i));

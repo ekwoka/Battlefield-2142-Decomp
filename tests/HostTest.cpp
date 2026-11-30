@@ -4044,13 +4044,23 @@ TEST(Host_StrikeFireEventAndRemoteStrikes)
 	client::RemoteStrikes rounds;
 	rounds.fired(templates, 7, *asset, 120.5f, -64, 500);
 	std::vector<client::RemoteStrikes::Round> due = rounds.step(1 / 30.0f);
-	CHECK(due.size() == 1 && due[0].asset == 7 && due[0].fireArm == "test_strike_arm" && due[0].at.y == 500
+	CHECK(due.size() == 2 && due[0].asset == 7 && due[0].fireArm == "test_strike_arm" && due[0].at.y == 500
 		&& due[0].at.x == 120.5f && due[0].at.z == -64);
 	int later = 0;
 	for (int i = 0; i < 30 * 3; ++i) {
 		later += static_cast<int>(rounds.step(1 / 30.0f).size());
 	}
 	CHECK(later == 2); // the burst's other two, a second apart
+	// With a launch delay the burst waits its ticks + 1 after the extra round.
+	arm->settings()["fire.fireLaunchDelay"] = "1.5";
+	arm->settings()["fire.burstSize"] = "1";
+	rounds.fired(templates, 7, *asset, 0, 0, 500);
+	CHECK(rounds.step(1 / 30.0f).size() == 1);
+	int ticks = 1;
+	while (rounds.step(1 / 30.0f).empty() && ticks < 120) {
+		++ticks;
+	}
+	CHECK(ticks == 46); // the burst on the 46th tick after the extra round
 	// An asset without a firearm fires nothing.
 	world::ObjectTemplate* bare = templates.create("PlayerControlObject", "test_bare");
 	rounds.fired(templates, 8, *bare, 0, 0, 500);
