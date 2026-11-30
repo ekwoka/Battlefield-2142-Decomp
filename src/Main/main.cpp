@@ -1114,11 +1114,23 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	hud.set("SquadLeaderMenuShow", g_mapMenu == 0x15 ? 1 : 0);
 	hud.set("SpawnShow", spawning ? 1 : 0);
 	hud.set("SuicideButtonShow", known && me.alive && g_deploymentOpen ? 1 : 0);
+	std::vector<hud::HudManager::MapMarker> markers;
 	if (!known) {
+		hud.appendSatelliteContacts(markers, 0, round.roundTime(), {});
 		return;
 	}
 	const auto folder = [&logic](int team) { return team == 0 ? std::string("Neutral") : logic.team(team).name; };
-	std::vector<hud::HudManager::MapMarker> markers;
+	std::vector<hud::HudManager::SatelliteTarget> satelliteTargets;
+	const bool scanMap = me.commander && commanderScreen;
+	const int enemyTeam = me.team == 1 ? 2 : 1;
+	const auto scanEligible = [](const world::Object* object) {
+		if (!object || object->destroyed()) {
+			return false;
+		}
+		const world::ObjectTemplate* t = object->objectTemplate();
+		return dice::hfe::menu::hudNumber(t, "vehicleHud.alwaysShowOnMinimap", 0) == 0
+			&& dice::hfe::menu::hudNumber(t, "vehicleHud.canBeSpotted", 1) != 0;
+	};
 	const int legacyChosen = world.spawnChoice(me.id);
 	const int localGroupChoice = round.spawnGroupChoice(me.id);
 	const int chosen = world.joined() ? legacyChosen : localGroupChoice;
@@ -1234,6 +1246,9 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		}
 		const bool mine = me.alive && me.vehicle == vehicle.object;
 		const auto relation = dice::hfe::menu::vehicleRelation(occupied, mine, occupantTeam, object->team(), me.team);
+		if (scanMap && (occupied ? occupantTeam : object->team()) == enemyTeam && scanEligible(object)) {
+			satelliteTargets.push_back({vehicle.object, vehicle.position.x, vehicle.position.z});
+		}
 		dice::hfe::menu::VehicleMarker look;
 		// miniMapIconInside (0x0077dd70: slot 0x50 with Renderer slot 0x30,
 		// the camera inside a Titan): every vehicle that has one while the
@@ -1413,6 +1428,11 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	// the local player's mark the commander map's zoom square.
 	std::vector<hud::HudManager::MiniMapDot> dots;
 	for (const auto& player : world.playerList()) {
+		// The player pass (0x00792980) scans enemy infantry on foot.
+		if (scanMap && player.alive && !player.manDown && !player.vehicle && player.team == enemyTeam
+			&& scanEligible(round.objects().find(player.soldier))) {
+			satelliteTargets.push_back({player.soldier, player.position.x, player.position.z});
+		}
 		if (!player.alive || player.team != me.team || player.id == me.id) {
 			continue;
 		}
@@ -1472,14 +1492,16 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	}
 	// The line goes on layer 8, under the pins and icons (0x00791090 -> 0x0078a110).
 	markers.insert(markers.begin(), orderLines.begin(), orderLines.end());
-	// Enemies a recon drone's pulse revealed to the team, in red.
-	// The satellite scan's enemies, shown to the commander only (0x0057cfb0).
-	std::vector<int> revealed = world.revealedPlayers(me.team);
-	for (const int id : round.scannedPlayers(me.id)) {
-		if (std::find(revealed.begin(), revealed.end(), id) == revealed.end()) {
-			revealed.push_back(id);
+	// Sat Track is a private map contact, separate from the team's spot list.
+	if (hud.appendSatelliteContacts(markers, me.commander ? me.team : 0, round.roundTime(), satelliteTargets)) {
+		if (g_hudSound) {
+			g_hudSound("HUD_Satellite_target");
+		}
+		if (g_inputTrace) {
+			std::printf("hud-satellite contact t=%.2f\n", round.roundTime());
 		}
 	}
+	std::vector<int> revealed = world.revealedPlayers(me.team);
 	// The radar rings of the team's sonars, radar grenades and recon
 	// drones (GameWorld::radarSources; 0x0078f060: icon_uav_circle, a full
 	// ring turned by the sweep with radialRadar, else one growing to the
@@ -1701,8 +1723,8 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	bool scoreboard, bool commanderScreen, std::optional<float> viewHeading, uint32_t insideTitan,
 	const nametags::Nametags::View* rangeView)
 {
-	updateMap(hud, world, round, logic, commanderScreen, viewHeading, insideTitan);
 	updateCommander(hud, world, round, commanderScreen);
+	updateMap(hud, world, round, logic, commanderScreen, viewHeading, insideTitan);
 	updateTeams(hud, world, logic);
 	dice::hfe::menu::showScoreboard(hud, scoreboard);
 	if (scoreboard) {
@@ -5531,8 +5553,8 @@ int runGame(Options& options, Session& session)
 		}
 		bindMethod(console, "Commander.satellite", ConsoleAccess::Anyone,
 			[&] {
-				if (!toolRefused(Ability::Satellite) && useTool(Ability::Satellite, 0, 0) && g_hudSound) {
-					g_hudSound("mapAction");
+				if (!toolRefused(Ability::Satellite)) {
+					useTool(Ability::Satellite, 0, 0);
 				}
 			});
 		// The Titan's move (Commander.moveTitan / toggleMoveTitanState: the
@@ -7286,6 +7308,7 @@ int runGame(Options& options, Session& session)
 				manager.setObstructionTest({});
 				manager.setRayTest({});
 				manager.setMuted(4, false);
+				manager.stopSound("HUD_Satellite_scan");
 				sounds.stopAll();
 			}
 		} roundSounds {sounds, gameSounds};
@@ -11358,8 +11381,16 @@ int runGame(Options& options, Session& session)
 			// begins in 0x1002cef0; Renderer slot 0x30, 0x10030880): the commander
 			// screen's overhead picture leaves the camera the player's.
 			const uint32_t insideTitan = tagViewSeen ? round.cameraTitan({eye[0], eye[1], eye[2]}) : 0;
+			const bool wasScanning = hudManager.satelliteSweepActive();
 			updateHud(hudManager, hudWorld(), round, gameLogic, scoreboardHeld, commanderScreen, mapHeading, insideTitan,
 				tagViewSeen && hudCamera.firstPerson ? &tagView : nullptr);
+			const bool scanning = hudManager.satelliteSweepActive();
+			if (scanning != wasScanning) {
+				scanning ? sounds.playSound("HUD_Satellite_scan") : sounds.stopSound("HUD_Satellite_scan");
+				if (g_inputTrace) {
+					std::printf("hud-satellite %s t=%.2f\n", scanning ? "start" : "end", round.roundTime());
+				}
+			}
 			// The minimap's combat-area layer and framing (HudCombatArea.h):
 			// the areas that apply to the local player's team and the
 			// category of what he controls (0 on foot).

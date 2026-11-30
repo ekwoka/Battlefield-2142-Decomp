@@ -29,6 +29,7 @@ std::string slashes(std::string s)
 }
 
 const char* kTextureRoot = "Menu/HUD/Texture/";
+constexpr float kSatelliteSweepWidth = 150.0f;
 constexpr float kMapPulsePeriod = 3.14159265f * 0.5f;
 
 enum NodeType {
@@ -1507,11 +1508,59 @@ void HudManager::drawCell(const Node& node, const std::string& text, float x, fl
 void HudManager::setMap(const std::string& texture, float originX, float originZ, float width, float depth)
 {
 	m_mapTexture = texture;
+	m_satelliteContacts.clear();
 	m_uavContacts.clear();
+	m_satelliteSweep.reset();
+	m_previousSatelliteSweep.reset();
 	m_mapOrigin[0] = originX;
 	m_mapOrigin[1] = originZ;
 	m_mapSize[0] = std::max(width, 1.0f);
 	m_mapSize[1] = std::max(depth, 1.0f);
+}
+
+bool HudManager::appendSatelliteContacts(std::vector<MapMarker>& markers, int commanderTeam, double now,
+	const std::vector<SatelliteTarget>& targets)
+{
+	if (commanderTeam != m_satelliteTeam) {
+		m_satelliteContacts.clear();
+		m_previousSatelliteSweep.reset();
+		m_satelliteTeam = commanderTeam;
+	}
+	const auto previous = std::exchange(m_previousSatelliteSweep, m_satelliteSweep);
+	if (commanderTeam == 0) {
+		return false;
+	}
+	for (auto it = m_satelliteContacts.begin(); it != m_satelliteContacts.end();) {
+		if (it->second <= now) {
+			it = m_satelliteContacts.erase(it);
+		} else {
+			++it;
+		}
+	}
+	// 0x00791480 tests the east edge of the strip, in world X. Use
+	// the previous frame's edge for every contact so a long frame covers
+	// the skipped section. The first sample uses retail's 10 m fallback.
+	const float width = m_mapSize[0] + kSatelliteSweepWidth;
+	const float edge = m_mapOrigin[0] + m_satelliteSweep.value_or(0) * width;
+	const bool advanced = m_satelliteSweep && (!previous || *m_satelliteSweep > *previous);
+	const float from = previous ? m_mapOrigin[0] + *previous * width : edge - 10.0f;
+	bool beep = false;
+	for (const SatelliteTarget& target : targets) {
+		if (advanced && target.x >= from && target.x < edge) {
+			// 0x00790d60/0x007840c0 hold for 7 seconds (gameLogic
+			// +0x240), then 0x00784475 fades the contact over 2 seconds.
+			beep |= m_satelliteContacts.try_emplace(target.object, now + 9.0).second;
+		}
+		const auto hit = m_satelliteContacts.find(target.object);
+		if (hit != m_satelliteContacts.end()) {
+			MapMarker dot {"Ingame/Player/Icons/Minimap/mini_SatelliteObject.dds", target.x, target.z, 16};
+			dot.upright = true;
+			dot.color[1] = dot.color[2] = 0;
+			dot.color[3] = std::min(1.0, (hit->second - now) / 2.0);
+			markers.push_back(std::move(dot));
+		}
+	}
+	return beep;
 }
 
 bool HudManager::appendUavContacts(int team, double now, float x, float z, float radius, const std::vector<UavTarget>& targets)
@@ -2215,7 +2264,7 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 		// 0x00779250 / 0x0077d8e0: a 150 m strip travels east until its
 		// trailing edge reaches the map's far side. It extends 30 m past
 		// each north/south edge and follows the same map projection.
-		const float width = 150 * mapW / m_mapSize[0];
+		const float width = kSatelliteSweepWidth * mapW / m_mapSize[0];
 		const float margin = 30 * mapH / m_mapSize[1];
 		const float right = mapX + *m_satelliteSweep * (mapW + width);
 		HudQuad scan {"Menu/HUD/Texture/Ingame/Minimap/map_SatelliteScanLine.dds",
