@@ -4408,16 +4408,19 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 	// look (which doesn't turn with the seat).
 	physics::Vec3 cameraAt;
 	physics::Mat3 cameraTurn;
+	bool seatFrame = false;
 	if (Body* seated = !fromRound && shooter->vehicle ? findBody(shooter->vehicle) : nullptr;
 		seated && seatCameraFrame(*seated, shooter->seat, p.wireCamera, cameraAt, cameraTurn)) {
 		aim = cameraTurn.rows[2] * (1 / std::sqrt(physics::lengthSquared(cameraTurn.rows[2])));
 		eye = cameraAt;
+		seatFrame = true;
 	}
-	// The local player's active camera is the view being drawn (a walker's
-	// chase or cockpit camera, not the soldier's eye); remote and bot
-	// shooters keep the estimate. The obstruction test below stays on `eye`.
+	// On foot, the local player's active camera is the view being drawn;
+	// remote and bot shooters keep the estimate. Seated, retail reads the
+	// seat Camera object's own matrix (slot 0x78), not the chase/fly-by view,
+	// so the drawn view must not replace it. The obstruction test stays on `eye`.
 	physics::Vec3 origin = eye;
-	if (!fromRound && m_hasCamera && shooter->id == localPlayer()
+	if (!fromRound && !seatFrame && m_hasCamera && shooter->id == localPlayer()
 		&& physics::lengthSquared(m_cameraForward) > 1e-6f) {
 		origin = m_cameraPosition;
 		aim = m_cameraForward * (1 / std::sqrt(physics::lengthSquared(m_cameraForward)));
