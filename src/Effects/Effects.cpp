@@ -428,10 +428,18 @@ void Emitter::simulate(Particle& p, float step, int steps, const EmitContext& co
 		p.age += step;
 		// collisionEnable: off the ground, the speed across it reversed
 		// and kept by collisionSpeedAlongNormal, along it by ...AlongPlane.
-		// (The mesh system keeps the system's plane +0x200 every 1/3 s in a
-		// ring of 10, 0x10144cf0, and a particle meets the one of its
-		// birth, 0x10144110; the rewrite takes the terrain under it.)
-		if (t.collision && !t.localSystem && context.groundHeight) {
+		// Against the system's plane (0x10144110 mesh, 0x1013f0c0 sprite):
+		// moving into it and behind it, put back on it, the speed into it
+		// reversed. Without one, the terrain under it.
+		if (t.collision && !t.localSystem && hasSurface) {
+			const float into = physics::dot(p.velocity, surfaceNormal);
+			const float behind = physics::dot(p.position, surfaceNormal) + surfaceDistance;
+			if (into < 0 && behind < 0) {
+				p.position = p.position - surfaceNormal * behind;
+				p.velocity = (p.velocity - surfaceNormal * into) * t.collisionAlongPlane
+					- surfaceNormal * (into * t.collisionAlongNormal);
+			}
+		} else if (t.collision && !t.localSystem && context.groundHeight) {
 			const float ground = context.groundHeight(p.position.x, p.position.z);
 			if (p.position.y < ground) {
 				p.position.y = ground;
@@ -1369,7 +1377,8 @@ LightSourceLook lightSourceOf(const world::ObjectTemplate& t)
 	return look;
 }
 
-bool EffectManager::spawn(const std::string& name, const Vec3& position, const Mat3& rotation, View view)
+bool EffectManager::spawn(const std::string& name, const Vec3& position, const Mat3& rotation, View view,
+	const Vec3* surface)
 {
 	const world::ObjectTemplate* t = m_templates.find(name);
 	if (!t) {
@@ -1388,8 +1397,16 @@ bool EffectManager::spawn(const std::string& name, const Vec3& position, const M
 		if (life < 0) {
 			life = 0.5f;
 		}
+		// The struck surface's plane (0x00586fd0), for a bundle only
+		// (0x005a31f0, 0x006b8c40 check the instance's class).
+		const float length = surface ? std::sqrt(physics::lengthSquared(*surface)) : 0.0f;
 		for (Emitter* emitter : started) {
 			emitter->bundleLife = life;
+			if (length > 1e-6f) {
+				emitter->hasSurface = true;
+				emitter->surfaceNormal = *surface * (1.0f / length);
+				emitter->surfaceDistance = -physics::dot(emitter->surfaceNormal, position);
+			}
 		}
 	}
 	return true;

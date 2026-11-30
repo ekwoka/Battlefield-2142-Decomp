@@ -3323,7 +3323,7 @@ void GameWorld::queueMaterialImpact(uint32_t first, uint32_t second, uint32_t in
 		return;
 	}
 	if (const auto* effect = materialImpactTemplate(m_materials, first, second, index, &physics::MaterialCell::effectTemplates)) {
-		m_effects.spawn(*effect, point, standingOn(normal));
+		m_effects.spawn(*effect, point, standingOn(normal), effects::EffectManager::View::Any, &normal);
 	}
 	if (const auto* sound = materialImpactTemplate(m_materials, first, second, index, &physics::MaterialCell::soundTemplates)) {
 		m_sounds.push_back({*sound, point + normal * 0.05f});
@@ -3358,7 +3358,7 @@ bool GameWorld::detonateHit(Projectile& p, const physics::Vec3& point, const phy
 			static_cast<uint32_t>(std::max(p.settings->explosionMaterial, 0)), *hitMaterial);
 		if (cell) {
 			if (!cell->effectTemplates.empty() && !cell->effectTemplates[0].empty()) {
-				m_effects.spawn(cell->effectTemplates[0], at, standingOn(normal));
+				m_effects.spawn(cell->effectTemplates[0], at, standingOn(normal), effects::EffectManager::View::Any, &normal);
 			}
 			if (!cell->soundTemplates.empty() && !cell->soundTemplates[0].empty()) {
 				m_sounds.push_back({cell->soundTemplates[0], at});
