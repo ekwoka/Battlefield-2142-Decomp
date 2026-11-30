@@ -1114,6 +1114,35 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 		drawn.push_back(std::move(tagDrawn));
 	}
 
+	// The rounds' 3D icons: the mines' Nametag (3dMapIcon 9, showDistance,
+	// teamSpecific, maxDistance 40). In the original a round is an object
+	// and goes through the pass above; the local round keeps its rounds
+	// apart from the objects (a joined game's are ghost objects, above).
+	if (!hud && m_icons) {
+		for (const game::Projectile& p : world.projectiles()) {
+			if (!p.alive || !p.settings) {
+				continue;
+			}
+			const TagTemplate& tt = tagTemplate(world.templates().find(p.settings->name));
+			const IconRegistry::Icon* icon = tt.show3dIcon && tt.icon >= 0 ? m_icons->find(0x50 + tt.icon) : nullptr;
+			float x = 0, y = 0, distance = 0;
+			bool clamped = false;
+			float colour[4];
+			if (!icon || !projectObjectTag(tt, p.team, {p.position.x, p.position.y, p.position.z}, 0, x, y, distance,
+					clamped, colour)) {
+				continue;
+			}
+			Drawn tag {distance, {iconQuad(*icon, x, y, colour)}};
+			if (tt.showDistance) {
+				char text[32];
+				std::snprintf(text, sizeof(text), "[%im]", static_cast<int>(std::lround(distance)));
+				m_font.write(text, std::round(x - m_font.width(text) / 2), std::round(y + icon->height / 2), colour,
+					tag.quads);
+			}
+			drawn.push_back(std::move(tag));
+		}
+	}
+
 	// The consoles and core are armoured children of the Titan. Their
 	// transforms and life cycle come from the Titan's parts.
 	if (const world::Object* titan = me.alive && m_insideTitan ? objects.find(m_insideTitan) : nullptr;
