@@ -79,6 +79,14 @@ struct WaterSettings;
 
 namespace dice::hfe::render {
 
+namespace rt {
+class RtGpu;
+class RtHalfRes;
+struct MeshCache;
+struct DynamicMeshes;
+struct View;
+}
+
 struct Camera {
 	Vec3f position;
 	float yaw = 0;   // radians, 0 looks along +z
@@ -319,6 +327,28 @@ public:
 
 	void build(const LevelSources& sources);
 	const LevelStats& stats() const { return m_stats; }
+	// enhanced.rtao: what its BVH and buffers take on the GPU now (0 while it is off).
+	uint64_t rtaoBytes() const;
+	// enhanced.rtaoMotion: whether the last frame's RTAO history followed the motion vectors.
+	bool rtaoByMotion() const;
+	// enhanced.rtaoDynamic: last frame's moving objects in RTAO's scene.
+	struct RtaoDynamicStats {
+		bool on = false;          // the scene has their room
+		uint32_t placed = 0;      // BLAS instances (a vehicle's parts each) in their tree
+		uint32_t leftOut = 0;     // past the room, or their geometry not in the scene yet
+		uint32_t geometries = 0;  // moving geometries read (every LOD, by part)
+		bool rebuilt = false;     // their tree built afresh (else refitted)
+		double cpuMs = 0;         // placing them and updating the tree
+		uint32_t uploadBytes = 0; // their tree's nodes and instances, uploaded
+		// enhanced.rtaoSkinned: the drawn soldiers (skinned meshes) in it,
+		// those past the deformable room or whose BLAS couldn't be written,
+		// the models (meshes by LOD) read, their triangles, and the palettes
+		// and jobs uploaded (no triangles: rt_skin.comp skins them).
+		bool skinnedOn = false;
+		uint32_t skinnedPlaced = 0, skinnedLeftOut = 0, skinnedModels = 0, skinnedTriangles = 0;
+		uint32_t skinnedUploadBytes = 0;
+	};
+	RtaoDynamicStats rtaoDynamic() const { return m_enh.rtDynamicStats; }
 
 	// A camera position above the middle of the placed objects.
 	Camera suggestedCamera() const;
@@ -919,6 +949,10 @@ private:
 	struct Enhanced {
 		bool on = false; // this frame's passes
 		bool taa = false, ssao = false, csm = false, prepass = false;
+		// The moving meshes' motion drawn over the camera's: for TAA, or for
+		// RTAO's denoiser (enhanced.rtaoMotion 1) with TAA off.
+		bool motionVectors = false;
+		bool motionCut = false; // the camera cut: this frame's motion is none (previousViewProjection reset)
 		bool titanShadows = false, particleShadows = false, particleVertexShadows = false, particleLights = false;
 		bool jittered = false;
 		Mat4 jitter;                 // post-multiplied onto the view-projections
@@ -956,6 +990,36 @@ private:
 		bool staticMeshesValid = false;
 		size_t staticInstances = 0;
 		EnhancedShadowUniforms shadows;
+		// enhanced.rtao (Enhanced/RayTracing): the AO ray traced in compute in
+		// place of GTAO. The BVH of the static opaque meshes and the terrain,
+		// its GPU buffers and the AO target exist only while it is on.
+		bool rtao = false;
+		std::shared_ptr<rt::RtGpu> rt;
+		std::shared_ptr<rt::MeshCache> rtMeshes;
+		SDL_GPUTexture* rtRaw = nullptr;
+		// enhanced.rtaoResolutionScale 0.5: the half G-buffer and AO, upsampled
+		// into rtRaw; made on first use, released at 1.
+		std::shared_ptr<rt::RtHalfRes> rtHalf;
+		bool rtHalfFailed = false; // no pipelines for it: the full size from then on
+		uint32_t rtSize[2] {};
+		uint64_t rtBuiltSignature = 0; // the static instances (meshes and placements) at the build
+		uint64_t rtSeenSignature = 0;  // and this frame (rebuilt once it holds for kRtSettle frames)
+		unsigned rtSettled = 0;
+		bool rtBuilt = false;
+		bool rtFailed = false;    // the backend took no compute pipelines: GTAO from then on
+		// enhanced.rtaoDynamic: the moving geometries' BLASes, the scene's CPU
+		// side and the moving objects' tree; a newly read geometry rebuilds
+		// the scene once none has come for kRtSettle frames (rtDynamicQuiet).
+		std::shared_ptr<rt::DynamicMeshes> rtDynamic;
+		unsigned rtDynamicQuiet = 0;
+		RtaoDynamicStats rtDynamicStats;
+		// The last frame RTAO ran, and its view: the denoiser's history
+		// reprojects from it (a gap, as in the commander's view, starts over).
+		unsigned rtLastFrame = 0;
+		bool rtLastValid = false;
+		bool rtLastHalf = false;
+		Mat4 rtLastView, rtLastProjection;
+		float rtLastJitter[2] {};
 	};
 	Enhanced m_enh;
 	// What the bloom, the tinnitus's history and post.frag read: the scene,
@@ -981,6 +1045,20 @@ private:
 		bool hemi, bool undergrowth);
 	void ensureEnhancedTargets(uint32_t width, uint32_t height);
 	void releaseEnhancedTargets();
+	// enhanced.rtao: its pipelines, target and scene for this frame (false:
+	// GTAO draws), and the scene's BVH from the level's static meshes and terrain.
+	bool planRtao(uint32_t width, uint32_t height);
+	void buildRtScene(bool dynamic, bool skinned);
+	void releaseRtao();
+	// enhanced.rtaoDynamic: the moving objects placed in the scene's room
+	// and uploaded on `commands` (before the RTAO passes).
+	void placeRtDynamic(SDL_GPUCommandBuffer* commands, uint32_t cullStep);
+	// enhanced.rtaoSkinned: the drawn soldiers' BLASes into the deformable
+	// room (written by rt_skin.comp) and among the moving objects.
+	void placeRtSkinned(SDL_GPUCommandBuffer* commands, const rt::View& view, uint32_t cullStep);
+	// Records the RTAO passes into m_enh.rtRaw (the prepass's normals read);
+	// false when the GPU took none (GTAO this frame).
+	bool dispatchRtao(SDL_GPUCommandBuffer* commands);
 
 	GpuContext& m_gpu;
 	std::map<std::string, std::unique_ptr<GpuMesh>> m_meshes; // by geometry name (lower case)
