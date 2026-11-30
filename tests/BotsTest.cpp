@@ -2556,13 +2556,15 @@ TEST(Bots_StrategyOrdersSquadsToAttack)
 	settle(bots, 1);
 	CHECK(bots.strategy(2) == "basicAttackEnemy");
 	for (int squad = 1; squad <= 2; ++squad) {
-		// The SAI's order stays the AI's: no commander order in the game
-		// (nothing for the HUD to show), but the bot leader taking it
-		// orders its squad (the leader's map attack, 0x008968d0).
+		// The SAI posts its order as the game's commander order to the
+		// bot-led squads too (0x10062b80 -> 0x004c5530), and the bot leader
+		// taking it orders its squad (the leader's map attack, 0x008968d0).
 		const game::GameWorld::SquadOrder* order = bots.squadOrder(2, squad);
 		CHECK(order && order->type == game::GameWorld::OrderType::Attack);
 		CHECK(order && (near(order->position.z, 60) || near(order->position.x, 100)));
-		CHECK(!field.world->squadOrder(2, squad));
+		const game::GameWorld::SquadOrder* posted = field.world->squadOrder(2, squad);
+		CHECK(posted && posted->type == game::GameWorld::OrderType::MapAttack && posted->fromCommander);
+		CHECK(posted && order && near(posted->position.x, order->position.x) && near(posted->position.z, order->position.z));
 		const game::GameWorld::SquadOrder* leader = field.world->squadLeaderOrder(2, squad);
 		CHECK(leader && leader->type == game::GameWorld::OrderType::MapAttack && !leader->fromCommander);
 		CHECK(leader && order && near(leader->position.x, order->position.x) && near(leader->position.z, order->position.z));
@@ -2588,7 +2590,7 @@ TEST(Bots_StrategyOrdersSquadsToAttack)
 // The SAI posts its order through IBFCommander (AIDLL 0x100ccc70 /
 // 0x100cccb0 -> 0x00897120 -> squad manager slot 0x4c, 0x004c5530), whose
 // 2/0x1a asks a human squad leader to accept it: the game's commander order
-// for the human-led squad (a map attack or defend), none for the bots' own.
+// (a map attack or defend) for every squad it picks, bot-led ones too.
 TEST(Bots_StrategyOrdersAHumanLeadersSquadThroughTheCommander)
 {
 	Field field;
@@ -2619,11 +2621,64 @@ TEST(Bots_StrategyOrdersAHumanLeadersSquadThroughTheCommander)
 	settle(bots, 1);
 	const game::GameWorld::SquadOrder* order = field.world->squadOrder(2, 1);
 	CHECK(order && order->type == game::GameWorld::OrderType::MapAttack && order->serial > 0 && !order->accepted);
-	CHECK(!field.world->squadOrder(2, 2)); // the bot leader's squad keeps the AI's order
+	const game::GameWorld::SquadOrder* botLed = field.world->squadOrder(2, 2);
+	CHECK(botLed && botLed->type == game::GameWorld::OrderType::MapAttack && botLed->fromCommander);
 	CHECK(bots.squadOrder(2, 1) && bots.squadOrder(2, 2));
 	// The human turns it down: it goes.
 	field.world->acceptOrder(human, false);
 	CHECK(!field.world->squadOrder(2, 1));
+}
+
+// 0x10062b80 skips the post when the picked squad already has the area
+// (0x100c0f40) and its leader member has no bot (0x100bf510): a new strategy
+// re-picks every squad for the one area, the bot-led squad is posted it
+// again, the human leader is not asked a second time.
+TEST(Bots_StrategyDoesNotRepostTheSameAreaToAHumanLeader)
+{
+	Field field;
+	world::ObjectTemplate* neutral = field.templates.create("ControlPoint", "cp_mid");
+	neutral->settings()["controlPointId"] = "3";
+	neutral->settings()["team"] = "0";
+	neutral->settings()["radius"] = "10";
+	field.objects.create(neutral, {0, 0, 60});
+	field.world = std::make_unique<game::GameWorld>(field.templates, field.objects);
+	field.world->enablePhysics(field.files, field.collisionTemplates,
+		{[](float, float) { return 0.0f; }, [](float, float, physics::Vec3& normal) {
+			 normal = {0, 1, 0};
+			 return 0.0f;
+		 }});
+	field.world->autoRespawn = false;
+	field.world->startRound();
+	Console console;
+	game::BotSettings settings = scriptedSettings(console);
+	std::string out;
+	for (const char* line : {"aiStrategy.createStrategy first", "aiStrategy.NumberOfAttacks 1", "aiStrategy.createStrategy second",
+			 "aiStrategy.NumberOfAttacks 1", "ai.addSAIStrategy 2 first", "ai.addSAIStrategy 2 second",
+			 "aiStrategy.forceStrategy first 2"}) {
+		console.execute(line, out);
+	}
+	game::BotManager bots(*field.world, settings);
+	bots.attach(settings);
+	const int human = field.world->addPlayer("Me", 2, false);
+	field.world->joinSquad(human, 1);
+	field.world->spawnSoldier(human);
+	for (int i = 0; i < 3; ++i) {
+		const int id = field.world->addPlayer("Eu", 2, true);
+		field.world->joinSquad(id, i < 1 ? 1 : 2);
+		field.world->spawnSoldier(id);
+	}
+	settle(bots, 1);
+	const game::GameWorld::SquadOrder* mine = field.world->squadOrder(2, 1);
+	const game::GameWorld::SquadOrder* theirs = field.world->squadOrder(2, 2);
+	CHECK(mine && theirs);
+	const uint32_t mineSerial = mine ? mine->serial : 0;
+	const uint32_t theirSerial = theirs ? theirs->serial : 0;
+	console.execute("aiStrategy.forceStrategy second 2", out);
+	settle(bots, 1);
+	mine = field.world->squadOrder(2, 1);
+	theirs = field.world->squadOrder(2, 2);
+	CHECK(mine && mine->serial == mineSerial);
+	CHECK(theirs && theirs->serial > theirSerial);
 }
 
 // No bot commander exists while a human commands (AIDLL 0x10089fa0's check of
@@ -6761,12 +6816,15 @@ TEST(Bots_LeaderRequestsANewOrder)
 		return std::count_if(bots.commanderSaid().begin(), bots.commanderSaid().end(),
 			[](const game::BotManager::CommanderLine& l) { return l.team == 2 && l.squad == 1 && l.voice == "attack_position"; });
 	};
-	// A member's request is refused; the leader's is taken, but outside the AI's modes nothing answers.
+	// A member's request is refused; the leader's is taken, but outside the AI's modes nothing answers
+	// (the order the SAI posted on picking the squad, 0x10062b80, stays as it was).
 	world.setAiRunning(true);
+	const auto serial = [&] { return world.squadOrder(2, 1) ? world.squadOrder(2, 1)->serial : 0u; };
+	const uint32_t picked = serial();
 	CHECK(!world.requestNewOrder(team[1], 2, 1, 1));
 	CHECK(world.requestNewOrder(team[0], 2, 1, 1));
 	step(0.1f);
-	CHECK(!world.squadOrder(2, 1));
+	CHECK(serial() == picked);
 	step(2.5f);
 	CHECK(said() == 0);
 	// In co-op the order is repeated at once and the line comes 2 s on, once for two requests.
@@ -6774,7 +6832,7 @@ TEST(Bots_LeaderRequestsANewOrder)
 	CHECK(world.requestNewOrder(team[0], 2, 1, 1) && world.requestNewOrder(team[0], 2, 1, 1));
 	step(0.1f);
 	const game::GameWorld::SquadOrder* order = world.squadOrder(2, 1);
-	CHECK(order && order->type == game::GameWorld::OrderType::MapAttack && order->fromCommander
+	CHECK(order && order->type == game::GameWorld::OrderType::MapAttack && order->fromCommander && order->serial > picked
 		&& std::fabs(order->position.x - squad->takenAt.x) < 0.01f && std::fabs(order->position.z - squad->takenAt.z) < 0.01f);
 	CHECK(said() == 0);
 	step(2.2f);
@@ -6829,10 +6887,12 @@ TEST(Bots_BotCommanderAnswersANewOrderRequest)
 			[](const game::BotManager::CommanderLine& l) { return l.team == 2 && l.squad == 1 && l.voice == "attack_position"; });
 	};
 	world.takeRadioHeard();
-	// The switch off: taken, nothing answers.
+	// The switch off: taken, nothing answers (the SAI's posted order stays as it was).
+	const auto serial = [&] { return world.squadOrder(2, 1) ? world.squadOrder(2, 1)->serial : 0u; };
+	const uint32_t picked = serial();
 	CHECK(world.requestNewOrder(team[0], 2, 1, 1));
 	step(3);
-	CHECK(!world.squadOrder(2, 1) && line() == 0 && !world.virtualCommander(2));
+	CHECK(serial() == picked && line() == 0 && !world.virtualCommander(2));
 	// On: the order, and the line 2 s on.
 	on = true;
 	step(0.1f);
@@ -6840,7 +6900,7 @@ TEST(Bots_BotCommanderAnswersANewOrderRequest)
 	CHECK(world.requestNewOrder(team[0], 2, 1, 1));
 	step(0.1f);
 	const game::GameWorld::SquadOrder* order = world.squadOrder(2, 1);
-	CHECK(order && order->type == game::GameWorld::OrderType::MapAttack && order->fromCommander
+	CHECK(order && order->type == game::GameWorld::OrderType::MapAttack && order->fromCommander && order->serial > picked
 		&& std::fabs(order->position.x - squad->takenAt.x) < 0.01f && std::fabs(order->position.z - squad->takenAt.z) < 0.01f);
 	CHECK(line() == 0);
 	step(2.2f);
