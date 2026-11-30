@@ -2755,7 +2755,7 @@ void GameWorld::fire(const Player& player, float aimPitch)
 	const Body* ride = player.vehicle ? findBody(player.vehicle) : nullptr;
 	const bool seated = ride && seatedSoldierView(player.id, seatView);
 	if (seated) {
-		seatedEye = seatView.position + physics::Vec3 {0, soldierEyeAboveBody(SoldierPose::Crouch), 0};
+		seatedEye = seatView.position + physics::Vec3 {0, player.eyeAboveBody, 0};
 		carried = ride->reportedVelocity;
 	}
 	// fire.batchSize projectiles (FireComp 0x005f31d0), the first the main
@@ -2776,9 +2776,8 @@ void GameWorld::fire(const Player& player, float aimPitch)
 			}
 		}
 		Projectile p;
-		// A crouched or prone soldier shoots from its pose's eye, not a standing height.
-		const float eyeAboveBody = soldierEyeAboveBody(player.input.pose);
-		const physics::Vec3 eye = seated ? seatedEye : body.position + physics::Vec3 {0, eyeAboveBody, 0};
+		// A crouched or prone soldier shoots from its camera, easing to the pose's eye.
+		const physics::Vec3 eye = seated ? seatedEye : body.position + physics::Vec3 {0, player.eyeAboveBody, 0};
 		// The round's frame is the soldier's control object's (camera) place and axes, plus fire.projectileStartPosition
 		// along its right, up and forward (slot 53 0x005f1a20 -> 0x005f1bcd; the rifles author none): no forward offset.
 		p.origin = eye;
@@ -4390,7 +4389,7 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 	}
 	float yaw = lookYaw(*shooter) * 3.14159265f / 180.0f;
 	float pitch = soldierLookPitch(shooter->input.aimPitch) * 3.14159265f / 180.0f;
-	physics::Vec3 eye = shooter->body.position + physics::Vec3 {0, soldierEyeAboveBody(shooter->input.pose), 0};
+	physics::Vec3 eye = shooter->body.position + physics::Vec3 {0, shooter->eyeAboveBody, 0};
 	// The player's active camera (0x005e2e20: slot 0x1b4(1)): the round's
 	// own while it is the view (the projectile camera).
 	ProjectileCamera camera;
@@ -5989,6 +5988,7 @@ bool GameWorld::playerInfo(int id, PlayerInfo& info) const
 	info.empLevel = player->alive ? static_cast<int>(std::ceil(player->empLevel)) : 0;
 	info.spawnedProne = player->alive && player->spawnedProne;
 	info.pose = player->input.pose;
+	info.eyeAboveBody = player->eyeAboveBody;
 	if (player->alive && player->vehicle) {
 		info.seatBodyYaw = player->seatBodyYaw;
 		info.seatTwist = player->seatTwist;
@@ -12175,6 +12175,8 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 	}
 	player.useHeld = input.use;
 	if (player.vehicle) {
+		// Any parent makes the camera's pose crouching (0x005890a0: +0x34).
+		player.eyeAboveBody = easeSoldierEye(player.eyeAboveBody, SoldierPose::Crouch);
 		// Preserve the one-shot mouse delta until the later pod update.
 		for (Pod& pod : m_pods) {
 			if (pod.player == player.id && pod.object == player.vehicle) pod.mouseInput = input.turn;
@@ -12388,6 +12390,7 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 		}
 	}
 	player.body.stance = static_cast<int>(input.pose);
+	player.eyeAboveBody = easeSoldierEye(player.eyeAboveBody, input.pose);
 	// A ladder: the soldier sits in its container and climbs (0x0059f6b0)
 	// instead of moving; getting on is the ladder's collision with it
 	// (0x0059fd40).
@@ -14676,7 +14679,7 @@ void GameWorld::stepAbilities(float seconds)
 			for (int pass = 0; pass < 2; ++pass) {
 				if (whileFiring) {
 					const float pitch = std::clamp(player.input.aimPitch + player.aimKickPitch, -89.0f, 89.0f) * 3.14159265f / 180.0f;
-					const physics::Vec3 eye = player.body.position + physics::Vec3 {0, soldierEyeAboveBody(player.input.pose), 0};
+					const physics::Vec3 eye = player.body.position + physics::Vec3 {0, player.eyeAboveBody, 0};
 					const physics::Vec3 look {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
 					const physics::Vec3 end = eye + look * ability.radius;
 					applyAbility(ability, eye, player.team, seconds, 0, &scan->second, &player, false, false, nullptr, &end);

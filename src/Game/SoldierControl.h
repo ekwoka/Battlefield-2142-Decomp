@@ -26,6 +26,13 @@ constexpr float soldierEyeAboveBody(SoldierPose pose)
 	return pose == SoldierPose::Prone ? -0.63f : pose == SoldierPose::Crouch ? -0.05f : 0.47f;
 }
 
+// One tick of the camera's move to its pose's height: 0.2 of the way
+// (0x005890a0 -> 0x0043dd80; *0x00a68e14 / 0x00a68e18 / 0x00a68eac, all 0.2).
+constexpr float easeSoldierEye(float eye, SoldierPose pose)
+{
+	return eye + (soldierEyeAboveBody(pose) - eye) * 0.2f;
+}
+
 // The soldier's look pitch's bound, degrees either way: Soldier.cpp's
 // camera update (0x005890a0, from the input handling 0x0058a6d0) clamps
 // the pitch (+0x270) to +-(*0x00a68eb0)[1], 85 (static_init 0x008e05e0:

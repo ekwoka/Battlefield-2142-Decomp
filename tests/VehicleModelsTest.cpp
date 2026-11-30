@@ -7807,6 +7807,17 @@ TEST(Soldier_FiresFromTheEyeOfItsPose)
 	CHECK(std::fabs(heights[0] - 1.47f) < 0.05f);
 	CHECK(std::fabs(heights[1] - 0.95f) < 0.05f);
 	CHECK(std::fabs(heights[2] - 0.37f) < 0.05f);
+	// Getting up, the camera (and so the rounds) moves 0.2 of the way a tick (0x005890a0).
+	const float lying = info.eyeAboveBody;
+	CHECK(std::fabs(lying + 0.63f) < 0.01f);
+	game::SoldierInput up;
+	up.pose = game::SoldierPose::Stand;
+	g.world->setInput(player, up);
+	g.world->tick(1 / 30.0f);
+	g.world->playerInfo(player, info);
+	CHECK(info.pose != game::SoldierPose::Prone);
+	CHECK(std::fabs(info.eyeAboveBody - game::easeSoldierEye(lying, info.pose)) < 1e-4f);
+	CHECK(info.eyeAboveBody < 0); // still low: not at the new pose's height at once
 }
 
 // Rounds sent at a standing enemy PAC walker from every side must damage

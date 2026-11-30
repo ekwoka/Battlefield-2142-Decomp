@@ -35,13 +35,13 @@ constexpr float kEyeHeight = 1.6f;    // above the feet (the soldier fires from 
 constexpr float kChestHeight = 1.0f;
 } // namespace
 
-// A bot's eye: on foot where its rounds leave in its pose (GameWorld's fire,
-// soldierEyeAboveBody over the body a metre up). The sight ray starts at the
+// A bot's eye: on foot where its rounds leave (GameWorld's fire: the camera,
+// easing to its pose's height, over the body a metre up). The sight ray starts at the
 // eye too (AIDLL 0x100ed700: AI player vt+0x88 0x008a4f00, the camera's
 // matrix, y - 0.1), so a crouched bot doesn't see over cover its rounds hit.
 physics::Vec3 botEye(const GameWorld::PlayerInfo& self)
 {
-	return self.position + physics::Vec3 {0, self.vehicle ? kEyeHeight : kChestHeight + soldierEyeAboveBody(self.pose), 0};
+	return self.position + physics::Vec3 {0, self.vehicle ? kEyeHeight : kChestHeight + self.eyeAboveBody, 0};
 }
 
 namespace {
