@@ -2081,9 +2081,9 @@ void GameWorld::titanArmorEffects(Titan& titan, int index)
 	}
 	const uint32_t tag = 0x7e000000u + static_cast<uint32_t>(index);
 	if (part.effects.front().level < now) {
-		if (part.effectLevel != 0) {
+		if (part.effectLevel != kNoArmorEffect) {
 			m_effects.stopAttached(titan.object, tag);
-			part.effectLevel = 0;
+			part.effectLevel = kNoArmorEffect;
 		}
 		return;
 	}

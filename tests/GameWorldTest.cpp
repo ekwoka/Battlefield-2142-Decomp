@@ -6307,9 +6307,12 @@ TEST(GameWorld_ArmorEffectLevels)
 {
 	using Step = game::GameWorld::ArmorEffectStep;
 	const std::vector<int> levels {50, 50, 0, -1, -100};
+	const int none = game::GameWorld::kNoArmorEffect;
 	int group = 0;
-	CHECK(game::GameWorld::armorEffectStep(levels, 100, 60, 0, group) == Step::Keep); // above every level
-	CHECK(game::GameWorld::armorEffectStep(levels, 60, 40, 0, group) == Step::Start && group == 50);
+	CHECK(game::GameWorld::armorEffectStep(levels, 100, 60, none, group) == Step::Keep); // above every level
+	CHECK(game::GameWorld::armorEffectStep(levels, 60, 40, none, group) == Step::Start && group == 50);
+	// Killed outright: the level-0 group (the wreck's explosion) from none.
+	CHECK(game::GameWorld::armorEffectStep(levels, 100, 0, none, group) == Step::Start && group == 0);
 	CHECK(game::GameWorld::armorEffectStep(levels, 40, 30, 50, group) == Step::Keep); // no level passed
 	CHECK(game::GameWorld::armorEffectStep(levels, 30, -20, 50, group) == Step::Start && group == -1);
 	CHECK(game::GameWorld::armorEffectStep(levels, 30, 0, 50, group) == Step::Start && group == 0);

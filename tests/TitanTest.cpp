@@ -594,7 +594,7 @@ TEST(Titan_SilosWearTheShieldThenTheHull)
 	const uint32_t wreck = eu->object;
 	const float height = level.titan(2)->position.y;
 	float exploded = -1, gone = -1;
-	int lowest = 0, groups = 0, last = 0;
+	int lowest = 0, groups = 0, last = game::GameWorld::kNoArmorEffect;
 	for (second = 0; second < 110 && gone < 0; second += 0.5f) {
 		level.run(0.5f);
 		const auto t = level.titan(2);
@@ -6502,4 +6502,58 @@ TEST(Titan_VehicleBayShieldOutlastsTheTitansShield)
 		CHECK(!e.alive && fastest < 6);
 		CHECK(o.alive && level.world->hitPoints(o.soldier) == 100);
 	}
+}
+
+// A console's and the core doors' explosions are their armour's level-0
+// groups (e_titan_consol; e_vexp_eu_titanCoreDoor at each door), left in
+// the world as the part falls to its wreck. Retail marks "none started"
+// with a null group (+0x184, 0x006549a0), so a level-0 group still starts
+// from none; the console is worn down hit by hit, as in play.
+TEST(Titan_ConsoleAndDoorsExplodeOnWreck)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	TitanLevel level(gameDir, "Minsk", 48);
+	if (!level.loaded) {
+		return;
+	}
+	const int attacker = level.world->addPlayer("Eu", 2, true);
+	std::vector<uint32_t> consoles;
+	uint32_t doors = 0;
+	for (const auto& part : level.world->titanParts(1)) {
+		if (part.kind == game::GameWorld::TitanPartInfo::Console) {
+			consoles.push_back(part.id);
+		} else if (part.kind == game::GameWorld::TitanPartInfo::CoreDoors) {
+			doors = part.id;
+		}
+	}
+	CHECK(consoles.size() == 4 && doors);
+	if (consoles.size() != 4 || !doors) {
+		return;
+	}
+	CHECK(level.world->effects().emitters() == 0);
+	for (int i = 0; i < 69; ++i) {
+		level.world->applyDamage(consoles[0], 100, attacker);
+	}
+	CHECK(level.world->effects().emitters() == 0); // 1 %: no group yet
+	level.world->applyDamage(consoles[0], 100, attacker);
+	CHECK(level.world->hitPoints(consoles[0]) <= 0);
+	const size_t console = level.world->effects().emitters();
+	std::fprintf(stderr, "  console wrecked: %zu emitters\n", console);
+	CHECK(console > 0);
+	for (size_t i = 1; i < consoles.size(); ++i) {
+		level.world->applyDamage(consoles[i], 1e6f, attacker);
+	}
+	// The doors wreck on their own a couple of seconds on (criticalDamage).
+	size_t before = 0, after = 0;
+	for (int tick = 0; tick < 30 * 4 && level.world->hitPoints(doors) > 0; ++tick) {
+		before = level.world->effects().emitters();
+		level.run(1 / 30.0f);
+		after = level.world->effects().emitters();
+	}
+	CHECK(level.world->hitPoints(doors) <= 0);
+	std::fprintf(stderr, "  doors wrecked: %zu -> %zu emitters\n", before, after);
+	CHECK(after > before);
 }
