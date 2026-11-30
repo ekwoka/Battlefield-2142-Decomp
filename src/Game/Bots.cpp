@@ -33,6 +33,14 @@ constexpr float kEyeHeight = 1.6f;    // above the feet (the soldier fires from 
 // 0x54 for every ray) and the memory item keeps the point (+4, 0x100ed2c0),
 // which the aim (0x100d9a60) takes through the soldier's matrix again.
 constexpr float kChestHeight = 1.0f;
+// A bot's eye: on foot where its rounds leave in its pose (GameWorld's fire,
+// soldierEyeAboveBody over the body a metre up). The sight ray starts at the
+// eye too (AIDLL 0x100ed700: AI player vt+0x88 0x008a4f00, the camera's
+// matrix, y - 0.1), so a crouched bot doesn't see over cover its rounds hit.
+physics::Vec3 botEye(const GameWorld::PlayerInfo& self)
+{
+	return self.position + physics::Vec3 {0, self.vehicle ? kEyeHeight : kChestHeight + soldierEyeAboveBody(self.pose), 0};
+}
 // A soldier's AI radius (see soldierAiRadius: the built-in soldier
 // collision mesh's, sqrt(1.32) m).
 constexpr float kSoldierRadius = 1.1489125f;
@@ -2638,7 +2646,7 @@ void BotManager::sense(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 		faceSectors(bot, lookYaw); // 0x100d6d60 (bot vt+0x308, from this pass)
 	}
 	const float lookPitch = gunning ? gunPitch : bot.pitch;
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight - 0.1f, 0};
+	const physics::Vec3 eye = botEye(self) - physics::Vec3 {0, 0.1f, 0};
 	const float halfFov = m_settings.fieldOfView * 0.5f;
 	float reach = m_settings.viewDistance * std::cos(halfFov * kRadians);
 	if (gunning && !self.driving && m_settings.titanPlay()) {
@@ -3451,7 +3459,7 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 					way = way * (1 / length);
 				}
 				const float throttle = input.throttle, strafe = input.strafe, turn = input.turn;
-				aim(bot, self, self.position + physics::Vec3 {0, kEyeHeight, 0} + way * 20.0f, {}, false, {}, input, seconds);
+				aim(bot, self, botEye(self) + way * 20.0f, {}, false, {}, input, seconds);
 				input.throttle = throttle;
 				input.strafe = strafe;
 				if (!drivesGun(self)) {
@@ -4288,7 +4296,7 @@ float BotManager::urgency(Bot& bot, const ai::BehaviourSetup& behaviour, float w
 float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const std::vector<GameWorld::PlayerInfo>& players)
 {
 	TP("fireUrgency");
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	const physics::Vec3 eye = botEye(self);
 	float gunYaw = 0, gunPitch = 0;
 	const bool gunning = self.vehicle && (!self.driving || drivesGun(self)) && m_world.gunAim(self.vehicle, self.seat, gunYaw, gunPitch);
 	if (self.vehicle && !gunning && !self.driving) {
@@ -4541,7 +4549,7 @@ void BotManager::planFire(Bot& bot, const GameWorld::PlayerInfo& self, bool gunn
 		return;
 	}
 	const std::string gun = gunning ? seatWeaponName(self, bot.seatWeapon) : weaponName(self, bot.weaponSlot);
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	const physics::Vec3 eye = botEye(self);
 	const float dh = known->position.y + kChestHeight - eye.y;
 	// The explosive plan's flag (local_60 of 0x100795a0, as in fire): the
 	// weapon choice's bonus, an explosive at a soldier known only from
@@ -6694,7 +6702,7 @@ void BotManager::assist(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInpu
 		}
 	}
 	if (!itself && d <= radii) {
-		const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+		const physics::Vec3 eye = botEye(self);
 		aim(bot, self, target.position + physics::Vec3 {0, kChestHeight, 0}, {}, false, {}, input, seconds);
 		(void)eye;
 	}
@@ -6940,7 +6948,7 @@ void BotManager::aim(Bot& bot, const GameWorld::PlayerInfo& self, const physics:
 	// A seat's gun aims from its round's start (the weapon's position,
 	// AIDLL 0x1008e940: FUN_100a4090) along its own forward, which turns with the
 	// hull: the angles are the hull's frame's, as the gun's yaw and pitch.
-	physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	physics::Vec3 eye = botEye(self);
 	physics::Mat3 hull;
 	if (gunning) {
 		m_world.gunFrame(self.vehicle, self.seat, eye, hull);
@@ -7443,7 +7451,7 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	}
 	const physics::Vec3 targetAt = (inSight ? target.position : known->position)
 		+ physics::Vec3 {0, target.vehicle ? 1.0f : kChestHeight, 0};
-	physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	physics::Vec3 eye = botEye(self);
 	float gunYaw = 0, gunPitch = 0;
 	const bool gunning = self.vehicle && (self.seat > 0 || drivesGun(self)) && m_world.gunAim(self.vehicle, self.seat, gunYaw, gunPitch);
 	physics::Mat3 hull;
@@ -8249,7 +8257,7 @@ bool BotManager::steer(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 	// zoom out on every step (0x100e5f70): the weapon's zoom key pressed
 	// while it is zoomed and the key was let go, else let go.
 	bot.zoomPress = bot.zoom.level() > 0 && !bot.zoomKey;
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	const physics::Vec3 eye = botEye(self);
 	bot.look.quiet = true; // the walk's own look (a plan's aim holds the agent)
 	// The walk's steering statement (0x100cd3b0, a plan's own, 0x10079489)
 	// runs the controller (0x100cd4f3) with its own last errors (+0x18 /

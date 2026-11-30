@@ -2776,11 +2776,8 @@ void GameWorld::fire(const Player& player, float aimPitch)
 			}
 		}
 		Projectile p;
-		// The eye's height over the body's centre by pose: the standing 0.6 lowered by the soldiers' authored camera steps
-		// (poseCameraPosition y 0.47 / -0.05 / -0.63 for stand / crouch / prone, the same in every shipped kit), so a
-		// crouched or prone soldier no longer shoots from a standing height.
-		const SoldierPose firingPose = player.input.pose;
-		const float eyeAboveBody = firingPose == SoldierPose::Prone ? 0.6f - 1.10f : firingPose == SoldierPose::Crouch ? 0.6f - 0.52f : 0.6f;
+		// A crouched or prone soldier shoots from its pose's eye, not a standing height.
+		const float eyeAboveBody = soldierEyeAboveBody(player.input.pose);
 		const physics::Vec3 eye = seated ? seatedEye : body.position + physics::Vec3 {0, eyeAboveBody, 0};
 		// The round's frame is the soldier's control object's (camera) place and axes, plus fire.projectileStartPosition
 		// along its right, up and forward (slot 53 0x005f1a20 -> 0x005f1bcd; the rifles author none): no forward offset.
