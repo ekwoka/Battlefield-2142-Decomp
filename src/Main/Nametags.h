@@ -143,8 +143,9 @@ Colour markerSecondColour(Colour own, int callIcon, bool flash);
 // with networkableHudShowVehicle (+0x11) the vehicle's icon (the
 // manager's slot 0x74, vehicleIconId) aboard; -1 for none.
 int networkSquadIcon(bool showKit, bool showVehicle, bool aboard, int kitType, int vehicleIcon);
-// The rounded distance shown (0x100f0be0 / 0x100ef120): kept until it
-// changes by more than 0 / 2 / 5 / 9 m below 25 / 250 / 400 m / beyond.
+// The distance shown (0x100f0be0 / 0x100ef120): truncated to whole metres,
+// kept until it changes by more than 0 / 2 / 5 / 9 m below 25 / 250 / 400
+// m / beyond.
 int shownDistance(int shown, float distance);
 
 // The player's own icon (tag +0x60, 0x100f0310): a squad leader's
@@ -240,6 +241,9 @@ constexpr float kOrderDistance = 1200; // DAT_101f67b4
 // The object tags' pass (type 3) fades in its shader from 0 m to this
 // (its FadeOut pair 0x101f67c0: near 0, far 1200), times each tag's own alpha.
 constexpr float kObjectFadeFar = 1200;
+// An object tag's range while its object is the crosshair's, or below 0
+// (0x100f0d30 / 0x100f1330: DAT_101d6c58).
+constexpr float kAimedTagRange = 9999;
 
 // What a kit lets its carrier answer (the HUD manager's slot 0xac -> +0x74
 // slot 0x38: [0] heal and revive, [1] repair, [2] ammunition); by the
@@ -520,6 +524,11 @@ private:
 	std::map<int, Tag> m_players; // by player id
 	float m_crosshairCheck = 0;   // the crosshair ray every 0.5 s (0x100ef5b0)
 	uint32_t m_crosshairTarget = 0;
+	uint32_t m_crosshairObject = 0; // the object the ray meets (manager +0x51c)
+	// The object tags' shown distances (+0x38) by tag: an object's id, a
+	// round's kRoundTagKey | serial.
+	std::map<uint64_t, int> m_tagDistances;
+	static constexpr uint64_t kRoundTagKey = uint64_t {1} << 32;
 };
 
 } // namespace dice::hfe::nametags

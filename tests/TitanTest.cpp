@@ -4585,12 +4585,16 @@ TEST(Nametags_MineIconAndDistance)
 	}
 	nametags::Nametags tags(level.files);
 	tags.setIcons(&icons);
-	const world::Object* titan = level.titan(2) ? level.objects.find(level.titan(2)->object) : nullptr;
-	CHECK(titan != nullptr);
-	if (!titan) {
+	game::GameWorld::PlayerInfo info;
+	CHECK(level.world->playerInfo(me, info));
+	const world::Object* soldier = level.objects.find(info.soldier);
+	CHECK(soldier != nullptr);
+	if (!soldier) {
 		return;
 	}
-	const physics::Vec3 eye {titan->position().x, titan->position().y + 300, titan->position().z};
+	// The tag's distance is measured on the plane from the soldier, the
+	// shader's fade from the camera: both 5.5 m here.
+	const physics::Vec3 eye {soldier->position().x, soldier->position().y + 1.7f, soldier->position().z};
 	const nametags::Nametags::View view {{eye.x, eye.y, eye.z}};
 	const auto mineQuads = [&] {
 		const auto quads = tags.frame(*level.world, level.objects, view, 0.0f);
@@ -4600,18 +4604,19 @@ TEST(Nametags_MineIconAndDistance)
 	};
 	const size_t before = level.world->projectiles().size();
 	CHECK(mineQuads() == 0);
-	// Hanging in the air 5 m ahead (gravity applies only once the round steps).
-	CHECK(level.world->launchProjectile("Unl_Mine_EMP_Projectile", eye + physics::Vec3 {0, 0, 5}, {0, 0, 0}, me));
+	// Hanging in the air 5.5 m ahead (gravity applies only once the round steps).
+	CHECK(level.world->launchProjectile("Unl_Mine_EMP_Projectile", eye + physics::Vec3 {0, 0, 5.5f}, {0, 0, 0}, me));
 	CHECK(level.world->projectiles().size() == before + 1);
 	CHECK(mineQuads() == 1);
 	const auto quads = tags.frame(*level.world, level.objects, view, 0.0f);
-	// Its alpha: 1 - 5/40 (maxDistance) times the object pass's 1 - 5/1200.
+	// Its alpha: 1 - 5/40 (the truncated distance over maxDistance) times
+	// the object pass's 1 - 5.5/1200.
 	for (const auto& q : quads) {
 		if (q.texture == mineIcon->texture && q.u0 == mineIcon->u0 && q.v0 == mineIcon->v0) {
-			CHECK(std::fabs(q.color[3] - (1 - 5.0f / 40) * (1 - 5.0f / 1200)) < 1e-3f);
+			CHECK(std::fabs(q.color[3] - (1 - 5.0f / 40) * (1 - 5.5f / 1200)) < 1e-4f);
 		}
 	}
-	CHECK(quads.size() > 1); // the icon and the "[5m]" glyphs
+	CHECK(quads.size() > 1); // the icon and the "[5 m]" glyphs
 	// Nobody's (team 0, not ours): teamSpecific hides it.
 	CHECK(level.world->launchProjectile("Unl_Mine_EMP_Projectile", eye + physics::Vec3 {1, 0, 5}, {0, 0, 0}, -1));
 	CHECK(mineQuads() == 1);

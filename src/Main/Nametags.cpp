@@ -268,10 +268,11 @@ Colour playerTagColour(const PlayerTagInput& in)
 
 int shownDistance(int shown, float distance)
 {
-	const float step = distance < 25 ? 0 : distance < 250 ? 2 : distance < 400 ? 5 : 9;
-	const int rounded = static_cast<int>(std::lround(distance));
-	if (shown < 0 || std::abs(rounded - shown) > step) {
-		return rounded;
+	// Truncated (0x100f0be0 / 0x100ef120 set the FPU to chop before fistp).
+	const int whole = static_cast<int>(distance);
+	const int step = whole < 25 ? 0 : whole < 250 ? 2 : whole < 400 ? 5 : 9;
+	if (shown < 0 || std::abs(whole - shown) > step) {
+		return whole;
 	}
 	return shown;
 }
@@ -870,6 +871,12 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 	if (m_crosshairCheck <= 0) {
 		m_crosshairCheck = 0.5f;
 		m_crosshairTarget = 0;
+		// The object it meets (0x100ef5b0's scene ray from the camera,
+		// passing the player's own object; 0x100c26a0 its root): the
+		// object tags' aimed-at test (0x100f0d30).
+		m_crosshairObject = world.firstObjectHit(eyeP,
+			eyeP + physics::Vec3 {forward.x, forward.y, forward.z} * m_settings.playerCullFar,
+			me.vehicle ? me.vehicle : me.soldier);
 		float best = m_settings.playerCullFar;
 		for (const auto& p : players) {
 			if (p.id == me.id || !p.alive) {
@@ -940,19 +947,55 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 		return q;
 	};
 
+	// An object tag's distance (+0x38, 0x100ef120, only with showDistance;
+	// else it stays 0): the truncated distance on the plane from the local
+	// player's own object (soldier or vehicle) to the tag, in shownDistance's
+	// steps. Kept per tag (`key`) from frame to frame.
+	const world::Object* controlled = objects.find(me.vehicle ? me.vehicle : me.soldier);
+	std::map<uint64_t, int> tagDistances;
+	const auto tagDistance = [&](uint64_t key, const TagTemplate& tt, const std::array<float, 3>& at) {
+		const auto had = m_tagDistances.find(key);
+		int shown = had != m_tagDistances.end() ? had->second : 0;
+		if (tt.showDistance && controlled) {
+			const float dx = controlled->position().x - at[0], dz = controlled->position().z - at[2];
+			shown = shownDistance(shown, std::sqrt(dx * dx + dz * dz));
+		}
+		tagDistances[key] = shown;
+		return shown;
+	};
+	// Its alpha (0x100f1330): 1 - that distance / its range (maxDistance,
+	// an enemy's min(maxEnemyDistance, maxDistance) unless
+	// inverseTeamSpecific), the range 9999 below 0 or while its object is
+	// the crosshair's (0x100f0d30).
+	const auto objectTagAlpha = [&](const TagTemplate& tt, bool enemy, int shown, bool aimed) {
+		float range = enemy ? std::min(tt.maxEnemyDistance, tt.inverse ? 1e9f : tt.maxDistance) : tt.maxDistance;
+		if (range < 0 || aimed) {
+			range = kAimedTagRange;
+		}
+		return range == 0 ? 0.0f : clamp01(1 - shown / range);
+	};
+	// "[n m]" under an object tag's icon (0x100f2b60, type 3 with showDistance).
+	const auto distanceText = [&](int shown, float x, float y, float below, const float colour[4],
+								  std::vector<hud::HudQuad>& quads) {
+		char text[32];
+		std::snprintf(text, sizeof(text), "[%i m]", shown);
+		m_font.write(text, std::round(x - m_font.width(text) / 2), std::round(y + below), colour, quads);
+	};
 	const auto projectObjectTag = [&](const TagTemplate& tt, int team, const std::array<float, 3>& position,
-									  float radius, float& x, float& y, float& distance, bool& clamped, float (&colour)[4]) {
+									  float radius, uint64_t key, uint32_t object, float& x, float& y, float& distance,
+									  int& shown, bool& clamped, float (&colour)[4]) {
 		if ((m_insideTitan ? !tt.showInside : !tt.showOutside)
 			|| (tt.teamSpecific && team != me.team) || (tt.inverse && team == me.team)) {
 			return false;
 		}
 		const bool enemy = team != 0 && team != me.team;
-		const float most = enemy ? tt.maxEnemyDistance : tt.maxDistance;
 		const auto at = objectTagPoint(position, tt.offset, tt.useBoundingRadius, radius);
 		distance = std::sqrt(physics::lengthSquared(physics::Vec3 {at[0], at[1], at[2]} - eyeP));
-		// The tag's alpha (0x100f13af: 1 - d / its range) times the object
-		// pass's shader fade (FadeOut from 0x101f67c0: 1 at 0 m, 0 at 1200 m).
-		const float alpha = most <= 0 ? 0.0f : clamp01(1 - distance / most) * clamp01(1 - distance / kObjectFadeFar);
+		shown = tagDistance(key, tt, at);
+		// The tag's alpha times the object pass's shader fade over the
+		// camera's distance (FadeOut from 0x101f67c0: 1 at 0 m, 0 at 1200 m).
+		const bool aimed = object != 0 && object == m_crosshairObject;
+		const float alpha = objectTagAlpha(tt, enemy, shown, aimed) * clamp01(1 - distance / kObjectFadeFar);
 		if (alpha <= 0.01f || !project(view, at, x, y, tt.glue, m_settings.circleRadius, &clamped)
 			|| (clamped && !tt.tracker && !project(view, at, x, y, false, 0))) {
 			return false;
@@ -1004,17 +1047,14 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 				continue;
 			}
 			const bool enemy = team != 0 && team != me.team;
-			const float maxEnemy = std::min(tt.maxEnemyDistance, tt.inverse ? 1e9f : tt.maxDistance);
-			const float most = enemy ? maxEnemy : tt.maxDistance;
-			if (most == 0) {
-				continue;
-			}
 			const std::array<float, 3> moved = drawnOffset(owned->id());
 			const std::array<float, 3> at {owned->position().x + tt.offset[0] + moved[0],
 				owned->position().y + tt.offset[1] + moved[1], owned->position().z + tt.offset[2] + moved[2]};
-			const float dx = at[0] - eye.x, dz = at[2] - eye.z;
-			const float distance = std::sqrt(dx * dx + dz * dz);
-			const float alpha = most < 0 ? 1.0f : clamp01(1 - distance / most);
+			// An object tag as any (0x100f1330 and the object pass's fade).
+			const float distance = std::sqrt(physics::lengthSquared(physics::Vec3 {at[0], at[1], at[2]} - eyeP));
+			const int shown = tagDistance(id, tt, at);
+			const float alpha = objectTagAlpha(tt, enemy, shown, id == m_crosshairObject)
+				* clamp01(1 - distance / kObjectFadeFar);
 			float x = 0, y = 0;
 			bool clamped = false;
 			if (alpha <= 0.01f || !project(view, at, x, y, tt.glue, m_settings.circleRadius, &clamped)) {
@@ -1041,7 +1081,7 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 			d.quads.push_back(icon);
 			if (tt.showDistance) {
 				char text[32];
-				std::snprintf(text, sizeof(text), "[%i m]", static_cast<int>(std::lround(distance)));
+				std::snprintf(text, sizeof(text), "[%i m]", shown);
 				float c[4];
 				std::copy(kColours[colour], kColours[colour] + 4, c);
 				c[3] = alpha;
@@ -1090,9 +1130,11 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 		const std::array<float, 3> moved = drawnOffset(owned->id());
 		const world::Vec3 pos {owned->position().x + moved[0], owned->position().y + moved[1], owned->position().z + moved[2]};
 		float x = 0, y = 0, distance = 0;
+		int shown = 0;
 		bool clamped = false;
 		float c[4];
-		if (!projectObjectTag(tt, owned->team(), {pos.x, pos.y, pos.z}, state.radius, x, y, distance, clamped, c)) {
+		if (!projectObjectTag(tt, owned->team(), {pos.x, pos.y, pos.z}, state.radius, id, id, x, y, distance, shown,
+				clamped, c)) {
 			continue;
 		}
 		if (tt.selectable) {
@@ -1113,6 +1155,9 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 				barQuads(x, y, fill, c[3], tagDrawn.quads);
 			}
 		}
+		if (tt.showDistance) {
+			distanceText(shown, x, y, icon->height / 2.0f, c, tagDrawn.quads);
+		}
 		drawn.push_back(std::move(tagDrawn));
 	}
 
@@ -1128,18 +1173,18 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 			const TagTemplate& tt = tagTemplate(world.templates().find(p.settings->name));
 			const IconRegistry::Icon* icon = tt.show3dIcon && tt.icon >= 0 ? m_icons->find(0x50 + tt.icon) : nullptr;
 			float x = 0, y = 0, distance = 0;
+			int shown = 0;
 			bool clamped = false;
 			float colour[4];
-			if (!icon || !projectObjectTag(tt, p.team, {p.position.x, p.position.y, p.position.z}, 0, x, y, distance,
-					clamped, colour)) {
+			// shortcut: rounds have no bodies here, so the crosshair ray never
+			// meets one (object 0) and a mine is never "aimed at" as in the original.
+			if (!icon || !projectObjectTag(tt, p.team, {p.position.x, p.position.y, p.position.z}, 0,
+					kRoundTagKey | p.serial, 0, x, y, distance, shown, clamped, colour)) {
 				continue;
 			}
 			Drawn tag {distance, {iconQuad(*icon, x, y, colour)}};
 			if (tt.showDistance) {
-				char text[32];
-				std::snprintf(text, sizeof(text), "[%im]", static_cast<int>(std::lround(distance)));
-				m_font.write(text, std::round(x - m_font.width(text) / 2), std::round(y + icon->height / 2), colour,
-					tag.quads);
+				distanceText(shown, x, y, icon->height / 2.0f, colour, tag.quads);
 			}
 			drawn.push_back(std::move(tag));
 		}
@@ -1160,22 +1205,22 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 			}
 			const auto* icon = m_icons->find(0x50 + tt.icon);
 			float x = 0, y = 0, distance = 0;
+			int shown = 0;
 			bool clamped = false;
 			float colour[4];
-			if (!icon || !projectObjectTag(tt, titan->team(),
-					{part.position.x, part.position.y, part.position.z}, 0, x, y, distance, clamped, colour)) {
+			// The crosshair's object is a root (0x100c26a0): a Titan part, a child, never matches.
+			if (!icon || !projectObjectTag(tt, titan->team(), {part.position.x, part.position.y, part.position.z}, 0,
+					part.id, 0, x, y, distance, shown, clamped, colour)) {
 				continue;
 			}
 			Drawn tag {distance, {iconQuad(*icon, x, y, colour)}};
 			if (tt.showDistance) {
-				char text[32];
-				std::snprintf(text, sizeof(text), "[%im]", static_cast<int>(std::lround(distance)));
-				m_font.write(text, std::round(x - m_font.width(text) / 2),
-					std::round(y + icon->height / 2), colour, tag.quads);
+				distanceText(shown, x, y, icon->height / 2.0f, colour, tag.quads);
 			}
 			drawn.push_back(std::move(tag));
 		}
 	}
+	m_tagDistances = std::move(tagDistances);
 
 	// The squad's orders (TTOrder: the exe's order object 0x005b8b20 hands
 	// the manager its point, slot 0x2c → 0x100f4620): ICSquadOrder 0x3d for
