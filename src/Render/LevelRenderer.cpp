@@ -2561,12 +2561,12 @@ void LevelRenderer::syncPlaced(const TickBlend& blend)
 		}
 		const std::string& geometry = placed.objectTemplate->geometry();
 		const size_t before = m_stats.meshes;
-		// A geometry the mesh lacks leaves the render object's 0 (the
-		// setter 0x100c3260 ignores an index past the count).
+		// A geometry the mesh lacks leaves the exterior (the setter
+		// 0x100c3260 ignores an index past the count).
 		int geometryIndex = placed.geometryIndex;
 		const GpuMesh* gpuMesh = mesh(*m_sources, geometry, geometryIndex);
-		if (!gpuMesh && geometryIndex > 0) {
-			geometryIndex = 0;
+		if (!gpuMesh && geometryIndex >= 0) {
+			geometryIndex = -1;
 			gpuMesh = mesh(*m_sources, geometry, geometryIndex);
 		}
 		uploaded = uploaded || m_stats.meshes != before;
@@ -2595,7 +2595,7 @@ void LevelRenderer::syncPlaced(const TickBlend& blend)
 		}
 		instance.local = instance.world;
 		instance.geometry = geometry;
-		instance.shownGeometry = geometryIndex; // an explicit geometry keeps its LOD 0
+		instance.shownGeometry = geometryIndex; // an explicit geometry keeps its LOD 0 (-1: distance LODs)
 		instance.placed = true;
 		if (gpuMesh->bundled) {
 			auto parts = m_placedParts.find(placed.objectTemplate);

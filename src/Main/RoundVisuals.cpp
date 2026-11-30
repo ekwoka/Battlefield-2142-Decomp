@@ -93,7 +93,7 @@ void RoundVisuals::meshes(const std::vector<game::Projectile>& rounds, std::vect
 			continue;
 		}
 		out.push_back({look.objectTemplate, round.position, roundFrame(round), round.serial,
-			std::max(round.settings->subGeometry, 0)});
+			round.settings->subGeometry});
 	}
 }
 
