@@ -12271,3 +12271,47 @@ TEST(Vehicles_WalkerMinigunBarrelsSpinOnFire)
 	g.run(0.5f);
 	CHECK(std::fabs(std::remainder(roll() - stopped, 360.0f)) < 0.01f);
 }
+
+// The shipped motion mine bait pulls an enemy's laid motion mine: the lock
+// makes the mine the thrower's (switchPlayerOnLock), and the bait stays its
+// target, as ignoreFriendly (0x004cf337) never tests a target with no
+// control object at its root. The mine rises on its ForceObject, swings
+// over to the bait and is gone with the bait's pulse (timeToLive 6).
+TEST(Weapons_MotionMineBaitPullsTheMine)
+{
+	if (!gameDir()) return;
+	Garage g(gameDir());
+	if (!g.loaded) return;
+	g.start("eu_bipod", {0, 1.2f, 60}, 1);
+	const int enemy = g.world->addPlayer("Bot", 1, true);
+	CHECK(g.world->spawnSoldier(enemy));
+	const int booster = g.world->addPlayer("Bot2", 2, true);
+	CHECK(g.world->spawnSoldier(booster));
+	CHECK(g.world->launchProjectile("Unl_Mine_Motion_Projectile", {0, 0.3f, 0}, {0, -1, 0}, enemy));
+	g.run(4); // armed (armingDelay 3.5)
+	CHECK(g.world->launchProjectile("Bp1_Motion_Mine_Bait_Stationary", {6, 1.0f, 0}, {0, 0, 0}, booster));
+	const auto mine = [&]() -> const game::Projectile* {
+		for (const auto& p : g.world->projectiles()) {
+			if (p.alive && p.settings && p.settings->name == "Unl_Mine_Motion_Projectile") return &p;
+		}
+		return nullptr;
+	};
+	float closest = 1e9f, highest = 0;
+	bool heldAfterSwitch = true;
+	for (int i = 0; i < 30 * 5; ++i) {
+		g.run(1 / 30.0f);
+		const game::Projectile* m = mine();
+		CHECK(m != nullptr);
+		if (!m) return;
+		heldAfterSwitch = heldAfterSwitch && m->lockedBait != 0 && m->team == 2;
+		closest = std::min(closest, std::fabs(m->position.x - 6));
+		highest = std::max(highest, m->position.y);
+	}
+	g.run(2); // past the bait's pulse
+	std::fprintf(stderr, "  mine: %.2f m from the bait at closest, %.2f m up at most, %s after the pulse\n", closest, highest,
+		mine() ? "alive" : "gone");
+	CHECK(heldAfterSwitch);
+	CHECK(highest > 1.5f);
+	CHECK(closest < 1);
+	CHECK(!mine());
+}
