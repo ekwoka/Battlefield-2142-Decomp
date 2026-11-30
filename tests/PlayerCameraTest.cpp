@@ -353,6 +353,13 @@ TEST(PlayerCamera_ParachuteStaysFirstPerson)
 	CHECK(camera.insideView() && camera.view(eye, 4.0f / 3.0f)); // else the renderer falls back to third person
 	// Seated (pose 1) at the hanging seat, not the standing eye up in the lines.
 	CHECK(std::fabs(eye.position[1] - 99.95f) < 0.001f);
+	CHECK(std::fabs(eye.roll) < 0.001f && std::fabs(eye.pitch) < 0.001f); // level canopy: level view
+	// The view hangs under the canopy (0x005890a0 is a local pitch x yaw):
+	// steered into a bank, it rolls with it; the look's own pitch stays.
+	objects.find(vehicle)->setRotation({0, 0, 20}); // facing where the rider looks
+	CHECK(camera.view(eye, 4.0f / 3.0f));
+	CHECK(std::fabs(std::fabs(eye.roll) - 20 * 3.14159265f / 180) < 0.001f);
+	CHECK(std::fabs(eye.yaw) < 0.001f && std::fabs(eye.pitch) < 0.001f);
 	camera.toggleMode();
 	CHECK(camera.firstPerson);
 	CHECK(!camera.selectView(2));
