@@ -950,7 +950,9 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 		const float most = enemy ? tt.maxEnemyDistance : tt.maxDistance;
 		const auto at = objectTagPoint(position, tt.offset, tt.useBoundingRadius, radius);
 		distance = std::sqrt(physics::lengthSquared(physics::Vec3 {at[0], at[1], at[2]} - eyeP));
-		const float alpha = most <= 0 ? 0.0f : clamp01(1 - distance / most);
+		// The tag's alpha (0x100f13af: 1 - d / its range) times the object
+		// pass's shader fade (FadeOut from 0x101f67c0: 1 at 0 m, 0 at 1200 m).
+		const float alpha = most <= 0 ? 0.0f : clamp01(1 - distance / most) * clamp01(1 - distance / kObjectFadeFar);
 		if (alpha <= 0.01f || !project(view, at, x, y, tt.glue, m_settings.circleRadius, &clamped)
 			|| (clamped && !tt.tracker && !project(view, at, x, y, false, 0))) {
 			return false;

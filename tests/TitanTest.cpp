@@ -4605,6 +4605,12 @@ TEST(Nametags_MineIconAndDistance)
 	CHECK(level.world->projectiles().size() == before + 1);
 	CHECK(mineQuads() == 1);
 	const auto quads = tags.frame(*level.world, level.objects, view, 0.0f);
+	// Its alpha: 1 - 5/40 (maxDistance) times the object pass's 1 - 5/1200.
+	for (const auto& q : quads) {
+		if (q.texture == mineIcon->texture && q.u0 == mineIcon->u0 && q.v0 == mineIcon->v0) {
+			CHECK(std::fabs(q.color[3] - (1 - 5.0f / 40) * (1 - 5.0f / 1200)) < 1e-3f);
+		}
+	}
 	CHECK(quads.size() > 1); // the icon and the "[5m]" glyphs
 	// Nobody's (team 0, not ours): teamSpecific hides it.
 	CHECK(level.world->launchProjectile("Unl_Mine_EMP_Projectile", eye + physics::Vec3 {1, 0, 5}, {0, 0, 0}, -1));
