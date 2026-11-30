@@ -16847,6 +16847,14 @@ bool GameWorld::buildBody(const world::ObjectTemplate& tRef, uint32_t id, const 
 	body.vehicle = Vehicle::fromTemplate(*t, m_templates, mesh);
 	if (body.vehicle) {
 		body.vehicle->setObjectRadius(body.objectRadius); // rotationalForce's arm (0x0062ac00)
+		if (!body.vehicle->gears().empty()) {
+			// The gear's scene ray (0x00650120 -> 0x00a85220 slot 0x68): roofs and decks count.
+			body.vehicle->setObjectRay([this, self = id](const physics::Vec3& from, const physics::Vec3& to,
+											float& fraction) {
+				uint32_t hit = 0;
+				return objectRayHit(from, to, self, fraction, hit);
+			});
+		}
 	} else if (!(sameName(t->typeName(), "Parachute") && number(*t, "isPod", 0) != 0)) {
 		// The parachutes' Wing and ForceObjects on the mobile root's node
 		// (a drop pod's ForceObjects are stepPods'). Parachutes.cpp.

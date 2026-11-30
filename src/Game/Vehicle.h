@@ -463,6 +463,11 @@ public:
 	const std::vector<WingPart>& wings() const { return m_wings; }
 	const std::vector<FloaterPart>& floaters() const { return m_floaters; }
 	const std::vector<GearPart>& gears() const { return m_gears; }
+	// The scene's objects for the gears' ray (static objects and other
+	// bodies, the vehicle's own passed through): the fraction along
+	// from..to of the first hit; empty: the terrain alone.
+	using ObjectRay = std::function<bool(const physics::Vec3& from, const physics::Vec3& to, float& fraction)>;
+	void setObjectRay(ObjectRay ray) { m_objectRay = std::move(ray); }
 	const Legs* legs() const { return m_legs.part >= 0 || m_hasLegs ? &m_legs : nullptr; }
 	// The walker's animation system's state for the next tick (see Legs).
 	void setLegsAnimation(bool blocks, float speedFactor)
@@ -646,6 +651,7 @@ private:
 	std::vector<ForcePart> m_forces;
 	std::vector<FloaterPart> m_floaters;
 	std::vector<GearPart> m_gears;
+	ObjectRay m_objectRay;
 	float m_drag = 0;          // the root node's +0x50 (slot 0xfc): the template's drag
 	float m_footprint = 0;     // the root's vehicle-LOD box, size x times size z (+0x24 x +0x2c)
 	Legs m_legs;
