@@ -2989,6 +2989,7 @@ struct Session {
 	bool nextMap = false; // the round ended: the playlist goes on
 	bool joinSpawn = false; // --play on a server: ask to spawn once in the game
 	bool joinSpectate = false; // --spectate on a server: Logic.readyToPlay(true) once in the game
+	uint32_t joinedGameState = 0; // the server's game status last seen (0/1)
 	bool spectating = false;   // the server said our player spectates (JoinAsSpectator back)
 	int joinTeam = 0;       // --play 1|2 on a server: the team asked for first
 	// --play: when that team was asked for (SelectTeam); the kit and the
@@ -5512,6 +5513,9 @@ int runGame(Options& options, Session& session)
 					pendingStrikes.insert_or_assign(ability, PendingStrike {team, squad, round.ticks(), x, z});
 				} else {
 					round.noteCommanderUse(team, ability, x, z);
+					// The supply drop's HUD timer: retail starts it on the
+					// server's 2/0x53 reply, which isn't parsed here yet.
+					round.noteCommanderStrikeAccepted(team, ability);
 				}
 				return true;
 			}
@@ -6382,9 +6386,13 @@ int runGame(Options& options, Session& session)
 		// Made commander (2/0x21 for our player, 0x00756e07): the pending
 		// questions answered no as retail does (their refusals sent, their
 		// lines not), an offer of command kept; the scoreboard on its
-		// Squads tab (+0xc8's 0x007ba1a0(1), scoreboard.setToggleShow 1).
-		commanderMessages.onAssigned = [&questions, &hudManager] {
+		// Squads tab (+0xc8's 0x007ba1a0(1), scoreboard.setToggleShow 1);
+		// the EMP, artillery and supply timers start (0x00756eb7..0x00756ed1).
+		commanderMessages.onAssigned = [&] {
 			questions.becameCommander();
+			if (game::GameWorld::PlayerInfo me; hudPlayer(hudLocal(), me)) {
+				round.noteCommanderAssigned(me.team);
+			}
 			const char* tabs[] = {"ToggleScore", "ToggleSquads", "ToggleManage", "ToggleServer"};
 			for (int i = 0; i < 4; ++i) {
 				hudManager.set(tabs[i], i == 1 ? 1.0f : 0.0f);
@@ -9265,6 +9273,14 @@ int runGame(Options& options, Session& session)
 					++it;
 				}
 			}
+			// The game status 0/1 (0x00759bf0 case 1): Playing starts the
+			// commander HUD's EMP, artillery and supply timers (0x00753500).
+			if (client.world().gameState() != session.joinedGameState) {
+				session.joinedGameState = client.world().gameState();
+				if (session.joinedGameState == 1) {
+					round.startCommanderRound();
+				}
+			}
 			if (session.joinSpectate && client.world().gameState() == 1 && client.world().localPlayer() >= 0) {
 				// The menu's SPECTATOR (Logic.readyToPlay(true), 0x0046c780).
 				session.joinSpectate = false;
@@ -9853,6 +9869,7 @@ int runGame(Options& options, Session& session)
 				// come from their VehicleSpawn); the handlers hear the round's
 				// events once it plays (state 3).
 				scripts.setGameStatus(game::GameStatus::Playing);
+				round.startCommanderRound();
 				scripts.setRoundPlaying(false);
 				gameLogic.onPlaying = [&scripts] { scripts.setRoundPlaying(true); };
 				// The countdown's restart (the round's slot 0x24, 0x004be630):
@@ -9874,10 +9891,12 @@ int runGame(Options& options, Session& session)
 					round.resetRound();
 					scripts.raise("Reset", {game::ScriptValue::integer(0)});
 					scripts.setGameStatus(game::GameStatus::Playing);
+					round.startCommanderRound();
 				};
 				std::printf("waiting for %d players, then %d s to the start\n", sv.numPlayersNeededToStart, sv.startDelay);
 			} else {
 				scripts.setGameStatus(game::GameStatus::Playing);
+				round.startCommanderRound();
 			}
 			std::printf("game mode %s started: tickets %d / %d\n", options.gameMode.c_str(),
 				static_cast<int>(gameLogic.team(1).tickets), static_cast<int>(gameLogic.team(2).tickets));

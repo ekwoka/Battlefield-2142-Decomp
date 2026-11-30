@@ -2496,10 +2496,16 @@ public:
 	};
 	CommanderAbilityState abilityState(int team, CommanderAbility ability) const;
 	bool abilityReady(int team, CommanderAbility ability) const { return abilityState(team, ability).ready; }
-	// The human commander's strike controls have their own reload times.
+	// The human commander's EMP, artillery and supply controls have their
+	// own reload times (the HUD's).
 	CommanderAbilityState commanderInterfaceState(int team, CommanderAbility ability) const;
 	bool useCommanderAbility(int team, CommanderAbility ability, float x, float z);
 	void noteCommanderStrikeAccepted(int team, CommanderAbility ability);
+	// Our player made the team's commander: those three start reloading.
+	void noteCommanderAssigned(int team);
+	// The round starts playing: those three start reloading for both
+	// teams, and the server's strike and supply refusals count from now.
+	void startCommanderRound();
 	// Uses a tool at a point of the map (x, z; the ground's height is
 	// found); false when it isn't ready. The orbital strike and the
 	// artillery fire their asset's weapon from orbitalBombardmentHeight
@@ -5152,7 +5158,7 @@ private:
 		double pickAt = -1;   // when the best applicant is offered command (event 7), -1: not due
 		double lastUse[kCommanderAbilities] = {-1e9, -1e9, -1e9, -1e9, -1e9}; // when each tool was used
 		float minTime[kCommanderAbilities] = {};  // its recharge then (minTimeBetweenActivation...)
-		std::array<double, 2> strikeInterfaceReadyAt {}; // EMP and artillery, indexed by CommanderAbility
+		std::array<double, 3> interfaceReadyAt {}; // the HUD timers: EMP, artillery, supply drop
 		physics::Vec3 uavAt;
 		// The UAV's drone (the UAV manager DAT_00a6a090, slots +4/+8): its
 		// object and the circle it flies.
@@ -5168,6 +5174,7 @@ private:
 		return object != 0 && (m_commanders[1].uavDrone == object || m_commanders[2].uavDrone == object);
 	}
 	CommanderTeam m_commanders[3];
+	double m_commanderRoundStart = -1e9; // startCommanderRound's time
 	std::map<std::pair<int, int>, SquadOrder> m_orders;       // (team, squad): the commander's
 	uint32_t m_orderSerial = 0;
 	std::map<std::pair<int, int>, SquadOrder> m_leaderOrders; // (team, squad): the leader's

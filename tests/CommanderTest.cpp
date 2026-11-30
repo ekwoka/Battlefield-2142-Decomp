@@ -713,6 +713,69 @@ TEST(Commander_RemasterHumanStrikeCooldowns)
 	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).timeUntilReady == 120);
 }
 
+// Made commander (HUD 2/0x21, 0x00756eb7..0x00756ed1): the HUD's EMP,
+// artillery and supply timers start (120, 90, 60 s); the UAV and the
+// satellite scan don't. A supply drop restarts its own 60 s (2/0x53).
+TEST(Commander_AssignedStartsHudTimers)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	game::GameWorld& world = *field.world;
+	world.setCommanderEnabled(true);
+	world.setCommander(1, world.addPlayer("Boss", 1, false));
+	CHECK(world.commanderInterfaceState(1, Ability::Supplies).ready);
+	world.noteCommanderAssigned(1);
+	CHECK(world.commanderInterfaceState(1, Ability::OrbitalStrike).timeUntilReady == 120);
+	CHECK(world.commanderInterfaceState(1, Ability::Artillery).timeUntilReady == 90);
+	CHECK(world.commanderInterfaceState(1, Ability::Supplies).timeUntilReady == 60);
+	CHECK(world.commanderInterfaceState(1, Ability::Satellite).timeUntilReady == 0);
+	CHECK(world.commanderInterfaceState(1, Ability::Uav).timeUntilReady == 0);
+	CHECK(world.commanderInterfaceState(2, Ability::Supplies).ready); // the other team's
+	CHECK(!world.useCommanderAbility(1, Ability::Supplies, 0, 50));
+	field.run(59.9f);
+	CHECK(!world.commanderInterfaceState(1, Ability::Supplies).ready);
+	field.run(0.2f);
+	CHECK(world.commanderInterfaceState(1, Ability::Supplies).ready);
+	CHECK(world.useCommanderAbility(1, Ability::Supplies, 0, 50));
+	CHECK(std::fabs(world.commanderInterfaceState(1, Ability::Supplies).timeUntilReady - 60) < 0.01f);
+}
+
+// The round plays (0x004ce910's tick restart; HUD 0/1 = 1 -> 0x00753500):
+// both teams' HUD timers start, and the server refuses a strike until its
+// interval less the controller's 60 launch ticks (0x005a15c0, 0x005a1270)
+// and a supply drop until 59.9 s (0x0043d4c0, 0x0043d6d0); the AI goes by
+// the server's.
+TEST(Commander_RoundStartRefusals)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	game::GameWorld& world = *field.world;
+	world.setCommanderEnabled(true);
+	world.setCommander(2, world.addPlayer("Boss", 2, false));
+	field.place("commander_emp_strike", 2, -200, -200); // vanilla minTimeBetweenActivation 115
+	world.startCommanderRound();
+	for (int team = 1; team <= 2; ++team) {
+		CHECK(world.commanderInterfaceState(team, Ability::OrbitalStrike).timeUntilReady == 120);
+		CHECK(world.commanderInterfaceState(team, Ability::Artillery).timeUntilReady == 90);
+		CHECK(world.commanderInterfaceState(team, Ability::Supplies).timeUntilReady == 60);
+		CHECK(world.commanderInterfaceState(team, Ability::Satellite).timeUntilReady == 0); // no HUD timer
+	}
+	CHECK(std::fabs(world.abilityState(2, Ability::OrbitalStrike).timeUntilReady - 113) < 0.01f);
+	CHECK(std::fabs(world.abilityState(2, Ability::Supplies).timeUntilReady - 59.9f) < 0.01f);
+	CHECK(!world.commanderAction(2, Ability::OrbitalStrike, 0, 50, true));
+	CHECK(!world.commanderAction(2, Ability::Supplies, 0, 50, true));
+	field.run(60);
+	CHECK(world.commanderAction(2, Ability::Supplies, 0, 50, true));
+	field.run(52.9f);
+	CHECK(!world.commanderAction(2, Ability::OrbitalStrike, 0, 50, true));
+	field.run(0.2f);
+	CHECK(world.commanderAction(2, Ability::OrbitalStrike, 0, 50, true));
+}
+
 TEST(Commander_Artillery)
 {
 	Field field;
