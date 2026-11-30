@@ -237,6 +237,9 @@ struct ObjectBarInput {
 };
 float objectTagBar(const ObjectBarInput& in);
 constexpr float kOrderDistance = 1200; // DAT_101f67b4
+// The object tags' pass (type 3) fades in its shader from 0 m to this
+// (its FadeOut pair 0x101f67c0: near 0, far 1200), times each tag's own alpha.
+constexpr float kObjectFadeFar = 1200;
 
 // What a kit lets its carrier answer (the HUD manager's slot 0xac -> +0x74
 // slot 0x38: [0] heal and revive, [1] repair, [2] ammunition); by the
