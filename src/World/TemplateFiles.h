@@ -1,6 +1,7 @@
 // Loading the object templates of the mod ("Loading Templates..").
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 

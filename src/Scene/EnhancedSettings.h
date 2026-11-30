@@ -69,6 +69,20 @@ struct EnhancedSettings {
 	bool demoCamera = true; // enhanced.demoCamera: a demo's camera file (<name>-def.bf2142cam) films the bots (an automatic camera, Game/Director.h) while the local player has no living soldier, and throughout a headless --simulate recording (nobody plays the local player there; without one the file is made too), so the demo plays back watchable with --demo-camera; retail's (0x005f9630) holds the local player's view, (0, 100, 0) unturned without a control object, and makes no file without a local player. The camera only reads the world
 	bool singleplayBotCount = true; // enhanced.singleplayBotCount: the singleplayer page gets a players slider beside the bot skill (Main/MenuSingleplayBots.h) and a game it starts fills each map with min(target, the map's size) players, you included (Main/MenuBindings.cpp playersForMap). Retail's page plays 16 on every map
 	// Drawing, also only with enhanced.enabled; experimental, off by default:
+	// enhanced.rtao is the one switch: on, it brings the settings below as they stand (half size, the adaptive history
+	// by motion vectors, vehicles and soldiers traced on a coarser LOD and culled, the ghost guard; one ray, no BMA).
+	// They only act with it, so off nothing changes; each stays for A/B and measure.sh.
+	bool rtao = false; // enhanced.rtao: the ambient occlusion ray traced against the level's static opaque meshes and terrain (Render/Enhanced/RayTracing, software traversal in compute) in place of GTAO, with ssao; the scene's BVH is built and uploaded only while it is on
+	int rtaoRays = 1;  // enhanced.rtaoRays: RTAO's rays a pixel and frame (1..16; TAA and the blur gather the rest)
+	float rtaoResolutionScale = 0.5f; // enhanced.rtaoResolutionScale: 1 RTAO at the full size, 0.5 (the default) at half (each way), then a depth- and normal-aware upsample to the full size; other values snap to the nearer
+	int rtaoHistory = 1; // enhanced.rtaoHistory: RTAO's denoiser history, 0 the depth-checked one, 1 (the default) the adaptive one (plane-checked texels, fewer frames where fewer count, a reset at a camera cut); for A/B
+	int rtaoGhost = 1; // enhanced.rtaoGhost: RTAO's denoiser history held, pixel by pixel, to this frame's rays around it: where a moving occluder left (drove off, was destroyed, ran past) and the history lies outside them it is clamped and believed for few frames, there alone; no more rays; 1 by default, 0 without for A/B. Experimental
+	int rtaoMotion = 1; // enhanced.rtaoMotion: how RTAO's denoiser finds last frame's texel, 0 by the camera alone, 1 (the default) by the prepass's motion vectors (moving meshes included; drawn for it with TAA off too); for A/B
+	int rtaoDynamic = 1; // enhanced.rtaoDynamic: RTAO's moving rigid meshes (vehicles and their turrets by part, the Titans' hulls and rooms, a round's placed templates) occlude too: their BLASes kept, a second TLAS refitted or rebuilt each frame and only it uploaded; 1 by default, 0 the static meshes and terrain alone, for A/B. Soldiers: enhanced.rtaoSkinned; debris doesn't yet
+	int rtaoSkinned = 1; // enhanced.rtaoSkinned (needs enhanced.rtaoDynamic): RTAO's soldiers (skinned meshes, drawn ones, the nearest first) occlude too: each model's BLAS tree built once over its bind pose, each soldier's boxes and triangles skinned and refitted on the GPU each frame (rt_skin.comp), only the bone palettes uploaded; 1 by default, 0 without for A/B. Experimental
+	int rtaoSkinnedLod = 1; // enhanced.rtaoSkinnedLod (with enhanced.rtaoSkinned): each soldier traced at that many LODs coarser than it is drawn with (the model's last at most), its hits nearer than how far that LOD's surface stands off the drawn one's ignored (no false self-shade); 1 by default, 0 the drawn LOD, for A/B. Experimental
+	int rtaoCull = 1; // enhanced.rtaoCull (with enhanced.rtaoSkinned): a soldier none of whose AO rays can reach a surface in view (each tested on the GPU against this frame's G-buffer: no texel's depth within the AO radius of its box) is not skinned and every ray leaves it at its root; the AO is the same; 1 by default, 0 every soldier skinned, for A/B. Experimental
+	int rtaoBma = 0;   // enhanced.rtaoBma: 0 none, 1 BMA's start nodes with the exact fallback (the same image; experimental, no faster for AO); never used by the simulation. BMA's approximate mode, which loses occluders outside the start node, is in rtbench only
 	bool tvEffect = false; // enhanced.tvEffect: the guided round's view gets the TVEffect pass (grey, rolled by noise bands, shifting rows sideways so vertical edges lean); RendDX9 never runs it, retail shows the plain view
 };
 
@@ -104,6 +118,36 @@ inline void registerEnhancedConsoleMethods(Console& console, EnhancedSettings& s
 		[&settings](const bool& v) { settings.titanHullLods = v; });
 	bindProperty<bool>(console, "enhanced.actorRange", ConsoleAccess::Anyone, [&settings] { return settings.actorRange; },
 		[&settings](const bool& v) { settings.actorRange = v; });
+	bindProperty<bool>(console, "enhanced.rtao", ConsoleAccess::Anyone, [&settings] { return settings.rtao; },
+		[&settings](const bool& v) { settings.rtao = v; });
+	bindProperty<int>(console, "enhanced.rtaoRays", ConsoleAccess::Anyone, [&settings] { return settings.rtaoRays; },
+		[&settings](const int& v) { settings.rtaoRays = v < 1 ? 1 : v > 16 ? 16 : v; });
+	bindProperty<float>(console, "enhanced.rtaoResolutionScale", ConsoleAccess::Anyone,
+		[&settings] { return settings.rtaoResolutionScale; },
+		[&settings](const float& v) { settings.rtaoResolutionScale = v < 0.75f ? 0.5f : 1.0f; });
+	bindProperty<int>(console, "enhanced.rtaoHistory", ConsoleAccess::Anyone,
+		[&settings] { return settings.rtaoHistory; },
+		[&settings](const int& v) { settings.rtaoHistory = v > 0 ? 1 : 0; });
+	bindProperty<int>(console, "enhanced.rtaoGhost", ConsoleAccess::Anyone,
+		[&settings] { return settings.rtaoGhost; },
+		[&settings](const int& v) { settings.rtaoGhost = v > 0 ? 1 : 0; });
+	bindProperty<int>(console, "enhanced.rtaoMotion", ConsoleAccess::Anyone,
+		[&settings] { return settings.rtaoMotion; },
+		[&settings](const int& v) { settings.rtaoMotion = v > 0 ? 1 : 0; });
+	bindProperty<int>(console, "enhanced.rtaoDynamic", ConsoleAccess::Anyone,
+		[&settings] { return settings.rtaoDynamic; },
+		[&settings](const int& v) { settings.rtaoDynamic = v > 0 ? 1 : 0; });
+	bindProperty<int>(console, "enhanced.rtaoSkinned", ConsoleAccess::Anyone,
+		[&settings] { return settings.rtaoSkinned; },
+		[&settings](const int& v) { settings.rtaoSkinned = v > 0 ? 1 : 0; });
+	bindProperty<int>(console, "enhanced.rtaoSkinnedLod", ConsoleAccess::Anyone,
+		[&settings] { return settings.rtaoSkinnedLod; },
+		[&settings](const int& v) { settings.rtaoSkinnedLod = v < 0 ? 0 : v > 4 ? 4 : v; });
+	bindProperty<int>(console, "enhanced.rtaoCull", ConsoleAccess::Anyone,
+		[&settings] { return settings.rtaoCull; },
+		[&settings](const int& v) { settings.rtaoCull = v > 0 ? 1 : 0; });
+	bindProperty<int>(console, "enhanced.rtaoBma", ConsoleAccess::Anyone, [&settings] { return settings.rtaoBma; },
+		[&settings](const int& v) { settings.rtaoBma = v < 0 ? 0 : v > 1 ? 1 : v; });
 	bindProperty<bool>(console, "enhanced.prepass", ConsoleAccess::Anyone, [&settings] { return settings.prepass; },
 		[&settings](const bool& v) { settings.prepass = v; });
 	bindProperty<bool>(console, "enhanced.botRecovery", ConsoleAccess::Anyone, [&settings] { return settings.botRecovery; },

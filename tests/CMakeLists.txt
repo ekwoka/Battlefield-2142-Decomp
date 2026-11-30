@@ -12,12 +12,17 @@ target_sources(bf2142_tests PRIVATE BotsOffMeshTest.cpp)
 target_sources(bf2142_tests PRIVATE BotRadioResponseTest.cpp)
 target_sources(bf2142_tests PRIVATE MapControlPointIconTest.cpp)
 target_sources(bf2142_tests PRIVATE DemoRecordTest.cpp)
+# The enhanced mode's ray tracing on the CPU (no GPU needed).
+target_sources(bf2142_tests PRIVATE RayTracingTest.cpp RayTracingLevelTest.cpp)
+target_link_libraries(bf2142_tests PRIVATE RayTracing)
 if(TARGET Render)
 	target_link_libraries(bf2142_tests PRIVATE Render)
 	target_compile_definitions(bf2142_tests PRIVATE BF2142_RENDER_TESTS=1)
 	# The shaders' reflection (cmake/Shaders.cmake), checked against the pushes.
 	target_sources(bf2142_tests PRIVATE ShaderUniformsTest.cpp)
 	target_sources(bf2142_tests PRIVATE FrameStatsTest.cpp)
+	# Ray-traced AO on the GPU against the CPU reference (skips without a GPU).
+	target_sources(bf2142_tests PRIVATE RayTracingGpuTest.cpp)
 	target_compile_definitions(bf2142_tests PRIVATE BF2142_SHADER_DIR="$<TARGET_PROPERTY:Render,BINARY_DIR>/shaders")
 endif()
 if(WIN32 AND NOT MSVC)

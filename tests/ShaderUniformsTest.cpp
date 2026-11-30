@@ -9,6 +9,7 @@
 #include "TestMain.h"
 
 #ifdef BF2142_RENDER_TESTS
+#include "Render/Enhanced/RayTracing/RtGpu.h"
 #include "Render/GpuContext.h"
 #include "Render/PostProduction.h"
 
@@ -159,6 +160,11 @@ TEST(ShaderUniforms_NoBlockOutrunsItsPush)
 		{"sky.frag", 0, "Sky", sizeof(SkyUniforms)},
 		{"post.frag", 0, "Post", sizeof(PostUniforms)},
 		{"bloom.frag", 0, "Bloom", sizeof(BloomUniforms)},
+		{"rtao.comp", 0, "RtAo", sizeof(rt::RtAoUniforms)},
+		{"bma_sample.comp", 0, "RtAo", sizeof(rt::RtAoUniforms)},
+		{"bma_map.comp", 0, "RtAo", sizeof(rt::RtAoUniforms)},
+		{"rtao_temporal.comp", 0, "RtDenoise", sizeof(rt::RtDenoiseUniforms)},
+		{"rtao_atrous.comp", 0, "RtDenoise", sizeof(rt::RtDenoiseUniforms)},
 	};
 	for (const auto& push : pushes) {
 		const auto& block = shaders[push.shader][push.binding];

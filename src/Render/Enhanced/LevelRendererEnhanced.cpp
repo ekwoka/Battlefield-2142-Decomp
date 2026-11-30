@@ -6,10 +6,12 @@
 //            projection, then from it the view-space normals, linear depth
 //            and the camera's motion (gbuffer.frag); the moving meshes'
 //            own motion over that from their last frame's transforms
-//            (motion.vert), the first person's as none.
+//            (motion.vert; with TAA, or for RTAO's denoiser with
+//            enhanced.rtaoMotion), the first person's as none (TAA's).
 //   ssao     GTAO (gtao.frag, aoblur.frag) from the prepass, which the lit
 //            shaders' enhanced variants (Shaders/Enhanced/*.patch) multiply
 //            into their ambient term only, in the world's opaque draws.
+//            With rtao, ray traced instead (LevelRendererRt.cpp).
 //   taa      the projections jittered (Halton 2, 3 over 8 frames), the
 //            scene resolved against its history (taa.frag) before the
 //            bloom, the tinnitus's frames and post.frag read it; the HUD
@@ -88,6 +90,7 @@ void LevelRenderer::releaseEnhancedTargets()
 	release(device, m_enh.cascadeDynamic);
 	release(device, m_enh.cascadeStatic);
 	release(device, m_enh.cascadeStaticMeshes);
+	releaseRtao();
 	m_enh.size[0] = m_enh.size[1] = 0;
 	m_enh.cascadeSize = 0;
 	m_enh.historyValid = false;
@@ -136,8 +139,10 @@ bool LevelRenderer::planEnhancedFrame(uint32_t width, uint32_t height, bool over
 	m_enh.particleVertexShadows = m_enh.particleShadows && settings->particleVertexShadows && p.particleVertexShadows;
 	m_enh.particleLights = on && settings->particleLights;
 	m_enh.aoBound = false;
+	m_enh.rtao = false;
 	m_enh.jittered = false;
 	m_enh.jitter = Mat4 {};
+	m_enh.motionVectors = false;
 	if (!on) {
 		// Turned off: its targets go (made again when it comes back).
 		releaseEnhancedTargets();
@@ -150,6 +155,15 @@ bool LevelRenderer::planEnhancedFrame(uint32_t width, uint32_t height, bool over
 			!m_enh.history[1]) {
 			m_enh.prepass = m_enh.ssao = m_enh.taa = false;
 		}
+	}
+	// enhanced.rtao in GTAO's place (LevelRendererRt.cpp). Its scene goes
+	// only when the settings turn it off: a frame without the prepass (the
+	// commander's overhead view) keeps it for when the view comes back.
+	m_enh.rtao = m_enh.ssao && settings->rtao && planRtao(width, height);
+	// RTAO's denoiser reads the moving meshes' motion too (enhanced.rtaoMotion).
+	m_enh.motionVectors = m_enh.taa || (m_enh.rtao && settings->rtaoMotion > 0 && p.motion);
+	if (!(settings->ssao && settings->rtao) && m_enh.rt) {
+		releaseRtao();
 	}
 	// The lit variants (the AO, the cascades), single-sampled: the world
 	// target's count follows (GpuContext::setWorldSamples).
@@ -169,6 +183,9 @@ void LevelRenderer::beginEnhancedFrame(const Camera& camera, uint32_t width, uin
 	if (!m_enh.previousValid || overhead != m_enh.previousOverhead || dot(moved, moved) > kCutDistance * kCutDistance) {
 		m_enh.previousViewProjection = m_enh.viewProjection; // a cut: nothing moved, no history
 		m_enh.historyValid = false;
+		m_enh.motionCut = true;
+	} else {
+		m_enh.motionCut = false;
 	}
 	if (!m_enh.taa) {
 		m_enh.historyValid = false;
@@ -187,7 +204,7 @@ void LevelRenderer::endEnhancedFrame(const Camera& camera, bool overhead)
 	m_enh.previousEye = camera.position;
 	m_enh.previousOverhead = overhead;
 	m_enh.previousValid = true;
-	if (m_enh.taa) {
+	if (m_enh.motionVectors) {
 		// The moving meshes' placement, for next frame's motion.
 		for (const DrawItem& item : m_drawList) {
 			if (!item.mesh->bundled && !item.mesh->skinned) {
@@ -479,8 +496,9 @@ void LevelRenderer::renderEnhancedPrepass(SDL_GPUCommandBuffer* commands, const 
 		SDL_EndGPURenderPass(pass);
 	}
 
-	// The moving meshes' motion, then the first person's (none: it rides the view).
-	if (m_enh.taa) {
+	// The moving meshes' motion, then the first person's (none: it rides the
+	// view; TAA's alone: RTAO keeps the world's motion behind it).
+	if (m_enh.motionVectors) {
 		SDL_GPUColorTargetInfo color {};
 		color.texture = m_enh.motion;
 		color.load_op = SDL_GPU_LOADOP_LOAD;
@@ -546,7 +564,7 @@ void LevelRenderer::renderEnhancedPrepass(SDL_GPUCommandBuffer* commands, const 
 		}
 		SDL_EndGPURenderPass(pass);
 
-		if (m_hasFirstPerson && !m_firstPerson.cloaked && m_sources) {
+		if (m_enh.taa && m_hasFirstPerson && !m_firstPerson.cloaked && m_sources) {
 			const FirstPersonScene& scene = m_firstPerson;
 			const Mat4 projection = camera.view() * Mat4::perspective(scene.fovY, aspect, scene.nearPlane, scene.farPlane);
 			color.load_op = SDL_GPU_LOADOP_LOAD;
@@ -592,8 +610,12 @@ void LevelRenderer::renderEnhancedPrepass(SDL_GPUCommandBuffer* commands, const 
 		}
 	}
 
-	// The ambient occlusion, then its pattern blurred away.
-	if (m_enh.ssao) {
+	// The ambient occlusion, then its pattern blurred away: ray traced
+	// (enhanced.rtao) or GTAO's, never both.
+	if (m_enh.ssao && m_enh.rtao && dispatchRtao(commands)) {
+		fullscreen(m_enh.ao, p.aoBlur, texel, sizeof(texel),
+			{{m_enh.rtRaw, m_gpu.pointSampler()}, {m_enh.normalDepth, m_gpu.pointSampler()}});
+	} else if (m_enh.ssao) {
 		GtaoUniforms g;
 		g.projection[0] = 1.0f / m_enh.projection.at(0, 0);
 		g.projection[1] = 1.0f / m_enh.projection.at(1, 1);
