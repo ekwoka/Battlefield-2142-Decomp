@@ -9655,20 +9655,29 @@ void BotManager::updateStrategy(float seconds)
 				side.squadArea[id] = area;
 				assigned[area] += 2 * strengths[static_cast<size_t>(k)];
 				// Each pick posts the order to the squad (0x10062b80 -> 0x100ccc70 /
-				// 0x100cccb0), the same spot again included.
-				if (const auto own = m_squads.find({team, id}); own != m_squads.end()) {
+				// 0x100cccb0), the same spot again included, except when the
+				// squad already has this area (+0x50's +0xf0, 0x100c0f40) and its
+				// leader member has no bot (+0x14, 0x100bf510): a human leader
+				// is not asked for the same area twice.
+				const auto own = m_squads.find({team, id});
+				const int leader = squads[id].leader;
+				GameWorld::PlayerInfo leaderInfo;
+				const bool humanLeader = leader >= 0 && m_world.playerInfo(leader, leaderInfo) && !leaderInfo.ai;
+				if (own != m_squads.end() && own->second.area == area && humanLeader) {
+					continue;
+				}
+				if (own != m_squads.end()) {
 					own->second.seenType = GameWorld::OrderType::None;
 				}
 				// The retail post goes to the game's commander order for any
-				// squad (IBFCommander 0x00897120 -> squad manager slot 0x4c,
-				// 0x004c5530; its 2/0x1a asks a human leader to accept it).
-				// No bot commander exists while a human commands (as 0x10089fa0
-				// checks for the request answer), so nothing is posted then.
-				// Here only a human leader's squad has it: the bot leaders answer
-				// in the AI (the side's orders) and the HUD shows none for them.
-				const int leader = squads[id].leader;
-				GameWorld::PlayerInfo leaderInfo;
-				if (!humanCommands(team) && leader >= 0 && m_world.playerInfo(leader, leaderInfo) && !leaderInfo.ai) {
+				// squad, bot-led too (IBFCommander slot 0xc 0x008971c0 / 0x14
+				// 0x00897200 -> 0x00897120 -> squad manager slot 0x4c,
+				// 0x004c5530: stored on the squad, 2/0x1a to every member, 2/0x1b
+				// to the commander). No bot commander exists while a human
+				// commands (as 0x10089fa0 checks for the request answer), so
+				// nothing is posted then. The bot leaders still answer in the AI
+				// (the side's orders, squadOrder).
+				if (!humanCommands(team)) {
 					// Slot 0xc is the map attack (type 5), 0x14 the map defend (6).
 					const GameWorld::SquadOrder order = orderFor(area);
 					m_world.issueOrder(team, id,
@@ -9679,9 +9688,9 @@ void BotManager::updateStrategy(float seconds)
 		}
 		// The orders: defend an owned area that is not contested, attack
 		// otherwise. (AIDLL's squad takes a new order, 0x100c1eb0 then
-		// 0x100c21b0 / 0x100c1fe0, its leader accepting it.) They stay the
-		// AI's (Side::orders): the game's commander order, which the
-		// squad's HUD shows, is only ever a human commander's.
+		// 0x100c21b0 / 0x100c1fe0, its leader accepting it.) The squads take
+		// them from the AI's (Side::orders); the game's commander order
+		// posted above is what the squad's HUD shows.
 		for (const auto& [id, area] : side.squadArea) {
 			side.orders[id] = orderFor(area);
 			// The squad takes it at its next update (0x100c1eb0) and its bot
