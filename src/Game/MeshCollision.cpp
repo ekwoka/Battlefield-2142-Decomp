@@ -1778,7 +1778,7 @@ void GameWorld::playContactEffects(Body& body)
 			const Vec3 right = normalised(physics::cross(e.direction, up));
 			frame.rows = {right, up, physics::cross(right, up)};
 		}
-		m_effects.spawn(name, e.point, frame);
+		m_effects.spawn(name, e.point, frame, effects::EffectManager::View::Any, &e.normal);
 	};
 	if (!m_materials) {
 		return;

@@ -1155,6 +1155,36 @@ TEST(Effects_SpriteDrawAndCollision)
 	CHECK(drawn == 0);
 }
 
+// An impact bundle's systems bounce on the struck surface's plane
+// (BF2142.exe 0x00586fd0 -> 0x00618df0 -> the system's slot 0x48; RendDX9
+// 0x10144110 / 0x1013f0c0), not on the terrain under it: a helipad's sparks
+// stay on the pad. Without a plane, the terrain.
+TEST(Effects_ParticlesBounceOnTheStruckSurface)
+{
+	world::ObjectTemplateManager templates;
+	world::ObjectTemplate* puff = addPuff(templates);
+	puff->settings()["collisionEnable"] = "1";
+	puff->settings()["gravity"] = "-10";
+	const auto lowest = [&templates](const effects::Vec3* surface) {
+		effects::EffectManager manager(templates);
+		manager.setGround([](float, float) { return 0.0f; });
+		manager.spawn("e_puff", {0, 1.5f, 0}, {}, effects::EffectManager::View::Any, surface);
+		for (int i = 0; i < 60; ++i) {
+			manager.update(1 / 30.0f);
+		}
+		float y = 10;
+		for (const effects::Particle& p : manager.emitterList()[0]->particles()) {
+			y = std::min(y, p.position.y);
+		}
+		return y;
+	};
+	const effects::Vec3 up {0, 2, 0}; // any length
+	const float onPad = lowest(&up);
+	CHECK(onPad >= 1.5f - 1e-3f && onPad < 1.51f);
+	const float onTerrain = lowest(nullptr); // through the pad, bouncing on the terrain
+	CHECK(onTerrain >= -1e-3f && onTerrain < 1.0f);
+}
+
 // RendDX9's collector (0x10130bd0) culls on the particle's alpha (+0x2c:
 // its alpha intensity, +0x58, by the LOD fade); the transparency graph is
 // the vertex shader's and never culls. The gunships' jet hotspot
