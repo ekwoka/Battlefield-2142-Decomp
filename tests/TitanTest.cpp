@@ -4557,6 +4557,60 @@ TEST(Titan_BoardingObjectiveNametags)
 	}
 }
 
+// The mines' Nametag (Unl_Mine_EMP_Projectile: 3dMapIcon 9, showDistance,
+// teamSpecific, maxDistance 40): a friendly mine lying in view gets its
+// icon and "[5m]"; an enemy's none. The local round keeps its rounds out
+// of the object list the tag pass walked, so no mine had one.
+TEST(Nametags_MineIconAndDistance)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	TitanLevel level(gameDir, "Suez_Canal", 48, true, nullptr);
+	level.files.setMountingAllowed(true);
+	CHECK(level.files.mountArchive("Fonts_client.zip", "Fonts"));
+	level.files.setMountingAllowed(false);
+	CHECK(level.loaded);
+	CHECK(level.world->spawnPlayer(1));
+	const int me = level.world->localPlayer();
+	nametags::IconRegistry icons;
+	icons.bind(level.console);
+	std::string out;
+	CHECK(level.console.run("Menu/Nametag/nametags.con", {}, out));
+	const nametags::IconRegistry::Icon* mineIcon = icons.find(0x50 + 9);
+	CHECK(mineIcon != nullptr);
+	if (!mineIcon) {
+		return;
+	}
+	nametags::Nametags tags(level.files);
+	tags.setIcons(&icons);
+	const world::Object* titan = level.titan(2) ? level.objects.find(level.titan(2)->object) : nullptr;
+	CHECK(titan != nullptr);
+	if (!titan) {
+		return;
+	}
+	const physics::Vec3 eye {titan->position().x, titan->position().y + 300, titan->position().z};
+	const nametags::Nametags::View view {{eye.x, eye.y, eye.z}};
+	const auto mineQuads = [&] {
+		const auto quads = tags.frame(*level.world, level.objects, view, 0.0f);
+		return std::count_if(quads.begin(), quads.end(), [&](const hud::HudQuad& q) {
+			return q.texture == mineIcon->texture && q.u0 == mineIcon->u0 && q.v0 == mineIcon->v0;
+		});
+	};
+	const size_t before = level.world->projectiles().size();
+	CHECK(mineQuads() == 0);
+	// Hanging in the air 5 m ahead (gravity applies only once the round steps).
+	CHECK(level.world->launchProjectile("Unl_Mine_EMP_Projectile", eye + physics::Vec3 {0, 0, 5}, {0, 0, 0}, me));
+	CHECK(level.world->projectiles().size() == before + 1);
+	CHECK(mineQuads() == 1);
+	const auto quads = tags.frame(*level.world, level.objects, view, 0.0f);
+	CHECK(quads.size() > 1); // the icon and the "[5m]" glyphs
+	// Nobody's (team 0, not ours): teamSpecific hides it.
+	CHECK(level.world->launchProjectile("Unl_Mine_EMP_Projectile", eye + physics::Vec3 {1, 0, 5}, {0, 0, 0}, -1));
+	CHECK(mineQuads() == 1);
+}
+
 // OptimizeEnclosingObjectsNetworking (a var, 0 by default): a client whose
 // soldier stands in a Titan's hull (the soldier's node +0x120, slot 0xa8
 // of its +0x18c, 0x00585cb0) doesn't get the soldiers enclosed otherwise
