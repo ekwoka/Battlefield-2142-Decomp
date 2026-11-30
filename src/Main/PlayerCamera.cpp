@@ -1450,7 +1450,12 @@ bool PlayerCamera::view(View& view, float aspect, bool cameraBone) const
 	// The soldier camera: its local position is (0, eye, 0) in the body's
 	// frame, turned by the look (the body's yaw plus the head's twist) and
 	// the aim's pitch (0x005890a0: Rx(pitch) x Ry(yaw), slot 0xe8).
-	view.position = {me.origin[0], me.origin[1] + m_eye.current, me.origin[2]};
+	// Under a parachute the rider is seated (0x005c7cb0 -> 0x005890a0, seated
+	// is pose 1): the eye sits at the seat (body less its 1 m) plus pose 1's,
+	// as in the camera-less seats above, not the standing eye 1 m higher.
+	const bool chute = me.vehicle != 0;
+	const float eye = chute ? m_eye.poses[1] - 1.0f : m_eye.current;
+	view.position = {me.origin[0], me.origin[1] + eye, me.origin[2]};
 	view.yaw = me.yaw * kDegrees;
 	view.pitch = std::clamp(me.aimPitch, -85.0f, 85.0f) * kDegrees;
 	view.fovY = aspectFov(m_fov.current, aspect);
@@ -1464,8 +1469,8 @@ bool PlayerCamera::view(View& view, float aspect, bool cameraBone) const
 	}
 	view.roll += (m_hitShake + m_rumble) * kDegrees; // the SoldierCamera's hit shake and rumble, rolled after (0x00610745)
 	view.soldierEye = true;
-	view.eyeHeight = m_eye.current;
-	view.eyeTarget = m_eye.poses[m_eyePose];
+	view.eyeHeight = chute ? m_eye.poses[1] : m_eye.current;
+	view.eyeTarget = chute ? m_eye.poses[1] : m_eye.poses[m_eyePose];
 	return true;
 }
 
