@@ -251,7 +251,9 @@ void LevelRenderer::renderShadows(SDL_GPUCommandBuffer* commands, const Camera& 
 		m_shadow.enabled = false;
 		return;
 	}
-	m_shadow.enabled = settings.dynamicShadowsEnabled && settings.quality > 0 && lights.enableSun &&
+	// No enableSun gate: retail's shadow draw (LightManager slot 0x1a4, 0x10127420) checks the
+	// sun object, dynamicShadowsEnabled and +0x755, never the flag enableSun sets (0x1014a540).
+	m_shadow.enabled = settings.dynamicShadowsEnabled && settings.quality > 0 &&
 		m_gpu.emptyShadowMap() != nullptr;
 	if (!m_shadow.enabled) {
 		return;

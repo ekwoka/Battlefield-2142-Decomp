@@ -674,7 +674,7 @@ void LevelRenderer::renderCascades(SDL_GPUCommandBuffer* commands, const Camera&
 	u = EnhancedShadowUniforms {};
 	u.base = m_shadowUniforms; // the hemi map's constants (renderShadows)
 	// The same switches as the single region's.
-	if (!(settings.dynamicShadowsEnabled && settings.quality > 0 && lights.enableSun && m_gpu.emptyShadowMap())) {
+	if (!(settings.dynamicShadowsEnabled && settings.quality > 0 && m_gpu.emptyShadowMap())) {
 		return;
 	}
 	const uint32_t size = std::min<uint32_t>(shadowMapTexels(settings.quality, settings.shadowMapSize), 2048);
