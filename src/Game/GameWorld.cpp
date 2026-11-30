@@ -2758,6 +2758,20 @@ void GameWorld::fire(const Player& player, float aimPitch)
 		seatedEye = seatView.position + physics::Vec3 {0, player.eyeAboveBody, 0};
 		carried = ride->reportedVelocity;
 	}
+	// A weapon without fire.fireInCameraDof (the launchers) fires from its
+	// own matrix instead (0x005f1a20): the soldier's times its mesh1 bone,
+	// which the animation sets as the weapon's local matrix each update
+	// (0x005f06b0 -> slot 0xe8 with bone 54 of 1p_setup / 64 of 3p_setup,
+	// both mesh1). Here for soldiers posed in third person (weaponPlace);
+	// the one seen in first person keeps the camera (its 1P rig is the
+	// view's). The direction stays the aim: retail's is the bone's forward
+	// (0x005f31d0 takes the frame's +0x20 row), which native's 3P pose
+	// does not follow closely enough at steep pitches.
+	physics::Vec3 bonePlace;
+	physics::Mat3 boneAxes;
+	const bool fromBone = !seated && gun && !player.weapon->settings().thrown && number(*gun, "fire.fireInCameraDof", 0) == 0
+		&& &player != m_player && player.id != firstPersonPlayer && player.weaponObject
+		&& weaponPlace(player, bonePlace, boneAxes);
 	// fire.batchSize projectiles (FireComp 0x005f31d0), the first the main
 	// round, the rest sub-projectiles.
 	const int batch = player.weapon->settings().batchSize;
@@ -2780,11 +2794,11 @@ void GameWorld::fire(const Player& player, float aimPitch)
 		const physics::Vec3 eye = seated ? seatedEye : body.position + physics::Vec3 {0, player.eyeAboveBody, 0};
 		// The round's frame is the soldier's control object's (camera) place and axes, plus fire.projectileStartPosition
 		// along its right, up and forward (slot 53 0x005f1a20 -> 0x005f1bcd; the rifles author none): no forward offset.
-		p.origin = eye;
+		p.origin = fromBone ? bonePlace : eye;
 		if (gun) {
 			if (const auto start = gun->settings().find("fire.projectileStartPosition"); start != gun->settings().end()) {
 				const physics::Vec3 at = parseVec3(start->second);
-				p.origin = eye + right * at.x + up * at.y + straight * at.z;
+				p.origin = fromBone ? bonePlace + boneAxes.transform(at) : eye + right * at.x + up * at.y + straight * at.z;
 			}
 		}
 		p.position = p.origin;

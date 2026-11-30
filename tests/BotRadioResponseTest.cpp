@@ -1,3 +1,5 @@
+#include "Animation/AnimationConsole.h"
+#include "Animation/AnimationSystem.h"
 #include "Game/Bots.h"
 #include "TitanLevel.h"
 #include "World/TemplateFiles.h"
@@ -341,4 +343,44 @@ TEST(BotRadio_FarPickupCallGetsNegative)
 		std::printf("  %s far pickup: received=%d negative=%d roger=%d idle=%.1f\n", mod, kept, negative, roger, idle);
 		CHECK(kept && negative && !roger && idle < 30);
 	}
+}
+
+// A launcher (no fire.fireInCameraDof) fires from its own matrix, the
+// soldier's times the animated mesh1 bone (0x005f1a20, 0x005f06b0), plus
+// fire.projectileStartPosition along the bone's axes: for a soldier posed
+// in third person, beside and under the eye, not at it. The aim keeps the
+// direction.
+TEST(Launcher_FiresFromTheWeaponBone)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/bf2142")) return;
+	RadioRound r(gameDir, "mods/bf2142", "EU_Anti-Vehicle");
+	anim::AnimationSystems systems([&r](const std::string& path, std::vector<uint8_t>& data) { return r.level.files.readFile(path, data); });
+	anim::registerAnimationConsoleMethods(r.level.console, systems);
+	std::string out;
+	CHECK(r.level.console.run("Objects/Soldiers/Common/Animations/ValueHolders.inc", {}, out));
+	r.level.world->setAnimationSystems(&systems, [&](const std::string& path) { return systems.get(path, [&] { r.level.console.run(path, {}, out); }); });
+	const int me = r.add("Shooter", true, "EU_Anti-Vehicle");
+	game::SoldierInput in;
+	in.selectItem = 3; // eu_av
+	for (int i = 0; i < 60; ++i) { r.level.world->setInput(me, in); r.level.world->tick(1 / 30.0f); in.selectItem = 0; }
+	const auto info = r.info(me);
+	CHECK(info.weapon != 0);
+	in.fire = true;
+	r.level.world->setInput(me, in);
+	r.level.world->tick(1 / 30.0f);
+	const game::Projectile* round = nullptr;
+	for (const auto& p : r.level.world->projectiles()) if (p.player == me) round = &p;
+	CHECK(round != nullptr);
+	if (!round) return;
+	const float yaw = info.yaw * 3.14159265f / 180.0f;
+	const physics::Vec3 rel = round->origin - info.position;
+	const float rightOf = rel.x * std::cos(yaw) - rel.z * std::sin(yaw);
+	const float along = rel.x * std::sin(yaw) + rel.z * std::cos(yaw);
+	std::fprintf(stderr, "  eu_av round from feet: right %.2f up %.2f forward %.2f (eye up 1.47)\n", rightOf, rel.y, along);
+	CHECK(rel.y > 1.2f && rel.y < 1.45f); // the bone's height, under the 1.47 m eye
+	CHECK(rightOf > 0.25f && rightOf < 0.5f); // the bone's 0.2 m plus the start's 0.15 m
+	CHECK(along > 0.05f && along < 0.4f);
+	// Along the aim (level), not the bone.
+	CHECK(std::fabs(round->heading.y) < 0.05f);
 }
