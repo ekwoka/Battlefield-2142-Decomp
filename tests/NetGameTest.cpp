@@ -950,6 +950,15 @@ TEST(NetGame_MouseLookAddsUpUntilAMove)
 	client.simulatedTick();
 	CHECK(sent.size() == 2 && sent[0].axes[net::kPIMouseLookX] == 37 && sent[1].axes[net::kPIMouseLookX] == 38);
 	CHECK(std::fabs(client.pendingLook(0)) < 1e-4f); // 0.75 sent in all
+	// The tick's own changes before the move is packed (the gun sway): sent
+	// with it, and its truncation kept for the next as the mouse's is.
+	sent.clear();
+	client.beforeMove = [](net::PlayerInput& in) { in.set(net::kPIMouseLookX, in.get(net::kPIMouseLookX) + 0.1f); };
+	client.setInput(frame);
+	client.simulatedTick();
+	client.beforeMove = nullptr;
+	CHECK(sent.size() == 1 && sent[0].axes[net::kPIMouseLookX] == 47);
+	CHECK(std::fabs(client.pendingLook(0) - 0.005f) < 1e-4f);
 
 	client.selectKit(2, {1, 0, 0, 0});
 	client.selectKit(2, {1, 0, 0, 0}); // the same again: nothing
