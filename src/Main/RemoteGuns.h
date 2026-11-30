@@ -126,6 +126,7 @@ private:
 		int left = 0;
 		float interval = 0.1f;
 		float next = 0;
+		float launchGap = -1; // the extra round to the burst's first (GameWorld::Strike)
 	};
 	std::vector<Burst> m_bursts;
 };

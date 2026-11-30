@@ -170,9 +170,14 @@ void RemoteStrikes::fired(const world::ObjectTemplateManager& templates, uint32_
 			const auto it = arm->settings().find(key);
 			return it != arm->settings().end() ? static_cast<float>(std::atof(it->second.c_str())) : fallback;
 		};
-		b.left = std::max(1, static_cast<int>(setting("fire.burstSize", 1)));
+		// The client's press fires twice as the server's does (see
+		// GameWorld::commanderAction): an extra round at once, then the
+		// burst after the launch delay's ticks + 1, or on the same tick.
+		b.left = std::max(1, static_cast<int>(setting("fire.burstSize", 1))) + 1;
 		const float rate = setting("fire.roundsPerMinute", 600);
 		b.interval = rate > 0 ? 60.0f / rate : 0.1f;
+		const int launchTicks = static_cast<int>(setting("fire.fireLaunchDelay", 0) * 30);
+		b.launchGap = launchTicks > 0 ? (launchTicks + 0.5f) / 30.0f : 0.0f; // fires on tick launchTicks + 1
 	} else {
 		b.left = 1;
 	}
@@ -190,7 +195,11 @@ std::vector<RemoteStrikes::Round> RemoteStrikes::step(float seconds)
 		while (b.left > 0 && b.next <= 0) {
 			due.push_back(b.round);
 			--b.left;
-			b.next += b.interval;
+			if (b.launchGap >= 0) {
+				b.next = std::exchange(b.launchGap, -1.0f); // counted from the extra round's tick
+			} else {
+				b.next += b.interval;
+			}
 		}
 	}
 	m_bursts.erase(std::remove_if(m_bursts.begin(), m_bursts.end(), [](const Burst& b) { return b.left <= 0; }), m_bursts.end());
