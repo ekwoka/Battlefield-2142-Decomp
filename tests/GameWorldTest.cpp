@@ -8004,6 +8004,31 @@ TEST(GameWorld_AirburstDistance)
 	}
 }
 
+// The gun sway (0x005e0da0) nudges the look of the server's own player
+// only (its step 0x004ac660 calls the player's slot 0x3c, 0x005945b0, for
+// its local player): a joined client's sway comes in the look it sends.
+TEST(GameWorld_GunSwayOnlyOnTheServersPlayer)
+{
+	Range range;
+	world::ObjectTemplate* rifle = range.templates.find("eu_ar_rifle");
+	rifle->components().push_back("DefaultGunSwayComp");
+	rifle->settings()["sway.gunSwayPitchSteps"] = "10";
+	rifle->settings()["sway.gunSwayPitchFactor"] = "30";
+	rifle->settings()["sway.gunSwayPitchMax"] = "1";
+	const int joined = range.world->addPlayer("Client", 2, false);
+	CHECK(range.world->spawnSoldier(joined));
+	CHECK(range.world->spawnPlayer(2) != nullptr);
+	const int me = range.world->localPlayer();
+	for (int i = 0; i < 10; ++i) {
+		range.world->setInput(joined, {});
+		range.world->setPlayerInput({});
+		range.world->tick(1 / 30.0f);
+	}
+	std::fprintf(stderr, "  pitch: own %.3f, joined %.3f\n", range.world->aimPitchOf(me), range.world->aimPitchOf(joined));
+	CHECK(std::fabs(range.world->aimPitchOf(me)) > 0.1f);
+	CHECK(range.world->aimPitchOf(joined) == 0);
+}
+
 // A seated player's aim pitch is the sum of the mouse's changes
 // (net::MoveInputState, +-57000 degrees), so a hostile client can send one
 // far past a quarter turn. What aims along it takes the soldier's +-85

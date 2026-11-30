@@ -564,6 +564,11 @@ void GameClient::sendTick(bool newMove)
 		PlayerInput input = m_world.input();
 		input.set(kPIMouseLookX, m_look[0]);
 		input.set(kPIMouseLookY, m_look[1]);
+		if (beforeMove) {
+			beforeMove(input);
+			m_look[0] = input.get(kPIMouseLookX);
+			m_look[1] = input.get(kPIMouseLookY);
+		}
 		m_moves.push_back(input.toMove(m_moveIndex++));
 		m_look[0] -= m_moves.back().axis(kPIMouseLookX);
 		m_look[1] -= m_moves.back().axis(kPIMouseLookY);

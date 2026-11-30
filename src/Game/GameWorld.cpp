@@ -6905,7 +6905,10 @@ void GameWorld::stepWeaponFeel(Player& player, SoldierInput& turned, float secon
 	player.lastSwayPitch = turned.aimPitch;
 	float lookX = turned.turn / kDegreesPerUnit;
 	float lookY = -pitchChange / kDegreesPerUnit;
-	if (player.sway.present && !seated) { // a seated look has no sway to take
+	// A joined client's sway is in the look it sends (its tick 0x00590c00 sways the input,
+	// 0x005945b0, before packing the move); the server's step 0x004ac660 sways only its own player.
+	const bool joinedClient = !player.ai && &player != m_player;
+	if (player.sway.present && !seated && !joinedClient) { // a seated look has no sway to take
 		// The nudge goes on the raw look input, which the soldier then scales by the zoom's
 		// look scale (0x0058ac51 calls 0x00586420); the port's turn is already scaled.
 		const float scale = player.lookScale > 0 ? player.lookScale : 1.0f;

@@ -5388,11 +5388,14 @@ int runGame(Options& options, Session& session)
 			round.setWaterLevel(heightmaps.seaWaterLevel());
 		}
 		std::vector<std::string> remoteKitSelection;
+		std::vector<std::string> remoteKitSent; // the unlocks the last SelectKit chose (the server's kit build takes them)
 		const auto selectRemoteKit = [&](net::GameClient& server, int team, int kit) {
 			std::array<int32_t, 4> masks {-1, -1, -1, -1};
+			remoteKitSent.clear();
 			game::visitKitUnlocks(templates, gameLogic.team(team), kit, [&](const std::string& name, int branch, int level) {
 				if (std::find(remoteKitSelection.begin(), remoteKitSelection.end(), name) != remoteKitSelection.end()) {
 					masks[branch] = std::max(0, masks[branch]) | (1 << level);
+					remoteKitSent.push_back(name);
 				}
 			});
 			server.selectKit(kit, masks);
@@ -7814,6 +7817,7 @@ int runGame(Options& options, Session& session)
 			{
 				if (session.client) {
 					session.client->onMoveSent = nullptr;
+					session.client->beforeMove = nullptr;
 					session.client->sendOnTicks = false;
 				}
 			}
@@ -7833,9 +7837,53 @@ int runGame(Options& options, Session& session)
 			bool started = false;
 			float yaw = 0, pitch = 0;
 			float kickPitch = 0; // our recoil's, kept out of the input sent
+			float swayPitch = 0; // our gun sway's, sent in the input (ownSway)
 			bool fire = false;
 			int stance = 0;
 		} remoteLook;
+		// Our gun sway, as the exe's client sways its own player's input each tick
+		// before the move is packed (0x00590c00 -> player slot 0x3c, 0x005945b0: the
+		// held firearm's DefaultGunSwayComp, 0x005e0da0), so the server gets the
+		// swayed look (it sways only its own player). On foot only, as
+		// GameWorld::stepWeaponFeel; the nudge in the look units we send (scaled by
+		// the zoom's mouse scale, as the server's soldier takes them).
+		struct OwnSway {
+			const world::ObjectTemplate* weapon = nullptr;
+			game::GunSway sway;
+			game::Random random;
+		} ownSway;
+		if (session.client) {
+			session.client->beforeMove = [&session, &prediction, &playerCamera, &remoteLook, &ownSway, &round, &remoteKitSent](net::PlayerInput& input) {
+				const net::GameClient& client = *session.client;
+				const bool onFoot = prediction.active() && client.world().hasControlObject() && client.world().controlObject().vehicle == 0;
+				const world::ObjectTemplate* weapon = g_remoteHud && onFoot ? g_remoteHud->heldWeapon().weapon : nullptr;
+				if (weapon != ownSway.weapon) {
+					ownSway.weapon = weapon;
+					ownSway.sway = weapon ? game::GunSway::fromTemplate(*weapon) : game::GunSway {};
+				}
+				if (!ownSway.sway.present) {
+					return;
+				}
+				// The scope stabilizer: a chosen unlock with the ability, as the
+				// server's kit build reads our SelectKit (only unl_stabilizer has it).
+				bool stabilizer = false;
+				for (const std::string& name : remoteKitSent) {
+					if (const world::ObjectTemplate* t = round.templates().find(name)) {
+						const auto it = t->settings().find("ability.hasScopeStabilizerAbility");
+						stabilizer |= it != t->settings().end() && std::atoi(it->second.c_str()) != 0;
+					}
+				}
+				const float scale = playerCamera.mouseScale() > 0 ? playerCamera.mouseScale() : 1.0f;
+				float x = input.get(net::kPIMouseLookX) / scale, y = input.get(net::kPIMouseLookY) / scale;
+				const float x0 = x, y0 = y;
+				ownSway.sway.update(1.0f / 30.0f, playerCamera.zoomLevel() > 0, input.get(net::kPISprint) > 0, stabilizer, x, y,
+					[&ownSway] { return std::max(ownSway.random.unit(), 1e-7f); });
+				input.set(net::kPIMouseLookX, input.get(net::kPIMouseLookX) + (x - x0) * scale);
+				input.set(net::kPIMouseLookY, input.get(net::kPIMouseLookY) + (y - y0) * scale);
+				// The view's pitch takes the sway (down positive); its turn comes back through the prediction.
+				remoteLook.swayPitch -= (y - y0) * scale * net::kDegreesPerMouseLookUnit;
+			};
+		}
 		// On foot the view's yaw is the predicted soldier's look: its body's
 		// yaw and the look's twist (0x005890a0 turns the soldier's camera by
 		// +0x25c and +0x278; the movement reads its direction back from that
@@ -12086,7 +12134,7 @@ int runGame(Options& options, Session& session)
 				// Our recoil on the view only: the server's soldier kicks its own
 				// (0x0058a6d0 on every machine stepping it); the input carries the mouse.
 				remoteLook.kickPitch += round.takeOwnKickPitch();
-				remoteLook.pitch = std::clamp(in.aimPitchDegrees + remoteLook.kickPitch, -89.0f, 89.0f);
+				remoteLook.pitch = std::clamp(in.aimPitchDegrees + remoteLook.kickPitch + remoteLook.swayPitch, -89.0f, 89.0f);
 				remoteLook.fire = in.fire;
 				// The stance keys as the local round's (StanceKeys.h), the
 				// toggle taking the pose our prediction last stepped to (the

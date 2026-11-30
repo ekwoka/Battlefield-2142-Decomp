@@ -270,6 +270,11 @@ public:
 	// Each move as it goes up (once, with its index): the client's
 	// prediction steps it (src/Main/Prediction.h).
 	std::function<void(const PlayerMove&)> onMoveSent;
+	// A new move's input before it is packed, its look the movement since the
+	// last move: what the player's own tick does to it first (the gun sway,
+	// 0x00590c00 -> 0x005945b0, before 0x00583b50 packs it). What it adds to
+	// the look goes up with the move.
+	std::function<void(PlayerInput&)> beforeMove;
 	// The index the next move goes up with (0x005836b0's count).
 	int32_t nextMove() const { return m_moveIndex; }
 	// The look's mouse movement (PIMouseLookX / PIMouseLookY units) given to
