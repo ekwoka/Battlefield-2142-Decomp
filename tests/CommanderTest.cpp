@@ -1937,7 +1937,7 @@ TEST(ArmouredRounds_DefuserRemovesMotionMines)
 			game::GameWorld::PlayerInfo me;
 			field.world->playerInfo(engineer, me);
 			if (lying) {
-				input.aimPitch = -std::atan2(me.position.y + 1.6f - lying->position.y, lying->position.z - me.position.z) * 57.29578f;
+				input.aimPitch = -std::atan2(me.position.y + 1.47f - lying->position.y, lying->position.z - me.position.z) * 57.29578f;
 			}
 			press(input, 15);
 		} else {
@@ -1956,7 +1956,7 @@ TEST(ArmouredRounds_DefuserRemovesMotionMines)
 					game::GameWorld::PlayerInfo me;
 					field.world->playerInfo(engineer, me);
 					const physics::Vec3 next = m->position + m->velocity * (1 / 30.0f);
-					input.aimPitch = -std::atan2(me.position.y + 1.6f - next.y, next.z - me.position.z) * 57.29578f;
+					input.aimPitch = -std::atan2(me.position.y + 1.47f - next.y, next.z - me.position.z) * 57.29578f;
 				}
 				press(fired ? input : game::SoldierInput {}, 1);
 			}

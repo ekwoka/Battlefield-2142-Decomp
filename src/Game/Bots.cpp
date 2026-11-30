@@ -33,6 +33,8 @@ constexpr float kEyeHeight = 1.6f;    // above the feet (the soldier fires from 
 // 0x54 for every ray) and the memory item keeps the point (+4, 0x100ed2c0),
 // which the aim (0x100d9a60) takes through the soldier's matrix again.
 constexpr float kChestHeight = 1.0f;
+} // namespace
+
 // A bot's eye: on foot where its rounds leave in its pose (GameWorld's fire,
 // soldierEyeAboveBody over the body a metre up). The sight ray starts at the
 // eye too (AIDLL 0x100ed700: AI player vt+0x88 0x008a4f00, the camera's
@@ -41,6 +43,9 @@ physics::Vec3 botEye(const GameWorld::PlayerInfo& self)
 {
 	return self.position + physics::Vec3 {0, self.vehicle ? kEyeHeight : kChestHeight + soldierEyeAboveBody(self.pose), 0};
 }
+
+namespace {
+
 // A soldier's AI radius (see soldierAiRadius: the built-in soldier
 // collision mesh's, sqrt(1.32) m).
 constexpr float kSoldierRadius = 1.1489125f;

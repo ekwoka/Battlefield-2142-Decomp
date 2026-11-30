@@ -7774,8 +7774,8 @@ TEST(Titan_HullHoldsItsOwnSoldiersNotOthers)
 	CHECK(level.world->titanHolding({0, 500, 0}, true) == 0);
 }
 
-// A round used to leave from 1.6 m above the feet whatever the pose. It follows the soldier's eye down when crouched
-// (about 1.08) and prone (about 0.5).
+// A round leaves from the soldier camera of its pose (0x005f1a20 with fire.fireInCameraDof): the body a metre over
+// the feet plus poseCameraPosition's y, 1.47 / 0.95 / 0.37 for stand / crouch / prone.
 TEST(Soldier_FiresFromTheEyeOfItsPose)
 {
 	if (!gameDir()) return;
@@ -7790,6 +7790,7 @@ TEST(Soldier_FiresFromTheEyeOfItsPose)
 	for (auto pose : {game::SoldierPose::Stand, game::SoldierPose::Crouch, game::SoldierPose::Prone}) {
 		game::SoldierInput in;
 		in.pose = pose;
+		in.aimPitch = 5; // a little up: a prone round's deviation would otherwise reach the flat ground in its first tick
 		for (int i = 0; i < 90; ++i) { g.world->setInput(player, in); g.world->tick(1 / 30.0f); }
 		g.world->playerInfo(player, info);
 		in.fire = true;
@@ -7803,9 +7804,9 @@ TEST(Soldier_FiresFromTheEyeOfItsPose)
 		heights[index++] = originY - info.position.y;
 	}
 	std::fprintf(stderr, "  firing height above the feet: stand %.2f crouch %.2f prone %.2f\n", heights[0], heights[1], heights[2]);
-	CHECK(std::fabs(heights[0] - 1.6f) < 0.05f);
-	CHECK(std::fabs(heights[1] - 1.08f) < 0.05f);
-	CHECK(std::fabs(heights[2] - 0.5f) < 0.05f);
+	CHECK(std::fabs(heights[0] - 1.47f) < 0.05f);
+	CHECK(std::fabs(heights[1] - 0.95f) < 0.05f);
+	CHECK(std::fabs(heights[2] - 0.37f) < 0.05f);
 }
 
 // Rounds sent at a standing enemy PAC walker from every side must damage

@@ -15,13 +15,15 @@ namespace dice::hfe::game {
 
 enum class SoldierPose { Stand = 0, Crouch = 1, Prone = 2, Swim = 3 };
 
-// The eye's height over the body's centre by pose, where a soldier's rounds
-// leave: the standing 0.6 lowered by the soldiers' authored camera steps
-// (poseCameraPosition y 0.47 / -0.05 / -0.63 for stand / crouch / prone, the
-// same in every shipped kit).
+// The eye's height over the body's centre by pose: the soldier camera's local
+// position, ObjectTemplate.poseCameraPosition's y alone (0x005c0c70 drops x
+// and z; 0x005890a0 eases the camera there 0.2 a tick and adds nothing):
+// 0.47 / -0.05 / -0.63 for stand / crouch / prone in every shipped soldier,
+// vanilla and Remaster. The rounds of a fire.fireInCameraDof weapon (every
+// hand-held firearm) leave from that camera (0x005f1a20 -> slot 0x1b4(0)).
 constexpr float soldierEyeAboveBody(SoldierPose pose)
 {
-	return pose == SoldierPose::Prone ? 0.6f - 1.10f : pose == SoldierPose::Crouch ? 0.6f - 0.52f : 0.6f;
+	return pose == SoldierPose::Prone ? -0.63f : pose == SoldierPose::Crouch ? -0.05f : 0.47f;
 }
 
 // The soldier's look pitch's bound, degrees either way: Soldier.cpp's

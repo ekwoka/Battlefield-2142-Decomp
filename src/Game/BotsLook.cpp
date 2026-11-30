@@ -33,7 +33,6 @@ namespace dice::hfe::game {
 
 namespace {
 
-constexpr float kEye = 1.6f; // Bots.cpp's kEyeHeight
 constexpr float kRadiansPerDegree = 3.14159265f / 180;
 
 const float kSectorX[8] = {0, 1, 0, -1, 0.70710677f, 0.70710677f, -0.70710677f, -0.70710677f};
@@ -319,7 +318,7 @@ void BotManager::lookAround(Bot& bot, const GameWorld::PlayerInfo& self, Soldier
 		return;
 	}
 	// The look statement: the aim turns the view along the offset.
-	physics::Vec3 eye = self.position + physics::Vec3 {0, kEye, 0};
+	physics::Vec3 eye = botEye(self); // aim() measures from it: a level offset stays level
 	// The offset statement hands MouseTurretLookAt the offset itself
 	// (AIDLL 0x100de290, slot 7 of 0x1011b390), and 0x1008e6e0 normalises
 	// it and takes its yaw and pitch against the controlled object's frame:
