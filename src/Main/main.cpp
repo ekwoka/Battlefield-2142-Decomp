@@ -1332,7 +1332,9 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	}
 	std::vector<dice::hfe::menu::MapCalls::Mate> drawnMates;
 	std::vector<hud::HudManager::MapMarker> callMarkers;
-	for (const auto& player : world.playerList()) {
+	// One list for the frame: the order lines point into it (from), so it outlives their loop.
+	const std::vector<game::GameWorld::PlayerInfo> players = world.playerList();
+	for (const auto& player : players) {
 		if (!player.alive || player.team != me.team || player.id == me.id) {
 			continue;
 		}
@@ -1344,7 +1346,7 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	// the rest (0x007841e0, 0x007829c0).
 	const dice::hfe::menu::MapCalls::Kit localKit = mapCallKit(round, me.kit);
 	std::vector<hud::HudManager::MapMarker> localPlayerMarkers;
-	for (const auto& player : world.playerList()) {
+	for (const auto& player : players) {
 		if (!player.alive || player.team != me.team) {
 			continue;
 		}
@@ -1419,7 +1421,7 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	// squad (0.4, 1, 0), its leader white, the team (0.254, 0.552, 0.89)),
 	// the local player's mark the commander map's zoom square.
 	std::vector<hud::HudManager::MiniMapDot> dots;
-	for (const auto& player : world.playerList()) {
+	for (const auto& player : players) {
 		// The player pass (0x00792980) scans enemy infantry on foot.
 		if (scanMap && player.alive && !player.manDown && !player.vehicle && player.team == enemyTeam
 			&& scanEligible(round.objects().find(player.soldier))) {
@@ -1461,7 +1463,7 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		if (!asCommander && me.alive) {
 			from = &me;
 		} else {
-			for (const auto& player : world.playerList()) {
+			for (const auto& player : players) {
 				if (player.alive && player.team == me.team && player.squad == squad && player.squadLeader) {
 					from = &player;
 				}
