@@ -520,6 +520,14 @@ TEST(CommRose_PointerClampedToBox)
 	roses.openSpotted();
 	x = 800, y = 0;
 	CHECK(roses.clampPointer(x, y) && x == 439 && y == 234);
+	// Counts x 0.03 x setCommMouseSensitivity 22 = 0.66 HUD units a count.
+	hud.setSetting("HudManager.setCommMouseSensitivity", {22, 0, 0, 0});
+	roses.openTactical(false, false, true);
+	x = 400, y = 300;
+	roses.movePointer(x, y, 100, -50);
+	CHECK(std::fabs(x - 466) < 1e-3f && std::fabs(y - 267) < 1e-3f);
+	roses.movePointer(x, y, 1000, 0);
+	CHECK(x == 640);
 }
 
 // The comm roses (0x007b8310, 0x007b7130, 0x007b73d0): the string map's

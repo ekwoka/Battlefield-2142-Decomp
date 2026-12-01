@@ -549,6 +549,7 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			if (playing && wanted != pointer) {
 				pointer = wanted;
 			}
+			const bool relativePointer = playing && pointer && options.relativePointer && options.relativePointer();
 			SDL_Event event;
 			int windowWidth = 1, windowHeight = 1;
 			SDL_GetWindowSize(window, &windowWidth, &windowHeight);
@@ -661,20 +662,27 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				} else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE) {
 					running = false;
 				} else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT && pointer
-					&& options.onClick) {
+					&& !relativePointer && options.onClick) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
 					options.onClick(hudX(event.button.x, static_cast<float>(w)), event.button.y * 600.0f / static_cast<float>(h));
 				} else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT && pointer
-					&& options.onRelease) {
+					&& !relativePointer && options.onRelease) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
 					options.onRelease(hudX(event.button.x, static_cast<float>(w)), event.button.y * 600.0f / static_cast<float>(h));
 				} else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_RIGHT && pointer
-					&& options.onRightClick) {
+					&& !relativePointer && options.onRightClick) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
 					options.onRightClick(hudX(event.button.x, static_cast<float>(w)), event.button.y * 600.0f / static_cast<float>(h));
+				} else if (event.type == SDL_EVENT_MOUSE_MOTION && relativePointer && options.onPointerDelta
+					&& SDL_GetWindowRelativeMouseMode(window)) {
+					if (discardFirstRelativeMotion) {
+						discardFirstRelativeMotion = false;
+						continue;
+					}
+					options.onPointerDelta(event.motion.xrel, event.motion.yrel);
 				} else if (event.type == SDL_EVENT_MOUSE_MOTION && playing && pointer && options.onPointerMove) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
@@ -702,7 +710,7 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			// relative mode only when gameplay's desired state changes; SDL may have
 			// deferred the grab during a focus click, so retry once on focus gain.
 			const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
-			const bool capture = gameplayMouseCaptureWanted(playing, pointer, menuUp, focused);
+			const bool capture = gameplayMouseCaptureWanted(playing, pointer && !relativePointer, menuUp, focused);
 			const char* pointerWhy = options.pointerReason ? options.pointerReason() : nullptr;
 			const bool confine = gameplayPointerConfined(playing, pointer, menuUp, focused, pointerWhy);
 			if (capture != captureWantedBefore) {

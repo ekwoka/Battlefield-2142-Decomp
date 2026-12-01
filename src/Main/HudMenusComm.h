@@ -129,6 +129,10 @@ public:
 	// state 7, spotted: setSpottedMenuPos + setSpottedMenuSize). Clamps x/y
 	// (800 x 600) into it; true when it moved them.
 	bool clampPointer(float& x, float& y) const;
+	// The pointer moved by mouse counts already scaled by the control map
+	// (mouseSensitivity, yaw/pitch ratio, invert): x the axis scale 0.03
+	// (0x006abbe0) x setCommMouseSensitivity (+0x12c, 22), then clamped.
+	void movePointer(float& x, float& y, float dx, float dy) const;
 
 private:
 	void show(const std::string& name);
