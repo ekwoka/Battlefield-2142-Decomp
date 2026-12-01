@@ -524,7 +524,7 @@ private:
 	std::map<int, Tag> m_players; // by player id
 	float m_crosshairCheck = 0;   // the crosshair ray every 0.5 s (0x100ef5b0)
 	uint32_t m_crosshairTarget = 0;
-	uint32_t m_crosshairObject = 0; // the object the ray meets (manager +0x51c)
+	uint64_t m_crosshairObject = 0; // what the ray meets (manager +0x51c): an object's id, a round's kRoundTagKey | serial
 	// The object tags' shown distances (+0x38) by tag: an object's id, a
 	// round's kRoundTagKey | serial.
 	std::map<uint64_t, int> m_tagDistances;
