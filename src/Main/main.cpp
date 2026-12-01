@@ -12317,6 +12317,9 @@ int runGame(Options& options, Session& session)
 					return 0.0f;
 				}
 				const float kick = remoteLook.pitch - joinedWindowPitch;
+				if (!std::isfinite(kick)) {
+					return 0.0f; // a NaN taken in stays in the window's pitch and the moves sent
+				}
 				joinedWindowPitch += kick;
 				return kick;
 			};

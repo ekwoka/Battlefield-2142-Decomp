@@ -37,6 +37,7 @@
 #include <fstream>
 #include <sstream>
 #include <cmath>
+#include <limits>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1068,6 +1069,30 @@ TEST(NetHost_PredictionFeelIsBeforeTheStep)
 	CHECK(up.getUp == 0 && up.onGround);
 	CHECK(prediction.control().getUpTime() > 0);
 	CHECK(prediction.step(net::PlayerMove {}).getUp > 0);
+}
+
+// A record's angles are raw floats: a misread one's NaN is left out, so the
+// look (the view's pitch, the moves sent from it) holds and the next good
+// record is taken.
+TEST(NetHost_PredictionLeavesOutARecordsNonFiniteAngles)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState level;
+	level.mask = 0x10 | 2;
+	level.aimPitch = 4;
+	level.yaw = 30;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, level, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 4.0f) < 1e-3f);
+	net::NetworkableState bad = level;
+	bad.aimPitch = std::numeric_limits<float>::quiet_NaN();
+	bad.yaw = std::numeric_limits<float>::infinity();
+	prediction.reconcile(0, bad, {0, 0, 0});
+	CHECK(std::isfinite(prediction.aimPitch()) && std::isfinite(prediction.lookYaw()));
+	net::NetworkableState good = level;
+	good.aimPitch = 6;
+	prediction.reconcile(0, good, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 6.0f) < 1e-3f);
 }
 
 // Our recoil rides on the moves the server hasn't answered: 0x0058a6d0

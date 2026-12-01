@@ -83,12 +83,16 @@ void SoldierPrediction::apply(const net::NetworkableState& s, const net::Vec3f& 
 	if (m & 0x80000) {
 		m_body.impulse = {s.soldierImpulse.x, s.soldierImpulse.y, s.soldierImpulse.z};
 	}
-	if (m & 2) {
+	// The angles are raw floats on the wire: a misread record's NaN or inf
+	// would stay in the look (the view's pitch, takeAimKick, and the moves
+	// we send from it) after good records came again. Kept as they were.
+	const auto finite = [](float v) { return std::isfinite(v); };
+	if ((m & 2) && finite(s.yaw)) {
 		m_body.yawDegrees = s.yaw;
 	}
 	m_control.restore((m & 0x800) ? s.soldierLean[0] : m_control.throttle(), (m & 0x1000) ? s.soldierLean[1] : m_control.strafe(),
-		(m & 4) ? s.pitch : m_control.twist(), (m & 8) ? s.roll : m_control.catchUp());
-	if (m & 0x10) {
+		(m & 4) && finite(s.pitch) ? s.pitch : m_control.twist(), (m & 8) && finite(s.roll) ? s.roll : m_control.catchUp());
+	if ((m & 0x10) && finite(s.aimPitch)) {
 		m_input.pitch = s.aimPitch;
 	}
 	if ((m & 0x8000) && s.stamina >= 0) {
