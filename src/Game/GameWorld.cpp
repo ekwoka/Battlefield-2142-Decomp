@@ -9475,8 +9475,8 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 						exit = parseVec3(it->second);
 					}
 				}
-				physics::Vec3 at = body->body.position + body->body.rotation.transform(exit);
-				at.y = std::max(at.y, m_ground.height ? m_ground.height(at.x, at.z) : at.y) + 1.0f;
+				physics::Vec3 at = body->body.position + body->body.rotation.transform(exit) + physics::Vec3 {0, 0.5f, 0};
+				at.y = std::max(at.y, m_ground.height ? m_ground.height(at.x, at.z) + 1.0f : at.y);
 				victim.body.position = at;
 				victim.body.velocity = {};
 				victim.body.yawDegrees = body->body.rotation.yawPitchRoll().x;
@@ -15206,11 +15206,14 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 				exit = parseVec3(it->second);
 			}
 		}
-		physics::Vec3 at = body->body.position + body->body.rotation.transform(exit);
+		// 0x005c71a0: the exit place 0.5 m up becomes the soldier's matrix
+		// translation (0x005cea00), his physics origin, a metre over his
+		// feet: the feet land half a metre under the exit place.
+		physics::Vec3 at = body->body.position + body->body.rotation.transform(exit) + physics::Vec3 {0, 0.5f, 0};
 		if (restricted) {
-			at = restrictedAt; // 0.5 over the seat's place (0x005c71a0)
+			at = restrictedAt; // already 0.5 over the seat's place, the origin soldierFits tested
 		}
-		at.y = std::max(at.y, m_ground.height(at.x, at.z)) + 1.0f;
+		at.y = std::max(at.y, m_ground.height(at.x, at.z) + 1.0f); // port: feet not under the terrain
 		player.body.position = at;
 		player.body.velocity = exitVelocity;
 		player.body.yawDegrees = exitYaw;

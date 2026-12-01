@@ -6638,3 +6638,52 @@ TEST(Titan_ConsoleAndDoorsExplodeOnWreck)
 	std::fprintf(stderr, "  doors wrecked: %zu -> %zu emitters\n", before, after);
 	CHECK(after > before);
 }
+
+// A Titan pod array's exit (setSoldierExitLocation 0/0/-1.2 through the seat,
+// 0.5 m up, 0x005c71a0) is the soldier's physics origin (0x005cea00), a
+// metre over his feet. With the feet put on the exit place instead, the
+// soldier stood on the array's housing 1.56 m over the corridor floor with
+// his head in the sloped hull above it (Camp Gibraltar's and Suez's second
+// Titan) and could only get free by crouching.
+TEST(Titan_PodArrayExitLandsOnTheCorridorFloor)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	geom::GeometryTemplateManager geometries;
+	TitanLevel level(gameDir, "Camp_Gibraltar", 48, true, "mods/Project_Remaster_v17_Final", true, &geometries);
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	CHECK(level.world->spawnPlayer(2) != nullptr);
+	const int me = level.world->localPlayer();
+	game::GameWorld::PlayerInfo info;
+	physics::Vec3 entry;
+	float radius = 0;
+	for (int tries = 0; tries < 30 && !level.world->titanPodEntry(me, entry, radius); ++tries) {
+		for (const auto& t : level.world->titans()) if (t.team == 2) level.world->setSpawnTitan(me, t.object);
+		if (level.world->playerInfo(me, info) && info.alive) { level.world->setHitPoints(info.soldier, 0); level.run(16); }
+		else level.world->spawnSoldier(me);
+		level.run(0.1f);
+	}
+	CHECK(level.world->titanPodEntry(me, entry, radius));
+	level.world->playerInfo(me, info);
+	CHECK(level.world->setSoldierPosition(info.soldier, entry));
+	level.run(1);
+	const auto feetY = [&] {
+		game::GameWorld::PlayerInfo p;
+		level.world->playerInfo(me, p);
+		const world::Object* s = level.objects.find(p.soldier);
+		return s ? s->position().y : 0.0f;
+	};
+	const float floor = feetY();
+	game::SoldierInput in;
+	in.use = true; level.world->setInput(me, in); level.run(0.1f);
+	in.use = false; level.world->setInput(me, in); level.run(0.5f);
+	level.world->playerInfo(me, info);
+	CHECK(info.vehicle != 0);
+	in.use = true; level.world->setInput(me, in); level.run(0.05f);
+	in.use = false; level.world->setInput(me, in);
+	level.world->playerInfo(me, info);
+	CHECK(info.vehicle == 0);
+	level.run(1);
+	CHECK(std::fabs(feetY() - floor) < 0.1f); // standing on the corridor floor, not held up in the hull
+}
