@@ -12967,6 +12967,19 @@ int runGame(Options& options, Session& session)
 			viewer.pointerReason = [inner = viewer.pointerReason, &commRoses]() -> const char* {
 				return !commRoses.shown().empty() ? "comm-rose" : inner ? inner() : nullptr;
 			};
+			// A rose's pointer moves by the mouse's counts (0x00753e70): the game control map's
+			// c_GIMouseLookX/Y (0x006802c0: counts x axis scale x mouseSensitivity, the yaw/pitch
+			// ratio, Y negated when inverted) x setCommMouseSensitivity, in HUD units, then the box.
+			viewer.relativePointer = [&commRoses] { return !commRoses.shown().empty(); };
+			viewer.onPointerDelta = [&commRoses, &hudManager, &controls](float dx, float dy) {
+				const input::ControlMaps::MapSettings s = controls.settingsOf(input::ControlMaps::kGame);
+				float ax = 1, ay = s.invertMouse ? -1.0f : 1.0f;
+				if (s.pitchFactor < s.yawFactor && s.pitchFactor > 0) ax *= s.yawFactor / s.pitchFactor;
+				if (s.yawFactor < s.pitchFactor && s.yawFactor > 0) ay *= s.pitchFactor / s.yawFactor;
+				commRoses.movePointer(g_pointerX, g_pointerY, dx * s.mouseSensitivity * ax, dy * s.mouseSensitivity * ay);
+				g_pointerWarp = false; // the system cursor stays hidden
+				hudManager.setPointer(g_pointerX, g_pointerY);
+			};
 			viewer.onPlayerInput = [inner = viewer.onPlayerInput, &chat, &squadNameBox, &round, &session,
 										keysWere = std::array<bool, 3> {}](const ViewerOptions::PlayerInput& in) mutable {
 				const std::array<bool, 3> keys {in.sayAll, in.sayTeam, in.saySquad};

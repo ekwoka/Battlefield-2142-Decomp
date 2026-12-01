@@ -272,6 +272,16 @@ bool CommRoses::clampPointer(float& x, float& y) const
 	return moved;
 }
 
+void CommRoses::movePointer(float& x, float& y, float dx, float dy) const
+{
+	// shortcut: ControlMap.setAxisScale is not ported; its default (0x0098eb0c) is used.
+	constexpr float kMouseAxisScale = 0.03f;
+	const float k = kMouseAxisScale * m_hud.setting("HudManager.setCommMouseSensitivity")[0];
+	x += dx * k;
+	y += dy * k;
+	clampPointer(x, y);
+}
+
 void CommRoses::close()
 {
 	for (CommRose& rose : m_roses) {

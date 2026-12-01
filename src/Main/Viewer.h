@@ -138,6 +138,11 @@ struct ViewerOptions {
 	// A place the pointer was put (HUD 800 x 600) the system cursor must
 	// follow once it shows; true takes it.
 	std::function<bool(float& x, float& y)> takePointerWarp;
+	// While true the pointer keeps the mouse captured (no system cursor) and
+	// its raw moves go to onPointerDelta (window motion units, as the look
+	// takes them): the comm roses' pointer moves by mouse counts (0x00753e70).
+	std::function<bool()> relativePointer;
+	std::function<void(float dx, float dy)> onPointerDelta;
 
 	// A Flash menu: all input goes to it (positions as fractions of the
 	// window), Esc included; it asks to quit through wantsQuit.
