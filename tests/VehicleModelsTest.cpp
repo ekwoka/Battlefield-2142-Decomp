@@ -10457,6 +10457,54 @@ TEST(Vehicles_TankDamageAlarmAndMotionMineWarning)
 	CHECK(tone && tone->soundFilenames().find("Missile_Warning") != std::string::npos);
 }
 
+// The motion mine's ignoreFriendly asks the target's control object for its
+// team (0x004cf337), which follows the seats at once: getting into a vehicle
+// of the other side beside one's own armed mine never draws its lock (the
+// vehicle's published team changes only at the tick's end).
+TEST(Vehicles_OwnMotionMineIgnoresVehicleJustEntered)
+{
+	if (!gameDir()) return;
+	Garage g(gameDir());
+	if (!g.loaded) return;
+	const uint32_t tank = g.start("eu_tank", {0, 1, 0});
+	g.objects.find(tank)->setTeam(1); // the other side's, the player's is 2
+	CHECK(g.world->spawnPlayer(2));
+	game::GameWorld::PlayerInfo me;
+	g.world->playerInfo(g.world->localPlayer(), me);
+	g.world->setSoldierPosition(me.soldier, {3, 0, 0});
+	const auto pos = g.objects.find(tank)->position();
+	CHECK(g.world->launchProjectile("Unl_Mine_Motion_Projectile", physics::Vec3 {pos.x + 8, pos.y + 0.5f, pos.z}, {0, 0, 0},
+		g.world->localPlayer()));
+	g.run(4); // armed (3.5 s); the empty tank's MagneticObject is off
+	bool locked = false;
+	const auto watch = [&] {
+		g.world->tick(1 / 30.0f);
+		for (const auto& p : g.world->projectiles()) {
+			locked = locked || (p.alive && p.lockedOn == tank);
+		}
+	};
+	bool inside = false;
+	for (float r = 0; r <= 6 && !inside; r += 1.5f) {
+		for (int k = 0; k < 8 && !inside; ++k) {
+			const float a = static_cast<float>(k) * 0.785398f;
+			g.world->setSoldierPosition(me.soldier, {pos.x + r * std::sin(a), 0, pos.z + r * std::cos(a)});
+			game::SoldierInput use;
+			use.use = true;
+			g.world->setPlayerInput(use);
+			watch();
+			g.world->setPlayerInput({});
+			watch();
+			inside = g.world->playerVehicle() && g.world->playerVehicle()->id() == tank;
+		}
+	}
+	for (int i = 0; i < 60; ++i) {
+		watch();
+	}
+	std::fprintf(stderr, "  inside %d, own mine locked on %d\n", inside, locked);
+	CHECK(inside);
+	CHECK(!locked);
+}
+
 // A bipod's ducking plays its seat system's duck (3p_eu_bipod_animSys.inc:
 // PoseTrigger root over stand and duck): the seat's setDucking (0x005c7cf0)
 // sets the seat system's pose (+0x284 slot 0x28) to 1 while ducking, 0
