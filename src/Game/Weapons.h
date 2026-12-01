@@ -284,6 +284,7 @@ struct ProjectileSettings {
 	// Projectiles don't sleep (the class 0x9493 test of 0x006c9060).
 	bool basicNode = false;
 	physics::Vec3 boxSize;
+	physics::Vec3 boxLow; // that box's low corner (object space)
 	// projectileSubGeom (template +0x350): the mesh geometry the round
 	// draws; -1 (unset) leaves the object's own, the exterior (the object's
 	// update 0x005b6500 sets it only when not -1). The exterior, not the

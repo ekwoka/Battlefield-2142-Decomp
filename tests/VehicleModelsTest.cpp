@@ -12293,6 +12293,8 @@ TEST(Weapons_MotionMineBaitPullsTheMine)
 	CHECK(g.world->spawnSoldier(booster));
 	CHECK(g.world->launchProjectile("Unl_Mine_Motion_Projectile", {0, 0.3f, 0}, {0, -1, 0}, enemy));
 	g.run(4); // armed (armingDelay 3.5)
+	// It lies on its collision box's bottom (0.113 m under its origin), not half sunk.
+	CHECK(!g.world->projectiles().empty() && std::fabs(g.world->projectiles().front().position.y - 0.123f) < 0.02f);
 	CHECK(g.world->launchProjectile("Bp1_Motion_Mine_Bait_Stationary", {6, 1.0f, 0}, {0, 0, 0}, booster));
 	const auto mine = [&]() -> const game::Projectile* {
 		for (const auto& p : g.world->projectiles()) {
@@ -12319,3 +12321,4 @@ TEST(Weapons_MotionMineBaitPullsTheMine)
 	CHECK(closest < 1);
 	CHECK(!mine());
 }
+

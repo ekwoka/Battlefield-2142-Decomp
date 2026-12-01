@@ -4743,7 +4743,15 @@ void GameWorld::stepProjectiles(float seconds)
 	for (Projectile& p : m_projectiles) {
 		// A RotationalPoint round's contacts test the point its
 		// centerOfCollisionOffset away (0x006c0f90, 0x006c1220).
-		const physics::Vec3 offset = p.settings ? p.settings->collisionOffset : physics::Vec3 {};
+		physics::Vec3 offset = p.settings ? p.settings->collisionOffset : physics::Vec3 {};
+		// A bouncing Basic (Mesh) round's contacts are its collision mesh's
+		// (a ResponsePhysics body in the engine), so it lies on its box's
+		// bottom, not its origin: the motion mine sank to its middle. It
+		// doesn't turn (drawn upright about its yaw), so the bottom is the
+		// box's low y.
+		if (p.settings && p.settings->basicNode && p.settings->bounces && p.settings->boxSize.y > 0) {
+			offset = {0, p.settings->boxLow.y, 0};
+		}
 		const physics::Vec3 from = p.position + offset;
 		m_damageWeapon = p.weaponName; // the kills it deals name its weapon, not what is in hand by then (a thrown motion mine)
 		if (!p.alive) {
@@ -6144,6 +6152,7 @@ const ProjectileSettings* GameWorld::projectileFor(const std::string& projectile
 				}
 				if (high.x >= low.x) {
 					projectile->boxSize = high - low;
+					projectile->boxLow = low;
 				}
 			}
 			// A ForceObject child holding the round over the ground (the
