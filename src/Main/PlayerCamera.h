@@ -364,6 +364,7 @@ private:
 	// A seat that leaves the primary fire to the soldier's own weapon (the air
 	// transports' passenger seats): his arms and weapon are drawn in it.
 	bool kitSeat(const Me& me) const;
+	bool soldierFirstPerson(const Me& me) const;
 	std::function<bool(Remote&)> m_remote;
 	std::function<std::vector<uint32_t>()> m_remoteDriven;
 	int m_lastRemoteShot = -1000;

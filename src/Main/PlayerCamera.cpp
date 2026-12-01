@@ -150,6 +150,20 @@ bool PlayerCamera::kitSeat(const Me& me) const
 	return static_cast<size_t>(me.seat) < seats.size() && m_round.passengerWeapon(seats[static_cast<size_t>(me.seat)]);
 }
 
+// Whether the soldier's own first-person systems run (arms and the weapon in
+// hand). Retail's soldier update (0x0058d350) puts the local soldier in his
+// first-person view (+0x2f0 = 0, 0x005f0f20) whenever the player looks
+// through the Inside view (player slot 0x1bc, 0x00591510); being seated
+// doesn't change that. It hides him altogether (updateFlags(0, 2)) only
+// with no item in hand, a disabled one, a weapon put away (+0x3e9) or a
+// GenericFireArm with setHideFirstPerson (template +0x2c4). So a rider
+// under his own parachute keeps his weapon in view. The rewrite runs them
+// on foot, in a passenger-weapon seat and under a soldier's parachute.
+bool PlayerCamera::soldierFirstPerson(const Me& me) const
+{
+	return !me.vehicle || kitSeat(me) || soldierParachute(m_round, me.vehicle);
+}
+
 bool PlayerCamera::current(Me& me) const
 {
 	if (m_remote) {
@@ -1232,7 +1246,7 @@ void PlayerCamera::tick(float seconds)
 	const int pose = me.vehicle ? 1 : me.stance >= 0 && me.stance < 3 ? me.stance : 0;
 	m_eye.tick(pose);
 	m_eyePose = pose;
-	if (!m_rig || (me.vehicle && !kitSeat(me))) {
+	if (!m_rig || !soldierFirstPerson(me)) {
 		m_lastYaw = me.yaw;
 		m_lastPitch = me.aimPitch;
 		return;
@@ -1718,7 +1732,7 @@ std::vector<PlayerCamera::Model> PlayerCamera::models() const
 	std::vector<Model> out;
 	View eye;
 	Me me;
-	if (!m_rig || !view(eye, 4.0f / 3.0f, false) || !current(me) || (me.vehicle && !kitSeat(me))) {
+	if (!m_rig || !view(eye, 4.0f / 3.0f, false) || !current(me) || !soldierFirstPerson(me)) {
 		return out;
 	}
 	// On a ladder the weapon is put away (0x005878b0) and the first-person
