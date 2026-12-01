@@ -124,6 +124,11 @@ public:
 	void close();
 	// The rose shown ("" for none).
 	const std::string& shown() const { return m_shown; }
+	// The HUD pointer's box while a rose is shown (0x00753e70, menu states
+	// 3-6, 8, 9: HudManager.setCommPos + setCommSize, 150 150 + 490 300;
+	// state 7, spotted: setSpottedMenuPos + setSpottedMenuSize). Clamps x/y
+	// (800 x 600) into it; true when it moved them.
+	bool clampPointer(float& x, float& y) const;
 
 private:
 	void show(const std::string& name);
