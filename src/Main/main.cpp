@@ -7843,9 +7843,13 @@ int runGame(Options& options, Session& session)
 		} ownMoves;
 		g_remoteDeviation = -1;
 		if (session.client) {
-			session.client->onMoveSent = [&prediction, &carPrediction, &remoteDeviation, &playerCamera, &ownMoves](const net::PlayerMove& move) {
+			session.client->onMoveSent = [&prediction, &round, &carPrediction, &remoteDeviation, &playerCamera, &ownMoves](
+											 const net::PlayerMove& move) {
 				// The soldier as the move finds him, as the server's stepWeaponFeel reads him before the step.
-				const host::SoldierPrediction::Feel feel = prediction.step(move);
+				// Our recoil since the last move goes on it (GameWorld::animateRemoteSoldier's kick): as
+				// the client's own stepping (0x0058a6d0) adds it to +0x270, so the view (followPredictedLook)
+				// climbs at once and the server's record, its own kick in it, takes its place.
+				const host::SoldierPrediction::Feel feel = prediction.step(move, round.takeOwnKickPitch());
 				carPrediction.step(move);
 				remoteDeviation.inputs.stance.prone = feel.prone;
 				const game::SoldierInput in = net::soldierInputFromMove(move, remoteDeviation.inputs);
@@ -7902,8 +7906,6 @@ int runGame(Options& options, Session& session)
 		struct RemoteLook {
 			bool started = false;
 			float yaw = 0, pitch = 0;
-			float kickPitch = 0; // our recoil's, kept out of the input sent
-			float swayPitch = 0; // our gun sway's, sent in the input (ownSway)
 			bool fire = false;
 			int stance = 0;
 		} remoteLook;
@@ -7922,7 +7924,7 @@ int runGame(Options& options, Session& session)
 			game::Random random;
 		} ownSway;
 		if (session.client) {
-			session.client->beforeMove = [&session, &prediction, &playerCamera, &remoteLook, &ownSway, &round, &remoteKitSent](net::PlayerInput& input) {
+			session.client->beforeMove = [&session, &prediction, &playerCamera, &ownSway, &round, &remoteKitSent](net::PlayerInput& input) {
 				const net::GameClient& client = *session.client;
 				const bool onFoot = prediction.active() && client.world().hasControlObject() && client.world().controlObject().vehicle == 0;
 				const world::ObjectTemplate* weapon = g_remoteHud && onFoot ? g_remoteHud->heldWeapon().weapon : nullptr;
@@ -7949,8 +7951,8 @@ int runGame(Options& options, Session& session)
 					[&ownSway] { return std::max(ownSway.random.unit(), 1e-7f); });
 				input.set(net::kPIMouseLookX, input.get(net::kPIMouseLookX) + (x - x0) * scale);
 				input.set(net::kPIMouseLookY, input.get(net::kPIMouseLookY) + (y - y0) * scale);
-				// The view's pitch takes the sway (down positive); its turn comes back through the prediction.
-				remoteLook.swayPitch -= (y - y0) * scale * net::kDegreesPerMouseLookUnit;
+				// The view takes the sway, its pitch and turn, through the prediction, which
+				// steps this move as sent (onMoveSent; followPredictedLook).
 			};
 		}
 		// On foot the view's yaw is the predicted soldier's look: its body's
@@ -7967,7 +7969,10 @@ int runGame(Options& options, Session& session)
 		// the camera by, is the server's sum of our PIMouseLookY and its own
 		// kicks (0x0058a6d0 adds the firearm's recoil, 0x005861a0), clamped
 		// at 85 degrees; the window's own pitch knew neither (T6: the
-		// server's look 4.6 degrees over ours after one burst).
+		// server's look 4.6 degrees over ours after one burst). The moves
+		// the server hasn't answered carry our own kick and gun sway
+		// (onMoveSent, beforeMove), so the view climbs and sways at once,
+		// and the records' pitch, the server's kicks in it, replaces them.
 		const auto followPredictedLook = [&session, &prediction, &remoteLook] {
 			if (!session.client || !prediction.active() || !session.client->world().hasControlObject()
 				|| session.client->world().controlObject().vehicle != 0) {
@@ -12320,7 +12325,7 @@ int runGame(Options& options, Session& session)
 				joinedWindowPitch += kick;
 				return kick;
 			};
-			viewer.onPlayerInput = [&round, &session, &scoreboardHeld, &options, &playerCamera, &remoteLook, &prediction,
+			viewer.onPlayerInput = [&session, &scoreboardHeld, &options, &playerCamera, &remoteLook, &prediction,
 										&commanderScreen, &commanderKeyWas, &hudPlayer, &hudLocal,
 										&lastAimPitch = joinedWindowPitch, toggleCameraWas = false, cameraWas = 0, autoReloadTick = 0,
 										stance = ProneToggle{},
@@ -12338,10 +12343,10 @@ int runGame(Options& options, Session& session)
 				itemListInput(in); // the HUD's pass first (0x00755d50)
 				// The look as we turn it (the server's angles lag behind).
 				remoteLook.yaw = std::remainder(remoteLook.yaw + in.turnDegrees, 360.0f);
-				// Our recoil on the view only: the server's soldier kicks its own
-				// (0x0058a6d0 on every machine stepping it); the input carries the mouse.
-				remoteLook.kickPitch += round.takeOwnKickPitch();
-				remoteLook.pitch = std::clamp(in.aimPitchDegrees + remoteLook.kickPitch + remoteLook.swayPitch, -89.0f, 89.0f);
+				// The window's pitch, which on foot takeAimKick keeps on the
+				// predicted soldier's (followPredictedLook: our recoil and sway
+				// are in its moves); the seat's own otherwise.
+				remoteLook.pitch = in.aimPitchDegrees;
 				remoteLook.fire = in.fire;
 				// The stance keys as the local round's (StanceKeys.h), the
 				// toggle taking the pose our prediction last stepped to (the

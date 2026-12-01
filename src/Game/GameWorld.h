@@ -327,7 +327,7 @@ public:
 		int fireMode = -1;       // 0 single, 1 burst, 2 automatic (-1 the template's first)
 		int player = -1;         // whose (the sounds' first person for the local player)
 		bool muzzleEffects = true; // off for our own soldier seen from inside
-		// A joined client's own soldier: its shots kick our view (takeOwnKickPitch),
+		// A joined client's own soldier: its shots kick our pitch (takeOwnKickPitch),
 		// zoomed by the weapon's recoil.zoomModifier; its magazine counts
 		// down ahead of the server's.
 		bool own = false;
@@ -878,7 +878,8 @@ public:
 	// takes it into its own; until taken it is added to the input's pitch.
 	float takeAimKick(int player);
 	// A joined client's own recoil on its pitch (RemoteSoldierState::own) not
-	// yet taken into its view, up positive.
+	// yet taken into a move of its prediction (SoldierPrediction::step), up
+	// positive.
 	float takeOwnKickPitch() { return std::exchange(m_ownKickPitch, 0.0f); }
 	// The aim's pitch with the kick not yet taken (degrees, up positive).
 	float aimPitchOf(int player) const;
