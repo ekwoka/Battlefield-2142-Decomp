@@ -4164,7 +4164,7 @@ bool GameWorld::seekTargetPoint(const Projectile& p, physics::Vec3& at) const
 // (0x005b3990) or, with follow.targetActivation, when the seek takes a
 // target (0x005b2c10, after armingDelay), and the stop when it loses it
 // (0x005b2ca0). A resting round so lifted is moving again.
-void GameWorld::hoverProjectile(Projectile& p, float seconds)
+void GameWorld::hoverProjectile(Projectile& p, float seconds, float startVelocityY)
 {
 	if (!p.settings || !p.settings->hover.present || p.stuck || !p.alive) {
 		return;
@@ -4204,7 +4204,11 @@ void GameWorld::hoverProjectile(Projectile& p, float seconds)
 		}
 		goal = under + h.height;
 	}
-	p.velocity.y = hoverVelocity(h, p.position.y, p.velocity.y, goal, seconds);
+	// Its force joins the round's other forces of the tick (the node's
+	// accumulator, slot 0x7c -> 0x006c5bb0, as the follow's thrust through
+	// slot 0xa4 in 0x005b3e60): the damping reads the tick's starting
+	// velocity, so it doesn't cancel the thrust's pull down to the bait.
+	p.velocity.y += hoverVelocity(h, p.position.y, startVelocityY, goal, seconds) - startVelocityY;
 	if (p.resting && !p.stuck && p.velocity.y > 0) {
 		p.resting = false;
 		p.lyingOn = 0;
@@ -4772,11 +4776,12 @@ void GameWorld::stepProjectiles(float seconds)
 			continue;
 		}
 		p.followTurned = false;
+		const float startVelocityY = p.velocity.y;
 		steerSeeker(p, seconds);
 		if (p.settings) {
 			thrustProjectile(p, seconds, overridesArming(p));
 		}
-		hoverProjectile(p, seconds);
+		hoverProjectile(p, seconds, startVelocityY);
 		if (p.resting) {
 			p.timeLeft -= seconds;
 			p.alive = p.timeLeft > 0;

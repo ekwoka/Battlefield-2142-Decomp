@@ -4573,7 +4573,7 @@ private:
 	bool seekTargetPoint(const Projectile& projectile, physics::Vec3& at) const;
 	// A round's hovering ForceObject (ProjectileSettings::Hover, 0x0062c920
 	// -> 0x0062b750): its vertical regulation over what lies under it.
-	void hoverProjectile(Projectile& projectile, float seconds);
+	void hoverProjectile(Projectile& projectile, float seconds, float startVelocityY);
 	void damage(uint32_t object, float amount, uint32_t projectileMaterial, uint32_t surfaceMaterial,
 		int attacker = -1, bool splash = false, // the attacking player; an explosion's splash
 		const physics::Vec3* source = nullptr); // where the hit came from (the hit direction)

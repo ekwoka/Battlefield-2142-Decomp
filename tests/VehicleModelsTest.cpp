@@ -12302,7 +12302,7 @@ TEST(Weapons_MotionMineBaitPullsTheMine)
 		}
 		return nullptr;
 	};
-	float closest = 1e9f, highest = 0;
+	float closest = 1e9f, highest = 0, late = 0;
 	bool heldAfterSwitch = true;
 	for (int i = 0; i < 30 * 5; ++i) {
 		g.run(1 / 30.0f);
@@ -12312,12 +12312,18 @@ TEST(Weapons_MotionMineBaitPullsTheMine)
 		heldAfterSwitch = heldAfterSwitch && m->lockedBait != 0 && m->team == 2;
 		closest = std::min(closest, std::fabs(m->position.x - 6));
 		highest = std::max(highest, m->position.y);
+		if (i >= 30 * 4) {
+			late = std::max(late, m->position.y);
+		}
 	}
 	g.run(2); // past the bait's pulse
 	std::fprintf(stderr, "  mine: %.2f m from the bait at closest, %.2f m up at most, %s after the pulse\n", closest, highest,
 		mine() ? "alive" : "gone");
 	CHECK(heldAfterSwitch);
 	CHECK(highest > 1.5f);
+	// The thrust's pull down to the bait adds to the hover's force, so it
+	// settles well under the hover's 2 m once swinging over the bait.
+	CHECK(late < 1.5f);
 	CHECK(closest < 1);
 	CHECK(!mine());
 }
