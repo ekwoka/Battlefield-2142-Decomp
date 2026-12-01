@@ -2338,6 +2338,39 @@ TEST(NetGame_RemoteWorldUpdateAfterItsDestroy)
 	CHECK(problems == 1);
 }
 
+// A retail server's allocator hands objects ghost ids in the spawn groups'
+// 0x202..0x281 too (HostedGame::kFirstGhost): an object's updates there are
+// its own, not a group's never registered.
+TEST(NetGame_RemoteWorldObjectInTheSpawnGroupRange)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	int problems = 0;
+	world.onProblem = [&problems](const std::string&, const std::string&) { ++problems; };
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 0x210;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 10;
+	net::GhostUpdate update;
+	update.kind = 1;
+	update.ghost = 0x210;
+	update.state = {0xff, 0xff, 0xff};
+	update.stateBits = 20;
+	ghosts.updates.push_back(update);
+	world.apply(ghosts);
+	const net::RemoteObject* o = world.object(0x210);
+	CHECK(o && o->updates == 1);
+	// An id there no object took is still an unknown group's.
+	ghosts.updates[0].ghost = 0x220; // (0x211 is the car's second part)
+	const int before = problems;
+	world.apply(ghosts);
+	CHECK(!world.object(0x220) && problems == before + 1);
+}
+
 // The player's own state sends a firearm's heat (8 bits) only for one with
 // heatAddWhenFire (0x005c1360 reads the template's +0x2cc); the weapon's
 // index is its place in the control object's whole list (0x005a98b0). T6's

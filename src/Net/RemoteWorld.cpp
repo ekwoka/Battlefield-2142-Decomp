@@ -959,7 +959,9 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			++m_staleUpdates; // destroyed by this packet's events: no ghost to take it
 			continue;
 		}
-		if (u.ghost >= 0x202 && u.ghost <= 0x281) {
+		// Retail's allocator hands objects ids in the groups' 0x202..0x281 too
+		// (HostedGame::kFirstGhost): only an id no object took is a group's.
+		if (u.ghost >= 0x202 && u.ghost <= 0x281 && !m_objects.count(u.ghost) && !m_ghostParts.count(u.ghost)) {
 			if (onProblem) onProblem("unknown spawn group", "state for unregistered netId " + std::to_string(u.ghost));
 			continue;
 		}
