@@ -4244,7 +4244,8 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 		// The target's MagneticObject: where it is, and whether it counts.
 		const auto magnet = [this, &p, &s](const Body& body, physics::Vec3& at) {
 			const world::Object* object = m_objects.find(body.object);
-			if (!body.vehicle || !object || (s.ignoreFriendly && object->team() == p.team) || !targetEnabled(*object, 3)) {
+			// ignoreFriendly asks the control object's team (0x004cf337): the riders', not the team published at the tick's end.
+			if (!body.vehicle || !object || (s.ignoreFriendly && lockTargetTeam(*object) == p.team) || !targetEnabled(*object, 3)) {
 				return false;
 			}
 			physics::Vec3 offset;
@@ -8241,6 +8242,34 @@ ObjectSpawner::SpotTest GameWorld::testSpawnSpot(const world::ObjectTemplate& ob
 		test.blockers.push_back(body.object);
 		if (std::any_of(body.occupants.begin(), body.occupants.end(), [](int id) { return id >= 0; })) {
 			test.inUse = true;
+		}
+	}
+	// A soldier is a PlayerControlObject with a mesh response (0xc42d) and a
+	// soldier LOD too, so standing on the spot holds the spawn back as an
+	// object in use does (0x005c87b0's +0x14; held either way: a soldier
+	// there is also within 7 m of the spawner).
+	// shortcut: a standing capsule stands in for the soldier mesh's LOD; use the mesh if crouched/prone soldiers matter.
+	for (const auto& owned : m_players) {
+		const world::Object* soldier = m_objects.find(owned->object);
+		if (test.inUse || !soldier || owned->vehicle || soldierPlayer(owned->object) != owned.get()) {
+			continue;
+		}
+		const physics::Vec3 feet {soldier->position().x, soldier->position().y, soldier->position().z};
+		if (std::sqrt(physics::lengthSquared(feet - from)) > 11.0f) {
+			continue;
+		}
+		const physics::Vec3 low = feet + physics::Vec3 {0, 0.35f, 0}, high = feet + physics::Vec3 {0, 1.45f, 0};
+		float roots[2];
+		for (const physics::Vec3& v : vertices) {
+			if (physics::segmentCapsuleCrossings(from, from + turn.transform(v), low, high, 0.35f, roots) > 0) {
+				test.inUse = true;
+				break;
+			}
+		}
+		for (int side = -1; side <= 1 && !test.inUse && std::fabs(legsBottom) >= 1.1920929e-07f; ++side) {
+			const physics::Vec3 start = from + turn.rows[0] * (1.7f * static_cast<float>(side));
+			test.inUse = physics::segmentCapsuleCrossings(start, start + physics::Vec3 {0, legsBottom, 0}, low, high,
+				0.35f, roots) > 0;
 		}
 	}
 	if (!test.blockers.empty()) {

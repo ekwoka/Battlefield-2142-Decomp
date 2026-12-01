@@ -4667,6 +4667,28 @@ TEST(GameWorld_WalkerSpawnProbesUnderItsLegs)
 	}
 }
 
+// A soldier is a PlayerControlObject with a soldier LOD (0x006f2e90's
+// 0xc42d response): one standing on the spot holds the spawn back, so an
+// aircraft never spawns into him; 6 m off it doesn't.
+TEST(GameWorld_SoldierOnSpawnSpotHoldsTheSpawn)
+{
+	for (int off = 0; off < 2; ++off) {
+		Range range;
+		range.collisionTemplates.add("heli_mesh", boxMesh(0.5f));
+		range.templates.registerType(7, "PlayerControlObject");
+		world::ObjectTemplate* heli = range.templates.create("PlayerControlObject", "heli");
+		makeMobile(*heli, "heli_mesh");
+		const int bot = range.world->addPlayer("Bot", 1, true);
+		CHECK(range.world->spawnSoldier(bot));
+		game::GameWorld::PlayerInfo info;
+		CHECK(range.world->playerInfo(bot, info));
+		range.objects.find(info.soldier)->setPosition({off ? 6.0f : 0.0f, 0, 30});
+		const game::ObjectSpawner::SpotTest test = range.world->testSpawnSpot(*heli, {0, 1, 30}, {0, 0, 0}, {0, 1, 30});
+		std::fprintf(stderr, "  soldier %s: in use %d\n", off ? "6 m off" : "on the spot", test.inUse);
+		CHECK(test.inUse == !off && test.blockers.empty());
+	}
+}
+
 // The footstep set's material (0x007fda00): the other material of the
 // soldier's last collision event (0x00586a90's +0x32c), so on an object
 // its face's material and on the terrain the terrain's.
