@@ -6826,8 +6826,10 @@ int runGame(Options& options, Session& session)
 				if (byOther && k.id == round.localPlayer() && k.team != v.team && !k.commander) {
 					chat.addKillScore(v.name);
 				}
-				if (v.id == round.localPlayer()) {
-					chat.setKilledBy(byOther ? k.name : v.name);
+				// Retail (0x0075a268) says it only for another player's kill: none with no
+				// killer (a commander's strike, the world) or our own (HUD_HUD_KILLEDBY_MYSELF).
+				if (v.id == round.localPlayer() && byOther) {
+					chat.setKilledBy(k.name);
 				}
 			}
 			if (me.alive) {
