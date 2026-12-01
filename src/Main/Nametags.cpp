@@ -874,9 +874,10 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 		// The object it meets (0x100ef5b0's scene ray from the camera,
 		// passing the player's own object; 0x100c26a0 its root): the
 		// object tags' aimed-at test (0x100f0d30).
-		m_crosshairObject = world.firstObjectHit(eyeP,
-			eyeP + physics::Vec3 {forward.x, forward.y, forward.z} * m_settings.playerCullFar,
-			me.vehicle ? me.vehicle : me.soldier);
+		const physics::Vec3 end = eyeP + physics::Vec3 {forward.x, forward.y, forward.z} * m_settings.playerCullFar;
+		const uint32_t own = me.vehicle ? me.vehicle : me.soldier;
+		const uint32_t round = world.firstRoundHit(eyeP, end, own);
+		m_crosshairObject = round ? kRoundTagKey | round : world.firstObjectHit(eyeP, end, own);
 		float best = m_settings.playerCullFar;
 		for (const auto& p : players) {
 			if (p.id == me.id || !p.alive) {
@@ -982,7 +983,7 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 		m_font.write(text, std::round(x - m_font.width(text) / 2), std::round(y + below), colour, quads);
 	};
 	const auto projectObjectTag = [&](const TagTemplate& tt, int team, const std::array<float, 3>& position,
-									  float radius, uint64_t key, uint32_t object, float& x, float& y, float& distance,
+									  float radius, uint64_t key, uint64_t object, float& x, float& y, float& distance,
 									  int& shown, bool& clamped, float (&colour)[4]) {
 		if ((m_insideTitan ? !tt.showInside : !tt.showOutside)
 			|| (tt.teamSpecific && team != me.team) || (tt.inverse && team == me.team)) {
@@ -1176,10 +1177,8 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 			int shown = 0;
 			bool clamped = false;
 			float colour[4];
-			// shortcut: rounds have no bodies here, so the crosshair ray never
-			// meets one (object 0) and a mine is never "aimed at" as in the original.
 			if (!icon || !projectObjectTag(tt, p.team, {p.position.x, p.position.y, p.position.z}, 0,
-					kRoundTagKey | p.serial, 0, x, y, distance, shown, clamped, colour)) {
+					kRoundTagKey | p.serial, kRoundTagKey | p.serial, x, y, distance, shown, clamped, colour)) {
 				continue;
 			}
 			Drawn tag {distance, {iconQuad(*icon, x, y, colour)}};

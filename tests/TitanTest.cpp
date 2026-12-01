@@ -4620,6 +4620,22 @@ TEST(Nametags_MineIconAndDistance)
 	// Nobody's (team 0, not ours): teamSpecific hides it.
 	CHECK(level.world->launchProjectile("Unl_Mine_EMP_Projectile", eye + physics::Vec3 {1, 0, 5}, {0, 0, 0}, -1));
 	CHECK(mineQuads() == 1);
+	// Aimed at (the crosshair ray, cast every 0.5 s, meets the mine; 0x100f0d30):
+	// its range is 9999 m.
+	const auto mineAlpha = [&](const nametags::Nametags::View& v) {
+		float alpha = -1;
+		for (const auto& q : tags.frame(*level.world, level.objects, v, 0.5f)) {
+			if (q.texture == mineIcon->texture && q.u0 == mineIcon->u0 && q.v0 == mineIcon->v0) {
+				alpha = q.color[3];
+			}
+		}
+		return alpha;
+	};
+	CHECK(std::fabs(mineAlpha(view) - (1 - 5.0f / 9999) * (1 - 5.5f / 1200)) < 1e-4f);
+	// Looking 0.3 rad up, the ray passes 1.6 m over it: back to maxDistance.
+	nametags::Nametags::View up = view;
+	up.pitch = 0.3f;
+	CHECK(std::fabs(mineAlpha(up) - (1 - 5.0f / 40) * (1 - 5.5f / 1200)) < 1e-4f);
 }
 
 // OptimizeEnclosingObjectsNetworking (a var, 0 by default): a client whose
