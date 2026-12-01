@@ -495,6 +495,7 @@ private:
 	std::map<std::tuple<int, int, int>, physics::Vec3> m_requestsSent;
 	void trackRequests();
 	void sendRadio();
+	void sendStrikeNotices();
 	// The close-to indications of the clients' players (0x0059a6c0 for a
 	// player not the server's own: PostRemote 2/0x3e or 2/0x3f, the player
 	// and the type, through the game server's slot 0x88).

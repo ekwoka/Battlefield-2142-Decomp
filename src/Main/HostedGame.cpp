@@ -1916,9 +1916,9 @@ void HostedGame::commanderTool(int client, int player, const net::CommanderToolU
 		break;
 	}
 	}
-	if (use.tool == net::CommanderToolUse::Artillery || use.tool == net::CommanderToolUse::OrbitalStrike) {
-		const net::Vec3f target = done ? net::Vec3f {use.x, m_round->strikes().back().target.y, use.z} : net::Vec3f {};
-		sendTo(client, net::makeCommanderStrikeStatus({use.tool, done, target}));
+	// A refusal to the commander; a strike taken goes to the whole team (sendStrikeNotices).
+	if (!done && (use.tool == net::CommanderToolUse::Artillery || use.tool == net::CommanderToolUse::OrbitalStrike)) {
+		sendTo(client, net::makeCommanderStrikeStatus({use.tool, false, {}}));
 	}
 	if (onLog) {
 		onLog("player " + std::to_string(player) + " uses commander tool " + std::to_string(static_cast<int>(use.tool))
@@ -1934,6 +1934,24 @@ void HostedGame::commanderTool(int client, int player, const net::CommanderToolU
 // none: the game's own automatic messages), the sender's team, the
 // channel, source 3 from a player, 0 from the game. A voice the table
 // doesn't have can't go.
+// A strike the server took, by a player or the AI commander: its status
+// (HUD 2/0x2b artillery, 2/0x2c EMP) to every player of the striking team
+// (0x005a0980), whose HUD answers it.
+void HostedGame::sendStrikeNotices()
+{
+	using Ability = game::GameWorld::CommanderAbility;
+	for (const auto& notice : m_round->takeStrikeNotices()) {
+		const auto tool = notice.ability == Ability::OrbitalStrike ? net::CommanderToolUse::OrbitalStrike : net::CommanderToolUse::Artillery;
+		const net::GameEvent event = net::makeCommanderStrikeStatus({tool, true, {notice.target.x, notice.target.y, notice.target.z}});
+		for (const auto& [id, client] : m_clients) {
+			game::GameWorld::PlayerInfo info;
+			if (client.stage == Client::Stage::Playing && m_round->playerInfo(client.player, info) && info.team == notice.team) {
+				sendTo(id, event);
+			}
+		}
+	}
+}
+
 void HostedGame::sendRadio()
 {
 	const auto heard = m_round->takeRadioHeard([this](int receiver) { return receiver >= 0 && clientHas(receiver); });
@@ -4206,6 +4224,7 @@ void HostedGame::tick()
 	trackRequests();
 	trackCommanderOffers();
 	trackOrders();
+	sendStrikeNotices();
 	sendRadio();
 	sendCloseTo();
 	sendTeamDamage();

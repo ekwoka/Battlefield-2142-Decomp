@@ -453,6 +453,18 @@ void GameWorld::noteCommanderStrikeAccepted(int team, CommanderAbility ability)
 	}
 }
 
+std::string GameWorld::strikeStatusVoice(CommanderAbility ability, bool commander, bool bot, float distance)
+{
+	const bool artillery = ability == CommanderAbility::Artillery;
+	if (commander) {
+		return artillery ? "artillery_fire" : "orbbomblaunch";
+	}
+	if (bot || !(distance <= 100.0f)) { // 0x42c80000
+		return {};
+	}
+	return artillery ? "COMMSL_COMRADIO_artilleryheadsup" : "COMMSL_FSTRIKE_orbbombcondred";
+}
+
 // The round plays (gameLogic::reset's restart of the tick, 0x004ce910;
 // the HUD's game status 0/1 = 1, 0x0075b7ee -> 0x00753500, starts the
 // EMP, artillery and supply timers on every player's commander HUD).
@@ -537,6 +549,17 @@ bool GameWorld::commanderAction(int team, CommanderAbility ability, float x, flo
 		const float launchGap = launchTicks > 0 ? (launchTicks + 0.5f) / 30.0f : 0.0f; // fires on tick launchTicks + 1
 		m_strikes.push_back({ability, team, target, delay, burst + 1, launchGap});
 		m_strikeFire.push_back({fireArm->name(), side.commander, 0, 0, DeviationBuildUp::fromTemplate(*fireArm), asset->object});
+		// The status to the team (0x005a0980); the local player's HUD answers at once.
+		m_strikeNotices.push_back({team, ability, target});
+		if (m_strikeNotices.size() > 16) {
+			m_strikeNotices.erase(m_strikeNotices.begin());
+		}
+		if (PlayerInfo me; playerInfo(localPlayer(), me) && me.team == team) {
+			const world::Object* held = m_objects.find(me.heldVehicle);
+			const world::Vec3 at = held ? held->position() : world::Vec3 {};
+			const float distance = held ? std::sqrt(physics::lengthSquared(physics::Vec3 {at.x, at.y, at.z} - target)) : INFINITY;
+			hearRadio(me.id, 2, strikeStatusVoice(ability, me.commander, me.ai, distance));
+		}
 		break;
 	}
 	case CommanderAbility::Uav:

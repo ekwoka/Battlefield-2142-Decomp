@@ -817,6 +817,44 @@ TEST(Commander_Artillery)
 	CHECK(std::fabs(world.abilityState(1, Ability::Artillery).timeUntilReady - (85 - 20.1f)) < 0.2f);
 }
 
+// The strike's status to the striking team (0x005a0980) and the HUD's
+// answer (0x007581b3): a human within 100 m of the target hears the
+// commander's warning, further away nothing; the commander the launch.
+TEST(Commander_ArtilleryHeadsUp)
+{
+	using G = game::GameWorld;
+	CHECK(G::strikeStatusVoice(Ability::Artillery, false, false, 99.9f) == "COMMSL_COMRADIO_artilleryheadsup");
+	CHECK(G::strikeStatusVoice(Ability::Artillery, false, false, 100.1f).empty());
+	CHECK(G::strikeStatusVoice(Ability::Artillery, false, true, 5).empty());
+	CHECK(G::strikeStatusVoice(Ability::Artillery, true, false, 1000) == "artillery_fire");
+	CHECK(G::strikeStatusVoice(Ability::OrbitalStrike, true, false, 1000) == "orbbomblaunch");
+
+	for (const float away : {40.0f, 150.0f}) {
+		Field field;
+		if (!field.loaded) {
+			return;
+		}
+		game::GameWorld& world = *field.world;
+		world.setCommanderEnabled(true);
+		world.setCommander(1, world.addPlayer("Boss", 1, true));
+		field.place("commander_orbital_strike_64", 1, 200, 200);
+		const int me = world.joinPlayer(1);
+		world.spawnSoldier(me);
+		game::GameWorld::PlayerInfo info;
+		world.playerInfo(me, info);
+		world.setSoldierPosition(info.soldier, {away, 0, -60});
+		world.takeRadioHeard();
+		CHECK(world.commanderAction(1, Ability::Artillery, 0, -60));
+		bool warned = false;
+		for (const auto& heard : world.takeRadioHeard()) {
+			warned |= heard.receiver == me && heard.voice == "COMMSL_COMRADIO_artilleryheadsup";
+		}
+		CHECK(warned == (away < 100));
+		const auto notices = world.takeStrikeNotices();
+		CHECK(notices.size() == 1 && notices[0].team == 1);
+	}
+}
+
 TEST(Commander_UavAndSatelliteDoNotCreateOrdinarySpots)
 {
 	Field field;

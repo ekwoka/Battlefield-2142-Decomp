@@ -2508,6 +2508,24 @@ public:
 	CommanderAbilityState commanderInterfaceState(int team, CommanderAbility ability) const;
 	bool useCommanderAbility(int team, CommanderAbility ability, float x, float z);
 	void noteCommanderStrikeAccepted(int team, CommanderAbility ability);
+	// A strike the server took (0x005a1270 -> 0x005a0980): its status (HUD
+	// 2/0x2b artillery, 2/0x2c EMP, accepted) goes to every player of the
+	// striking team, the local one posted at once. The host's hosted clients
+	// take these to send.
+	struct StrikeNotice {
+		int team = 0;
+		CommanderAbility ability = CommanderAbility::Artillery;
+		physics::Vec3 target;
+	};
+	std::vector<StrikeNotice> takeStrikeNotices() { return std::exchange(m_strikeNotices, {}); }
+	// What a player's HUD says to an accepted status (0x007581b3 artillery,
+	// 0x007583e4 EMP): the commander the launch ("artillery_fire",
+	// "orbbomblaunch"); a human within 100 m (HUD +0x2e8 / +0x2ec, 3D
+	// distance from its control object's root, 0x007e5150) the warning
+	// ("COMMSL_COMRADIO_artilleryheadsup"; the EMP's
+	// "COMMSL_FSTRIKE_orbbombcondred" names no message, so it stays silent);
+	// a bot or anyone further nothing ("").
+	static std::string strikeStatusVoice(CommanderAbility ability, bool commander, bool bot, float distance);
 	// Our player made the team's commander: those three start reloading.
 	void noteCommanderAssigned(int team);
 	// The round starts playing: those three start reloading for both
@@ -3888,6 +3906,7 @@ private:
 	std::map<uint32_t, uint32_t> m_objectEffectEvents;
 	std::map<uint32_t, std::vector<WeaponFire>> m_objectWeaponFires;
 	std::vector<RadioHeard> m_radioHeard;
+	std::vector<StrikeNotice> m_strikeNotices;
 	std::vector<TakeableChange> m_takeable;
 	const io::FileManager* m_files = nullptr;
 	physics::CollisionTemplateManager* m_collisionTemplates = nullptr;

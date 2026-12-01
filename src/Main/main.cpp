@@ -9395,6 +9395,19 @@ int runGame(Options& options, Session& session)
 					if (matches) {
 						pendingStrikes.erase(pending);
 					}
+					// The HUD's answer (0x007581b3 / 0x007583e4): distance from our control object's root.
+					if (me && status.accepted) {
+						const net::RemoteWorld& w = client.world();
+						float distance = INFINITY;
+						if (w.hasControlObject()) {
+							const net::ControlObjectRecord& control = w.controlObject();
+							const net::RemoteObject* root = w.object(control.vehicle ? control.vehicle : control.ghost);
+							const net::Vec3f at = root && root->hasPosition ? root->position : control.position;
+							const float dx = at.x - status.target.x, dy = at.y - status.target.y, dz = at.z - status.target.z;
+							distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+						}
+						round.hearRadio(me->id, 2, game::GameWorld::strikeStatusVoice(ability, me->commander, me->ai, distance));
+					}
 					if (me && me->commander) {
 						const int kind = ability == Ability::OrbitalStrike ? 1 : 0;
 						if (status.accepted) {
