@@ -499,6 +499,29 @@ TEST(HudMenus_CommanderSquadList)
 	CHECK(commander.selected() == std::set<int> {1});
 }
 
+// A shown rose keeps the HUD pointer in the shipped box (0x00753e70 /
+// 0x0074ce80): CommPos 150 150 + CommSize 490 300, spotted 356 234 + 83 130.
+TEST(CommRose_PointerClampedToBox)
+{
+	hud::HudManager hud([](const std::string&, std::string&) { return false; });
+	menu::CommRoses roses(hud);
+	hud.setSetting("HudManager.setCommPos", {150, 150, 0, 0});
+	hud.setSetting("HudManager.setCommSize", {490, 300, 0, 0});
+	hud.setSetting("HudManager.setSpottedMenuPos", {356, 234, 0, 0});
+	hud.setSetting("HudManager.setSpottedMenuSize", {83, 130, 0, 0});
+	float x = 790, y = 10;
+	CHECK(!roses.clampPointer(x, y) && x == 790 && y == 10); // no rose: free pointer
+	roses.openTactical(false, false, true);
+	CHECK(roses.clampPointer(x, y) && x == 640 && y == 150);
+	x = 20, y = 590;
+	CHECK(roses.clampPointer(x, y) && x == 150 && y == 450);
+	x = 400, y = 300;
+	CHECK(!roses.clampPointer(x, y) && x == 400 && y == 300);
+	roses.openSpotted();
+	x = 800, y = 0;
+	CHECK(roses.clampPointer(x, y) && x == 439 && y == 234);
+}
+
 // The comm roses (0x007b8310, 0x007b7130, 0x007b73d0): the string map's
 // texts on the HUD, a level below an entry, the command an entry runs.
 TEST(CommRose_LevelsAndCommands)

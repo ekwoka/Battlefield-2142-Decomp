@@ -12641,7 +12641,12 @@ int runGame(Options& options, Session& session)
 					hudManager.setCommanderMapZoom(next);
 				}
 			};
-			viewer.onPointerMove = [&hudManager](float x, float y) {
+			viewer.onPointerMove = [&hudManager, &commRoses](float x, float y) {
+				// A shown rose keeps the pointer in its box (0x00753e70); the cursor is put back on
+				// the edge so moving back answers at once, as retail's clamped relative pointer does.
+				if (commRoses.clampPointer(x, y)) {
+					g_pointerWarp = true;
+				}
 				g_pointerX = x;
 				g_pointerY = y;
 				hudManager.setPointer(x, y);
