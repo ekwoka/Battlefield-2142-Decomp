@@ -121,6 +121,9 @@ public:
 	// first; else one a call of update(). update() returns false at the end.
 	void playCapture(std::vector<CaptureRecord> records, bool paced, const GameClientOptions& options = {});
 	bool playingCapture() const { return m_replay; }
+	// A replay stays connected at the recording's end (to look at its end:
+	// the state stays as the last datagram left it) rather than ending.
+	bool holdCaptureEnd = false;
 	// A replay makes no moves of its own: the moves the recorded client sent
 	// go to onMoveSent as their datagrams come due (each once, by index), so
 	// the prediction steps what the server stepped.

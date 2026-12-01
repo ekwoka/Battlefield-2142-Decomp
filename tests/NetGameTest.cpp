@@ -379,10 +379,12 @@ TEST(NetGame_RemoteWorldFromEvents)
 	ghosts.control = control;
 	net::GhostUpdate removal;
 	removal.kind = 3;
-	removal.ghost = 101;
+	removal.ghost = 100;
+	ghosts.updates.push_back(removal);
+	removal.ghost = 101; // a part of its tree: it has a parent (0x0057fce0 leaves it)
 	ghosts.updates.push_back(removal);
 	world.apply(ghosts);
-	CHECK(world.object(40)->position.x == 9 && !world.object(101) && world.serverTick() == 30);
+	CHECK(world.object(40)->position.x == 9 && !world.object(100) && world.object(101) && world.serverTick() == 30);
 
 	world.apply(net::makePostRemote(0, 1, net::int32Payload(1)));
 	CHECK(world.gameState() == 1);
@@ -863,6 +865,24 @@ TEST(NetGame_LoopbackSession)
 // 144 Hz window lost most of it, T1's 330 ms frame sent one 55-degree turn
 // in nine moves (985-995, all at 36398-36401 ms). The SelectKit goes only
 // when the kit or unlocks change (0x004c1e30).
+// The joined view's pitch on foot is the predicted soldier's with the look
+// not yet sent on top: the window's own sum knew neither the server's
+// recoil nor its clamp (T6: 4.6 degrees after one burst, 30 after several).
+TEST(NetGame_ViewPitchIsThePredictedSoldiers)
+{
+	net::MoveInputState state;
+	state.pitch = -9.3f; // a record's: looking down 9.3 degrees, the server's kicks in it
+	net::PlayerInput up;
+	up.set(net::kPIMouseLookY, -0.5f); // a move looking up 2.5 degrees
+	CHECK(std::fabs(net::soldierInputFromMove(up.toMove(1), state).aimPitch - -6.8f) < 1e-4f);
+	CHECK(std::fabs(net::predictedViewPitch(state.pitch, 0) - -6.8f) < 1e-4f);
+	// The mouse moved down 1.5 degrees since (0.3 units held for the next move).
+	CHECK(std::fabs(net::predictedViewPitch(state.pitch, 0.3f) - -8.3f) < 1e-4f);
+	// The soldier's limit (0x005890a0).
+	CHECK(net::predictedViewPitch(84, -1) == dice::hfe::game::kSoldierLookPitchLimit);
+	CHECK(net::predictedViewPitch(-84, 1) == -dice::hfe::game::kSoldierLookPitchLimit);
+}
+
 TEST(NetGame_MouseLookAddsUpUntilAMove)
 {
 	LoopbackServer server;
@@ -1462,6 +1482,47 @@ TEST(NetGame_NetworkableRoundTrips)
 	// 0x005bf200: hasMobilePhysics turns a DestroyableObject into a SimpleObject.
 	CHECK(net::networkableKindForTemplateType("DestroyableObject") == net::NetworkableKind::DestroyableObject);
 	CHECK(net::networkableKindForTemplateType("DestroyableObject", false, true) == net::NetworkableKind::SimpleObject);
+}
+
+// A soldier's aim pitch on the wire is the soldier's +0x270 itself, down
+// positive: 0x0058a6d0 adds PIMouseLookY x 5 to it, a mouse moved down
+// being positive (T6: the first look's moves summed +11.45 degrees of
+// PIMouseLookY, the view looking down, and the record said +11.45). The
+// game's aimPitch is up positive, so looking 11.45 degrees down goes up
+// as the twist's +11.45 does (the same 12-bit field of +-90 degrees).
+TEST(NetGame_SoldierAimPitchIsDownPositiveOnTheWire)
+{
+	const net::Vec3f ref {0, 0, 0};
+	net::NetworkableHints h;
+	h.kind = net::NetworkableKind::Soldier;
+	h.soldierItemSlots = 6;
+	const auto encoded = [&](uint32_t mask, float twist, float aimPitch) {
+		net::NetworkableState s;
+		s.mask = mask;
+		s.pitch = twist;
+		s.aimPitch = aimPitch;
+		net::BitWriter out;
+		net::encodeNetworkable(out, h, &ref, s);
+		return out;
+	};
+	const net::BitWriter twist = encoded(0x4, 11.45f, 0), down = encoded(0x10, 0, -11.45f), up = encoded(0x10, 0, 11.45f);
+	CHECK(twist.bits() == down.bits() && twist.bits() == up.bits());
+	if (twist.bits() != down.bits() || twist.bits() != up.bits()) {
+		return;
+	}
+	const auto differing = [](const net::BitWriter& a, const net::BitWriter& b) {
+		net::BitReader ra(a.data().data(), a.data().size()), rb(b.data().data(), b.data().size());
+		int n = 0;
+		for (size_t i = 0; i < a.bits(); ++i) {
+			n += ra.read(1) != rb.read(1);
+		}
+		return n;
+	};
+	CHECK(differing(twist, down) == 2); // only the mask's two bits: the field is the same +11.45
+	CHECK(differing(twist, up) > 2);
+	net::BitReader in(down.data().data(), down.data().size());
+	net::NetworkableState back;
+	CHECK(net::decodeNetworkable(in, h, ref, back) && near(back.aimPitch, -11.45f, 0.05f));
 }
 
 TEST(NetGame_RemoteWorldMovesGhosts)
@@ -2156,6 +2217,165 @@ TEST(NetGame_RemoteWorldEnterOwnSoldier)
 	enter.values = {3, 950, 1};
 	world.apply(enter);
 	CHECK(world.player(3)->vehicleGhost == 0);
+}
+
+// A retail server takes the vehicle we enter out of the ghost updates (T6:
+// kind 3 for the walker's ghost 1058 in the block of the first record
+// naming it; the record carries its state from then on). 0x0057fce0 hides
+// no object that is the root of the local player's control object, nor
+// one with a parent (a seat, a seated soldier) or whose owning player is
+// dead; the others go out of sight as before. We hid the walker we drove:
+// no vehicle HUD, no seat camera, our soldier left standing unposed.
+TEST(NetGame_RemoteWorldKeepsOurVehicleOutOfScope)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	world.setNetworkableHints([](uint32_t id) {
+		net::NetworkableHints h;
+		h.kind = id == 7 ? net::NetworkableKind::Soldier : net::NetworkableKind::Unknown;
+		return h;
+	});
+	net::CreatePlayerInfo me;
+	me.id = 3;
+	me.name = "Walker";
+	world.apply(net::makeCreatePlayer(me));
+	net::CreatePlayerInfo other;
+	other.id = 4;
+	other.name = "Other";
+	other.remote = true;
+	world.apply(net::makeCreatePlayer(other));
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 300;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	car.ghost = 310; // another car, out of our scope
+	world.apply(net::makeCreateObject(car));
+	net::CreateObjectInfo soldier;
+	soldier.templateId = 7;
+	soldier.ghost = 897;
+	world.apply(net::makeCreateObject(soldier));
+	soldier.ghost = 898; // his
+	world.apply(net::makeCreateObject(soldier));
+	net::GameEvent pickup; // the spawns' (player, kit, soldier): alive
+	pickup.type = net::kEvHandlePickup;
+	pickup.values = {3, 0, 897};
+	world.apply(pickup);
+	pickup.values = {4, 0, 898};
+	world.apply(pickup);
+	CHECK(world.player(4)->alive && world.player(4)->soldierGhost == 898);
+	net::GameEvent enter;
+	enter.type = net::kEvEnterVehicle;
+	enter.values = {3, 300, 0}; // we drive the first car
+	world.apply(enter);
+	enter.values = {4, 311, 0}; // he sits in the other's gunner seat
+	world.apply(enter);
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 30;
+	net::ControlObjectRecord control;
+	control.ghost = 300;
+	control.position = {9, 8, 7};
+	ghosts.control = control;
+	for (const uint16_t ghost : {300, 301, 310, 311, 898}) {
+		net::GhostUpdate removal;
+		removal.kind = 3;
+		removal.ghost = ghost;
+		ghosts.updates.push_back(removal);
+	}
+	world.apply(ghosts);
+	CHECK(world.controlObject().vehicle == 300);
+	CHECK(world.object(300) && world.object(301)); // ours and its seat
+	CHECK(!world.object(310));                     // another vehicle goes
+	CHECK(world.object(311) && world.object(898)); // a seat, a seated soldier: their parents
+	CHECK(world.keptOutOfScope() == 4);
+	// On foot again, his soldier goes out of sight as any other.
+	net::GameEvent exit;
+	exit.type = net::kEvExitVehicle;
+	exit.values = {4, 0};
+	world.apply(exit);
+	ghosts.updates.resize(1);
+	ghosts.updates[0].ghost = 898;
+	world.apply(ghosts);
+	CHECK(!world.object(898));
+}
+
+// T5 #3472: DestroyObject 1548 (a vehicle) in a packet whose ghost block
+// still updates ghost 1548. 0x0057fce0 finds no ghost for it (0x00678670)
+// and skips the update's bits; we took it for a ghost never created (a
+// strict problem) and made a stub object of it.
+TEST(NetGame_RemoteWorldUpdateAfterItsDestroy)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	int problems = 0;
+	world.onProblem = [&problems](const std::string&, const std::string&) { ++problems; };
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 1548;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	net::GameEvent destroy;
+	destroy.type = net::kEvDestroyObject;
+	destroy.values = {1548, 1};
+	world.apply(destroy);
+	world.apply(destroy); // T5's packet has it twice
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 1970;
+	net::GhostUpdate update;
+	update.kind = 1;
+	update.ghost = 1548;
+	update.state = {0xff, 0xff, 0xff};
+	update.stateBits = 20;
+	ghosts.updates.push_back(update);
+	world.apply(ghosts);
+	CHECK(problems == 0 && !world.object(1548) && world.staleUpdates() == 1);
+	// A later block's update of a ghost never made is still one.
+	update.ghost = 1600;
+	ghosts.updates = {update};
+	world.apply(ghosts);
+	CHECK(problems == 1);
+}
+
+// The player's own state sends a firearm's heat (8 bits) only for one with
+// heatAddWhenFire (0x005c1360 reads the template's +0x2cc); the weapon's
+// index is its place in the control object's whole list (0x005a98b0). T6's
+// walker driver (minigun, rockets, active defence: 0, 1, 2) sends 185 bits,
+// read as 97 without the heat.
+TEST(NetGame_OwnStateHeatByWeapon)
+{
+	net::PlayerOwnState own;
+	for (int g = 0; g < 3; ++g) {
+		own.weapons[g].active = true;
+		own.weapons[g].index = g;
+		own.weapons[g].ammo = g == 0 ? 900 : g == 1 ? 80 : 1;
+		own.weapons[g].magazines = 1;
+		own.weapons[g].heat = g == 1 ? 3 : 0;
+	}
+	own.hasCharge = true;
+	own.spawnTick = 7040;
+	own.health = 1;
+	std::vector<std::pair<int, int>> asked;
+	net::PlayerOwnStateHints hints;
+	hints.weaponHeatOf = [&asked](int group, int index) {
+		asked.push_back({group, index});
+		return index != 2; // the active defence has no heat
+	};
+	net::BitWriter out;
+	net::encodePlayerOwnState(out, hints, own);
+	CHECK(out.bits() == 185);
+	net::BitReader in(out.data().data(), out.data().size());
+	net::PlayerOwnState back;
+	asked.clear();
+	CHECK(net::decodePlayerOwnState(in, hints, back) && in.position() == 185);
+	CHECK(asked.size() == 3 && asked[1] == std::make_pair(1, 1) && asked[2] == std::make_pair(2, 2));
+	CHECK(back.weapons[0].ammo == 900 && back.weapons[1].ammo == 80 && back.weapons[2].ammo == 1 && back.weapons[1].heat == 3);
+	// Without the hints the record reads short (the soldier's layout).
+	net::BitReader again(out.data().data(), out.data().size());
+	net::PlayerOwnState wrong;
+	net::decodePlayerOwnState(again, net::PlayerOwnStateHints {}, wrong);
+	CHECK(again.position() != 185);
 }
 
 // The level, map list, settings and round flow (data blocks 2, 5, 0;

@@ -315,10 +315,19 @@ public:
 		// (the server's reload done, ammo picked up), so the magazine stays
 		// the server's while the shots are ours at once.
 		bool predicted = false;
+		// The client's own soldier: its rounds leave from its camera (the
+		// eye, `eye`) along the look (`yaw`, `aimPitch`), strayed by the
+		// weapon's deviation now (`deviation`, the crosshair's), as a soldier's
+		// firearm fires from his control object's camera (0x005f1a20 ->
+		// 0x005f1bcd; GameWorld::fire). Without it, from the soldier's feet
+		// up to a standing eye and half a metre along the look.
+		bool hasEye = false;
+		physics::Vec3 eye;
+		float deviation = 0;
 		int fireMode = -1;       // 0 single, 1 burst, 2 automatic (-1 the template's first)
 		int player = -1;         // whose (the sounds' first person for the local player)
 		bool muzzleEffects = true; // off for our own soldier seen from inside
-		// A joined client's own soldier: its shots kick our view (takeOwnKickPitch),
+		// A joined client's own soldier: its shots kick our pitch (takeOwnKickPitch),
 		// zoomed by the weapon's recoil.zoomModifier; its magazine counts
 		// down ahead of the server's.
 		bool own = false;
@@ -869,7 +878,8 @@ public:
 	// takes it into its own; until taken it is added to the input's pitch.
 	float takeAimKick(int player);
 	// A joined client's own recoil on its pitch (RemoteSoldierState::own) not
-	// yet taken into its view, up positive.
+	// yet taken into a move of its prediction (SoldierPrediction::step), up
+	// positive.
 	float takeOwnKickPitch() { return std::exchange(m_ownKickPitch, 0.0f); }
 	// The aim's pitch with the kick not yet taken (degrees, up positive).
 	float aimPitchOf(int player) const;
@@ -5045,8 +5055,9 @@ private:
 	void leaveRemoteSeat(RemoteSoldier& remote, world::Object& soldier);
 	// A remote soldier's round: the projectile its firearm makes on a
 	// client (one without a networkable), from the muzzle along the aim.
+	// `deviation` strays it as GameWorld::fire's main round (0 none).
 	void fireRemoteRound(RemoteSoldier& remote, uint32_t object, const physics::Vec3& muzzle, const physics::Mat3& turn,
-		const physics::Vec3& velocity);
+		const physics::Vec3& velocity, float deviation = 0);
 	// A visual projectile's detonation: its end effect and the ambient
 	// triggers' event, nothing hurt.
 	void explodeEffects(const physics::Vec3& at, const ProjectileSettings& settings, const physics::Vec3* up = nullptr);
@@ -5613,6 +5624,9 @@ private:
 	bool openParachute(Player& player);
 	// The rider's tick in place of a seat's (stepSoldier).
 	void rideParachute(Player& player, world::Object& soldier, Body& body, float seconds);
+	// A (personal) parachute's one seat as its seatInformation and
+	// seatAnimationSystem give it: the rider hangs under the parachute itself.
+	SeatLayout parachuteSeat(const world::ObjectTemplate& parachute) const;
 	void stepParachutes(float seconds);
 	// The Parachute's collision handler (0x005cf750) before the
 	// PlayerControlObject's: the landing.

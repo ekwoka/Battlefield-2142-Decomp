@@ -38,13 +38,14 @@ void RemoteWorld::clear()
 {
 	m_objects.clear();
 	m_hidden.clear();
+	m_destroyedSinceBlock.clear();
 	m_stuck.clear();
 	m_players.clear();
 	m_objectHints.clear();
 	m_playerGhosts.clear();
 	m_localPlayer = -1;
 	m_hasControl = false;
-	m_controlInLastBlock = m_controlStateValid = false;
+	m_controlInLastBlock = m_controlStateValid = m_recordStateValid = false;
 	m_ghostParts.clear();
 	m_gameState = 0;
 	m_fieldUnlockCredits = 0;
@@ -364,6 +365,9 @@ bool RemoteWorld::apply(const GameEvent& event)
 			gone.insert(gone.end(), it->second.seats.begin(), it->second.seats.end());
 		}
 		for (uint16_t g : gone) {
+			if (m_objects.count(g) || m_hidden.count(g)) {
+				m_destroyedSinceBlock.insert(g);
+			}
 			m_objects.erase(g);
 			m_hidden.erase(g);
 			m_stuck.erase(g);
@@ -718,6 +722,38 @@ std::string describeBits(size_t decoded, size_t length)
 
 } // namespace
 
+// 0x0057fce0's kind 3: the object is hidden (0x0057bb10) only when it has
+// no parent (+0x34) and, with an owning player (its networkable's +0x18),
+// that player is alive (slot 0x60); without one, unless it is the root of
+// the local player's control object (slot 0x4c, 0x006f1d70). Either way
+// the ghost goes (0x0067a010). A retail server takes our control object out
+// of the updates as we enter it (T6: the walker's ghost 1058, kind 3 in the
+// block of the first record naming it), which hid the walker we drove.
+bool RemoteWorld::hiddenOutOfScope(const RemoteObject& o) const
+{
+	if (o.part > 0) {
+		return false; // a seat: the vehicle is its parent
+	}
+	if (o.kind == NetworkableKind::Soldier) {
+		for (const auto& [id, p] : m_players) {
+			if (p.soldierGhost == o.ghost) {
+				// Seated, the soldier's parent is the seat (0x0058a6d0).
+				return p.alive && p.vehicleGhost == 0;
+			}
+		}
+	}
+	if (m_hasControl && m_localPlayer >= 0) {
+		const auto control = m_objects.find(m_control.ghost);
+		const uint16_t root = control == m_objects.end() ? m_control.ghost
+			: control->second.rootGhost                  ? control->second.rootGhost
+														 : m_control.ghost;
+		if (root == o.ghost) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void RemoteWorld::apply(const GhostBlock& ghosts)
 {
 	if (!ghosts.present) {
@@ -730,6 +766,7 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 	}
 	if (ghosts.control) {
 		m_control = *ghosts.control;
+		m_controlTick = ghosts.tick;
 		// In a vehicle the record's ghost is the seat's (0x00580830 writes
 		// the control object's ghost): its object's root is the vehicle.
 		// The soldier's own ghost (or one we have no object for) is on foot.
@@ -773,6 +810,11 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 		if (u.kind == 3) {
 			// Out of the client's scope: hidden, kept for its return.
 			if (auto it = m_objects.find(u.ghost); it != m_objects.end()) {
+				if (!hiddenOutOfScope(it->second)) {
+					// Only the ghost goes (0x0067a010); the object stays.
+					++m_keptOutOfScope;
+					continue;
+				}
 				m_hidden[u.ghost] = std::move(it->second);
 				m_objects.erase(it);
 			}
@@ -913,6 +955,10 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			if (decoded) m_spawnGroupCreatedAfterTick.erase(u.ghost);
 			continue;
 		}
+		if (!m_objects.count(u.ghost) && m_destroyedSinceBlock.count(u.ghost)) {
+			++m_staleUpdates; // destroyed by this packet's events: no ghost to take it
+			continue;
+		}
 		if (u.ghost >= 0x202 && u.ghost <= 0x281) {
 			if (onProblem) onProblem("unknown spawn group", "state for unregistered netId " + std::to_string(u.ghost));
 			continue;
@@ -969,13 +1015,14 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			}
 		}
 	}
+	m_destroyedSinceBlock.clear();
 }
 
 void RemoteWorld::decodeControl()
 {
 	// 0x00580cd0: only with the record's ghost (0x00678d70) is the rest
 	// read; without it the 12-bit length skips it.
-	m_controlStateValid = false;
+	m_controlStateValid = m_recordStateValid = false;
 	const auto part = m_ghostParts.find(m_control.ghost);
 	if (part == m_ghostParts.end() || !part->second.first || m_control.restBits == 0) {
 		return;
@@ -993,6 +1040,12 @@ void RemoteWorld::decodeControl()
 	in.limit(m_control.restBits);
 	ControlState state;
 	PlayerOwnStateHints hints;
+	if (m_ownStateHeat) {
+		// Read after the record's groups (decodeControlState fills them first).
+		hints.weaponHeatOf = [this, &state](int group, int index) {
+			return m_ownStateHeat(m_control.ghost, state.groups, group, index);
+		};
+	}
 	const bool decoded = decodeControlState(in, layout, second, m_control.position, hints, state, &m_historySlots);
 	if (onProblem && (!decoded || in.position() != m_control.restBits)) {
 		onProblem(decoded ? "control length" : "control undecoded",
@@ -1016,7 +1069,7 @@ void RemoteWorld::decodeControl()
 		++m_relativeStates;
 	}
 	m_controlState = std::move(state);
-	m_controlStateValid = true;
+	m_controlStateValid = m_recordStateValid = true;
 	++m_controlStates;
 	// The state also brings the ghost's object up to date (as the mode-3
 	// reader applies it, 0x0057f720 with 1). A soldier's mode-3 pitch and
@@ -1795,7 +1848,7 @@ void RemoteWorld::onLevel(const std::string& data)
 			p.alive = false;
 			p.soldierGhost = p.vehicleGhost = p.kitGhost = 0;
 		}
-		m_controlInLastBlock = m_controlStateValid = false;
+		m_controlInLastBlock = m_controlStateValid = m_recordStateValid = false;
 	}
 	++m_levels;
 	m_level = level;

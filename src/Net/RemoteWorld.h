@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -241,6 +242,16 @@ public:
 	}
 	// The layout used for a template (nullptr without setGhostTemplates).
 	const std::vector<GhostPartLayout>* ghostLayout(uint32_t templateId);
+	// Whether the control object's active weapon of a group sends its heat
+	// in the player's own state (PlayerOwnStateHints::weaponHeatOf: the
+	// firearm's heatAddWhenFire, 0x005c1360), asked as the record is read:
+	// the record's ghost (a soldier or a seat), the record's groups decoded
+	// so far (a soldier's weapon in hand, mask 0x2000), the group and the
+	// weapon's index in the control object's list. Without it no group
+	// sends heat (a walker's or a tank's driver's record then reads short).
+	using OwnStateHeat = std::function<bool(uint16_t ghost, const std::vector<NetworkableState>& groups, int group,
+		int index)>;
+	void setOwnStateHeat(OwnStateHeat heat) { m_ownStateHeat = std::move(heat); }
 	// Each disagreement with the server's records (NetDiagnostics.h): an
 	// object of a template we don't have, an update of a ghost never made,
 	// a ghost state or control-object record we can't decode or whose
@@ -288,6 +299,10 @@ public:
 	// ControlState), nullptr when that record's couldn't be decoded (no
 	// ghost layout for its ghost, or a server that sent none).
 	const ControlState* controlState() const { return m_controlStateValid ? &m_controlState : nullptr; }
+	// The same, but kept over the ghost blocks without a record that came
+	// after it (controlState() goes with the last block): a frame that took
+	// a record and then a block without one still has the record's state.
+	const ControlState* lastRecordState() const { return m_recordStateValid ? &m_controlState : nullptr; }
 	// Whether the last ghost block carried a record (the server sends one
 	// while we have a living soldier).
 	bool controlInLastBlock() const { return m_controlInLastBlock; }
@@ -296,7 +311,18 @@ public:
 	uint32_t controlStates() const { return m_controlStates; }
 	// Of them, those written against a history slot (relative records).
 	uint32_t relativeControlStates() const { return m_relativeStates; }
+	// Out-of-scope removals (kind 3) whose object stayed: our control
+	// object's vehicle or soldier, a seat, a seated or dead player's
+	// soldier (0x0057fce0 hides none of them).
+	uint32_t keptOutOfScope() const { return m_keptOutOfScope; }
+	// Updates of a ghost a DestroyObject of the same packet had taken (T5:
+	// ghost 1548, a vehicle destroyed and still updated after its event):
+	// 0x0057fce0 finds no ghost (0x00678670) and skips the bits; so do we,
+	// with no problem reported.
+	uint32_t staleUpdates() const { return m_staleUpdates; }
 	uint32_t serverTick() const { return m_tick; }
+	// The tick of the ghost block that carried the last record.
+	uint32_t controlTick() const { return m_controlTick; }
 
 	// The game status (PostRemote category 0, id 1; game logic +0x40,
 	// 0x004ba2a0): 1 playing, 2 end of game, 3 before the start, 4 paused;
@@ -577,6 +603,7 @@ private:
 
 	std::function<std::string(uint32_t)> m_resolver;
 	std::function<NetworkableHints(uint32_t)> m_hints;
+	OwnStateHeat m_ownStateHeat;
 	std::function<GhostTemplateNode(uint32_t)> m_ghostTemplates;
 	std::map<uint32_t, std::shared_ptr<const std::vector<GhostPartLayout>>> m_layouts;
 	// A ghost's layout: its template's ghosts and which of them it is.
@@ -597,13 +624,21 @@ private:
 	bool m_hasControl = false;
 	ControlObjectRecord m_control;
 	void decodeControl();
+	bool hiddenOutOfScope(const RemoteObject& object) const;
+	uint32_t m_keptOutOfScope = 0;
+	// Ghosts a DestroyObject took since the last ghost block, and the
+	// updates of them that came after (staleUpdates).
+	std::set<uint16_t> m_destroyedSinceBlock;
+	uint32_t m_staleUpdates = 0;
 	ControlState m_controlState;
 	std::array<std::vector<MotionHistory>, 8> m_historySlots; // the ghost manager's +0x20f4
 	uint32_t m_relativeStates = 0;
 	bool m_controlStateValid = false;
+	bool m_recordStateValid = false; // lastRecordState()
 	bool m_controlInLastBlock = false;
 	uint32_t m_controlRecords = 0, m_controlStates = 0;
 	uint32_t m_tick = 0;
+	uint32_t m_controlTick = 0;
 	int m_fieldUnlockCredits = 0;
 	double m_squadOrderPoints = 0, m_squadOrderMax = 0;
 	bool m_squadOrderBar = false; // the HUD's +0x302: a max message over -1 (0x007a2100 case 0x56)

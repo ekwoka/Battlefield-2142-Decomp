@@ -252,6 +252,7 @@ struct Options {
 	std::string netCapture;      // --net-capture <file>: the datagrams, for --net-replay
 	std::string netReplay;       // --net-replay <file>: play a capture into the client (offline, nothing sent)
 	int netReplaySession = 1;    // --net-replay-session <n>: the capture's nth connect (a menu run may hold several)
+	bool netReplayHold = false;  // --net-replay-hold: at the recording's end the replay stays connected (to look at its end)
 	uint32_t profileId = 0xffffffff; // the soldier's profile from --login
 	bool fesl = false;           // --fesl: greet the account service (no login)
 	bool scoreboard = false;     // --scoreboard: show it (as Tab does)
@@ -366,6 +367,8 @@ bool parseOptions(int argc, char** argv, Options& options)
 			options.view = options.screenshot.empty();
 		} else if (arg == "--net-replay-session" && hasValue) {
 			options.netReplaySession = std::max(1, std::atoi(argv[++i]));
+		} else if (arg == "--net-replay-hold") {
+			options.netReplayHold = true;
 		} else if (arg == "--servers") {
 			options.servers = true;
 		} else if (arg == "--simulate" && hasValue) {
@@ -2406,7 +2409,8 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		// man down says "critically wounded" (0x007516e5), dead "you were killed" (0x00751a04); the timer is
 		// "%s %2d" of HUD_TEXT_MENU_TIME_TO_RESPAWN and the seconds, 0..1000 (0x0044cd25..0x0044cd5d).
 		const bool killed = respawnSeconds >= 0
-			&& dice::main::killedInfoShown(respawnInfo.manDown, respawnInfo.respawnIn, g_deploymentOpen, g_spawnScreenHidden);
+			&& dice::main::killedInfoShown(respawnInfo.manDown, respawnInfo.respawnIn, g_deploymentOpen, g_spawnScreenHidden,
+				g_initialDeploymentPending);
 		hud.set("KilledState", killed ? 1 : 0);
 		if (killed) {
 			const auto text = [](const char* key) { return g_localize ? g_localize(key) : std::string(key); };
@@ -3746,7 +3750,10 @@ bool setupServer(Options& options, Session& session)
 // lives here, so the next map starts from nothing.
 int runGame(Options& options, Session& session)
 {
-	g_initialDeploymentPending = false;
+	// A joined game's player hasn't spawned yet: no killed lines until he
+	// has lived (killedInfoShown). T5: joined, the server's spawn tick 14 s
+	// ahead, and the HUD said "you were killed".
+	g_initialDeploymentPending = session.client != nullptr;
 	g_spawnScreenHidden = false;
 	g_deploymentOpen = false;
 	io::FileManager files;
@@ -4801,6 +4808,7 @@ int runGame(Options& options, Session& session)
 				std::printf("replaying session %zu: %zu datagrams\n", n, records.size());
 			}
 			client.playCapture(std::move(records), true, clientOptions);
+			client.holdCaptureEnd = options.netReplayHold;
 		} else if (!options.demo.empty()) {
 			net::DemoHeader header;
 			std::vector<net::DemoRecord> records;
@@ -7738,6 +7746,51 @@ int runGame(Options& options, Session& session)
 			});
 		}
 		std::map<uint16_t, uint32_t> ghostObjects; // ghost -> object
+		if (session.client) {
+			// Which of our control object's active weapons send their heat in
+			// our own state (0x005c1360: heatAddWhenFire): a seat's by the
+			// weapon's index in the seat's list (0x005a98b0), the soldier's
+			// the kit's firearm in hand (the record's mask 0x2000, group 0).
+			session.client->world().setOwnStateHeat([&session, &templates, &round, &ghostObjects](uint16_t ghost,
+														 const std::vector<net::NetworkableState>& groups, int group, int index) {
+				const net::RemoteWorld& w = session.client->world();
+				const net::RemoteObject* o = w.object(ghost);
+				if (!o) {
+					return false;
+				}
+				const world::ObjectTemplate* firearm = nullptr;
+				if (o->kind == net::NetworkableKind::Soldier) {
+					const int slot = !groups.empty() && (groups.front().mask & 0x2000) ? groups.front().weapon : o->weapon;
+					const net::RemoteObject* kit = w.object(w.controlObject().kit);
+					const world::ObjectTemplate* kitTemplate = kit ? templates.findById(kit->templateId) : nullptr;
+					if (group != 0 || !kitTemplate) {
+						return false;
+					}
+					const int wanted = slot > 0 ? slot : 3;
+					for (const world::ChildTemplate& child : kitTemplate->children()) {
+						const world::ObjectTemplate* t = templates.find(child.name);
+						if (t && t->typeName() == "GenericFireArm") {
+							const auto item = t->settings().find("itemIndex");
+							if (item != t->settings().end() && std::atoi(item->second.c_str()) == wanted) {
+								firearm = t;
+							}
+						}
+					}
+				} else {
+					const auto vehicle = ghostObjects.find(o->rootGhost ? o->rootGhost : ghost);
+					if (vehicle == ghostObjects.end() || index < 0) {
+						return false;
+					}
+					const std::vector<game::GameWorld::SeatLayout> seats = round.vehicleSeats(vehicle->second);
+					if (o->part < 0 || static_cast<size_t>(o->part) >= seats.size()
+						|| static_cast<size_t>(index) >= seats[static_cast<size_t>(o->part)].weapons.size()) {
+						return false;
+					}
+					firearm = templates.find(seats[static_cast<size_t>(o->part)].weapons[static_cast<size_t>(index)].weapon);
+				}
+				return firearm && net::firearmSendsHeat(*firearm);
+			});
+		}
 		// A joined game's own soldier, predicted from our moves and corrected
 		// by the server's records (Prediction.h).
 		host::SoldierPrediction prediction(round);
@@ -7759,6 +7812,7 @@ int runGame(Options& options, Session& session)
 			}
 		};
 		uint32_t recordsSeen = 0;
+		double lastRecordAt = -1e9; // gameLogic.elapsed at the last control record
 		// A joined game's soldier deviation for the crosshair (the client
 		// runs its own soldier's weapon feel, as the server's soldier does,
 		// 0x005de980): each move's inputs into the weapon in hand's
@@ -7777,12 +7831,17 @@ int runGame(Options& options, Session& session)
 			bool fire = false, reload = false;
 			uint32_t reloadPresses = 0, reloadsTaken = 0;
 			bool known = false;
+			float sentPitch = 0; // the pitch the moves sent turned, summed (BF2142_PREDICTION_TRACE)
 		} ownMoves;
 		g_remoteDeviation = -1;
 		if (session.client) {
-			session.client->onMoveSent = [&prediction, &carPrediction, &remoteDeviation, &playerCamera, &ownMoves](const net::PlayerMove& move) {
+			session.client->onMoveSent = [&prediction, &round, &carPrediction, &remoteDeviation, &playerCamera, &ownMoves](
+											 const net::PlayerMove& move) {
 				// The soldier as the move finds him, as the server's stepWeaponFeel reads him before the step.
-				const host::SoldierPrediction::Feel feel = prediction.step(move);
+				// Our recoil since the last move goes on it (GameWorld::animateRemoteSoldier's kick): as
+				// the client's own stepping (0x0058a6d0) adds it to +0x270, so the view (followPredictedLook)
+				// climbs at once and the server's record, its own kick in it, takes its place.
+				const host::SoldierPrediction::Feel feel = prediction.step(move, round.takeOwnKickPitch());
 				carPrediction.step(move);
 				remoteDeviation.inputs.stance.prone = feel.prone;
 				const game::SoldierInput in = net::soldierInputFromMove(move, remoteDeviation.inputs);
@@ -7790,6 +7849,7 @@ int runGame(Options& options, Session& session)
 				ownMoves.fire = in.fire;
 				ownMoves.reload = in.reload;
 				ownMoves.known = true;
+				ownMoves.sentPitch -= move.axis(net::kPIMouseLookY) * net::kDegreesPerMouseLookUnit;
 				const world::ObjectTemplate* weapon = g_remoteHud && prediction.active() ? g_remoteHud->heldWeapon().weapon : nullptr;
 				if (weapon != remoteDeviation.weapon) {
 					remoteDeviation.weapon = weapon;
@@ -7820,6 +7880,7 @@ int runGame(Options& options, Session& session)
 					session.client->onMoveSent = nullptr;
 					session.client->beforeMove = nullptr;
 					session.client->sendOnTicks = false;
+					session.client->world().setOwnStateHeat(nullptr);
 				}
 			}
 		} unhook {session};
@@ -7837,11 +7898,12 @@ int runGame(Options& options, Session& session)
 		struct RemoteLook {
 			bool started = false;
 			float yaw = 0, pitch = 0;
-			float kickPitch = 0; // our recoil's, kept out of the input sent
-			float swayPitch = 0; // our gun sway's, sent in the input (ownSway)
 			bool fire = false;
 			int stance = 0;
 		} remoteLook;
+		// The window's pitch (degrees, up positive) the joined input last
+		// sent its movement from (viewer.takeAimKick below).
+		float joinedWindowPitch = 0;
 		// Our gun sway, as the exe's client sways its own player's input each tick
 		// before the move is packed (0x00590c00 -> player slot 0x3c, 0x005945b0: the
 		// held firearm's DefaultGunSwayComp, 0x005e0da0), so the server gets the
@@ -7854,7 +7916,7 @@ int runGame(Options& options, Session& session)
 			game::Random random;
 		} ownSway;
 		if (session.client) {
-			session.client->beforeMove = [&session, &prediction, &playerCamera, &remoteLook, &ownSway, &round, &remoteKitSent](net::PlayerInput& input) {
+			session.client->beforeMove = [&session, &prediction, &playerCamera, &ownSway, &round, &remoteKitSent](net::PlayerInput& input) {
 				const net::GameClient& client = *session.client;
 				const bool onFoot = prediction.active() && client.world().hasControlObject() && client.world().controlObject().vehicle == 0;
 				const world::ObjectTemplate* weapon = g_remoteHud && onFoot ? g_remoteHud->heldWeapon().weapon : nullptr;
@@ -7881,8 +7943,8 @@ int runGame(Options& options, Session& session)
 					[&ownSway] { return std::max(ownSway.random.unit(), 1e-7f); });
 				input.set(net::kPIMouseLookX, input.get(net::kPIMouseLookX) + (x - x0) * scale);
 				input.set(net::kPIMouseLookY, input.get(net::kPIMouseLookY) + (y - y0) * scale);
-				// The view's pitch takes the sway (down positive); its turn comes back through the prediction.
-				remoteLook.swayPitch -= (y - y0) * scale * net::kDegreesPerMouseLookUnit;
+				// The view takes the sway, its pitch and turn, through the prediction, which
+				// steps this move as sent (onMoveSent; followPredictedLook).
 			};
 		}
 		// On foot the view's yaw is the predicted soldier's look: its body's
@@ -7895,6 +7957,14 @@ int runGame(Options& options, Session& session)
 		// limit (T4: the server's look 17 degrees past the turns sent after
 		// the first standing turn, 90 after the revive), so W walked off the
 		// view's forward. In a replay it follows the recorded moves.
+		// The pitch likewise: the soldier's +0x270, which 0x005890a0 pitches
+		// the camera by, is the server's sum of our PIMouseLookY and its own
+		// kicks (0x0058a6d0 adds the firearm's recoil, 0x005861a0), clamped
+		// at 85 degrees; the window's own pitch knew neither (T6: the
+		// server's look 4.6 degrees over ours after one burst). The moves
+		// the server hasn't answered carry our own kick and gun sway
+		// (onMoveSent, beforeMove), so the view climbs and sways at once,
+		// and the records' pitch, the server's kicks in it, replaces them.
 		const auto followPredictedLook = [&session, &prediction, &remoteLook] {
 			if (!session.client || !prediction.active() || !session.client->world().hasControlObject()
 				|| session.client->world().controlObject().vehicle != 0) {
@@ -7902,6 +7972,7 @@ int runGame(Options& options, Session& session)
 			}
 			const float pending = session.client->pendingLook(0) * net::kDegreesPerMouseLookUnit;
 			remoteLook.yaw = std::remainder(prediction.lookYaw() + pending, 360.0f);
+			remoteLook.pitch = net::predictedViewPitch(prediction.aimPitch(), session.client->pendingLook(1));
 			remoteLook.started = true;
 			return true;
 		};
@@ -8158,6 +8229,10 @@ int runGame(Options& options, Session& session)
 			});
 		}
 		std::map<uint16_t, uint32_t> ragdollUpdates; // ghost -> the ragdoll update last applied
+		// Seated soldiers' ghosts -> their last positionTick while seated (a
+		// retail server sends a seated soldier's ghost nothing): out of the
+		// seat, the soldier stays at the seat's place until a newer one.
+		std::map<uint16_t, uint32_t> seatedSoldierTick;
 		std::map<uint16_t, uint32_t> projectileUpdates; // a projectile ghost -> the update last applied to its round
 		// A Titan's ghost carries no velocity (its SimpleObject writer,
 		// 0x005ff5d0, skips the node's vectors for a Titan, 0x00561d90): the
@@ -8480,10 +8555,25 @@ int runGame(Options& options, Session& session)
 						record.vehicle ? " in " : "", record.vehicle ? nameOf(record.vehicle).c_str() : "", gameLogic.elapsed);
 				}
 			}
+			if (const net::RemotePlayer* me = options.verbose ? own.player(own.localPlayer()) : nullptr) {
+				// Our player as the server has him, as it changes: alive, down,
+				// and the tick he may spawn at (+0xdc, the player's mask 0x20).
+				static std::tuple<bool, bool, uint32_t> was {false, false, 0};
+				if (std::make_tuple(me->alive, me->manDown, me->spawnTick) != was) {
+					was = {me->alive, me->manDown, me->spawnTick};
+					std::printf("%.2f own player: alive %d, down %d, spawn tick %u (%.1f s from server tick %u)\n", gameLogic.elapsed,
+						me->alive ? 1 : 0, me->manDown ? 1 : 0, me->spawnTick,
+						static_cast<int32_t>(me->spawnTick - own.serverTick()) / 30.0f, own.serverTick());
+				}
+			}
 			if (own.controlRecords() != recordsSeen) {
 				recordsSeen = own.controlRecords();
+				lastRecordAt = gameLogic.elapsed;
 				titanRecordTick = own.serverTick();
-				const net::ControlState* state = own.controlState();
+				// The new record's state, though a block without one came
+				// after it in the same frame (T5: 7 of the soldier's records
+				// in the first 70 s; each had stopped the prediction).
+				const net::ControlState* state = own.lastRecordState();
 				const net::ControlObjectRecord& record = own.controlObject();
 				// Our own state's hit indicator flag (0x00596ed0: player
 				// slot 0x20c(1), the alpha to 1).
@@ -8500,6 +8590,14 @@ int runGame(Options& options, Session& session)
 					const world::ObjectTemplate* t = car ? templates.findById(car->templateId) : nullptr;
 					if (carPrediction.active() && carPrediction.vehicleTemplate() == t) {
 						carPrediction.reconcile(record.lastMove, state->groups.front(), record.position);
+						if (g_predictionTrace) {
+							const net::NetworkableState& g = state->groups.front();
+							const net::Vec3f p = carPrediction.position();
+							std::printf("predict vehicle %.3f move %d (next %d) server %.3f/%.3f/%.3f v %.2f/%.2f/%.2f now %.3f/%.3f/%.3f "
+										"correction %.3f\n",
+								gameLogic.elapsed, record.lastMove, client.nextMove(), g.position.x, g.position.y, g.position.z,
+								g.velocity.x, g.velocity.y, g.velocity.z, p.x, p.y, p.z, carPrediction.stats().lastCorrection);
+						}
 					} else if (!t || !carPrediction.start(t, record.lastMove, state->groups.front(), record.position)) {
 						carPrediction.stop();
 					}
@@ -8549,8 +8647,8 @@ int runGame(Options& options, Session& session)
 							// BF2142_PREDICTION_TRACE: each record against our prediction of its move.
 							const host::SoldierPrediction::Stats& s = prediction.stats();
 							const net::NetworkableState& g = state->groups.front();
-							std::printf("predict %.3f move %d (next %d) mask %05x server %.3f/%.3f/%.3f yaw %.2f v %.2f/%.2f/%.2f",
-								gameLogic.elapsed, record.lastMove, client.nextMove(), g.mask, g.position.x, g.position.y, g.position.z,
+							std::printf("predict %.3f move %d (next %d) tick %u mask %05x server %.3f/%.3f/%.3f yaw %.2f v %.2f/%.2f/%.2f",
+								gameLogic.elapsed, record.lastMove, client.nextMove(), own.controlTick(), g.mask, g.position.x, g.position.y, g.position.z,
 								g.yaw, g.velocity.x, g.velocity.y, g.velocity.z);
 							std::printf(" twist %.2f", g.pitch);
 							if (s.lastErrorKnown) {
@@ -8560,6 +8658,13 @@ int runGame(Options& options, Session& session)
 								std::printf(" twist %.2f", s.lastErrorTwist);
 							}
 							std::printf(" look %.2f", prediction.lookYaw());
+							if (g.mask & 0x10) {
+								std::printf(" pitch %.2f", g.aimPitch);
+								if (s.lastErrorKnown) {
+									std::printf(" error %.2f", s.lastErrorPitch);
+								}
+							}
+							std::printf(" sent %.2f shown %.2f", ownMoves.sentPitch, remoteLook.pitch);
 							std::printf(" pose %d/%d", (g.mask & 0x20) ? g.soldierValues[0] : -1, static_cast<int>(prediction.control().pose()));
 							if (const net::RemotePlayer* me = own.player(own.localPlayer())) {
 								std::printf(" alive %d down %d", me->alive ? 1 : 0, me->manDown ? 1 : 0);
@@ -8577,7 +8682,17 @@ int runGame(Options& options, Session& session)
 					carPrediction.stop();
 				}
 			} else if (!own.controlInLastBlock() && (prediction.active() || carPrediction.active())) {
-				prediction.stop();
+				// A block without a record is no soldier gone: the server
+				// writes one for each move it took (0x00582cd0's +0x20e8), so
+				// a packet after none of ours came in likely carries none (T6:
+				// 13 such blocks in the first 50 s, each stopping the soldier's
+				// prediction for two frames, the view back on the ghost's
+				// lagging place and look). The soldier is gone when the
+				// records stop or we are dead.
+				const net::RemotePlayer* me = own.player(own.localPlayer());
+				if (gameLogic.elapsed - lastRecordAt > 0.5 || !me || !me->alive) {
+					prediction.stop();
+				}
 				carPrediction.stop();
 			}
 			// The Titans move here as on the server (the client's frame
@@ -8717,8 +8832,20 @@ int runGame(Options& options, Session& session)
 						if (titanSynced) {
 							at = object->position();
 						}
-						object->setPosition(at);
-						object->setRotation(turned);
+						// A soldier out of his seat stays where it had him (its
+						// place, its turn) until his ghost sends a place again:
+						// the one it holds is from before he sat down.
+						bool keep = false;
+						if (const auto sat = seatedSoldierTick.find(ghost.ghost); sat != seatedSoldierTick.end()) {
+							keep = !predicted && ghost.positionTick <= sat->second; // (ours: where the prediction has him)
+							if (!keep) {
+								seatedSoldierTick.erase(sat);
+							}
+						}
+						if (!keep) {
+							object->setPosition(at);
+							object->setRotation(turned);
+						}
 						if (ghost.kind != net::NetworkableKind::Soldier) {
 							physics::Vec3 v = ghost.hasVelocity
 								? physics::Vec3 {ghost.velocity.x, ghost.velocity.y, ghost.velocity.z}
@@ -8841,6 +8968,23 @@ int runGame(Options& options, Session& session)
 						round.animateRemoteSeated(found->second, vehicle->second, seatGhost->part, bodyYaw, 1.0f / 30.0f,
 							seatGhost->seatDucking);
 						animated.insert(found->second);
+						seatedSoldierTick[ghost] = body->positionTick;
+						if (options.verbose) {
+							// Where the seated are drawn: a line a second each.
+							static std::map<int, int> shownAt;
+							const int second = static_cast<int>(gameLogic.elapsed);
+							const world::Object* drawn = objects.find(found->second);
+							const world::Object* carrier = objects.find(vehicle->second);
+							if (drawn && carrier && shownAt[p.id] != second) {
+								shownAt[p.id] = second;
+								const world::Vec3 a = drawn->position(), b = carrier->position();
+								std::printf("seated %s%s: %s seat %d, soldier at %.1f/%.1f/%.1f%s, vehicle at %.1f/%.1f/%.1f (%.1f m)\n",
+									p.name.c_str(), p.local ? " (us)" : "",
+									carrier->objectTemplate() ? carrier->objectTemplate()->name().c_str() : "?", seatGhost->part, a.x,
+									a.y, a.z, drawn->hidden() ? " hidden" : "", b.x, b.y, b.z,
+									std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)));
+							}
+						}
 						// The seat's guns from the player's fire states (the
 						// client's 0x00590e10 -> 0x004cc7a0: the control
 						// object's input): their rounds' sound and muzzle
@@ -8866,6 +9010,10 @@ int runGame(Options& options, Session& session)
 							gunner.presses = -1;
 						}
 						gunners.push_back(gunner);
+					} else {
+						// His vehicle isn't here (out of our scope): nor is he.
+						round.animateRemoteSeated(found->second, 0, -1, 0, 1.0f / 30.0f);
+						animated.insert(found->second);
 					}
 					continue;
 				}
@@ -8894,8 +9042,24 @@ int runGame(Options& options, Session& session)
 				state.rounds = p.fire[0].on ? p.fire[0].rounds : -1;
 				state.fireMode = p.fire[0].on ? p.fire[0].fireMode : -1;
 				if (p.local && prediction.active()) {
-					state.yaw = remoteLook.yaw; // the view's (body + twist), where the rounds go
-					state.aimPitch = remoteLook.pitch; // the server's comes a round trip late
+					// The look as the view has it (followPredictedLook: the
+					// prediction's, with the turn not yet sent), and the eye the
+					// camera stands at: our rounds leave from there along it, as
+					// the soldier's firearm fires from his camera (0x005f1a20 ->
+					// 0x005f1bcd, GameWorld::fire). T6 replayed: the rounds had
+					// gone along the body's yaw without the head's twist (13 degrees
+					// off the view on average, up to the twist's 40) and the
+					// ghost's pitch with its sign turned (a recoil's climb sent
+					// them down).
+					followPredictedLook();
+					state.yaw = remoteLook.yaw;
+					state.aimPitch = remoteLook.pitch;
+					{
+						const net::Vec3f f = prediction.feet();
+						state.hasEye = true;
+						state.eye = {f.x, f.y + 1.0f + playerCamera.eyeHeight(), f.z};
+						state.deviation = std::max(g_remoteDeviation, 0.0f);
+					}
 					state.onGround = prediction.onGround();
 					const net::Vec3f v = prediction.velocity();
 					state.velocity = {v.x, v.y, v.z};
@@ -9100,6 +9264,7 @@ int runGame(Options& options, Session& session)
 					round.removeRemoteRagDoll(it->second);
 					round.removeRemoteSoldier(it->second);
 					ragdollUpdates.erase(it->first);
+					seatedSoldierTick.erase(it->first);
 					objects.remove(it->second);
 					it = ghostObjects.erase(it);
 				} else {
@@ -10853,6 +11018,13 @@ int runGame(Options& options, Session& session)
 							"correction mean %.4f m, max %.4f m, %u over 1 cm; %u of %u records with a mode-3 state\n",
 					st.steps, st.replayed, st.records, st.unknownMoves, st.records ? st.sumCorrection / st.records : 0.0,
 					st.maxCorrection, st.corrections, world.controlStates(), world.controlRecords());
+				const host::VehiclePrediction::Stats& vt = carPrediction.stats();
+				if (vt.steps || vt.records) {
+					std::printf("  vehicle prediction%s: %u moves stepped, %u replayed, %u records (%u for moves not remembered), "
+								"correction mean %.4f m, max %.4f m, %u over 1 cm\n",
+						carPrediction.active() ? " (driving)" : "", vt.steps, vt.replayed, vt.records, vt.unknownMoves,
+						vt.records ? vt.sumCorrection / vt.records : 0.0, vt.maxCorrection, vt.corrections);
+				}
 			}
 			for (const auto& player : round.playerList()) {
 				const auto fired = round.playerRounds(player.id, false, false);
@@ -12132,9 +12304,24 @@ int runGame(Options& options, Session& session)
 				}
 				return true;
 			};
-			viewer.onPlayerInput = [&round, &session, &scoreboardHeld, &options, &playerCamera, &remoteLook, &prediction,
-										&commanderScreen, &commanderKeyWas, &hudPlayer, &hudLocal, lastAimPitch = 0.0f,
-										toggleCameraWas = false, cameraWas = 0, autoReloadTick = 0, stance = ProneToggle{},
+			// The window's pitch is kept on the view's (followPredictedLook:
+			// the server's soldier with our moves on top), as its aim kick
+			// (Viewer::takeAimKick) and not sent: only the mouse's own
+			// movement goes up as PIMouseLookY. Else the server's recoil and
+			// clamp left the window's pitch elsewhere, and its 85-degree stop
+			// cut the mouse short of the soldier's.
+			viewer.takeAimKick = [&followPredictedLook, &remoteLook, &joinedWindowPitch] {
+				if (!followPredictedLook()) {
+					return 0.0f;
+				}
+				const float kick = remoteLook.pitch - joinedWindowPitch;
+				joinedWindowPitch += kick;
+				return kick;
+			};
+			viewer.onPlayerInput = [&session, &scoreboardHeld, &options, &playerCamera, &remoteLook, &prediction,
+										&commanderScreen, &commanderKeyWas, &hudPlayer, &hudLocal,
+										&lastAimPitch = joinedWindowPitch, toggleCameraWas = false, cameraWas = 0, autoReloadTick = 0,
+										stance = ProneToggle{},
 										stanceSteps = 0u](const ViewerOptions::PlayerInput& raw) mutable {
 				scoreboardHeld = options.scoreboard || raw.scoreboard;
 				if (!session.client) {
@@ -12149,10 +12336,10 @@ int runGame(Options& options, Session& session)
 				itemListInput(in); // the HUD's pass first (0x00755d50)
 				// The look as we turn it (the server's angles lag behind).
 				remoteLook.yaw = std::remainder(remoteLook.yaw + in.turnDegrees, 360.0f);
-				// Our recoil on the view only: the server's soldier kicks its own
-				// (0x0058a6d0 on every machine stepping it); the input carries the mouse.
-				remoteLook.kickPitch += round.takeOwnKickPitch();
-				remoteLook.pitch = std::clamp(in.aimPitchDegrees + remoteLook.kickPitch + remoteLook.swayPitch, -89.0f, 89.0f);
+				// The window's pitch, which on foot takeAimKick keeps on the
+				// predicted soldier's (followPredictedLook: our recoil and sway
+				// are in its moves); the seat's own otherwise.
+				remoteLook.pitch = in.aimPitchDegrees;
 				remoteLook.fire = in.fire;
 				// The stance keys as the local round's (StanceKeys.h), the
 				// toggle taking the pose our prediction last stepped to (the

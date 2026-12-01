@@ -1070,6 +1070,37 @@ TEST(NetHost_PredictionFeelIsBeforeTheStep)
 	CHECK(prediction.step(net::PlayerMove {}).getUp > 0);
 }
 
+// Our recoil rides on the moves the server hasn't answered: 0x0058a6d0
+// adds the firearm's kick to +0x270 on whichever machine steps the soldier,
+// the client's replay (0x004b5000) too. A record's pitch holds the server's
+// own kicks for the moves it took, so only the later moves' are added again
+// (the view's climb at once, not twice once the server answers).
+TEST(NetHost_PredictionCarriesOurRecoilUntilTheRecord)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState level;
+	level.mask = 0x10;
+	level.aimPitch = 0;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, level, {0, 0, 0});
+	net::PlayerInput up;
+	up.set(net::kPIMouseLookY, -0.2f); // the mouse up 1 degree a move
+	prediction.step(up.toMove(1), 2.0f);
+	prediction.step(up.toMove(2), 1.5f);
+	prediction.step(up.toMove(3), 0.5f);
+	CHECK(std::fabs(prediction.aimPitch() - 7.0f) < 1e-3f); // 3 of mouse, 4 of kick
+	net::NetworkableState server = level;
+	server.aimPitch = 5.4f; // moves 1 and 2: 2 of mouse, the server's 3.4 of kick
+	prediction.reconcile(2, server, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 6.9f) < 1e-3f); // move 3's mouse and kick on top
+	server.aimPitch = 7.1f;
+	prediction.reconcile(3, server, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 7.1f) < 1e-3f);
+	// The soldier's limit (0x005890a0).
+	prediction.step(up.toMove(4), 100.0f);
+	CHECK(prediction.aimPitch() == dice::hfe::game::kSoldierLookPitchLimit);
+}
+
 // A record's health and pose (mask 0x40, 0x20) hold for the moves on top
 // of it: a soldier with no health left lies where the server has him, his
 // moves moving nothing (T4: ours slid and was put back each record of the
@@ -3299,6 +3330,18 @@ TEST(NetHost_JoinedAbilityBar)
 	}, 6000));
 	CHECK(hud.abilityBar(bar) && bar.healFlag && !bar.repairFlag && !bar.ammoFlag);
 	CHECK(bar.sinceHeal < 0); // no ticks come: the vehicle branch stays off
+	{
+		// A block without a record after it (a retail server's, when none of
+		// our moves came; T5): the last block's state is gone, the record's
+		// kept (RemoteWorld::lastRecordState) for a frame that took both.
+		net::GhostBlock none;
+		none.present = true;
+		none.tick = client.world().serverTick();
+		net::RemoteWorld copy = client.world();
+		copy.apply(none);
+		CHECK(!copy.controlState() && copy.lastRecordState() && copy.lastRecordState()->hasOwn
+			&& copy.lastRecordState()->own.flag168 && !copy.controlInLastBlock());
+	}
 	CHECK(bar.replenishingType == 0 && bar.active && bar.targets.size() == 1);
 	const float health = round.hitPoints(mine.soldier) / 100.0f;
 	std::fprintf(stderr, "  joined bar: target %.3f (host %.3f), battery %.3f (host %.3f)\n",

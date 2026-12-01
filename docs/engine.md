@@ -7738,7 +7738,7 @@ The player's own state (`0x00594cc0` writes, `0x00596ed0` reads):
 | a value | 8 | `+0x14c` (vtable `0x228`) |
 | the hit's direction | 1 + 8 | `+0x1d0`, -pi..pi; sent for two records after a hit (`+0x1d4`); a new one posts message 2/0x39 (the hit indicator) |
 | the hit's strength | 1 + 8 | `+0x1d8`, 0..25, twice too (`+0x1dc`); handed to the control object's vtable `0x1b4(0)` slot `0x4c` |
-| per weapon group 0-2 (with a PlayerControlObject on the control object's chain) | 1, then 5 + 2 + 2 + 2 + 11 + 10 (+ 8) | active (`+0x1e0 + g`); the weapon's index in the group + 1 (`0x005a98b0`), three 2-bit values (`+0x208` the zoom level, the firearm's slot 300; `+0x238` its slot `0x140`, `0x005c3120`, the fire component's state bits; `+0x1fc` its slot `0x14`, the fire component's mode; filled by `0x00595e50`, handed back to the firearm by `0x00595d90`), the rounds + 1 (`+0x1e4`), the magazines + 1 (`+0x214`), and for a firearm whose interface `0x94c0` slot `0x30` holds (`0x005c1360`: its template's vector at `+0x2c8`, set by `0x00522125`, has y > 0) a 0..6 (`+0x22c`) |
+| per weapon group 0-2 (with a PlayerControlObject on the control object's chain) | 1, then 5 + 2 + 2 + 2 + 11 + 10 (+ 8) | active (`+0x1e0 + g`); the weapon's place in the control object's whole list + 1 (`0x005a98b0`, slot `0x74`), three 2-bit values (`+0x208` the zoom level, the firearm's slot 300; `+0x238` its slot `0x140`, `0x005c3120`, the fire component's state bits; `+0x1fc` its slot `0x14`, the fire component's mode; filled by `0x00595e50`, handed back to the firearm by `0x00595d90`), the rounds + 1 (`+0x1e4`), the magazines + 1 (`+0x214`), and for a firearm whose interface `0x94c0` slot `0x30` holds (`0x005c1360`: its template's `+0x2cc`, heatAddWhenFire, over 0) a 0..6 (`+0x22c`) |
 | group 0's component `0xc506` | 1 + 8 | 0..1 (a template component of class `0x94e5` with its `+0x48` flag: slot `0xcc`) |
 | spawn tick | 32 | `+0xdc` |
 | man down | 1 | `+0xe0` |
@@ -7760,12 +7760,24 @@ from fresh records again; a fresh record overwriting the acknowledged slot
 drops it.
 
 The firearm's 0..6 in the own state (per weapon group, `+0x22c`) goes only
-for a firearm whose template's `+0x2c8` vector has y over 0 (`0x005c1360`):
-that field is `ObjectTemplate.maxResetSpeed`'s (`0x00521fab`, setter
-`0x005220a3` → `0x00522125`, the only writer, whatever the class). No
-shipped firearm sets it (only eu_sentrygun's RotationalBundle
-EU_Sentrygun_gun has `0/5000/0`), so it is never sent
-(`net::firearmSendsHeat`).
+for a firearm whose template's `+0x2cc` is over 0 (`0x005c1360`): for a
+GenericFireArm that is `heatAddWhenFire` (template_properties: `0x2cc`,
+`0x004e15c8`; RotationalBundle's `maxResetSpeed` y sits at the same offset
+of another class): the walkers' guns (T6), the stationary and handheld
+machine guns (as_mg, eu_mg, unl_hmg) and some tools. The index is its
+place in the control object's whole weapon list (`0x005a98b0` searches
+slot `0x74`'s, the add-weapon order `0x005cc5e0`), and every group with a
+weapon is active: T6's walker driver (`us_heavy_mech`) sends 185 bits,
+the minigun 0 and the rockets 1 with their heat, the active defence 2
+without, and group 0's charge (`net::firearmSendsHeat`,
+`RemoteWorld::setOwnStateHeat`). Read without the heat it came out 97.
+
+A retail server takes the control object a player enters out of the
+updates (kind 3 in the block of the first record naming it: T6's walker,
+ghost 1058); `0x0057fce0` then hides no object that is the root of the
+local player's control object, has a parent (a seat, a seated soldier)
+or belongs to a dead player, so the walker stays drawn and the record
+moves it (`RemoteWorld::hiddenOutOfScope`).
 
 After reading the record, `0x00580cd0` hands the stream, the ghost, the
 last move and the server's tick to the local player's interface `0x1d4c2`

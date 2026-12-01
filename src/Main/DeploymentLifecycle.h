@@ -65,10 +65,12 @@ namespace dice::main {
 
 	// The centred killed lines (KilledState, HudElementsKilled.con) of a dead or downed local player: shown
 	// while the spawn screen is closed (it has its own timer bar, SpawnInfoString).
-	// A player who never died (the initial deployment) has no timer.
-	constexpr bool killedInfoShown(bool manDown, float respawnIn, bool open, bool hiddenWhileDead)
+	// A player who never spawned (the initial deployment) has none: no death set them (0x007518d0's event 8,
+	// 0x007516c0 / 0x007517c0), though a retail server has a joining player wait out a spawn time all the same
+	// (T5: the player's spawn tick 14 s ahead of the server's on joining).
+	constexpr bool killedInfoShown(bool manDown, float respawnIn, bool open, bool hiddenWhileDead, bool neverSpawned = false)
 	{
-		return (manDown || respawnIn > 0.0f) && !deploymentScreenShown(false, open, hiddenWhileDead);
+		return !neverSpawned && (manDown || respawnIn > 0.0f) && !deploymentScreenShown(false, open, hiddenWhileDead);
 	}
 
 	// A press that began on the spawn screen or a menu stays theirs until released: the DONE

@@ -3159,7 +3159,7 @@ void HostedGame::snapshotGhosts()
 	m_snapshot = std::move(snapshot);
 }
 
-net::PlayerOwnState HostedGame::ownState(int player) const
+net::PlayerOwnState HostedGame::ownState(int player, net::PlayerOwnStateHints* hints) const
 {
 	// What the player's vtable 0x1c8 (0x00594cc0) writes from the player.
 	net::PlayerOwnState s;
@@ -3206,6 +3206,9 @@ net::PlayerOwnState HostedGame::ownState(int player) const
 			net::PlayerOwnState::Weapon& w = s.weapons[0];
 			w.active = true;
 			w.index = static_cast<int>(i);
+			if (const world::ObjectTemplate* gun = hints ? m_round->templates().find(info.carried[i].second) : nullptr) {
+				hints->weaponHeat[0] = net::firearmSendsHeat(*gun);
+			}
 			for (const game::GameWorld::WeaponAmmo& ammo : m_round->weaponAmmo(player)) {
 				if (ammo.weapon == info.carried[i].second) {
 					w.ammo = ammo.inMag >= 0 ? ammo.inMag : ammo.rounds;
@@ -3215,8 +3218,11 @@ net::PlayerOwnState HostedGame::ownState(int player) const
 			break;
 		}
 	}
-	// In a seat, the seat's three groups (0x005a98b0's group indices: each
-	// group's active weapon's place in the group's list, 0x005cc5e0's order).
+	// In a seat, the seat's three groups, each with its active weapon
+	// (+0x1e0 + g: every group that has one; T6's walker driver sends all
+	// three) by its place in the seat's whole list (0x005a98b0 searches the
+	// PCO's slot 0x74 list, 0x005cc5e0's order: T6's rockets, alone in
+	// PIAltFire, are 1), with the heat of a firearm that has one.
 	if (info.alive && info.vehicle && !ownWeapon) {
 		if (info.seat >= 0 && static_cast<size_t>(info.seat) < seats.size()) {
 			const auto& weapons = seats[static_cast<size_t>(info.seat)].weapons;
@@ -3225,13 +3231,13 @@ net::PlayerOwnState HostedGame::ownState(int player) const
 				if (active < 0 || static_cast<size_t>(active) >= weapons.size()) {
 					continue;
 				}
-				int place = 0;
-				for (int i = 0; i < active; ++i) {
-					place += weapons[static_cast<size_t>(i)].group == g ? 1 : 0;
-				}
 				net::PlayerOwnState::Weapon& w = s.weapons[g];
-				w.active = g == 0;
-				w.index = place;
+				w.active = true;
+				w.index = active;
+				const world::ObjectTemplate* gun = m_round->templates().find(weapons[static_cast<size_t>(active)].weapon);
+				if (hints && gun) {
+					hints->weaponHeat[g] = net::firearmSendsHeat(*gun);
+				}
 				if (const game::FireArm* arm = m_round->seatFireArm(info.vehicle, info.seat, active)) {
 					w.ammo = arm->roundsInMag();
 					w.magazines = arm->magsLeft();
@@ -3752,10 +3758,11 @@ net::GhostBlock HostedGame::ghostsFor(int id, size_t budgetBits)
 				++client.relativeRecords;
 			}
 			state.hasOwn = true;
-			state.own = ownState(client.player);
+			net::PlayerOwnStateHints ownHints;
+			state.own = ownState(client.player, &ownHints);
 			net::BitWriter rest;
 			net::encodeControlState(rest, (*ghost->layout)[part], vehicle ? &(*vehicle->layout)[rootPart] : nullptr,
-				&control.position, net::PlayerOwnStateHints {}, state, against);
+				&control.position, ownHints, state, against);
 			control.rest = rest.data();
 			control.restBits = rest.bits();
 		}

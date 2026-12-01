@@ -384,6 +384,25 @@ bool GameWorld::openParachute(Player& player)
 	return true;
 }
 
+GameWorld::SeatLayout GameWorld::parachuteSeat(const world::ObjectTemplate& t) const
+{
+	SeatLayout seat;
+	if (const std::string* info = setting(t, "seatInformation")) {
+		char name[128] = {}, position[64] = {}, rotation[64] = {};
+		std::sscanf(info->c_str(), "%127s %63s %63s", name, position, rotation);
+		seat.position = vec3Of(position);
+		seat.rotation = vec3Of(rotation);
+		// "Parachute": the parachute itself (0x005cd4f0's search by
+		// template name), so he is shown under it.
+		seat.seatParent = name;
+		seat.seatShown = sameName(seat.seatParent, t.name());
+	}
+	if (const std::string* system = setting(t, "seatAnimationSystem")) {
+		seat.animationSystem = *system;
+	}
+	return seat;
+}
+
 // The rider: his input steers the canopy (the parachute's PIThrottle wing,
 // its PIYaw turn), he hangs at the seat, posed by the seat's system.
 void GameWorld::rideParachute(Player& player, world::Object& soldier, Body& body, float seconds)
@@ -394,22 +413,7 @@ void GameWorld::rideParachute(Player& player, world::Object& soldier, Body& body
 		body.canopy->setInput(driverInput(player.input, 1.0f, player.lastLookPitch));
 	}
 	player.lastLookPitch = player.input.aimPitch;
-	SeatLayout seat;
-	if (t) {
-		if (const std::string* info = setting(*t, "seatInformation")) {
-			char name[128] = {}, position[64] = {}, rotation[64] = {};
-			std::sscanf(info->c_str(), "%127s %63s %63s", name, position, rotation);
-			seat.position = vec3Of(position);
-			seat.rotation = vec3Of(rotation);
-			// "Parachute": the parachute itself (0x005cd4f0's search by
-			// template name), so he is shown under it.
-			seat.seatParent = name;
-			seat.seatShown = sameName(seat.seatParent, t->name());
-		}
-		if (const std::string* system = setting(*t, "seatAnimationSystem")) {
-			seat.animationSystem = *system;
-		}
-	}
+	const SeatLayout seat = t ? parachuteSeat(*t) : SeatLayout {};
 	const physics::Vec3 at = body.body.position + body.body.rotation.transform(seat.position);
 	player.body.position = at + physics::Vec3 {0, 1, 0};
 	player.body.velocity = body.body.velocity;
