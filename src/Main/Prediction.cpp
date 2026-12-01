@@ -116,13 +116,20 @@ void SoldierPrediction::apply(const net::NetworkableState& s, const net::Vec3f& 
 	}
 }
 
-void SoldierPrediction::tick(const net::PlayerMove& move, float kickPitch)
+void SoldierPrediction::tick(const net::PlayerMove& move, float kickPitch, float kickTurn)
 {
 	m_input.stance.prone = m_control.pose() == game::SoldierPose::Prone; // a refused press is spent
+	// The recoil (0x0058a6d0): the up kick goes on +0x270 in one sum with the
+	// mouse's change, which 0x005890a0 then clamps once (so it goes in before
+	// soldierInputFromMove's clamp, and this tick's aim holds it); the
+	// left-right kick on the turn after the zoom's look scale, so it twists the
+	// look (+0x278) or turns the body as the mouse's turn does.
+	if (!m_input.seated) {
+		m_input.pitch += kickPitch;
+	}
 	game::SoldierInput input = net::soldierInputFromMove(move, m_input);
-	// The recoil on +0x270 with the mouse's, held to the same limit (0x0058a6d0, 0x005890a0).
-	if (kickPitch != 0 && !m_input.seated) {
-		m_input.pitch = std::clamp(m_input.pitch + kickPitch, -game::kSoldierLookPitchLimit, game::kSoldierLookPitchLimit);
+	if (!m_input.seated) {
+		input.turn += kickTurn;
 	}
 	if (!m_round.ground().height || m_dead) {
 		return;
@@ -157,19 +164,19 @@ void SoldierPrediction::tick(const net::PlayerMove& move, float kickPitch)
 	m_body.step(kTick, m_round.ground());
 }
 
-SoldierPrediction::Feel SoldierPrediction::step(const net::PlayerMove& move, float kickPitch)
+SoldierPrediction::Feel SoldierPrediction::step(const net::PlayerMove& move, float kickPitch, float kickTurn)
 {
 	const Feel before {onGround(), swimming(), m_control.getUpTime(), m_control.pose() == game::SoldierPose::Prone};
 	if (m_active) {
-		tick(move, kickPitch);
+		tick(move, kickPitch, kickTurn);
 		++m_stats.steps;
 	} else {
 		net::soldierInputFromMove(move, m_input); // the keys held, as the server's
-		kickPitch = 0;
+		kickPitch = kickTurn = 0;
 	}
 	// Without a soldier the moves are kept too: the first record's move is
 	// one of them, and those after it are stepped on top of its state.
-	m_history.push_back({move.index, move, m_input, m_control, m_body, m_battery, m_active, kickPitch});
+	m_history.push_back({move.index, move, m_input, m_control, m_body, m_battery, m_active, kickPitch, kickTurn});
 	while (m_history.size() > kHistory) {
 		m_history.pop_front();
 	}
@@ -225,7 +232,7 @@ void SoldierPrediction::reconcile(int32_t lastMove, const net::NetworkableState&
 	// The moves the server hasn't taken yet, again.
 	for (size_t i = known ? 1 : 0; i < m_history.size(); ++i) {
 		Snapshot& next = m_history[i];
-		tick(next.input, next.kickPitch);
+		tick(next.input, next.kickPitch, next.kickTurn);
 		next.inputState = m_input;
 		next.control = m_control;
 		next.body = m_body;

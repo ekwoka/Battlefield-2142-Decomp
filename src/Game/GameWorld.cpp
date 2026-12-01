@@ -11273,12 +11273,14 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			loadRecoil(*held, remote.recoil, remote.recoilGraph, remote.recoilUp, remote.recoilLeftRight);
 		}
 	}
-	// Our own soldier's recoil kick on its pitch (0x0058a6d0 adds 0x005861a0's
-	// to +0x270 on whichever machine steps the soldier, the server too): k
-	// ticks after the last shot the graph times the force drawn. The turn's
-	// part comes back from the server's soldier through the prediction.
+	// Our own soldier's recoil kick (as stepWeaponRecoil): 0x0058a6d0 adds
+	// 0x00586140's (the firearm's vt+0x120, the left-right force) to the turn
+	// and 0x005861a0's (vt+0x11c, the up force) to +0x270 on whichever machine
+	// steps the soldier, the server and our prediction alike: k ticks after
+	// the last shot the graph times the forces drawn.
 	if (state.own && remote.recoil.hasRecoilForce && !remote.recoilGraph.empty()) {
 		remote.ticksSinceShot = std::min(remote.ticksSinceShot + 1, 1000);
+		m_ownKickTurn += anim::recoilAt(remote.recoilGraph, remote.ticksSinceShot, remote.recoilForceLeftRight);
 		m_ownKickPitch -= anim::recoilAt(remote.recoilGraph, remote.ticksSinceShot, remote.recoilForceUp);
 	}
 	// stepAnimation's input from the networked state.
@@ -11381,6 +11383,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			if (state.own && remote.recoil.hasRecoilForce) { // the shot's forces (0x005dd3f0)
 				const float zoomScale = state.zoomed ? remote.recoil.zoomModifier : 1.0f;
 				remote.recoilForceUp = remote.recoilUp.sample(m_random) * zoomScale;
+				remote.recoilForceLeftRight = remote.recoilLeftRight.sample(m_random) * zoomScale;
 				remote.ticksSinceShot = 0;
 			}
 			remote.nextRound = arm.roundsPerMinute > 0 ? 60.0f / static_cast<float>(arm.roundsPerMinute) : 0.1f;

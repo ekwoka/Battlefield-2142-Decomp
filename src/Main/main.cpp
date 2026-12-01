@@ -7841,9 +7841,11 @@ int runGame(Options& options, Session& session)
 											 const net::PlayerMove& move) {
 				// The soldier as the move finds him, as the server's stepWeaponFeel reads him before the step.
 				// Our recoil since the last move goes on it (GameWorld::animateRemoteSoldier's kick): as
-				// the client's own stepping (0x0058a6d0) adds it to +0x270, so the view (followPredictedLook)
-				// climbs at once and the server's record, its own kick in it, takes its place.
-				const host::SoldierPrediction::Feel feel = prediction.step(move, round.takeOwnKickPitch());
+				// the client's own stepping (0x0058a6d0) adds it to +0x270 and the turn, so the view
+				// (followPredictedLook) climbs and swings at once and the server's record, its own kick
+				// in it, takes its place.
+				const float kickPitch = round.takeOwnKickPitch(), kickTurn = round.takeOwnKickTurn();
+				const host::SoldierPrediction::Feel feel = prediction.step(move, kickPitch, kickTurn);
 				carPrediction.step(move);
 				remoteDeviation.inputs.stance.prone = feel.prone;
 				const game::SoldierInput in = net::soldierInputFromMove(move, remoteDeviation.inputs);

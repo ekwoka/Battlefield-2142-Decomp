@@ -1126,6 +1126,46 @@ TEST(NetHost_PredictionCarriesOurRecoilUntilTheRecord)
 	CHECK(prediction.aimPitch() == dice::hfe::game::kSoldierLookPitchLimit);
 }
 
+// The left-right kick rides on the moves too: 0x0058a6d0 adds 0x00586140's
+// (the firearm's vt+0x120) to the turn after the zoom's look scale, so
+// standing it twists the look (+0x278) within the 40 degrees and past them
+// the body turns, as a mouse turn does. The up kick and the mouse's change
+// go on +0x270 in one sum that 0x005890a0 clamps once: a kick down from
+// the top takes off the sum, not the limit.
+TEST(NetHost_PredictionCarriesOurTurnKickAndClampsThePitchOnce)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState ahead;
+	ahead.mask = 0x2 | 0x4 | 0x8 | 0x10;
+	ahead.yaw = 10;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, ahead, {0, 0, 0});
+	const net::PlayerInput still;
+	prediction.step(still.toMove(1), 0, 2.0f);
+	prediction.step(still.toMove(2), 0, 1.5f);
+	prediction.step(still.toMove(3), 0, 0.5f);
+	CHECK(std::fabs(prediction.control().twist() - 4.0f) < 1e-3f); // the look's twist, the body stays
+	CHECK(std::fabs(prediction.yaw() - 10.0f) < 1e-3f);
+	CHECK(std::fabs(prediction.lookYaw() - 14.0f) < 1e-3f);
+	net::NetworkableState server = ahead;
+	server.pitch = 3.4f; // the twist after moves 1 and 2, the server's own kicks in it
+	prediction.reconcile(2, server, {0, 0, 0});
+	CHECK(std::fabs(prediction.control().twist() - 3.9f) < 1e-3f); // move 3's kick on top
+	// Past the twist's limit the body takes the turn (as the mouse's).
+	prediction.step(still.toMove(4), 0, 50.0f);
+	CHECK(prediction.control().twist() == 40.0f);
+	CHECK(prediction.yaw() > 10.0f + 50.0f);
+
+	// The single clamp: at 84 degrees, the mouse 2 up and the kick 3 down.
+	server.mask = 0x10;
+	server.aimPitch = 84;
+	prediction.reconcile(4, server, {0, 0, 0});
+	net::PlayerInput up;
+	up.set(net::kPIMouseLookY, -0.4f);
+	prediction.step(up.toMove(5), -3.0f);
+	CHECK(std::fabs(prediction.aimPitch() - 83.0f) < 1e-3f); // not 85 - 3
+}
+
 // A record's health and pose (mask 0x40, 0x20) hold for the moves on top
 // of it: a soldier with no health left lies where the server has him, his
 // moves moving nothing (T4: ours slid and was put back each record of the
