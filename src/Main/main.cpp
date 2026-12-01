@@ -9357,17 +9357,26 @@ int runGame(Options& options, Session& session)
 			}
 			for (const net::KillReport& kill : client.world().takeKills()) {
 				const net::RemotePlayer* victim = client.world().player(kill.victim);
+				if (!victim) {
+					continue;
+				}
+				if (kill.selfDeath) {
+					chat.addKill("", victim->name, "", false, speakerOf(victim));
+					continue;
+				}
 				const net::RemotePlayer* killer = client.world().player(kill.attacker);
-				if (victim) {
-					const std::string weapon = killer && killer != victim
-						? dice::hfe::menu::HudChat::killWeapon(templates.findById(kill.vehicleTemplate),
-							  templates.findById(kill.weaponTemplate), enhancedSettings.enabled && enhancedSettings.killWeaponNames)
-						: std::string();
-					chat.addKill(killer && killer != victim ? killer->name : std::string(), victim->name, weapon,
-						killer && killer->team == victim->team, speakerOf(killer));
-					if (killer && self && kill.attacker == client.world().localPlayer() && !killer->commander && killer->team != victim->team) {
-						chat.addKillScore(victim->name); // 0x0075a07a
-					}
+				if (!killer) {
+					chat.addUnresolvedKill(kill.rawAttacker, victim->name);
+					continue;
+				}
+				const std::string weapon = killer != victim
+					? dice::hfe::menu::HudChat::killWeapon(templates.findById(kill.vehicleTemplate),
+						  templates.findById(kill.weaponTemplate), enhancedSettings.enabled && enhancedSettings.killWeaponNames)
+					: std::string();
+				chat.addKill(killer != victim ? killer->name : std::string(), victim->name, weapon,
+					killer->team == victim->team, speakerOf(killer));
+				if (self && kill.attacker == client.world().localPlayer() && !killer->commander && killer->team != victim->team) {
+					chat.addKillScore(victim->name); // 0x0075a07a
 				}
 			}
 			// The squads' requests (0x004c5720's messages): 2/0x1e to the

@@ -471,8 +471,17 @@ bool RemoteWorld::apply(const GameEvent& event)
 		// tells every client of every spawn, the bots' included.
 		if (info.category == kMsgNetworkCategory && (info.id == kNePlayerSpawned || info.id == kNePlayerDead)
 			&& info.payload.size() >= 4) {
-			if (auto it = m_players.find(info.payloadInt()); it != m_players.end()) {
+			const int playerId = info.payloadInt();
+			if (auto it = m_players.find(playerId); it != m_players.end()) {
 				it->second.alive = info.id == kNePlayerSpawned;
+			}
+			// 0x004b6630 case 10 -> 0x004cd390 -> 0x007518d0 case 8: byte 4
+			// prints HUD_HUD_KILLEDBY_MYSELF when set (0x005b8424: attacker == NULL).
+			if (info.id == kNePlayerDead && info.payload.size() >= 5 && info.payload[4] != 0) {
+				KillReport report;
+				report.victim = playerId;
+				report.selfDeath = true;
+				m_kills.push_back(report);
 			}
 		}
 		// A radio spot (the minimap node's case 0x2e, 0x00791faa): the
@@ -510,6 +519,7 @@ bool RemoteWorld::apply(const GameEvent& event)
 		KillReport report;
 		report.victim = info.victim;
 		report.attacker = info.hasAttacker ? info.attacker : -1;
+		report.rawAttacker = info.attacker;
 		report.weapon = info.armorValue;
 		report.from = info.position;
 		report.vehicleTemplate = info.value2;

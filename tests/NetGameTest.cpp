@@ -367,8 +367,31 @@ TEST(NetGame_RemoteWorldFromEvents)
 	}
 	world.apply(line);
 	const auto lines = world.takeKills();
-	CHECK(lines.size() == 1 && lines[0].victim == 2 && lines[0].attacker == 5 && lines[0].weaponTemplate == 0x22
-		&& lines[0].vehicleTemplate == 0x11);
+	CHECK(lines.size() == 1 && lines[0].victim == 2 && lines[0].attacker == 5 && lines[0].rawAttacker == 5
+		&& !lines[0].selfDeath && lines[0].weaponTemplate == 0x22 && lines[0].vehicleTemplate == 0x11);
+
+	// Unresolved killer bytes (0xfd/0xfe/0) stay in rawAttacker when !hasAttacker
+	// (0x0075a6ba..0x0075a8d3), and kNePlayerDead byte 4 controls selfDeath (0x007518d0).
+	for (uint8_t raw : {uint8_t(0xfd), uint8_t(0xfe), uint8_t(0)}) {
+		net::GameEvent noKiller;
+		noKiller.type = net::kEvKilledBy;
+		noKiller.values = {raw, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+		world.apply(noKiller);
+	}
+	std::string deadSilent = net::int32Payload(2);
+	deadSilent.resize(8, '\0');
+	deadSilent[4] = '\0';
+	world.apply(net::makePostRemote(net::kMsgNetworkCategory, net::kNePlayerDead, deadSilent));
+	std::string deadMyself = net::int32Payload(2);
+	deadMyself.resize(8, '\0');
+	deadMyself[4] = '\1';
+	world.apply(net::makePostRemote(net::kMsgNetworkCategory, net::kNePlayerDead, deadMyself));
+	const auto extra = world.takeKills();
+	CHECK(extra.size() == 4);
+	CHECK(extra[0].attacker == -1 && extra[0].rawAttacker == 0xfd && !extra[0].selfDeath);
+	CHECK(extra[1].attacker == -1 && extra[1].rawAttacker == 0xfe && !extra[1].selfDeath);
+	CHECK(extra[2].attacker == -1 && extra[2].rawAttacker == 0 && !extra[2].selfDeath);
+	CHECK(extra[3].victim == 2 && extra[3].selfDeath);
 
 	net::GhostBlock ghosts;
 	ghosts.present = true;

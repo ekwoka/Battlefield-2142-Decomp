@@ -104,6 +104,15 @@ void HudChat::addKill(const std::string& killer, const std::string& victim, cons
 	push({"\xa7" "1" + line + "\xa7" "0", colorOf(color), 1, false});
 }
 
+bool HudChat::addUnresolvedKill(uint8_t rawAttacker, const std::string& victim)
+{
+	if (rawAttacker != 0xfd && rawAttacker != 0xfe) {
+		return false;
+	}
+	addKill(" ", victim, "HUD_TEXT_COMMANDER_ARTILLERY", rawAttacker == 0xfe, Speaker::Neutral);
+	return true;
+}
+
 std::string HudChat::killWeapon(const world::ObjectTemplate* vehicle, const world::ObjectTemplate* weapon, bool namedGuns)
 {
 	const auto hudName = [](const world::ObjectTemplate* t, const char* key) {

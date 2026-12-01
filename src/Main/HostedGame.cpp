@@ -2604,6 +2604,12 @@ void HostedGame::trackPlayers()
 		}
 		sendToPlaying(eventOf(net::kEvKilledBy, {static_cast<uint32_t>(attacker ? killer : 0), static_cast<uint32_t>(victim),
 			attacker ? 1u : 0u, 0, weapon ? weapon->id() : 0, vehicle ? vehicle->id() : 0, 0, 0, 0, 0, 0, 0}));
+		// 0x005b8424..0x005b8437 -> ServerGameLogic::killPlayer(victim, 1, attacker == NULL)
+		// -> 0x004cd390 sends kNePlayerDead (6, 10) with {int32 victimId, uint8 showMyself, 0, 0, 0}.
+		std::string deadPayload = net::int32Payload(victim);
+		deadPayload.resize(8, '\0');
+		deadPayload[4] = attacker ? '\0' : '\1';
+		sendToPlaying(net::makePostRemote(net::kMsgNetworkCategory, net::kNePlayerDead, deadPayload));
 	}
 	for (const auto& p : m_round->playerList()) {
 		auto seen = m_players.find(p.id);

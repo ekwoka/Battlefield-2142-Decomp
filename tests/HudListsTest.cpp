@@ -166,6 +166,35 @@ TEST(HudLists_KillScoreLine)
 	CHECK(hud.listCell(13, 0, 0) == "You killed Exodus AlexNorton");
 }
 
+// Retail HUD_HUD_KILLEDBY unresolved-killer rules (0x0075a6ba..0x0075a8d3):
+// only raw killer ids 0xfd and 0xfe print a line; 0 and other ids print none.
+TEST(HudLists_UnresolvedKillFeed)
+{
+	hud::HudManager hud = emptyHud();
+	menu::HudChat chat(hud);
+	chat.setLocalizer([](const std::string& key) {
+		if (key == "HUD_HUD_KILLEDBY_KILLS") {
+			return std::string("#PLAYERNAME1# [#WEAPON#] #PLAYERNAME2#");
+		}
+		if (key == "HUD_HUD_KILLEDBY_TEAMKILLS") {
+			return std::string("#PLAYERNAME1# [Teamkills] #PLAYERNAME2#");
+		}
+		if (key == "HUD_TEXT_COMMANDER_ARTILLERY") {
+			return std::string("ORBITAL STRIKE");
+		}
+		return key;
+	});
+	CHECK(!chat.addUnresolvedKill(0, "Alice"));
+	CHECK(!chat.addUnresolvedKill(5, "Alice"));
+	CHECK(chat.chatRows().empty());
+	CHECK(chat.addUnresolvedKill(0xfd, "Alice"));
+	CHECK(chat.addUnresolvedKill(0xfe, "Bob"));
+	chat.update(0.1f);
+	CHECK(chat.chatRows().size() == 2);
+	CHECK(chat.chatRows()[0] == "\xa7" "1  [ORBITAL STRIKE] Alice\xa7" "0");
+	CHECK(chat.chatRows()[1] == "\xa7" "1  [Teamkills] Bob\xa7" "0");
+}
+
 TEST(HudLists_KitMenu)
 {
 	world::ObjectTemplateManager templates;

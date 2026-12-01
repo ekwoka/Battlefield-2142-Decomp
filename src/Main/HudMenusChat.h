@@ -77,6 +77,10 @@ public:
 	// text id or name), coloured as the killer.
 	void addKill(const std::string& killer, const std::string& victim, const std::string& weapon, bool teamKill,
 		Speaker color);
+	// Unresolved-killer kEvKilledBy (0x0075a6ba..0x0075a8d3): only raw killer
+	// ids 0xfd (kills) and 0xfe (teamkills) emit a line (" " +
+	// HUD_TEXT_COMMANDER_ARTILLERY); all other values (including 0) emit none.
+	bool addUnresolvedKill(uint8_t rawAttacker, const std::string& victim);
 	// The kill line's weapon from the KilledBy templates (0x0075a2b8..0x0075a3c6):
 	// a soldier, ladder or parachute "vehicle" names the weapon's
 	// weaponHud.hudName; another vehicle its vehicleHud.hudName, even empty

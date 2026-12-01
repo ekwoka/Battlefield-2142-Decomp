@@ -215,6 +215,12 @@ struct ChatLine {
 
 struct KillReport {
 	int victim = -1, attacker = -1;
+	// Raw killer id byte from kEvKilledBy (0x0050d620), kept even when
+	// !hasAttacker so the HUD can check 0xfd/0xfe (0x0075a6ba..0x0075a8d3).
+	uint8_t rawAttacker = 0;
+	// Set by kNePlayerDead when payload[4] != 0 (0x004b6630 case 10 ->
+	// 0x007518d0 case 8): a no-attacker death prints HUD_HUD_KILLEDBY_MYSELF.
+	bool selfDeath = false;
 	int weapon = -1; // KilledBy: its armor byte (KilledByInfo::armorValue)
 	Vec3f from;
 	// KilledBy's template ids (ObjectTemplate::id()): the killer's vehicle or
