@@ -3683,19 +3683,19 @@ static bool roundOnSegment(const Projectile& q, const physics::Vec3& from, const
 	return t >= 0 && t <= 1;
 }
 
-uint32_t GameWorld::firstRoundHit(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore) const
+const Projectile* GameWorld::firstRoundHit(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore) const
 {
 	const Projectile* nearest = nullptr;
 	float best = 2;
 	for (const Projectile& round : m_projectiles) {
 		float t = 0;
-		if (!round.visual && roundOnSegment(round, from, to, t) && t < best) {
+		if ((!round.visual || round.ghostObject) && roundOnSegment(round, from, to, t) && t < best) {
 			best = t;
 			nearest = &round;
 		}
 	}
 	uint32_t blocking = 0;
-	return nearest && !firstHit(from, from + (to - from) * best, blocking, ignore) ? nearest->serial : 0;
+	return nearest && !firstHit(from, from + (to - from) * best, blocking, ignore) ? nearest : nullptr;
 }
 
 void GameWorld::damageRound(Projectile& round, float amount, uint32_t material)

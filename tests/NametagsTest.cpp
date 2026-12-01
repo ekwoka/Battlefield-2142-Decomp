@@ -325,6 +325,45 @@ TEST(Nametags_VehicleOrderAndFog)
 	CHECK(fogged < plain && plain > 0.9f);
 }
 
+// A joined game's server world as the HUD has it (Nametags::setWorld).
+struct JoinedHud : host::HudWorld {
+	std::vector<PlayerInfo> players;
+	std::vector<SquadRequest> requests;
+	std::vector<int> reported;
+	bool joined() const override { return true; }
+	std::vector<int> squadReportedPlayers() const override { return reported; }
+	int localPlayer() const override { return 0; }
+	bool playerInfo(int player, PlayerInfo& out) const override
+	{
+		for (const PlayerInfo& p : players) {
+			if (p.id == player) {
+				out = p;
+				return true;
+			}
+		}
+		return false;
+	}
+	std::vector<PlayerInfo> playerList() const override { return players; }
+	Scores scores(int) const override { return {}; }
+	float tickets(int) const override { return 0; }
+	int commander(int) const override { return 0; }
+	std::vector<ControlPointInfo> controlPointList() const override { return {}; }
+	std::vector<int> spawnablePoints(int) const override { return {}; }
+	int spawnChoice(int) const override { return -1; }
+	std::vector<VehicleInfo> vehicleList() const override { return {}; }
+	std::vector<int> vehicleOccupants(uint32_t) const override { return {}; }
+	float hitPoints(uint32_t) const override { return 100; }
+	float objectHealth(uint32_t) const override { return 1; }
+	bool squadOrder(int, int, bool, SquadOrder&) const override { return false; }
+	int squadOrderState(int, int) const override { return 0; }
+	std::vector<SquadRequest> squadRequests(int) const override { return requests; }
+	const world::Object* soldier() const override { return nullptr; }
+	const world::Object* vehicle() const override { return nullptr; }
+	float health() const override { return 1; }
+	Weapon heldWeapon() const override { return {}; }
+	Weapon seatGroupWeapon(int) const override { return {}; }
+};
+
 // A joined game's tags (Nametags::setWorld): the players and the
 // commander's requests come from the HUD's world (the server's), not the
 // client's round, which has none.
@@ -352,44 +391,7 @@ TEST(Nametags_JoinedWorld)
 	const uint32_t ordinaryBody = objects.create(soldierTemplate, {2, 0, 15})->id();
 	const uint32_t trackerBody = objects.create(soldierTemplate, {0, 0, -10})->id();
 	const uint32_t assaultKit = objects.create(kitTemplate, {0, 0, 0})->id();
-	// The server's world as the HUD has it.
-	struct Joined : host::HudWorld {
-		std::vector<PlayerInfo> players;
-		std::vector<SquadRequest> requests;
-		std::vector<int> reported;
-		bool joined() const override { return true; }
-		std::vector<int> squadReportedPlayers() const override { return reported; }
-		int localPlayer() const override { return 0; }
-		bool playerInfo(int player, PlayerInfo& out) const override
-		{
-			for (const PlayerInfo& p : players) {
-				if (p.id == player) {
-					out = p;
-					return true;
-				}
-			}
-			return false;
-		}
-		std::vector<PlayerInfo> playerList() const override { return players; }
-		Scores scores(int) const override { return {}; }
-		float tickets(int) const override { return 0; }
-		int commander(int) const override { return 0; }
-		std::vector<ControlPointInfo> controlPointList() const override { return {}; }
-		std::vector<int> spawnablePoints(int) const override { return {}; }
-		int spawnChoice(int) const override { return -1; }
-		std::vector<VehicleInfo> vehicleList() const override { return {}; }
-		std::vector<int> vehicleOccupants(uint32_t) const override { return {}; }
-		float hitPoints(uint32_t) const override { return 100; }
-		float objectHealth(uint32_t) const override { return 1; }
-		bool squadOrder(int, int, bool, SquadOrder&) const override { return false; }
-		int squadOrderState(int, int) const override { return 0; }
-		std::vector<SquadRequest> squadRequests(int) const override { return requests; }
-		const world::Object* soldier() const override { return nullptr; }
-		const world::Object* vehicle() const override { return nullptr; }
-		float health() const override { return 1; }
-		Weapon heldWeapon() const override { return {}; }
-		Weapon seatGroupWeapon(int) const override { return {}; }
-	} joined;
+	JoinedHud joined; // the server's world as the HUD has it
 	game::GameWorld::PlayerInfo me;
 	me.id = 0;
 	me.team = 1;
@@ -593,6 +595,68 @@ TEST(Nametags_JoinedWorld)
 	joined.reported.clear();
 	quads = tags.frame(round, objects, view, 1 / 30.0f);
 	CHECK(diamond() == nullptr && !hasTexture(quads, "assault-kit.dds"));
+}
+
+// A joined client's mine: the server's round is a ghost object (with a
+// visual round following it, GameWorld::launchRemoteProjectile) whose tag
+// the object pass draws once; the crosshair ray meets the round and the
+// tag fades as an aimed-at one (0x100f0d30: range 9999).
+TEST(Nametags_JoinedMineAimedAt)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	io::FileManager files;
+	files.setRootPath(gameDir);
+	files.addSearchPath("mods/bf2142");
+	CHECK(files.mountArchive("Fonts_client.zip", "Fonts"));
+	world::ObjectTemplateManager templates;
+	world::ObjectTemplate* soldierTemplate = templates.create("Soldier", "pac_light_soldier");
+	world::ObjectTemplate* mineTemplate = templates.create("GenericProjectile", "Unl_Mine_EMP_Projectile");
+	for (const auto& [key, value] : std::vector<std::pair<std::string, std::string>> {{"Nametag.3dMapIcon", "9"},
+			 {"Nametag.showItem", "1"}, {"Nametag.showDistance", "1"}, {"Nametag.show3dIcon", "1"},
+			 {"Nametag.teamSpecific", "1"}, {"Nametag.maxDistance", "40"}, {"Nametag.useBoundingRadius", "0"},
+			 {"armor.hitPoints", "1000"}, {"armor.maxHitPoints", "10000"}}) {
+		mineTemplate->settings()[key] = value;
+	}
+	world::ObjectManager objects;
+	game::GameWorld round(templates, objects);
+	round.startRound();
+	JoinedHud joined;
+	game::GameWorld::PlayerInfo me;
+	me.id = 0;
+	me.team = 1;
+	me.alive = true;
+	me.soldier = objects.create(soldierTemplate, {0, 0, 0})->id();
+	me.name = "Me";
+	joined.players = {me};
+	world::Object* mine = objects.create(mineTemplate, {0, 1.7f, 5.5f});
+	mine->setTeam(1);
+	round.launchRemoteProjectile(mine->id(), mineTemplate->name(), {0, 1.7f, 5.5f}, {0, 0, 0});
+	nametags::IconRegistry icons;
+	icons.icons[0x50 + 9] = {"mine.dds", 0, 0, 1, 1, 16, 16};
+	nametags::Nametags tags(files);
+	tags.setIcons(&icons);
+	tags.setWorld(&joined);
+	// Each frame casts the ray (0.5 s); the mine's alpha, -1 when not drawn once.
+	const auto mineAlpha = [&](float pitch) {
+		nametags::Nametags::View view;
+		view.position = {0, 1.7f, 0};
+		view.pitch = pitch;
+		float alpha = -1;
+		int count = 0;
+		for (const hud::HudQuad& q : tags.frame(round, objects, view, 0.5f)) {
+			if (q.texture == "mine.dds") {
+				alpha = q.color[3];
+				++count;
+			}
+		}
+		return count == 1 ? alpha : -1;
+	};
+	CHECK(std::fabs(mineAlpha(0) - (1 - 5.0f / 9999) * (1 - 5.5f / 1200)) < 1e-4f);
+	// 0.3 rad up the ray passes 1.6 m over it: maxDistance's fade again.
+	CHECK(std::fabs(mineAlpha(0.3f) - (1 - 5.0f / 40) * (1 - 5.5f / 1200)) < 1e-4f);
 }
 
 // An object tag's refresh (0x100f40d0): below healthActivationLevel (the

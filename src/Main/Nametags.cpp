@@ -876,8 +876,10 @@ std::vector<hud::HudQuad> Nametags::frame(game::GameWorld& world, const world::O
 		// object tags' aimed-at test (0x100f0d30).
 		const physics::Vec3 end = eyeP + physics::Vec3 {forward.x, forward.y, forward.z} * m_settings.playerCullFar;
 		const uint32_t own = me.vehicle ? me.vehicle : me.soldier;
-		const uint32_t round = world.firstRoundHit(eyeP, end, own);
-		m_crosshairObject = round ? kRoundTagKey | round : world.firstObjectHit(eyeP, end, own);
+		// A joined client's server rounds are tagged as their ghost objects.
+		const game::Projectile* round = world.firstRoundHit(eyeP, end, own);
+		m_crosshairObject = !round ? world.firstObjectHit(eyeP, end, own)
+			: round->ghostObject ? round->ghostObject : kRoundTagKey | round->serial;
 		float best = m_settings.playerCullFar;
 		for (const auto& p : players) {
 			if (p.id == me.id || !p.alive) {

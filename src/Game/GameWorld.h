@@ -2910,11 +2910,12 @@ public:
 		uint32_t object = 0;
 		return firstHit(from, to, object, ignore) ? object : 0;
 	}
-	// The armoured round (its serial) the segment meets before any object
-	// or the terrain, passing through `ignore`'s body; 0 for none. Rounds
-	// are objects to the original's scene ray (C4, mines: their collision
-	// meshes); the rewrite's are roundOnSegment's spheres.
-	uint32_t firstRoundHit(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore) const;
+	// The armoured round the segment meets before any object or the
+	// terrain, passing through `ignore`'s body; nullptr for none. Rounds are
+	// objects to the original's scene ray (C4, mines: their collision
+	// meshes); the rewrite's are roundOnSegment's spheres. A joined client's
+	// copies of the server's rounds (ghostObject) count, its own visual ones not.
+	const Projectile* firstRoundHit(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore) const;
 	uint32_t titanOf(int team) const;     // 0 without one
 	// The commander's move order (Commander.moveTitan, the order event's
 	// server side 0x0050f1f0 -> 0x005abba0): the point must leave the Titan
