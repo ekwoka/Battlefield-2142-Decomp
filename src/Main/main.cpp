@@ -1145,6 +1145,7 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 				// 0x0077dc72 / 0x0077dd04 construct 32x32 on both maps.
 				point.position.x, point.position.z, 32};
 			flag.upright = true; // 0x0077c610 nets the map's turn out; the flag never sets an angle (+0x28)
+			flag.label = point.name;
 			markers.push_back(flag);
 		}
 	}
@@ -1153,18 +1154,12 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	// map path and their live group position.
 	if (spawning && !world.joined()) {
 		const auto groups = round.humanSpawnGroups(me.team, me.id);
-		const auto titans = round.titans();
 		for (const main::SpawnGroupMarker& mapped : main::spawnGroupMarkers(groups, chosen)) {
-			const auto found = std::find_if(groups.begin(), groups.end(), [&mapped](const auto& group) { return group.id == mapped.id; });
-			if (found == groups.end()) continue;
-			const game::GameWorld::SpawnGroupInfo& group = *found;
-			const std::string label = main::spawnGroupLabel(group, controlPoints, titans, round.objects(), g_localize);
 			hud::HudManager::MapMarker spawn {std::string("Ingame/Minimap/Icons/")
 					+ (mapped.selected ? "spawn_Selected" : "spawn_UnSelected")
 					+ (mapped.active ? ".dds" : "Inactive.dds"),
 				mapped.x, mapped.z, hud::HudManager::kSpawnMarkerSize};
 			spawn.id = mapped.id;
-			spawn.label = std::move(label);
 			spawnMarkers.push_back(std::move(spawn));
 		}
 	}
@@ -1177,7 +1172,6 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			hud::HudManager::MapMarker spawn {main::joinedSpawnGroupTexture(mapped),
 				mapped.x, mapped.z, hud::HudManager::kSpawnMarkerSize};
 			spawn.id = mapped.id;
-			spawn.label = mapped.ownSquad ? "HUD_TEXT_MENU_SPAWN_PLAYER_SL" : "Spawn " + std::to_string(mapped.id);
 			spawnMarkers.push_back(std::move(spawn));
 		}
 	}
@@ -1189,7 +1183,6 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			hud::HudManager::MapMarker spawn {style.texture,
 				beacon->position().x, beacon->position().z, hud::HudManager::kSpawnMarkerSize};
 			spawn.id = kMarkerBeacon;
-			spawn.label = style.label;
 			spawnMarkers.push_back(spawn);
 		}
 	}
@@ -1206,7 +1199,6 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			hud::HudManager::MapMarker spawn {style.texture, player.position.x,
 				player.position.z, hud::HudManager::kSpawnMarkerSize};
 			spawn.id = kMarkerLeader;
-			spawn.label = style.label;
 			spawnMarkers.push_back(spawn);
 			break;
 		}

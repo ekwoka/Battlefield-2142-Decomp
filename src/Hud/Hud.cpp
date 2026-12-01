@@ -1991,7 +1991,6 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 	// The size update (0x0078fd8e) waits for the turn to settle at north.
 	const bool commander = number("CommanderShow") != 0;
 	const bool full = (number("MapFullSize") != 0 || commander) && m_mapTurn == 0;
-	const bool spawning = number("SpawnShow") != 0;
 	const float* pos = full ? node.maxiPos : node.miniPos;
 	const float* size = full ? node.maxiSize : node.miniSize;
 	// The commander screen's map at setCommanderPos/Size (-300/-300,
@@ -2121,8 +2120,6 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 		}
 	}
 	m_mapView = {true, nx, ny, nx + nw, ny + nh, mapX, mapY, mapW, mapH, mapTurn, m_frameNumber};
-	std::vector<Hit> labelRects;
-	std::vector<HudQuad> tooltips; // drawn last, over the later markers' icons
 	// A world point on the screen: on the map, then turned with it about the node's centre.
 	const auto screenPoint = [&](float x, float z, float& sx, float& sy) {
 		sx = mapX + (x - m_mapOrigin[0]) / m_mapSize[0] * mapW;
@@ -2207,59 +2204,56 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 			continue;
 		}
 		out.push_back(q);
-		// The retail deployment map draws the spawn points as bare icons, no
-		// text. The name is the port's addition to tell the points apart, so
-		// it shows only under the pointer (a tooltip), not beside every icon.
-		const bool hovered = m_pointer[0] >= x0 && m_pointer[0] <= x0 + side && m_pointer[1] >= y0 && m_pointer[1] <= y0 + tall;
-		if (!marker.label.empty() && spawning && hovered) {
-			std::string label = marker.label;
-			if (m_localize) {
-				const std::string localized = m_localize(label);
-				if (localized != label) {
-					label = localized;
-				}
-			}
-			label = spawnLabelText(std::move(label));
-			const std::string fontPath = "Fonts/hudFontLocalBold_9.dif";
-			if (const HudFont* f = font(fontPath)) {
-				const float textWidth = f->width(label);
-				float labelX = x0 + side + 3;
-				if (labelX + textWidth > nx + nw - 2) {
-					labelX = x0 - textWidth - 3;
-				}
-				if (textWidth <= nw - 4) {
-					labelX = std::clamp(labelX, nx + 2, nx + nw - textWidth - 2);
-				}
-				const float lastLabelY = std::max(ny + 1, ny + nh - f->lineHeight - 1);
-				float labelY = std::clamp(sy - f->lineHeight * 0.5f, ny + 1, lastLabelY);
-				// Titan bases can have several spawn choices at one map point.
-				// Stack their names so each stays readable and independently clickable.
-				for (size_t attempt = 0; attempt <= labelRects.size(); ++attempt) {
-					const auto collision = std::find_if(labelRects.begin(), labelRects.end(), [&](const Hit& r) {
-						return labelX < r.x1 + 2 && labelX + textWidth + 2 > r.x0
-							&& labelY < r.y1 + 2 && labelY + f->lineHeight + 2 > r.y0;
-					});
-					if (collision == labelRects.end()) break;
-					labelY = collision->y1 + 2;
-					if (labelY > lastLabelY) labelY = ny + 1;
-				}
-				labelRects.push_back({labelX, labelY, labelX + textWidth, labelY + f->lineHeight, marker.id});
-				const float shadow[4] = {0, 0, 0, alpha};
-				const float text[4] = {1, 1, 1, alpha};
-				std::vector<HudQuad> labelQuads;
-				drawString(fontPath, label, labelX + 1, labelY + 1, 0, 0, shadow, labelQuads);
-				drawString(fontPath, label, labelX, labelY, 0, 0, text, labelQuads);
-				for (HudQuad& glyph : labelQuads) {
-					if (clipTo(glyph, nx, ny, nx + nw, ny + nh)) tooltips.push_back(std::move(glyph));
-				}
-			}
-		}
 		if (marker.id >= 0) {
 			m_mapHits.push_back({std::max(x0, nx), std::max(y0, ny), std::min(x0 + side, nx + nw),
 				std::min(y0 + tall, ny + nh), marker.id});
 		}
 	}
-	out.insert(out.end(), tooltips.begin(), tooltips.end());
+	// The control points' names (Bf2MenuMapNode 0x0078bd00, map layer 0x29,
+	// drawn after the other layers). The layer is on in every preset the map
+	// loads (0x00780310 / 0x00780940) except while playing at zoom index 0
+	// (the slot 0x104 bitset is [mode][zoom], 0x0077f680; the constructor
+	// 0x00784cf0 clears 0x29 from each preset's first slot). Each name is a
+	// 100 x 10 box at the point plus (-50, +5) (0x43af0000 / 0x43988000 from
+	// centred HUD space), centred in it, in setCPFont's font and
+	// setCPFontColor's colour (map +0xd1c, default white) at MenuMapIconAlpha;
+	// the authored alpha is never read. One pass over the names already
+	// placed (0x007814f0): within 80 x 10 of one, moved to its y + 10 when
+	// at least 1 below it, else to its y - 10. Cut to the screen, not the map,
+	// except while playing: slot 0x10c (0x0077a450) then puts the map's alpha
+	// mask (+0x9cc) on them, which the node rect stands in for as for the icons.
+	const std::string cpFont = string("HudBuilder.CPFont");
+	if ((!playing || m_mapZoomIndex >= 1) && !cpFont.empty()) {
+		const auto authored = m_settings.find("HudBuilder.setCPFontColor");
+		float color[4] = {1, 1, 1, alpha * std::clamp(number("MenuMapIconAlpha"), 0.0f, 1.0f)};
+		if (authored != m_settings.end()) {
+			// shortcut: Remaster's "23 232 0" draws green in retail (screenshot), so channels above 1 read as
+			// 0..255; the renderer's own conversion isn't traced (RendDX9), trace it if another colour disagrees.
+			const auto& c = authored->second;
+			const float scale = std::max({c[0], c[1], c[2]}) > 1 ? 1.0f / 255.0f : 1.0f;
+			for (int i = 0; i < 3; ++i) color[i] = std::clamp(c[i] * scale, 0.0f, 1.0f);
+		}
+		std::vector<std::array<float, 2>> placed;
+		for (const MapMarker& marker : m_mapMarkers) {
+			if (marker.label.empty()) continue;
+			float sx, sy;
+			screenPoint(marker.x, marker.z, sx, sy);
+			float x = sx - 50, y = sy + 5;
+			for (const auto& p : placed) {
+				if (std::abs(x - p[0]) < 80 && std::abs(y - p[1]) < 10) {
+					y = y - p[1] >= 1 ? p[1] + 10 : p[1] - 10;
+				}
+			}
+			placed.push_back({x, y});
+			std::string name = m_localize ? m_localize(marker.label) : marker.label;
+			std::vector<HudQuad> glyphs;
+			drawString(cpFont, name, x, y, 100, 2, color, glyphs);
+			for (HudQuad& glyph : glyphs) {
+				const bool kept = playing ? clipTo(glyph, nx, ny, nx + nw, ny + nh) : clipTo(glyph, 0, 0, 800, 600);
+				if (kept) out.push_back(std::move(glyph));
+			}
+		}
+	}
 	if (m_satelliteSweep && number("CommanderShow") != 0) {
 		// 0x00779250 / 0x0077d8e0: a 150 m strip travels east until its
 		// trailing edge reaches the map's far side. It extends 30 m past

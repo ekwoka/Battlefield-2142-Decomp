@@ -1770,12 +1770,16 @@ TEST(Hud_TitanSpawnIsToldFromItsBasePoint)
 	CHECK(hud::titanSpawnLabel("EU Titan", "CP_BS_USBASE") == "EU Titan");
 }
 
-TEST(Hud_DeploymentMarkerNameShowsOnlyUnderThePointer)
+// The control points' names (BF2142.exe 0x0078bd00, map layer 0x29): every
+// named flag's name in setCPFont / setCPFontColor, a 100 x 10 box at the
+// point plus (-50, +5), text centred; a close second name steps 10 down; no
+// names on the playing minimap at zoom index 0; no name tooltip on spawns.
+TEST(Hud_ControlPointNamesFollowRetailLayer)
 {
 	const std::string font = "header\r\n2\r\ntest\r\n128\r\n64\r\n13.000000\r\nglyphs\r\n1\r\n"
 		"65\t0.125000\t4.250000\t0.025000\t2\t44\t16\t49\t25\r\nkerning\r\n0\r\n";
 	hud::HudManager manager([&font](const std::string& path, std::string& text) {
-		if (path.find("hudfontlocalbold_9.dif") == std::string::npos) {
+		if (path.find("cpfont.dif") == std::string::npos) {
 			return false;
 		}
 		text = font;
@@ -1785,40 +1789,54 @@ TEST(Hud_DeploymentMarkerNameShowsOnlyUnderThePointer)
 	hud::registerHudConsoleMethods(console, manager);
 	std::string out;
 	for (const char* line : {"hudBuilder.createMapNode Global Map", "hudBuilder.setMaxiPos -256/-256",
-			 "hudBuilder.setMaxiSize 512/512"}) {
+			 "hudBuilder.setMaxiSize 512/512", "hudBuilder.setMiniPos -73/-73", "hudBuilder.setMiniSize 146/146",
+			 "hudBuilder.setCPFont \"Fonts/cpfont.dif\"", "hudBuilder.setCPFontColor 23 232 0 1"}) {
 		console.execute(line, out);
 	}
 	manager.setMap("map.dds", 0, 0, 512, 512);
 	manager.set("MapFullSize", 1);
-	manager.set("SpawnShow", 1);
-	hud::HudManager::MapMarker spawn {"spawn.dds", 256, 256, 32};
+	hud::HudManager::MapMarker a {"flag.dds", 256, 256, 32};
+	a.label = "A";
+	hud::HudManager::MapMarker b = a; // 4 m off: inside the 80 x 10 overlap
+	b.x = 260;
+	b.z = 252;
+	hud::HudManager::MapMarker spawn {"spawn.dds", 100, 100, 16};
 	spawn.id = 3;
-	spawn.label = "A";
-	manager.setMapMarkers({spawn});
-	const auto hasText = [](const std::vector<hud::HudQuad>& quads) {
-		return std::any_of(quads.begin(), quads.end(), [](const hud::HudQuad& q) {
-			return q.texture.find("/hudfontlocalbold_9.dds") != std::string::npos;
-		});
-	};
-	// Retail draws the spawn points as bare icons: no name until the pointer is on one.
-	CHECK(!hasText(manager.frame(0)));
-	manager.setPointer(420, 300); // beside the icon, not on it
-	CHECK(!hasText(manager.frame(0)));
-	manager.setPointer(400, 300);
-	CHECK(hasText(manager.frame(0)));
-	CHECK(manager.mapMarkerAt(400, 300) == 3);
-	manager.setPointer(-1, -1);
-	manager.frame(0);
-	CHECK(manager.mapMarkerAt(420, 300) == -1); // the name is no click target
-	// A long fallback/localized name must not paint over the kit panel.
-	spawn.label = std::string(400, 'A');
-	manager.setMapMarkers({spawn});
-	manager.setPointer(400, 300);
-	for (const auto& q : manager.frame(0)) {
-		if (q.texture.find("/hudfontlocalbold_9.dds") != std::string::npos) {
-			CHECK(q.x0 >= 144 && q.x1 <= 656 && q.y0 >= 44 && q.y1 <= 556);
+	manager.setMapMarkers({a, b, spawn});
+	const auto names = [&] {
+		std::vector<hud::HudQuad> glyphs;
+		for (const auto& q : manager.frame(0)) {
+			const bool seen = std::any_of(glyphs.begin(), glyphs.end(), [&q](const hud::HudQuad& g) { return g.x0 == q.x0 && g.y0 == q.y0; });
+			if (q.texture.find("cpfont.dds") != std::string::npos && !seen) glyphs.push_back(q); // the test's map node draws twice
 		}
+		return glyphs;
+	};
+	auto glyphs = names();
+	CHECK(glyphs.size() == 2);
+	if (glyphs.size() == 2) {
+		// Point (400, 300); glyph 14 wide centred in [350, 450]; top at y + 5 + the glyph's top.
+		CHECK(std::abs((glyphs[0].x0 + glyphs[0].x1) * 0.5f - 400) <= 1);
+		CHECK(std::abs(glyphs[1].y0 - glyphs[0].y0 - 10) < 0.01f); // 4 px lower, so onto the first + 10
+		CHECK(std::abs(glyphs[0].color[0] - 23 / 255.0f) < 0.001f && std::abs(glyphs[0].color[1] - 232 / 255.0f) < 0.001f);
 	}
+	manager.setPointer(400 - 256 + 100, 300 + 256 - 100); // on the spawn icon: no tooltip text
+	CHECK(names().size() == 2);
+	// The playing minimap: names at zoom index 1, none at 0.
+	manager.set("MapFullSize", 0);
+	manager.setMapFocus(256, 256);
+	manager.setMapZoom(1);
+	hud::HudManager::MapMarker far = a; // well off the 146 px minimap
+	far.x = 480;
+	far.z = 480;
+	manager.setMapMarkers({a, b, far});
+	for (int i = 0; i < 20; ++i) manager.frame(0.5f); // the rect eases to the minimap
+	glyphs = names();
+	CHECK(glyphs.size() == 2); // the far name is cut away with the node
+	for (const auto& q : glyphs) {
+		CHECK(q.x0 >= 327 && q.x1 <= 473 && q.y0 >= 227 && q.y1 <= 373);
+	}
+	manager.setMapZoom(0);
+	CHECK(names().empty());
 }
 
 // Non-English text (coverage-7 P8; BF2142.exe 0x00405360): the strings in
