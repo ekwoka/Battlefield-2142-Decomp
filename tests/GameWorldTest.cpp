@@ -2586,7 +2586,8 @@ TEST(GameWorld_MinesFriendlyFireAndTriggerTypes)
 // MagneticBait child, a TTMagnet TargetObject): a magnet seeker takes the
 // bait as it takes a vehicle's MagneticObject; overrideArmingSpeed arms it
 // though the bait lies still, so it flies at maxSpeed (0x005ecb30,
-// 0x005b3e60) and goes off at the bait. With switchPlayerOnLock the lock
+// 0x005b3e60) and swings over the bait without going off (the two share a
+// collision group bit, so they never collide). With switchPlayerOnLock the lock
 // makes the mine the bait thrower's (0x005b3e60 -> 0x0058e420).
 TEST(GameWorld_MotionMineBait)
 {
@@ -2634,11 +2635,16 @@ TEST(GameWorld_MotionMineBait)
 		Range range;
 		setUp(range, false);
 		bool locked = false;
+		float closest = 1e9f;
 		for (int i = 0; i < 90 && mineOf(range); ++i) {
 			range.world->tick(1 / 30.0f);
-			locked = locked || (mineOf(range) && mineOf(range)->lockedBait != 0);
+			if (const game::Projectile* m = mineOf(range)) {
+				locked = locked || m->lockedBait != 0;
+				closest = std::min(closest, std::sqrt(physics::lengthSquared(m->position - physics::Vec3 {0, 3, 10})));
+			}
 		}
-		CHECK(locked && !mineOf(range)); // it chased the still bait and went off there
+		CHECK(locked && closest < 1); // it chased the still bait over it
+		CHECK(mineOf(range) != nullptr); // and is still about
 	}
 	{
 		Range range;
@@ -8857,7 +8863,8 @@ TEST(GameWorld_MinesArmBeforeTheyTrigger)
 
 // detonation.detonateDistanceToTarget (0x005e9f60, the IFV's mine 3): a
 // magnet round goes off as soon as its target lies nearer than that at a
-// trigger test, short of it.
+// trigger test, short of it. Without one it never goes off at the bait (the
+// two never collide; GameWorld_MotionMineBait).
 TEST(GameWorld_ProximityFuseOnTheTarget)
 {
 	for (const bool fused : {false, true}) {
@@ -8891,6 +8898,7 @@ TEST(GameWorld_ProximityFuseOnTheTarget)
 		CHECK(range.world->launchProjectile("ifv_mine", {0, 3, 0}, {0, 0, 0}, range.world->localPlayer()));
 		CHECK(range.world->launchProjectile("bait_stationary", {0, 3, 10}, {0, 0, 0}, bot));
 		float last = -1;
+		bool wentOff = false;
 		for (int i = 0; i < 300; ++i) {
 			const game::Projectile* round = nullptr;
 			for (const auto& p : range.world->projectiles()) {
@@ -8899,13 +8907,14 @@ TEST(GameWorld_ProximityFuseOnTheTarget)
 				}
 			}
 			if (!round) {
+				wentOff = true;
 				break;
 			}
 			last = 10 - round->position.z;
 			range.world->tick(1 / 30.0f);
 		}
-		std::fprintf(stderr, "  %s: went off %.2f m short of the bait\n", fused ? "fused" : "contact", last);
-		CHECK(fused ? last > 1.5f && last < 3.2f : last >= 0 && last < 1.5f);
+		std::fprintf(stderr, "  %s: %s %.2f m short of the bait\n", fused ? "fused" : "unfused", wentOff ? "went off" : "still flying", last);
+		CHECK(fused ? wentOff && last > 1.5f && last < 3.2f : !wentOff);
 	}
 }
 

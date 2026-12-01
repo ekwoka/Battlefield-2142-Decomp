@@ -4381,13 +4381,11 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 			}
 		}
 		if (bait) {
-			// Its collision with the bait's own mesh sets it off (gameLogic
-			// slot 0xf8); here within half a metre of the round.
-			if (physics::lengthSquared(aim - p.position) < 0.25f) {
-				detonateHit(p, p.position, {0, 1, 0}, 0);
-				p.alive = false;
-				return;
-			}
+			// Reaching the bait doesn't set it off: the mine (groups 0x38,
+			// 0x00621b30) and the bait (8) share a bit, which the Mesh and
+			// RotationalPoint passes skip (0x006dc90f, 0x006dc640), so the
+			// two never collide. It swings over the bait until the bait's
+			// pulse.
 			if (followActive(p)) {
 				// overrideArmingSpeed: the row 0x005009ed, executor 0x00500aab.
 				followMagnet(p, aim, bait->velocity, seconds, integer(*baitTarget, "overrideArmingSpeed", 0) != 0);
