@@ -191,7 +191,7 @@ struct LevelRenderer::FpsText {
 	bool loaded = false;
 	uint64_t lastNs = 0;
 	double milliseconds = 0;
-	std::array<float, 120> history {}; // BF2142_PERF_OVERLAY's graph: the last frames' ms, oldest at `next`
+	std::array<float, 160> history {}; // BF2142_PERF_OVERLAY's graph: the last frames' ms, oldest at `next`
 	size_t next = 0;
 	std::array<std::string, 2> gpu; // BF2142_PERF_OVERLAY's device name and API + driver, read once
 };
@@ -2922,16 +2922,15 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 		}
 #endif
 	}
-	std::array<std::string, 4> lines;
+	std::array<std::string, 3> lines;
 	std::snprintf(line, sizeof(line), "%.1f ms %.0f fps max %.1f", mean, mean > 0 ? 1000.0 / mean : 0.0, worst);
 	lines[0] = line;
-	std::snprintf(line, sizeof(line), "%dx%d %.0f Hz", width, height, static_cast<double>(hz));
-	lines[1] = line;
+	std::snprintf(line, sizeof(line), "%dx%d %.0f Hz  ", width, height, static_cast<double>(hz));
+	lines[1] = line + fps.gpu[1];
 	lines[2] = fps.gpu[0];
-	lines[3] = fps.gpu[1];
 	// One HUD pixel a frame, 0 .. 50 ms high, guides at 16.7 and 33.3 ms (60 and 30 fps).
-	const float left = 6, graphWidth = static_cast<float>(n), lineHeight = 14,
-				graphTop = top + lineHeight * static_cast<float>(lines.size()) + 2, graphHeight = 40,
+	const float left = 6, graphWidth = static_cast<float>(n), lineHeight = 12,
+				graphTop = top + lineHeight * static_cast<float>(lines.size()) + 2, graphHeight = 30,
 				scale = graphHeight / 50.0f;
 	const float bottom = graphTop + graphHeight;
 	float right = left + graphWidth;
