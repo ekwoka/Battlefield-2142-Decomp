@@ -193,6 +193,7 @@ struct LevelRenderer::FpsText {
 	double milliseconds = 0;
 	std::array<float, 120> history {}; // BF2142_PERF_OVERLAY's graph: the last frames' ms, oldest at `next`
 	size_t next = 0;
+	std::array<std::string, 2> gpu; // BF2142_PERF_OVERLAY's device name and API + driver, read once
 };
 
 namespace {
@@ -2845,7 +2846,8 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 		return;
 	}
 	const hud::HudFont& font = *fps.font;
-	const auto text = [&](const char* line, float x, float y) {
+	// Draws `line` at x, y (or only measures it) and returns where it ends.
+	const auto text = [&](const char* line, float x, float y, bool draw = true) {
 		for (const char* c = line; *c; ++c) {
 			const hud::Glyph* glyph = font.glyph(static_cast<unsigned char>(*c));
 			if (!glyph) {
@@ -2862,9 +2864,12 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 			q.u1 = static_cast<float>(glyph->x1) / static_cast<float>(font.textureWidth);
 			q.v1 = static_cast<float>(glyph->y1) / static_cast<float>(font.textureHeight);
 			q.color[0] = q.color[1] = q.color[2] = q.color[3] = 1;
-			quads.push_back(q);
+			if (draw) {
+				quads.push_back(q);
+			}
 			x += glyph->advance();
 		}
+		return x;
 	};
 	const auto box = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
 		hud::HudQuad q {};
@@ -2901,14 +2906,42 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 		worst = std::max(worst, static_cast<double>(ms));
 	}
 	const double mean = sum / static_cast<double>(n);
-	// One HUD pixel a frame, 0 .. 50 ms high, guides at 16.7 and 33.3 ms (60 and 30 fps).
-	const float left = 6, graphWidth = static_cast<float>(n), graphTop = top + 30, graphHeight = 40, scale = graphHeight / 50.0f;
-	const float bottom = graphTop + graphHeight;
-	box(left - 3, top - 3, left + graphWidth + 3, bottom + 3, 0, 0, 0, 0.45f);
+	if (fps.gpu[0].empty()) {
+		SDL_GPUDevice* device = m_gpu.device();
+		const char* api = SDL_GetGPUDeviceDriver(device);
+		fps.gpu[0] = "unknown GPU";
+		fps.gpu[1] = api ? api : "";
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+		const SDL_PropertiesID props = SDL_GetGPUDeviceProperties(device);
+		if (const char* name = SDL_GetStringProperty(props, SDL_PROP_GPU_DEVICE_NAME_STRING, nullptr); name && *name) {
+			fps.gpu[0] = name;
+		}
+		if (const char* version = SDL_GetStringProperty(props, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, nullptr);
+			version && *version) {
+			fps.gpu[1] += std::string(" ") + version;
+		}
+#endif
+	}
+	std::array<std::string, 4> lines;
 	std::snprintf(line, sizeof(line), "%.1f ms %.0f fps max %.1f", mean, mean > 0 ? 1000.0 / mean : 0.0, worst);
-	text(line, left, top);
+	lines[0] = line;
 	std::snprintf(line, sizeof(line), "%dx%d %.0f Hz", width, height, static_cast<double>(hz));
-	text(line, left, top + 14);
+	lines[1] = line;
+	lines[2] = fps.gpu[0];
+	lines[3] = fps.gpu[1];
+	// One HUD pixel a frame, 0 .. 50 ms high, guides at 16.7 and 33.3 ms (60 and 30 fps).
+	const float left = 6, graphWidth = static_cast<float>(n), lineHeight = 14,
+				graphTop = top + lineHeight * static_cast<float>(lines.size()) + 2, graphHeight = 40,
+				scale = graphHeight / 50.0f;
+	const float bottom = graphTop + graphHeight;
+	float right = left + graphWidth;
+	for (const std::string& l : lines) {
+		right = std::max(right, text(l.c_str(), left, 0, false));
+	}
+	box(left - 3, top - 3, right + 3, bottom + 3, 0, 0, 0, 0.45f);
+	for (size_t i = 0; i < lines.size(); ++i) {
+		text(lines[i].c_str(), left, top + lineHeight * static_cast<float>(i));
+	}
 	for (float ms : {1000.0f / 60.0f, 1000.0f / 30.0f}) {
 		box(left, bottom - ms * scale, left + graphWidth, bottom - ms * scale + 0.5f, 1, 1, 1, 0.3f);
 	}
