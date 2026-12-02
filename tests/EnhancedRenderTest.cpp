@@ -13,7 +13,9 @@
 #include "Geometry/GeometryTemplateManager.h"
 #include "Hud/Hud.h"
 #include "IO/File/FileManager.h"
+#include "Effects/Effects.h"
 #include "Render/LevelRenderer.h"
+#include "Scene/EffectSettings.h"
 #include "Scene/EnhancedSettings.h"
 #include "Scene/PostProductionSettings.h"
 #include "Terrain/Heightmap.h"
@@ -519,4 +521,117 @@ TEST(EnhancedRender_ParticleLightFallsOffToItsRange)
 	CHECK(enhanced::particleLightFalloff(100, 10) == 0.0f);
 	CHECK(enhanced::particleLightFalloff(400, 10) == 0.0f);
 	CHECK(enhanced::particleLightFalloff(0, 0) == 0.0f); // a light without reach
+}
+
+// Decals.fx draws every pass with CullMode CW (Direct3D's clockwise front
+// faces culled), so a decal shows only on the side it faces: the scorch on
+// a vehicle's hull isn't seen from the seat inside it. Native drew both
+// sides. A decal clipped to a surface (the hull path) in front of the camera:
+// facing it, drawn; facing away, nothing.
+TEST(EnhancedRender_DecalsShowOnlyTheSideTheyFaceOptIn)
+{
+	using namespace dice::hfe;
+	const char* dir = std::getenv("BF2142_GAME_DIR");
+	if (!dir || !std::getenv("BF2142_RENDER_TEST_DIR")) return;
+	CHECK(SDL_Init(SDL_INIT_VIDEO));
+	{
+		std::string error;
+		auto gpu = GpuContext::create(nullptr, error);
+		CHECK(gpu);
+		if (!gpu) return;
+		const std::string path = "Levels/Cerbere_Landing/";
+		io::FileManager files;
+		files.setRootPath(dir);
+		files.addSearchPath("mods/bf2142");
+		files.setMountingAllowed(true);
+		CHECK(files.mountArchive("mods/bf2142/Common_client.zip", "Common"));
+		CHECK(files.mountArchive("mods/bf2142/Objects/Effects_client.zip", "Objects/Effects"));
+		CHECK(files.mountArchive(path + "client.zip", path));
+		CHECK(files.mountArchive(path + "server.zip", path));
+		std::vector<uint8_t> bytes;
+		CHECK(files.readFile(path + "terraindata.raw", bytes));
+		const auto data = terrain::parseTerrainData(bytes);
+		CHECK(data && data->meshes);
+		if (!data || !data->meshes) return;
+		terrain::HeightmapCluster heightmaps;
+		terrain::Heightmap& ground = *heightmaps.addHeightmap(0, 0);
+		ground.setSize(513, 513);
+		ground.setScale({2, 0.0025f, 2});
+		CHECK(ground.load(files, path + "HeightmapPrimary.raw"));
+		scene::LightSettings lights;
+		lights.sunDirection = {0.30983f, -0.529709f, -0.789566f};
+		lights.terrainSunColor = data->sunColor;
+		lights.terrainGIColor = data->giColor;
+		scene::SkySettings sky;
+		scene::WaterSettings water;
+		scene::RendererSettings settings;
+		settings.drawUndergrowth = false;
+		scene::PostProductionSettings post;
+		post.useBloom = false;
+		scene::EnhancedSettings enhanced;
+		scene::ParticleSystemSettings particles; // decalGeomClipAngle 60: the clipped path
+		world::ObjectTemplateManager templates;
+		templates.registerType(5, "Decal");
+		world::ObjectTemplate* scorch = templates.create("Decal", "scorch");
+		scorch->settings()["decalTextureName"] = "objects/effects/decals/textures/Decal_scorch01_c";
+		scorch->settings()["size"] = "6";
+		effects::EffectManager none(templates), front(templates), back(templates);
+		world::ObjectManager objects;
+		geom::GeometryTemplateManager geometries;
+		LevelSources sources {files, templates, objects, geometries, heightmaps, &*data, lights, sky, water, path, ""};
+		sources.renderer = &settings;
+		sources.post = &post;
+		sources.enhanced = &enhanced;
+		sources.particles = &particles;
+		sources.effects = &none;
+		Camera camera;
+		camera.position = {-1.73f, 76, 59.08f};
+		camera.yaw = 236.13f * 0.0174532925f;
+		camera.pitch = -10 * 0.0174532925f;
+		const Vec3f f = camera.forward();
+		const effects::Vec3 at {camera.position.x + f.x * 8, camera.position.y + f.y * 8, camera.position.z + f.z * 8};
+		const effects::Vec3 toCamera {-f.x, -f.y, -f.z};
+		// The surface the decal was hit on: a square across the view (surface 1).
+		sources.collisionFaces = [&](uint32_t, uint32_t, int, const effects::Vec3&, float,
+									 std::vector<std::array<effects::Vec3, 3>>& faces) {
+			const Vec3f right = camera.right();
+			const effects::Vec3 r {right.x * 10, right.y * 10, right.z * 10};
+			const effects::Vec3 up {0, 10, 0};
+			faces.push_back({at - r - up, at + r - up, at + r + up});
+			faces.push_back({at - r - up, at + r + up, at - r + up});
+		};
+		LevelRenderer renderer(*gpu);
+		renderer.build(sources);
+		auto target = gpu->createOffscreenTarget(640, 360);
+		const auto frame = [&] {
+			auto* commands = SDL_AcquireGPUCommandBuffer(gpu->device());
+			renderer.draw(commands, target.color, target, camera, lights);
+			CHECK(SDL_SubmitGPUCommandBuffer(commands));
+			std::vector<uint8_t> pixels;
+			CHECK(gpu->readPixels(target, pixels));
+			return pixels;
+		};
+		const auto difference = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+			size_t changed = 0;
+			if (a.size() != b.size()) return size_t(-1);
+			for (size_t i = 0; i + 3 < a.size(); i += 4) {
+				changed += std::abs(int(a[i]) - int(b[i])) > 2 || std::abs(int(a[i + 1]) - int(b[i + 1])) > 2
+					|| std::abs(int(a[i + 2]) - int(b[i + 2])) > 2;
+			}
+			return changed;
+		};
+		const auto plain = frame();
+		CHECK(front.spawnDecal("scorch", at, toCamera, 1));
+		CHECK(back.spawnDecal("scorch", at, effects::Vec3 {f.x, f.y, f.z}, 1));
+		sources.effects = &front;
+		const auto facing = frame();
+		sources.effects = &back;
+		const auto away = frame();
+		std::fprintf(stderr, "  decal facing the camera: %zu pixels, facing away: %zu\n", difference(plain, facing),
+			difference(plain, away));
+		CHECK(difference(plain, facing) > 1000);
+		CHECK(difference(plain, away) == 0);
+		gpu->releaseTarget(target);
+	}
+	SDL_Quit();
 }

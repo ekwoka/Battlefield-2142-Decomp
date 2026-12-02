@@ -481,7 +481,8 @@ bool GpuContext::createPipelines(std::string& error, uint32_t samples, WorldPipe
 	world.roadMesh = build(k_roadmesh_vert_spv, k_roadmesh_vert_spv_size, k_roadmesh_vert_msl,
 		k_roadmesh_vert_msl_size, k_road_frag_spv, k_road_frag_spv_size, k_road_frag_msl, k_road_frag_msl_size, 5, 3,
 		"road mesh");
-	info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+	// Decals.fx CullMode CW: one-sided, so a hull's scorch isn't seen from inside
+	// it. Our decal triangles wind clockwise seen from the side they face.
 	world.decal = build(k_decal_vert_spv, k_decal_vert_spv_size, k_decal_vert_msl, k_decal_vert_msl_size,
 		k_decal_frag_spv, k_decal_frag_spv_size, k_decal_frag_msl, k_decal_frag_msl_size, 2, 1, "decal");
 	const bool worldMade = world.mesh && world.culledMesh && world.culledFadedMesh && world.surrounding && world.fadedMesh && world.additiveMesh && world.glowMesh && world.terrain && world.sky && world.water && world.road && world.roadMesh && world.decal &&
