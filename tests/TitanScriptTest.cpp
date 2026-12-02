@@ -223,3 +223,121 @@ TEST(ScriptBridge_RemovedObjectListsAreEmpty)
 	}
 	CHECK(bridge.objectCall(gone, "getTeam", {}).kind == game::ScriptValue::Kind::None);
 }
+
+// Remaster Remagen gpm_sp: an APC driven into Alley's 25 m radius. gpm_sp.py's
+// getOccupyingCP finds the closest point to player.getVehicle() and sets
+// isInsideCP, which the capture bar shows on (user report 2026-12-02).
+static void remagenAlley(bool driveIn, int seatKey, bool botGunner = false)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	const std::string mod = "mods/Project_Remaster_v17_Final";
+	titantest::TitanLevel level(gameDir, "Breakthrough_at_Remagen", 64, false, mod.c_str(), true, nullptr, "gpm_sp");
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	game::GameLogic logic;
+	logic.mapSize = 64;
+	game::ServerSettings settings;
+	settings.gameMode = "gpm_sp";
+	settings.mapName = "Breakthrough_at_Remagen";
+	game::ScriptBridge bridge(*level.world, logic, settings, mod);
+	std::string errors;
+	script::ScriptHost host(bridge, {std::string(gameDir) + "/python", std::string(gameDir) + "/" + mod + "/python"},
+		[&errors](const std::string& line) {
+			if (line.compare(0, 7, "stderr:") == 0) errors += line + "\n";
+		});
+	level.sink = [&host](const std::string& event, const game::ScriptArgs& args) { host.raise(event, args); };
+	logic.setEventSink(level.sink);
+	level.afterTick = [&] { logic.tick(1.0f / 30); host.update(); };
+	level.world->startRound();
+	logic.startRound();
+	CHECK(host.startGameMode("gpm_sp"));
+	host.setGameStatus(game::GameStatus::PreGame);
+	host.setGameStatus(game::GameStatus::Playing);
+	level.run(0.5f);
+	game::ControlPoint* cp = nullptr;
+	for (auto& point : level.world->controlPoints()) {
+		const auto* t = point.object ? point.object->objectTemplate() : nullptr;
+		if (t && t->name() == "CPNAME_RE_64_Alley") cp = level.world->controlPointOf(point.object->id());
+	}
+	CHECK(cp);
+	auto* apcTemplate = level.templates.find("eu_apc");
+	CHECK(apcTemplate);
+	if (!cp || !apcTemplate) return;
+	const auto pos = cp->object->position();
+	const float x = pos.x + (driveIn ? 40 : 8), z = pos.z;
+	const float ground = level.world->terrainHeight(x, z);
+	auto* apc = level.objects.create(apcTemplate, {x, ground + 2, z});
+	apc->setTeam(2);
+	level.run(3);
+	if (botGunner) {
+		const int bot = level.world->addPlayer("Gunner", 2, true);
+		CHECK(level.world->spawnSoldier(bot));
+		game::GameWorld::PlayerInfo b;
+		CHECK(level.world->playerInfo(bot, b));
+		CHECK(level.world->setSoldierPosition(b.soldier, {apc->position().x - 3, level.world->terrainHeight(apc->position().x - 3, apc->position().z), apc->position().z}));
+		game::SoldierInput in;
+		in.use = true;
+		level.world->setInput(bot, in);
+		level.world->tick(1.0f / 30);
+		level.world->setInput(bot, {});
+		level.world->tick(1.0f / 30);
+		in = {};
+		in.switchSeat = 2;
+		level.world->setInput(bot, in);
+		level.world->tick(1.0f / 30);
+		level.world->setInput(bot, {});
+		level.world->tick(1.0f / 30);
+		CHECK(level.world->playerInfo(bot, b));
+		CHECK(b.vehicle == apc->id() && b.seat == 1);
+	}
+	auto* soldier = level.world->spawnPlayer(2);
+	CHECK(soldier);
+	if (!soldier) return;
+	const auto at = apc->position();
+	CHECK(level.world->setSoldierPosition(soldier->id(), {at.x + 3, ground, at.z}));
+	game::SoldierInput use;
+	use.use = true;
+	level.world->setPlayerInput(use);
+	level.world->tick(1.0f / 30);
+	level.world->setPlayerInput({});
+	game::GameWorld::PlayerInfo info;
+	CHECK(level.world->playerInfo(level.world->localPlayer(), info));
+	if (seatKey) {
+		game::SoldierInput seat;
+		seat.switchSeat = seatKey;
+		level.world->setPlayerInput(seat);
+		level.world->tick(1.0f / 30);
+		level.world->setPlayerInput({});
+		level.run(1);
+	}
+	CHECK(level.world->playerInfo(level.world->localPlayer(), info));
+	// The driver comes first, whatever the player ids (retail 0x00569d40's tree walk).
+	const auto occupants = bridge.objectCall(apc->id(), "getOccupyingPlayers", {});
+	CHECK(occupants.list.size() == (botGunner ? 2u : 1u));
+	CHECK(!occupants.list.empty() && occupants.list[0].i == level.world->localPlayer());
+	CHECK(info.vehicle == apc->id() && info.seat == (seatKey ? seatKey - 1 : 0));
+	if (driveIn) {
+		const auto from = apc->position();
+		apc->setPosition({pos.x + 8, from.y - (level.world->terrainHeight(from.x, from.z) - level.world->terrainHeight(pos.x + 8, pos.z)), pos.z});
+	}
+	level.run(21);
+	CHECK(level.world->playerInfo(level.world->localPlayer(), info));
+	const auto bar = menu::captureBar(level.world->controlPointList(), info.position, level.world->playerInsideControlPoint);
+	std::fprintf(stderr, "  driveIn=%d seatKey=%d botGunner=%d inside=%d HUD=%d flag=%.3f team=%d\n", driveIn, seatKey, botGunner,
+		level.world->playerInsideControlPoint, bar.enabled, cp->flagHeight, cp->team);
+	CHECK(bar.enabled);
+	CHECK(cp->team == 2);
+	CHECK(level.world->playerInsideControlPoint);
+	if (!errors.empty()) std::fprintf(stderr, "%s", errors.c_str());
+	CHECK(errors.empty());
+}
+
+TEST(ScriptHost_RemagenApcAlleyCaptureBar)
+{
+	remagenAlley(false, 0);
+	remagenAlley(true, 0);
+	remagenAlley(true, 2);
+	remagenAlley(true, 0, true);
+}

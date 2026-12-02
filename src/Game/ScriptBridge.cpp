@@ -317,11 +317,22 @@ ScriptValue ScriptBridge::objectCall(uint32_t id, const std::string& method, con
 		return ScriptValue::none();
 	}
 	if (method == "getOccupyingPlayers") {
-		std::vector<ScriptValue> players;
+		// Retail 0x00569d40 walks the object tree depth-first, the root's
+		// player (the driver) first, then the child seats; the scripts count
+		// only the first ("only count first player in a vehicle"), so seat
+		// order, not player id order (bots join before the local player).
+		// shortcut: child-seat order taken as seat index; trace the child list if a mod disagrees.
+		std::vector<std::pair<int, int>> seated;
 		for (const GameWorld::PlayerInfo& player : m_world.playerList()) {
 			if (player.alive && (player.soldier == id || player.vehicle == id)) {
-				players.push_back(ScriptValue::player(player.id));
+				seated.push_back({player.seat, player.id});
 			}
+		}
+		std::stable_sort(seated.begin(), seated.end(),
+			[](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.first < b.first; });
+		std::vector<ScriptValue> players;
+		for (const auto& entry : seated) {
+			players.push_back(ScriptValue::player(entry.second));
 		}
 		return ScriptValue::makeList(players);
 	}
