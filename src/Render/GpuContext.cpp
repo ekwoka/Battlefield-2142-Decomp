@@ -91,6 +91,7 @@ std::unique_ptr<GpuContext> GpuContext::create(SDL_Window* window, std::string& 
 				if (SDL_WindowSupportsGPUPresentMode(context->m_device, window, mode)
 					&& SDL_SetGPUSwapchainParameters(context->m_device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode)) {
 					presentMode = name;
+					context->m_presentMode = mode == SDL_GPU_PRESENTMODE_IMMEDIATE ? "immediate" : "mailbox";
 					context->m_colorFormat = SDL_GetGPUSwapchainTextureFormat(context->m_device, window);
 					break;
 				}

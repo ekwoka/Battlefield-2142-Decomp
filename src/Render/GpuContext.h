@@ -364,6 +364,8 @@ public:
 	SDL_GPUGraphicsPipeline* coverageMeshPipeline() const { return world().coverageMesh; }
 	SDL_GPUGraphicsPipeline* coverageUndergrowthPipeline() const { return world().coverageUndergrowth; }
 	SDL_Window* window() const { return m_window; }
+	// The swapchain's present mode: vsync, or with BF2142_NO_VSYNC immediate or mailbox.
+	const char* presentMode() const { return m_presentMode; }
 	SDL_GPUGraphicsPipeline* meshPipeline() const { return m_samples.enhancedLit() ? m_enhanced.mesh : world().mesh; }
 	SDL_GPUGraphicsPipeline* terrainPipeline() const { return m_samples.enhancedLit() ? m_enhanced.terrain : world().terrain; }
 	// The surrounding terrain (secondary heightmaps): terrain.vert with
@@ -581,6 +583,7 @@ private:
 	WorldPipelines m_singleSampled;
 	WorldPipelines m_multisampled; // at m_multisampledCount
 	uint32_t m_multisampledCount = 1;
+	const char* m_presentMode = "vsync";
 	WorldSamples m_samples; // the world's count, and whether the enhanced variants draw
 	SDL_GPUGraphicsPipeline* m_uiPipeline = nullptr;
 	SDL_GPUGraphicsPipeline* m_uiSubmitPipeline = nullptr;

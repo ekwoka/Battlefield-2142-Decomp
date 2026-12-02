@@ -1072,7 +1072,9 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			bool acquired = false;
 			{
 				Stats::Scope timed(Stats::Acquire);
+				const uint64_t waitStart = Stats::now();
 				acquired = SDL_WaitAndAcquireGPUSwapchainTexture(commands, window, &swapchain, &width, &height) && swapchain;
+				stats.lastAcquireNs = Stats::now() - waitStart;
 			}
 			if (!acquired) {
 				SDL_SubmitGPUCommandBuffer(commands);

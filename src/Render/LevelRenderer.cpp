@@ -191,9 +191,15 @@ struct LevelRenderer::FpsText {
 	bool loaded = false;
 	uint64_t lastNs = 0;
 	double milliseconds = 0;
-	std::array<float, 160> history {}; // BF2142_PERF_OVERLAY's graph: the last frames' ms, oldest at `next`
+	// BF2142_PERF_OVERLAY: the last frames' ms and swapchain waits (the graph's, oldest at `next`), a
+	// longer run for the 1% low and hitches, its outlined font, and the device's name and API, read once.
+	std::array<float, 160> history {}, waits {};
 	size_t next = 0;
-	std::array<std::string, 2> gpu; // BF2142_PERF_OVERLAY's device name and API + driver, read once
+	std::array<float, 1000> longHistory {};
+	size_t longNext = 0, longCount = 0;
+	std::optional<hud::HudFont> panelFont;
+	std::string panelTexture;
+	std::array<std::string, 2> gpu;
 };
 
 namespace {
@@ -2835,32 +2841,56 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 	}
 	fps.lastNs = now;
 	fps.history[fps.next] = static_cast<float>(fps.milliseconds);
+	fps.waits[fps.next] = static_cast<float>(static_cast<double>(FrameStats::get().lastAcquireNs) / 1e6);
 	fps.next = (fps.next + 1) % fps.history.size();
+	fps.longHistory[fps.longNext] = static_cast<float>(fps.milliseconds);
+	fps.longNext = (fps.longNext + 1) % fps.longHistory.size();
+	fps.longCount = std::min(fps.longCount + 1, fps.longHistory.size());
 	if (!fps.loaded) {
 		fps.loaded = true;
-		for (const char* path : {"Fonts/800/system_8x11", "Fonts/system_8x11"}) {
-			std::string text;
-			if (m_sources->files.readText(std::string(path) + ".dif", text)) {
-				fps.font = hud::parseHudFont(text);
-				fps.texture = std::string(path) + ".dds";
-				break;
+		const auto load = [&](std::initializer_list<std::string> paths, std::optional<hud::HudFont>& font,
+							  std::string& texture) {
+			for (const std::string& path : paths) {
+				std::string text;
+				if (m_sources->files.readText(path + ".dif", text)) {
+					font = hud::parseHudFont(text);
+					texture = path + ".dds";
+					return;
+				}
 			}
+		};
+		load({"Fonts/800/system_8x11", "Fonts/system_8x11"}, fps.font, fps.texture);
+		if (perfOverlayOn()) {
+			// The chat's outlined font, from the set the HUD draws at every size (HudManager::font).
+			load({"Fonts/" + hud::language() + "/ingameChatFontLocalOutline_8", "Fonts/English/ingameChatFontLocalOutline_8"},
+				fps.panelFont, fps.panelTexture);
 		}
 	}
-	if (!fps.font || fps.font->textureWidth <= 0 || fps.font->textureHeight <= 0) {
-		return;
-	}
-	const hud::HudFont& font = *fps.font;
-	// Draws `line` at x, y (or only measures it) and returns where it ends.
-	const auto text = [&](const char* line, float x, float y, bool draw = true) {
+	const auto usable = [](const std::optional<hud::HudFont>& font) {
+		return font && font->textureWidth > 0 && font->textureHeight > 0;
+	};
+	// Draws `line` at x, y (or only measures it) and returns where it ends; `tabular`
+	// gives every digit the widest digit's advance, so changing numbers don't jiggle.
+	const auto text = [&](const hud::HudFont& font, const std::string& texture, const char* line, float x, float y,
+						  bool draw = true, bool tabular = false) {
+		float digit = 0;
+		if (tabular) {
+			for (char d = '0'; d <= '9'; ++d) {
+				if (const hud::Glyph* glyph = font.glyph(static_cast<unsigned char>(d))) {
+					digit = std::max(digit, glyph->advance());
+				}
+			}
+		}
 		for (const char* c = line; *c; ++c) {
 			const hud::Glyph* glyph = font.glyph(static_cast<unsigned char>(*c));
 			if (!glyph) {
 				continue;
 			}
+			const bool cell = digit > 0 && *c >= '0' && *c <= '9';
+			const float shift = cell ? (digit - glyph->advance()) * 0.5f : 0;
 			hud::HudQuad q {};
-			q.texture = fps.texture;
-			q.x0 = x + glyph->before;
+			q.texture = texture;
+			q.x0 = x + shift + glyph->before;
 			q.y0 = y + static_cast<float>(glyph->top);
 			q.x1 = q.x0 + static_cast<float>(glyph->x1 - glyph->x0);
 			q.y1 = q.y0 + static_cast<float>(glyph->y1 - glyph->y0);
@@ -2872,7 +2902,7 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 			if (draw) {
 				quads.push_back(q);
 			}
-			x += glyph->advance();
+			x += cell ? digit : glyph->advance();
 		}
 		return x;
 	};
@@ -2884,17 +2914,21 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 		q.color[0] = r, q.color[1] = g, q.color[2] = b, q.color[3] = a;
 		quads.push_back(q);
 	};
-	char line[64];
-	float top = 6;
-	if (m_sources->renderer && m_sources->renderer->drawFps == 1) {
+	char line[96];
+	if (usable(fps.font) && m_sources->renderer && m_sources->renderer->drawFps == 1) {
 		std::snprintf(line, sizeof(line), "%.1f / %.1f", fps.milliseconds,
 			fps.milliseconds > 0 ? 1000.0 / fps.milliseconds : 0.0);
-		text(line, 6, top);
-		top += 16;
+		text(*fps.font, fps.texture, line, 6, 6);
 	}
 	if (!perfOverlayOn()) {
 		return;
 	}
+	const bool outlined = usable(fps.panelFont);
+	if (!outlined && !usable(fps.font)) {
+		return;
+	}
+	const hud::HudFont& font = outlined ? *fps.panelFont : *fps.font;
+	const std::string& fontTexture = outlined ? fps.panelTexture : fps.texture;
 	// Resolution and refresh rate, asked each frame (cheap; follows a fullscreen switch or display move).
 	int width = 0, height = 0;
 	float hz = 0;
@@ -2905,12 +2939,20 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 		}
 	}
 	const size_t n = fps.history.size();
-	double sum = 0, worst = 0;
-	for (float ms : fps.history) {
-		sum += ms;
-		worst = std::max(worst, static_cast<double>(ms));
+	double sum = 0, waitSum = 0, worst = 0;
+	for (size_t i = 0; i < n; ++i) {
+		sum += fps.history[i];
+		waitSum += fps.waits[i];
+		worst = std::max(worst, static_cast<double>(fps.history[i]));
 	}
-	const double mean = sum / static_cast<double>(n);
+	const double mean = sum / static_cast<double>(n), wait = waitSum / static_cast<double>(n);
+	// 1% low: the fps of the 99th-percentile frame of the last 1000; hitches: those over 50 ms.
+	std::array<float, 1000> sorted = fps.longHistory;
+	const auto filled = sorted.begin() + static_cast<std::ptrdiff_t>(fps.longCount);
+	const auto at = sorted.begin() + static_cast<std::ptrdiff_t>(fps.longCount * 99 / 100);
+	std::nth_element(sorted.begin(), at, filled);
+	const double low = at < filled && *at > 0 ? 1000.0 / *at : 0.0;
+	const long hitches = std::count_if(sorted.begin(), filled, [](float ms) { return ms > 50.0f; });
 	if (fps.gpu[0].empty()) {
 		SDL_GPUDevice* device = m_gpu.device();
 		const char* api = SDL_GetGPUDeviceDriver(device);
@@ -2927,24 +2969,31 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 		}
 #endif
 	}
-	std::array<std::string, 3> lines;
-	std::snprintf(line, sizeof(line), "%.1f ms %.0f fps max %.1f", mean, mean > 0 ? 1000.0 / mean : 0.0, worst);
+	std::array<std::string, 4> lines;
+	std::snprintf(line, sizeof(line), "%.1f ms  %.0f fps  1%% low %.0f  max %.1f", mean, mean > 0 ? 1000.0 / mean : 0.0,
+		low, worst);
 	lines[0] = line;
-	std::snprintf(line, sizeof(line), "%dx%d %.0f Hz  ", width, height, static_cast<double>(hz));
-	lines[1] = line + fps.gpu[1];
-	lines[2] = fps.gpu[0];
-	// One HUD pixel a frame, 0 .. 50 ms high, guides at 16.7 and 33.3 ms (60 and 30 fps).
-	const float left = 6, graphWidth = static_cast<float>(n), lineHeight = 12,
-				graphTop = top + lineHeight * static_cast<float>(lines.size()) + 2, graphHeight = 30,
-				scale = graphHeight / 50.0f;
-	const float bottom = graphTop + graphHeight;
+	std::snprintf(line, sizeof(line), "cpu %.1f ms  wait %.1f ms  hitches %ld", std::max(0.0, mean - wait), wait, hitches);
+	lines[1] = line;
+	const uint32_t samples = m_gpu.worldSamples();
+	std::snprintf(line, sizeof(line), "%dx%d  %.0f Hz  %s", width, height, static_cast<double>(hz), m_gpu.presentMode());
+	lines[2] = line;
+	if (samples > 1) {
+		lines[2] += "  msaa " + std::to_string(samples) + "x";
+	}
+	lines[3] = fps.gpu[0] + "  " + fps.gpu[1];
+	// In the bottom-left corner (the chat and kill feed hold the top-left). One HUD pixel a
+	// frame, 0 .. 50 ms high, guides at 16.7 and 33.3 ms (60 and 30 fps).
+	const float lineHeight = font.lineHeight > 0 ? font.lineHeight : 12, graphHeight = 30, scale = graphHeight / 50.0f;
+	const float left = 6, graphWidth = static_cast<float>(n), bottom = 600 - 6;
+	const float graphTop = bottom - graphHeight, top = graphTop - 2 - lineHeight * static_cast<float>(lines.size());
 	float right = left + graphWidth;
 	for (const std::string& l : lines) {
-		right = std::max(right, text(l.c_str(), left, 0, false));
+		right = std::max(right, text(font, fontTexture, l.c_str(), left, 0, false, true));
 	}
 	box(left - 3, top - 3, right + 3, bottom + 3, 0, 0, 0, 0.45f);
 	for (size_t i = 0; i < lines.size(); ++i) {
-		text(lines[i].c_str(), left, top + lineHeight * static_cast<float>(i));
+		text(font, fontTexture, lines[i].c_str(), left, top + lineHeight * static_cast<float>(i), true, true);
 	}
 	for (float ms : {1000.0f / 60.0f, 1000.0f / 30.0f}) {
 		box(left, bottom - ms * scale, left + graphWidth, bottom - ms * scale + 0.5f, 1, 1, 1, 0.3f);

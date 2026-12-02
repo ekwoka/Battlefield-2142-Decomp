@@ -61,6 +61,8 @@ public:
 	}
 
 	bool enabled() const { return m_interval > 0; }
+	// The last frame's swapchain wait (Viewer), stats on or off: BF2142_PERF_OVERLAY's cpu/wait split.
+	uint64_t lastAcquireNs = 0;
 	void add(Stage stage, uint64_t ns) { m_current[stage] += ns; }
 	void count(Counter counter, double amount) { m_counts[counter] += amount; }
 	// A load inside another (a mesh's textures) is named, not added again.
