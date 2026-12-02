@@ -191,7 +191,24 @@ struct LevelRenderer::FpsText {
 	bool loaded = false;
 	uint64_t lastNs = 0;
 	double milliseconds = 0;
+	std::array<float, 120> history {}; // BF2142_PERF_OVERLAY's graph: the last frames' ms, oldest at `next`
+	size_t next = 0;
 };
+
+namespace {
+// Not retail: BF2142_PERF_OVERLAY=1 draws a frame-time graph, resolution and
+// refresh rate in the HUD's top-left corner, in retail and enhanced modes.
+bool perfOverlayOn()
+{
+	static const bool on = [] {
+		const char* value = std::getenv("BF2142_PERF_OVERLAY");
+		return value && *value && std::string(value) != "0";
+	}();
+	return on;
+}
+// A HudQuad texture name that buildOverlay draws with the plain white texture.
+const char* const kWhiteQuad = "<white>";
+} // namespace
 
 LevelRenderer::LevelRenderer(GpuContext& gpu) : m_gpu(gpu) {}
 
@@ -2678,7 +2695,7 @@ void LevelRenderer::syncDebris(const TickBlend& blend)
 void LevelRenderer::buildOverlay()
 {
 	m_overlayGroups.clear();
-	const bool fps = m_sources && m_sources->renderer && m_sources->renderer->drawFps == 1;
+	const bool fps = perfOverlayOn() || (m_sources && m_sources->renderer && m_sources->renderer->drawFps == 1);
 	if (!m_sources || (!m_sources->overlay && !fps)) {
 		return;
 	}
@@ -2695,7 +2712,8 @@ void LevelRenderer::buildOverlay()
 		appendFpsText(quads);
 	}
 	for (const hud::HudQuad& q : quads) {
-		SDL_GPUTexture* image = texture(m_sources->files, q.texture, scene::TextureClass::Interface);
+		SDL_GPUTexture* image = q.texture == kWhiteQuad ? m_gpu.whiteTexture()
+															: texture(m_sources->files, q.texture, scene::TextureClass::Interface);
 		if (!image) {
 			continue;
 		}
@@ -2810,6 +2828,8 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 		fps.milliseconds = static_cast<double>(now - fps.lastNs) / 1e6;
 	}
 	fps.lastNs = now;
+	fps.history[fps.next] = static_cast<float>(fps.milliseconds);
+	fps.next = (fps.next + 1) % fps.history.size();
 	if (!fps.loaded) {
 		fps.loaded = true;
 		for (const char* path : {"Fonts/800/system_8x11", "Fonts/system_8x11"}) {
@@ -2824,30 +2844,82 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 	if (!fps.font || fps.font->textureWidth <= 0 || fps.font->textureHeight <= 0) {
 		return;
 	}
-	char line[64];
-	std::snprintf(line, sizeof(line), "%.1f / %.1f", fps.milliseconds,
-		fps.milliseconds > 0 ? 1000.0 / fps.milliseconds : 0.0);
 	const hud::HudFont& font = *fps.font;
-	float x = 6;
-	const float y = 6;
-	for (const char* c = line; *c; ++c) {
-		const hud::Glyph* glyph = font.glyph(static_cast<unsigned char>(*c));
-		if (!glyph) {
-			continue;
+	const auto text = [&](const char* line, float x, float y) {
+		for (const char* c = line; *c; ++c) {
+			const hud::Glyph* glyph = font.glyph(static_cast<unsigned char>(*c));
+			if (!glyph) {
+				continue;
+			}
+			hud::HudQuad q {};
+			q.texture = fps.texture;
+			q.x0 = x + glyph->before;
+			q.y0 = y + static_cast<float>(glyph->top);
+			q.x1 = q.x0 + static_cast<float>(glyph->x1 - glyph->x0);
+			q.y1 = q.y0 + static_cast<float>(glyph->y1 - glyph->y0);
+			q.u0 = static_cast<float>(glyph->x0) / static_cast<float>(font.textureWidth);
+			q.v0 = static_cast<float>(glyph->y0) / static_cast<float>(font.textureHeight);
+			q.u1 = static_cast<float>(glyph->x1) / static_cast<float>(font.textureWidth);
+			q.v1 = static_cast<float>(glyph->y1) / static_cast<float>(font.textureHeight);
+			q.color[0] = q.color[1] = q.color[2] = q.color[3] = 1;
+			quads.push_back(q);
+			x += glyph->advance();
 		}
+	};
+	const auto box = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
 		hud::HudQuad q {};
-		q.texture = fps.texture;
-		q.x0 = x + glyph->before;
-		q.y0 = y + static_cast<float>(glyph->top);
-		q.x1 = q.x0 + static_cast<float>(glyph->x1 - glyph->x0);
-		q.y1 = q.y0 + static_cast<float>(glyph->y1 - glyph->y0);
-		q.u0 = static_cast<float>(glyph->x0) / static_cast<float>(font.textureWidth);
-		q.v0 = static_cast<float>(glyph->y0) / static_cast<float>(font.textureHeight);
-		q.u1 = static_cast<float>(glyph->x1) / static_cast<float>(font.textureWidth);
-		q.v1 = static_cast<float>(glyph->y1) / static_cast<float>(font.textureHeight);
-		q.color[0] = q.color[1] = q.color[2] = q.color[3] = 1;
+		q.texture = kWhiteQuad;
+		q.x0 = x0, q.y0 = y0, q.x1 = x1, q.y1 = y1;
+		q.u1 = q.v1 = 1;
+		q.color[0] = r, q.color[1] = g, q.color[2] = b, q.color[3] = a;
 		quads.push_back(q);
-		x += glyph->advance();
+	};
+	char line[64];
+	float top = 6;
+	if (m_sources->renderer && m_sources->renderer->drawFps == 1) {
+		std::snprintf(line, sizeof(line), "%.1f / %.1f", fps.milliseconds,
+			fps.milliseconds > 0 ? 1000.0 / fps.milliseconds : 0.0);
+		text(line, 6, top);
+		top += 16;
+	}
+	if (!perfOverlayOn()) {
+		return;
+	}
+	// Resolution and refresh rate, asked each frame (cheap; follows a fullscreen switch or display move).
+	int width = 0, height = 0;
+	float hz = 0;
+	if (SDL_Window* window = m_gpu.window()) {
+		SDL_GetWindowSizeInPixels(window, &width, &height);
+		if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window))) {
+			hz = mode->refresh_rate;
+		}
+	}
+	const size_t n = fps.history.size();
+	double sum = 0, worst = 0;
+	for (float ms : fps.history) {
+		sum += ms;
+		worst = std::max(worst, static_cast<double>(ms));
+	}
+	const double mean = sum / static_cast<double>(n);
+	// One HUD pixel a frame, 0 .. 50 ms high, guides at 16.7 and 33.3 ms (60 and 30 fps).
+	const float left = 6, graphWidth = static_cast<float>(n), graphTop = top + 30, graphHeight = 40, scale = graphHeight / 50.0f;
+	const float bottom = graphTop + graphHeight;
+	box(left - 3, top - 3, left + graphWidth + 3, bottom + 3, 0, 0, 0, 0.45f);
+	std::snprintf(line, sizeof(line), "%.1f ms %.0f fps max %.1f", mean, mean > 0 ? 1000.0 / mean : 0.0, worst);
+	text(line, left, top);
+	std::snprintf(line, sizeof(line), "%dx%d %.0f Hz", width, height, static_cast<double>(hz));
+	text(line, left, top + 14);
+	for (float ms : {1000.0f / 60.0f, 1000.0f / 30.0f}) {
+		box(left, bottom - ms * scale, left + graphWidth, bottom - ms * scale + 0.5f, 1, 1, 1, 0.3f);
+	}
+	// Green within 1.2 refresh periods (or 60 Hz), yellow within 2.4, red beyond.
+	const float period = 1000.0f / (hz > 0 ? hz : 60.0f);
+	for (size_t i = 0; i < n; ++i) {
+		const float ms = fps.history[(fps.next + i) % n];
+		const float h = std::min(ms, 50.0f) * scale;
+		const bool ok = ms <= period * 1.2f, slow = ms <= period * 2.4f;
+		box(left + static_cast<float>(i), bottom - h, left + static_cast<float>(i) + 1, bottom, ok ? 0.3f : 1.0f,
+			ok || slow ? 0.9f : 0.25f, 0.2f, 0.85f);
 	}
 }
 
