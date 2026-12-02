@@ -41,7 +41,7 @@ TEST(FrameStats_ReportsMeanAndP95PerWindow)
 	CHECK(stats.endFrame(t).empty());
 }
 
-TEST(FrameStats_NamesTheLoadsOfAFrameOver50ms)
+TEST(FrameStats_NamesTheLoadsOfASlowFrame)
 {
 	FrameStats stats(100); // no window report in this test
 	const uint64_t ms = 1000000;
@@ -52,7 +52,14 @@ TEST(FrameStats_NamesTheLoadsOfAFrameOver50ms)
 	stats.load("tank.dds", 12 * ms);
 	stats.add(FrameStats::Sync, 45 * ms);
 	t += 20 * ms;
-	CHECK(stats.endFrame(t).empty()); // a 20 ms frame is no hitch
+	// Over 15 ms with a load over 1 ms in it: named.
+	CHECK(stats.endFrame(t) == "frame-hitch: 20.0 ms; sync 45.0 loads 42.5; 2 loads over 1 ms: tank.bundledmesh 30.0, tank.dds 12.0");
+	stats.add(FrameStats::Sync, 15 * ms);
+	t += 20 * ms;
+	CHECK(stats.endFrame(t).empty()); // 20 ms, no load: a missed refresh, not named
+	stats.load("pebble.dds", 5 * ms);
+	t += 10 * ms;
+	CHECK(stats.endFrame(t).empty()); // a load, but a frame under 15 ms
 	stats.load("rock.staticmesh", 40 * ms);
 	stats.load("rock.dds", 30 * ms, true); // inside the mesh's load: named, not added
 	stats.add(FrameStats::Sync, 41 * ms);

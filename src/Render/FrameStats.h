@@ -3,7 +3,8 @@
 // Not retail: BF2142_FRAME_STATS=<seconds> logs the main thread's time per
 // frame stage (mean, 95th percentile and max, ms) every <seconds> (5 if not a
 // number), so a slow machine can say where its frame goes, and names the
-// meshes and textures loaded in each frame over 50 ms. Unset, empty, 0 or
+// meshes and textures loaded in each frame over 50 ms, or over 15 ms with a
+// load over 1 ms in it (a missed refresh alone isn't named). Unset, empty, 0 or
 // negative, it's off and each scope costs one branch.
 
 #include <algorithm>
@@ -108,7 +109,7 @@ public:
 				m_countSamples[c].push_back(m_counts[c]);
 				m_counted = m_counted || m_counts[c] > 0;
 			}
-			if (m_current[Frame] > kHitchNs) {
+			if (m_current[Frame] > kHitchNs || (m_current[Frame] > kLoadHitchNs && !m_loads.empty())) {
 				hitch = hitchLine(kNames);
 			}
 		} else {
@@ -209,6 +210,7 @@ public:
 
 private:
 	static constexpr uint64_t kHitchNs = 50000000;
+	static constexpr uint64_t kLoadHitchNs = 15000000; // above a 120 Hz frame's 8.3 ms and a missed refresh's 16.7 only with a load
 
 	// "frame-hitch: <ms>; <stages over 1 ms>; slowest loads: <name ms>..."
 	std::string hitchLine(const char* const* names)
