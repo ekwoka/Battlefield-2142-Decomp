@@ -74,6 +74,7 @@ struct EnhancedSettings {
 	// They only act with it, so off nothing changes; each stays for A/B and measure.sh.
 	bool rtao = false; // enhanced.rtao: the ambient occlusion ray traced against the level's static opaque meshes and terrain (Render/Enhanced/RayTracing, software traversal in compute) in place of GTAO, with ssao; the scene's BVH is built and uploaded only while it is on
 	int rtaoRays = 1;  // enhanced.rtaoRays: RTAO's rays a pixel and frame (1..16; TAA and the blur gather the rest)
+	float gtaoResolutionScale = 0.5f; // enhanced.gtaoResolutionScale: 0.5 (the default) GTAO and its blur on the half grid (each way), then RTAO's depth- and normal-aware upsample; 1 at the full size, as before (7.5 Mpx at 3456 x 2160 made it ~5 ms of an M4 Pro's frame); other values snap to the nearer
 	float rtaoResolutionScale = 0.5f; // enhanced.rtaoResolutionScale: 1 RTAO at the full size, 0.5 (the default) at half (each way), then a depth- and normal-aware upsample to the full size; other values snap to the nearer
 	int rtaoHistory = 1; // enhanced.rtaoHistory: RTAO's denoiser history, 0 the depth-checked one, 1 (the default) the adaptive one (plane-checked texels, fewer frames where fewer count, a reset at a camera cut); for A/B
 	int rtaoGhost = 1; // enhanced.rtaoGhost: RTAO's denoiser history held, pixel by pixel, to this frame's rays around it: where a moving occluder left (drove off, was destroyed, ran past) and the history lies outside them it is clamped and believed for few frames, there alone; no more rays; 1 by default, 0 without for A/B. Experimental
@@ -122,6 +123,9 @@ inline void registerEnhancedConsoleMethods(Console& console, EnhancedSettings& s
 		[&settings](const bool& v) { settings.rtao = v; });
 	bindProperty<int>(console, "enhanced.rtaoRays", ConsoleAccess::Anyone, [&settings] { return settings.rtaoRays; },
 		[&settings](const int& v) { settings.rtaoRays = v < 1 ? 1 : v > 16 ? 16 : v; });
+	bindProperty<float>(console, "enhanced.gtaoResolutionScale", ConsoleAccess::Anyone,
+		[&settings] { return settings.gtaoResolutionScale; },
+		[&settings](const float& v) { settings.gtaoResolutionScale = v < 0.75f ? 0.5f : 1.0f; });
 	bindProperty<float>(console, "enhanced.rtaoResolutionScale", ConsoleAccess::Anyone,
 		[&settings] { return settings.rtaoResolutionScale; },
 		[&settings](const float& v) { settings.rtaoResolutionScale = v < 0.75f ? 0.5f : 1.0f; });

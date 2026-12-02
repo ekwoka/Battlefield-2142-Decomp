@@ -21,6 +21,7 @@
 //            objects' and the static meshes' plus the terrain's in two
 //            atlases, filtered with PCF (enhanced_shadow.glsl).
 #include "Render/Enhanced/EnhancedMath.h"
+#include "Render/Enhanced/RayTracing/RtGpu.h"
 #include "Render/LevelRenderer.h"
 #include "Render/MeshQueues.h"
 #include "Render/SceneMath.h"
@@ -90,7 +91,9 @@ void LevelRenderer::releaseEnhancedTargets()
 	release(device, m_enh.cascadeDynamic);
 	release(device, m_enh.cascadeStatic);
 	release(device, m_enh.cascadeStaticMeshes);
+	releaseGtaoHalf();
 	releaseRtao();
+	m_enh.aoSampled = nullptr;
 	m_enh.size[0] = m_enh.size[1] = 0;
 	m_enh.cascadeSize = 0;
 	m_enh.historyValid = false;
@@ -262,7 +265,9 @@ void LevelRenderer::useEnhancedShadows(SDL_GPUCommandBuffer* commands, SDL_GPURe
 	if (firstSampler == 5 + kMaxDetailLayers) {
 		return;
 	}
-	SDL_GPUTextureSamplerBinding aoMap {ao ? m_enh.ao : m_gpu.whiteTexture(), m_gpu.clampSampler()};
+	// Read at the pixel's centre: point sampled (gtaoUp's R32F needn't filter).
+	SDL_GPUTexture* aoTexture = m_enh.aoSampled ? m_enh.aoSampled : m_enh.ao;
+	SDL_GPUTextureSamplerBinding aoMap {ao ? aoTexture : m_gpu.whiteTexture(), m_gpu.pointSampler()};
 	SDL_BindGPUFragmentSamplers(pass, hemi ? kMeshSamplers : firstSampler + 2, &aoMap, 1);
 }
 
@@ -612,6 +617,7 @@ void LevelRenderer::renderEnhancedPrepass(SDL_GPUCommandBuffer* commands, const 
 
 	// The ambient occlusion, then its pattern blurred away: ray traced
 	// (enhanced.rtao) or GTAO's, never both.
+	m_enh.aoSampled = m_enh.ao;
 	if (m_enh.ssao && m_enh.rtao && dispatchRtao(commands)) {
 		fullscreen(m_enh.ao, p.aoBlur, texel, sizeof(texel),
 			{{m_enh.rtRaw, m_gpu.pointSampler()}, {m_enh.normalDepth, m_gpu.pointSampler()}});
@@ -625,9 +631,95 @@ void LevelRenderer::renderEnhancedPrepass(SDL_GPUCommandBuffer* commands, const 
 		g.params[1] = kFarPlane * 0.98f;
 		g.params[2] = std::fmod(static_cast<float>(m_enh.frame) * 0.618034f, 1.0f);
 		std::copy(texel, texel + 4, g.texel);
+		const scene::EnhancedSettings* settings = m_sources ? m_sources->enhanced : nullptr;
+		rt::RtHalfRes* half =
+			settings && settings->gtaoResolutionScale < 0.75f ? ensureGtaoHalf(m_enh.size[0], m_enh.size[1]) : nullptr;
+		if (!half) {
+			releaseGtaoHalf();
+		}
+		// enhanced.gtaoResolutionScale 0.5: on the half grid (RtGpu.h's
+		// halfGrid: its texel centres on full pixels (2x, 2y)), blurred there,
+		// then up to the full size against the full G-buffer.
+		const rt::View view = rt::View::fromMatrices(m_enh.view, m_enh.projection, m_enh.size[0], m_enh.size[1]);
+		const float jitterX = m_enh.jitter.at(3, 0), jitterY = m_enh.jitter.at(3, 1);
+		if (half && half->downsample(commands, m_enh.normalDepth, m_gpu.pointSampler())) {
+			const rt::HalfGrid grid = rt::halfGrid(view, jitterX, jitterY);
+			GtaoUniforms h = g;
+			h.projection[0] = 1.0f / grid.view.xScale;
+			h.projection[1] = 1.0f / grid.view.yScale;
+			h.projection[2] = grid.jitterX;
+			h.projection[3] = grid.jitterY;
+			const float w = static_cast<float>(half->width()), hgt = static_cast<float>(half->height());
+			const float halfTexel[4] = {1.0f / w, 1.0f / hgt, w, hgt};
+			std::copy(halfTexel, halfTexel + 4, h.texel);
+			fullscreen(m_enh.gtaoHalfRaw, p.gtao, &h, sizeof(h), {{half->normalDepth(), m_gpu.pointSampler()}});
+			if (half->blur(commands, m_gpu.pointSampler(), m_enh.gtaoHalfRaw)
+				&& half->upsample(commands, m_enh.normalDepth, m_gpu.pointSampler(), half->ao(), m_enh.gtaoUp, view,
+					jitterX, jitterY)) {
+				m_enh.aoSampled = m_enh.gtaoUp;
+				return;
+			}
+		}
 		fullscreen(m_enh.aoRaw, p.gtao, &g, sizeof(g), {{m_enh.normalDepth, m_gpu.pointSampler()}});
 		fullscreen(m_enh.ao, p.aoBlur, texel, sizeof(texel),
 			{{m_enh.aoRaw, m_gpu.pointSampler()}, {m_enh.normalDepth, m_gpu.pointSampler()}});
+	}
+}
+
+// enhanced.gtaoResolutionScale's half grid and its two targets for a full
+// target of width x height (remade when it changes); null when the GPU took
+// none (the full size then, and from then on without the pipelines).
+rt::RtHalfRes* LevelRenderer::ensureGtaoHalf(uint32_t width, uint32_t height)
+{
+	if (m_enh.gtaoHalfFailed) {
+		return nullptr;
+	}
+	if (!m_enh.gtaoHalf) {
+		auto made = std::make_shared<rt::RtHalfRes>(m_gpu.device());
+		if (!made->ready()) {
+			std::fprintf(stderr, "enhanced.gtaoResolutionScale: no compute pipelines (%s); the full size instead\n",
+				made->error().c_str());
+			m_enh.gtaoHalfFailed = true;
+			return nullptr;
+		}
+		m_enh.gtaoHalf = std::move(made);
+	}
+	rt::RtHalfRes& half = *m_enh.gtaoHalf;
+	if (!half.ensure(width, height)) {
+		return nullptr;
+	}
+	if (!m_enh.gtaoHalfRaw || !m_enh.gtaoUp || m_enh.gtaoSize[0] != width || m_enh.gtaoSize[1] != height) {
+		SDL_GPUDevice* device = m_gpu.device();
+		release(device, m_enh.gtaoHalfRaw);
+		release(device, m_enh.gtaoUp);
+		m_enh.gtaoHalfRaw = m_gpu.createRenderTexture(half.width(), half.height(), GpuContext::kAOFormat);
+		SDL_GPUTextureCreateInfo info {};
+		info.type = SDL_GPU_TEXTURETYPE_2D;
+		info.format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+		info.usage = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+		info.width = std::max<uint32_t>(width, 1);
+		info.height = std::max<uint32_t>(height, 1);
+		info.layer_count_or_depth = 1;
+		info.num_levels = 1;
+		m_enh.gtaoUp = SDL_CreateGPUTexture(device, &info);
+		m_enh.gtaoSize[0] = width;
+		m_enh.gtaoSize[1] = height;
+	}
+	return m_enh.gtaoHalfRaw && m_enh.gtaoUp ? &half : nullptr;
+}
+
+void LevelRenderer::releaseGtaoHalf()
+{
+	if (!m_enh.gtaoHalf && !m_enh.gtaoHalfRaw && !m_enh.gtaoUp) {
+		return;
+	}
+	SDL_GPUDevice* device = m_gpu.device();
+	release(device, m_enh.gtaoHalfRaw);
+	release(device, m_enh.gtaoUp);
+	m_enh.gtaoHalf.reset();
+	m_enh.gtaoSize[0] = m_enh.gtaoSize[1] = 0;
+	if (m_enh.aoSampled != m_enh.ao) {
+		m_enh.aoSampled = nullptr;
 	}
 }
 

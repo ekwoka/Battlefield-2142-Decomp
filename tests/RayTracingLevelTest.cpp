@@ -593,6 +593,21 @@ TEST(RayTracing_LevelRendererRtao)
 		enhanced.ssao = true;
 		const auto gtao = settled();
 		CHECK(renderer.rtaoBytes() == 0); // nothing built for GTAO
+		// enhanced.gtaoResolutionScale 0.5 (the default, as above): GTAO and its
+		// blur on the half grid, upsampled; at 1 the full-size pass. Both
+		// darken the same places by about as much, and neither brightens.
+		CHECK(enhanced.gtaoResolutionScale == 0.5f);
+		enhanced.gtaoResolutionScale = 1.0f;
+		const auto gtaoFull = settled();
+		enhanced.gtaoResolutionScale = 0.5f;
+		const Diff halfAo = compare(noAo, gtao), fullAo = compare(noAo, gtaoFull), halfVsFull = compare(gtaoFull, gtao);
+		std::fprintf(stderr,
+			"  gtao vs no AO: half darkens %zu px (mean %.2f), full %zu (%.2f); half vs full: %zu px differ by more than 2\n",
+			halfAo.darker, halfAo.meanDrop, fullAo.darker, fullAo.meanDrop, halfVsFull.darker + halfVsFull.brighter);
+		CHECK(halfVsFull.differ > 0); // the half path ran
+		CHECK(fullAo.darker > 0 && halfAo.brighter == 0 && fullAo.brighter == 0);
+		CHECK(halfAo.darker * 4 >= fullAo.darker * 3 && halfAo.darker * 3 <= fullAo.darker * 4);
+		CHECK(halfAo.meanDrop * 4 >= fullAo.meanDrop * 3 && halfAo.meanDrop * 3 <= fullAo.meanDrop * 4);
 		enhanced.rtao = true;
 		const auto rtaoFirst = settled(); // one ray a pixel, two frames gathered
 		const auto rtao = converged();

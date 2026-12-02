@@ -1005,6 +1005,15 @@ private:
 		// into rtRaw; made on first use, released at 1.
 		std::shared_ptr<rt::RtHalfRes> rtHalf;
 		bool rtHalfFailed = false; // no pipelines for it: the full size from then on
+		// enhanced.gtaoResolutionScale 0.5: GTAO into gtaoHalfRaw on the half
+		// grid, blurred there and upsampled into gtaoUp (R32F: R8 takes no
+		// storage writes), which the lit variants then read in ao's place.
+		std::shared_ptr<rt::RtHalfRes> gtaoHalf;
+		bool gtaoHalfFailed = false;
+		SDL_GPUTexture* gtaoHalfRaw = nullptr;
+		SDL_GPUTexture* gtaoUp = nullptr;
+		uint32_t gtaoSize[2] {};
+		SDL_GPUTexture* aoSampled = nullptr; // this frame's AO for the lit variants: ao or gtaoUp
 		uint32_t rtSize[2] {};
 		uint64_t rtBuiltSignature = 0; // the static instances (meshes and placements) at the build
 		uint64_t rtSeenSignature = 0;  // and this frame (rebuilt once it holds for kRtSettle frames)
@@ -1054,6 +1063,9 @@ private:
 	bool planRtao(uint32_t width, uint32_t height);
 	void buildRtScene(bool dynamic, bool skinned);
 	void releaseRtao();
+	// enhanced.gtaoResolutionScale 0.5's half grid and targets (LevelRendererEnhanced.cpp).
+	rt::RtHalfRes* ensureGtaoHalf(uint32_t width, uint32_t height);
+	void releaseGtaoHalf();
 	// enhanced.rtaoDynamic: the moving objects placed in the scene's room
 	// and uploaded on `commands` (before the RTAO passes).
 	void placeRtDynamic(SDL_GPUCommandBuffer* commands, uint32_t cullStep);
