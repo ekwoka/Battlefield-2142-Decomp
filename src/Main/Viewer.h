@@ -71,6 +71,9 @@ struct ViewerOptions {
 		int seat = 0;           // F1..F8 held: that vehicle seat (1-based)
 		int item = 0;            // 1..9 held: the weapon in that kit slot
 		bool sayAll = false, sayTeam = false, saySquad = false; // c_GISayAll (K), c_GISayTeam (L), c_GISaySquad
+		// The console window's: c_GIToggleConsole (~), and while it is open c_GIUp / c_GIDown (its history)
+		// and c_GIPageUp / c_GIPageDown (its pages), the game inputs 0x00670610 reads.
+		bool toggleConsole = false, up = false, down = false, pageUp = false, pageDown = false;
 		bool radioComm = false, tacticalComm = false; // held: c_GIRadioComm (Q), c_GITacticalComm (T)
 		// held: c_GIMapSize (M), c_GIMapZoom (N), c_GI3dMap (left Alt)
 		bool mapSize = false, mapZoom = false, map3d = false;

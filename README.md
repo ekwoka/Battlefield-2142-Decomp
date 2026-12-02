@@ -488,7 +488,7 @@ no socket and has no client but the demo's, so the round stays a local one.
 | How | What it does |
 |---|---|
 | `--record-demo <name>` | Record from the round's start. |
-| `demo.recordDemo <name>` / `demo.stopRecording` | The console commands (`--console`, the in-game console). |
+| `demo.recordDemo <name>` / `demo.stopRecording` | The console commands (`--console`, the in-game console, `~`). |
 | `sv.autoRecord 1` | Record each round from when it plays to its end, as `<mod>/demos/auto_<date>.bf2142demo` (`./mods/bf2142/demos/` by default). A local round takes `+sv.autoRecord 1`; a server its settings file too. |
 | `sv.demoQuality <1..10>` | The original's rate: 4 to 20 packets a second (1 by default). With `--enhanced`, `enhanced.demoQuality` (on) records every tick instead. |
 

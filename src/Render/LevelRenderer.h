@@ -197,6 +197,9 @@ struct LevelSources {
 	// The HUD drawn over the frame (quads in its 800 x 600 screen), asked
 	// each frame with the seconds since the last one.
 	std::function<std::vector<hud::HudQuad>(float seconds)> overlay;
+	// The console window's quads, drawn over everything else, HUD or not (RendDX9 0x1002cef0 draws it last
+	// in the frame, 0x1002ba20, while MainConsole is open); empty while it is closed.
+	std::function<void(std::vector<hud::HudQuad>& quads)> console;
 	// Remaster's widescreen HUD fix (Shaders_client_hudfix.zip's PortedMenuShader.fx vsFFP): every HUD vertex's
 	// x times fAspectComp (12/16) about the screen's centre, except its markers (hudfixMarkers); 1 without it.
 	float hudXScale = 1.0f;

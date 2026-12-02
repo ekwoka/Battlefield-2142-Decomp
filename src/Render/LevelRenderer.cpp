@@ -2697,7 +2697,11 @@ void LevelRenderer::buildOverlay()
 {
 	m_overlayGroups.clear();
 	const bool fps = perfOverlayOn() || (m_sources && m_sources->renderer && m_sources->renderer->drawFps == 1);
-	if (!m_sources || (!m_sources->overlay && !fps)) {
+	std::vector<hud::HudQuad> consoleQuads;
+	if (m_sources && m_sources->console) {
+		m_sources->console(consoleQuads);
+	}
+	if (!m_sources || (!m_sources->overlay && !fps && consoleQuads.empty())) {
 		return;
 	}
 	const uint64_t now = SDL_GetTicks();
@@ -2712,6 +2716,7 @@ void LevelRenderer::buildOverlay()
 	if (fps) {
 		appendFpsText(quads);
 	}
+	quads.insert(quads.end(), consoleQuads.begin(), consoleQuads.end());
 	for (const hud::HudQuad& q : quads) {
 		SDL_GPUTexture* image = q.texture == kWhiteQuad ? m_gpu.whiteTexture()
 															: texture(m_sources->files, q.texture, scene::TextureClass::Interface);

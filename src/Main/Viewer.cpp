@@ -873,6 +873,11 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				input.sayAll = c.pressed(map, "c_GISayAll", down);
 				input.sayTeam = c.pressed(map, "c_GISayTeam", down);
 				input.saySquad = c.pressed(map, "c_GISaySquad", down);
+				input.toggleConsole = c.pressed(map, "c_GIToggleConsole", down);
+				input.up = c.pressed(map, "c_GIUp", down);
+				input.down = c.pressed(map, "c_GIDown", down);
+				input.pageUp = c.pressed(map, "c_GIPageUp", down);
+				input.pageDown = c.pressed(map, "c_GIPageDown", down);
 				input.radioComm = c.pressed(map, "c_GIRadioComm", down);
 				input.tacticalComm = c.pressed(map, "c_GITacticalComm", down);
 				input.mapSize = c.pressed(map, "c_GIMapSize", down);
@@ -1541,7 +1546,10 @@ void runKeyScript(const std::string& script, const ViewerOptions& viewer, const 
 	const auto setControl = [](ViewerOptions::PlayerInput& in, const std::string& c) {
 		static const std::pair<const char*, bool ViewerOptions::PlayerInput::*> kFlags[] = {
 			{"c_GISayAll", &ViewerOptions::PlayerInput::sayAll}, {"c_GISayTeam", &ViewerOptions::PlayerInput::sayTeam},
-			{"c_GISaySquad", &ViewerOptions::PlayerInput::saySquad}, {"c_GIRadioComm", &ViewerOptions::PlayerInput::radioComm},
+			{"c_GISaySquad", &ViewerOptions::PlayerInput::saySquad},
+			{"c_GIToggleConsole", &ViewerOptions::PlayerInput::toggleConsole}, {"c_GIUp", &ViewerOptions::PlayerInput::up},
+			{"c_GIDown", &ViewerOptions::PlayerInput::down}, {"c_GIPageUp", &ViewerOptions::PlayerInput::pageUp},
+			{"c_GIPageDown", &ViewerOptions::PlayerInput::pageDown}, {"c_GIRadioComm", &ViewerOptions::PlayerInput::radioComm},
 			{"c_GITacticalComm", &ViewerOptions::PlayerInput::tacticalComm}, {"c_GIMapSize", &ViewerOptions::PlayerInput::mapSize},
 			{"c_GIMapZoom", &ViewerOptions::PlayerInput::mapZoom}, {"c_GI3dMap", &ViewerOptions::PlayerInput::map3d},
 			{"c_GIYes", &ViewerOptions::PlayerInput::yes}, {"c_GINo", &ViewerOptions::PlayerInput::no},

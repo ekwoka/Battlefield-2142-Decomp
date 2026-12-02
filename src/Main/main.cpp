@@ -37,6 +37,7 @@
 #include "DemoCamera.h"
 #include "LogFile.h"
 #include "Console/Console.h"
+#include "Console/ConsoleWindow.h"
 #include "Console/ConsoleBinding.h"
 #include "Game/CombatAreas.h"
 #include "Game/TickProf.h"
@@ -3766,12 +3767,17 @@ int runGame(Options& options, Session& session)
 	}
 
 	Console console(&files);
+	// The ~ window (MainConsole's print buffer and typed line); its keys are fed in by the game input below.
+	ConsoleWindow consoleWindow;
+	std::string consoleTyped; // the frame's typed characters (the exe's WM_CHAR ring, 0x00401000)
 	std::map<std::string, int> errors;
 	console.setScriptOutput(true, true);
 	console.setPrintHandler([&](const std::string& text) {
 		if (text.compare(0, 7, "Error: ") == 0) {
 			// "Error: <message> (<file>:<line>: <text>)": count by message.
 			++errors[text.substr(7, text.find(" (") - 7)];
+		} else {
+			consoleWindow.print(text); // scripts' errors stay out of the window: retail's are silent
 		}
 		if (options.verbose || text.compare(0, 7, "Error: ") != 0) {
 			std::printf("%s\n", text.c_str());
@@ -11090,6 +11096,50 @@ int runGame(Options& options, Session& session)
 			"Levels/" + options.level + "/", options.animation};
 		sources.hudXScale = hudXScale;
 		sources.hudfixMarkers = hudfixMarkers;
+		// The console window (RendDX9 0x1002ba20): the last 20 of MainConsole's lines (slot 0x20) in
+		// Fonts/BF1942.font at x 2, a line every height + 1 from y 2, over an OverlayTexture of
+		// Menu/Console/white the screen's width and lines x (height + 1) + 4 high at alpha 0.8 (0x10028a20).
+		// PortedFontShader's Text: colour = glyph x the font's colour, the Font.Ported default 0xff000000
+		// (0x10180c90), alpha = the glyph's brightness: black writing, i.e. the frame x (1 - glyph).
+		// Laid out in the window's pixels as an 800 x 600 screen, the HUD pass's x squeeze undone.
+		sources.console = [&consoleWindow, &files, &sources, font = std::optional<nametags::TagFont>()](
+							  std::vector<hud::HudQuad>& quads) mutable {
+			if (!consoleWindow.open()) {
+				return;
+			}
+			if (!font) {
+				font.emplace();
+				std::vector<uint8_t> data;
+				if (!files.readFile("Fonts/BF1942.font", data) || !font->parse(std::string(data.begin(), data.end()))) {
+					std::fprintf(stderr, "console: Fonts/BF1942.font not loaded\n");
+				}
+			}
+			const std::vector<std::string> lines = consoleWindow.lines(20);
+			const float step = static_cast<float>(font->height + 1);
+			const size_t first = quads.size();
+			hud::HudQuad band {};
+			band.texture = "Menu/Console/white.dds";
+			band.x0 = 0, band.y0 = 0, band.x1 = 800;
+			band.y1 = static_cast<float>(lines.size()) * step + 4;
+			band.u1 = band.v1 = 1;
+			band.color[0] = band.color[1] = band.color[2] = 1;
+			band.color[3] = 0.8f;
+			quads.push_back(band);
+			const float white[4] = {1, 1, 1, 1};
+			for (size_t i = 0; i < lines.size(); ++i) {
+				const size_t from = quads.size();
+				font->write(lines[i], 2, step * static_cast<float>(i) + 2, white, quads);
+				for (size_t q = from; q < quads.size(); ++q) {
+					quads[q].blend[0] = 1; // ZERO
+					quads[q].blend[1] = 4; // INVSRCCOLOR
+				}
+			}
+			const float squeeze = sources.hudXScale; // changes with the window under enhanced.hudWidescreen
+			for (size_t q = first; q < quads.size(); ++q) {
+				quads[q].x0 = 400 + (quads[q].x0 - 400) / squeeze;
+				quads[q].x1 = 400 + (quads[q].x1 - 400) / squeeze;
+			}
+		};
 		sources.animationFor = [&round](uint32_t object) { return round.animationFor(object); };
 		sources.animationDurationFor = [&round](uint32_t object) { return round.animationDurationFor(object); };
 		// The loading screen stays up while the renderer builds the level
@@ -12793,9 +12843,24 @@ int runGame(Options& options, Session& session)
 		// The HUD's text boxes: the say keys open the chat's (0x00755020: not
 		// over a menu), and while a box is open the keys type into it and the
 		// soldier gets no input.
-		viewer.wantsText = [&chat, &squadNameBox] { return chat.typing() != Box::kNone || squadNameBox.typing(); };
-		viewer.onHudText = [&chat, &squadNameBox](const ViewerOptions::MenuInput& in) {
+		viewer.wantsText = [&chat, &squadNameBox, &consoleWindow] {
+			return consoleWindow.open() || chat.typing() != Box::kNone || squadNameBox.typing();
+		};
+		viewer.onHudText = [&chat, &squadNameBox, &consoleWindow, &consoleTyped](const ViewerOptions::MenuInput& in) {
 			const bool text = in.kind == ViewerOptions::MenuInput::Kind::Text;
+			if (consoleWindow.open()) {
+				// Queued like WM_CHAR codes; the game input below feeds them in (or drops them when ~ closes it).
+				if (text) {
+					for (const char c : in.text) {
+						if (c >= 0x20 && c < 0x7f) { // the font's characters; 0xa7 is never fed (0x00435dc0)
+							consoleTyped += c;
+						}
+					}
+				} else if (in.key == 13 || in.key == 8 || in.key == 9) { // Enter, Backspace, Tab: '\r' '\b' '\t'
+					consoleTyped += static_cast<char>(in.key == 13 ? '\r' : in.key);
+				}
+				return;
+			}
 			if (squadNameBox.typing()) {
 				text ? squadNameBox.type(in.text) : squadNameBox.key(in.key);
 			} else {
@@ -13009,8 +13074,37 @@ int runGame(Options& options, Session& session)
 				g_pointerWarp = false; // the system cursor stays hidden
 				hudManager.setPointer(g_pointerX, g_pointerY);
 			};
-			viewer.onPlayerInput = [inner = viewer.onPlayerInput, &chat, &squadNameBox, &round, &session,
-										keysWere = std::array<bool, 3> {}](const ViewerOptions::PlayerInput& in) mutable {
+			viewer.onPlayerInput = [inner = viewer.onPlayerInput, &chat, &squadNameBox, &round, &session, &console, &consoleWindow,
+										&consoleTyped, keysWere = std::array<bool, 3> {},
+										consoleKeysWere = std::array<bool, 5> {}](const ViewerOptions::PlayerInput& in) mutable {
+				// The console window (the game input handler 0x004043e0): ~ opens or closes it and drops the
+				// characters typed meanwhile; while it is open it takes c_GIUp/Down/PageUp/PageDown (0x00670610)
+				// and the typed characters (0x00435dc0), and the rest of the game gets no input.
+				const std::array<bool, 5> consoleKeys {in.toggleConsole, in.up, in.down, in.pageUp, in.pageDown};
+				const auto pressed = [&](size_t i) { return consoleKeys[i] && !consoleKeysWere[i]; };
+				if (pressed(0) && chat.typing() == Box::kNone && !squadNameBox.typing()) {
+					consoleWindow.setOpen(!consoleWindow.open());
+					consoleTyped.clear();
+				}
+				if (consoleWindow.open()) {
+					static constexpr char kNavigation[] = {0x10, 0x0e, 0x02, 0x06};
+					for (size_t i = 1; i < consoleKeys.size(); ++i) {
+						if (pressed(i)) {
+							consoleWindow.type(kNavigation[i - 1], console);
+						}
+					}
+					for (const char c : std::exchange(consoleTyped, std::string())) {
+						consoleWindow.type(c, console);
+					}
+				}
+				consoleKeysWere = consoleKeys;
+				if (consoleWindow.open()) {
+					keysWere = {in.sayAll, in.sayTeam, in.saySquad};
+					ViewerOptions::PlayerInput idle;
+					idle.aimPitchDegrees = in.aimPitchDegrees;
+					inner(idle);
+					return;
+				}
 				const std::array<bool, 3> keys {in.sayAll, in.sayTeam, in.saySquad};
 				for (int i = 0; i < 3; ++i) {
 					if (keys[static_cast<size_t>(i)] && !keysWere[static_cast<size_t>(i)] && chat.typing() == Box::kNone) {
