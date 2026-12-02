@@ -455,6 +455,12 @@ void GameWorld::noteCommanderStrikeAccepted(int team, CommanderAbility ability)
 
 std::string GameWorld::strikeStatusVoice(CommanderAbility ability, bool commander, bool bot, float distance)
 {
+	if (ability == CommanderAbility::Uav) {
+		return bot ? "" : "uav_online"; // 0x007585ee: every human of the team
+	}
+	if (ability == CommanderAbility::Supplies) { // 0x0075834b: the bot test first, the crate within HUD +0x2ec
+		return bot ? "" : commander ? "supplies_dropinitiated" : distance <= 100.0f ? "supplies_incoming" : "";
+	}
 	const bool artillery = ability == CommanderAbility::Artillery;
 	if (commander) {
 		return artillery ? "artillery_fire" : "orbbomblaunch";
@@ -526,6 +532,19 @@ bool GameWorld::commanderAction(int team, CommanderAbility ability, float x, flo
 	CommanderTeam& side = m_commanders[team];
 	const int index = static_cast<int>(ability);
 	const CommanderAsset* asset = intactAsset(team, ability);
+	// The status to the team (HUD 2/0x2b, 0x2c, 0x29, 0x53); the local player's HUD answers at once.
+	const auto notifyTeam = [&](const physics::Vec3& at) {
+		m_strikeNotices.push_back({team, ability, at});
+		if (m_strikeNotices.size() > 16) {
+			m_strikeNotices.erase(m_strikeNotices.begin());
+		}
+		if (PlayerInfo me; playerInfo(localPlayer(), me) && me.team == team) {
+			const world::Object* held = m_objects.find(me.heldVehicle);
+			const world::Vec3 from = held ? held->position() : world::Vec3 {};
+			const float distance = held ? std::sqrt(physics::lengthSquared(physics::Vec3 {from.x, from.y, from.z} - at)) : INFINITY;
+			hearRadio(me.id, 2, strikeStatusVoice(ability, me.commander, me.ai, distance));
+		}
+	};
 	switch (ability) {
 	case CommanderAbility::OrbitalStrike:
 	case CommanderAbility::Artillery: {
@@ -549,22 +568,13 @@ bool GameWorld::commanderAction(int team, CommanderAbility ability, float x, flo
 		const float launchGap = launchTicks > 0 ? (launchTicks + 0.5f) / 30.0f : 0.0f; // fires on tick launchTicks + 1
 		m_strikes.push_back({ability, team, target, delay, burst + 1, launchGap});
 		m_strikeFire.push_back({fireArm->name(), side.commander, 0, 0, DeviationBuildUp::fromTemplate(*fireArm), asset->object});
-		// The status to the team (0x005a0980); the local player's HUD answers at once.
-		m_strikeNotices.push_back({team, ability, target});
-		if (m_strikeNotices.size() > 16) {
-			m_strikeNotices.erase(m_strikeNotices.begin());
-		}
-		if (PlayerInfo me; playerInfo(localPlayer(), me) && me.team == team) {
-			const world::Object* held = m_objects.find(me.heldVehicle);
-			const world::Vec3 at = held ? held->position() : world::Vec3 {};
-			const float distance = held ? std::sqrt(physics::lengthSquared(physics::Vec3 {at.x, at.y, at.z} - target)) : INFINITY;
-			hearRadio(me.id, 2, strikeStatusVoice(ability, me.commander, me.ai, distance));
-		}
+		notifyTeam(target); // 0x005a0980
 		break;
 	}
 	case CommanderAbility::Uav:
 		side.uavAt = target;
 		launchUavDrone(team, target);
+		notifyTeam(target); // 0x005a2570
 		break;
 	case CommanderAbility::Satellite:
 		break;
@@ -597,6 +607,7 @@ bool GameWorld::commanderAction(int team, CommanderAbility ability, float x, flo
 		dropped.timeLeft = commanderSettings.supplyDropNumSecsToLive;
 		dropped.commanderDrop = true;
 		m_crates.push_back(std::move(dropped));
+		notifyTeam({x, ground + commanderSettings.supplyDropHeight, z}); // 0x0043cf80: the crate's starting point
 		break;
 	}
 	}

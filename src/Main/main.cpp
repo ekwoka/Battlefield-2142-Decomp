@@ -6421,6 +6421,7 @@ int runGame(Options& options, Session& session)
 		squadMenu.onLeftSquad = [&questions] { questions.leftSquad(); };
 		squadMenu.onSound = [&sounds](const std::string& name) { sounds.playSound(name); }; // none shipped: silent, as retail
 		squadMenu.onNewLeaderRadio = [&sayRadio] { sayRadio(3, "new_squadleader", 0); }; // TCSquad, 0x007580e3
+		squadRequests.leaderRadio = [sayRadio](const std::string& voice, int value) { sayRadio(14, voice, value); };
 		questions.onAnswer = [&](const dice::hfe::menu::HudQuestions::Question& q, bool yes, bool quiet) {
 			using Q = dice::hfe::menu::HudQuestions;
 			net::GameClient* server = joinedServer();
@@ -9401,7 +9402,28 @@ int runGame(Options& options, Session& session)
 				std::fputs(line.c_str(), stdout);
 			}
 			std::vector<net::PostRemoteInfo> offers;
+			// The HUD's tool answers: distance from our control object's root (0x007e5150).
+			const auto controlDistance = [&client](const net::Vec3f& to) {
+				const net::RemoteWorld& w = client.world();
+				if (!w.hasControlObject()) {
+					return INFINITY;
+				}
+				const net::ControlObjectRecord& control = w.controlObject();
+				const net::RemoteObject* root = w.object(control.vehicle ? control.vehicle : control.ghost);
+				const net::Vec3f at = root && root->hasPosition ? root->position : control.position;
+				const float dx = at.x - to.x, dy = at.y - to.y, dz = at.z - to.z;
+				return std::sqrt(dx * dx + dy * dy + dz * dz);
+			};
 			for (const net::PostRemoteInfo& message : client.world().takeMessages()) {
+				if (message.category == 2 && (message.id == 0x29 || message.id == 0x53) && message.payload.size() == 12) {
+					// A UAV launched (0x007585ee) or a supply drop (0x0075834b) of our team.
+					net::Vec3f at;
+					std::memcpy(&at, message.payload.data(), 12);
+					if (const net::RemotePlayer* me = client.world().player(client.world().localPlayer())) {
+						round.hearRadio(me->id, 2, game::GameWorld::strikeStatusVoice(message.id == 0x29 ? Ability::Uav : Ability::Supplies,
+							me->commander, me->ai, controlDistance(at)));
+					}
+				}
 				if (net::CommanderStrikeStatus status; net::parseCommanderStrikeStatus(message, status)) {
 					const Ability ability = status.tool == net::CommanderToolUse::OrbitalStrike ? Ability::OrbitalStrike : Ability::Artillery;
 					const net::RemotePlayer* me = client.world().player(client.world().localPlayer());
@@ -9414,16 +9436,7 @@ int runGame(Options& options, Session& session)
 					}
 					// The HUD's answer (0x007581b3 / 0x007583e4): distance from our control object's root.
 					if (me && status.accepted) {
-						const net::RemoteWorld& w = client.world();
-						float distance = INFINITY;
-						if (w.hasControlObject()) {
-							const net::ControlObjectRecord& control = w.controlObject();
-							const net::RemoteObject* root = w.object(control.vehicle ? control.vehicle : control.ghost);
-							const net::Vec3f at = root && root->hasPosition ? root->position : control.position;
-							const float dx = at.x - status.target.x, dy = at.y - status.target.y, dz = at.z - status.target.z;
-							distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-						}
-						round.hearRadio(me->id, 2, game::GameWorld::strikeStatusVoice(ability, me->commander, me->ai, distance));
+						round.hearRadio(me->id, 2, game::GameWorld::strikeStatusVoice(ability, me->commander, me->ai, controlDistance(status.target)));
 					}
 					if (me && me->commander) {
 						const int kind = ability == Ability::OrbitalStrike ? 1 : 0;
@@ -9571,8 +9584,16 @@ int runGame(Options& options, Session& session)
 						orderSent(message.payloadInt(0), order.type);
 					}
 				}
-				if (message.category == 2 && message.id == 0x1e && squadRequests.onPersonal) {
-					squadRequests.onPersonal(localization.text("HUD_HUD_SQUAD_REQUEST_TO_COMMANDER"));
+				if (message.category == 2 && message.id == 0x1e) {
+					if (squadRequests.onPersonal) {
+						squadRequests.onPersonal(localization.text("HUD_HUD_SQUAD_REQUEST_TO_COMMANDER"));
+					}
+					// 0x007c7690: our radio to the commander (value 0 with none).
+					const net::RemotePlayer* me = client.world().player(client.world().localPlayer());
+					const int commander = me && g_remoteHud ? g_remoteHud->commander(me->team) : -1;
+					if (squadRequests.leaderRadio && message.payload.size() >= 4) {
+						squadRequests.leaderRadio(dice::hfe::menu::SquadRequests::requestVoice(message.payloadInt(0)), commander >= 0 ? commander : 0);
+					}
 				} else if (message.category == 2 && message.id == 0x1d) {
 					// 0x007c8f10 as on the host: the line with the tool usable
 					// (the assets are our round's ghosts, the reloads our own

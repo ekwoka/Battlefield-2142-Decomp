@@ -2510,8 +2510,10 @@ public:
 	void noteCommanderStrikeAccepted(int team, CommanderAbility ability);
 	// A strike the server took (0x005a1270 -> 0x005a0980): its status (HUD
 	// 2/0x2b artillery, 2/0x2c EMP, accepted) goes to every player of the
-	// striking team, the local one posted at once. The host's hosted clients
-	// take these to send.
+	// striking team, the local one posted at once; so do a UAV launched
+	// (2/0x29, 0x005a2570) and a supply drop (2/0x53 with the crate's
+	// starting point, 0x0043cf80), by a player or the AI commander. The
+	// host's hosted clients take these to send.
 	struct StrikeNotice {
 		int team = 0;
 		CommanderAbility ability = CommanderAbility::Artillery;
@@ -2524,7 +2526,9 @@ public:
 	// distance from its control object's root, 0x007e5150) the warning
 	// ("COMMSL_COMRADIO_artilleryheadsup"; the EMP's
 	// "COMMSL_FSTRIKE_orbbombcondred" names no message, so it stays silent);
-	// a bot or anyone further nothing ("").
+	// a bot or anyone further nothing (""). A UAV (0x007585ee): "uav_online"
+	// to every human. A supply drop (0x0075834b): the commander
+	// "supplies_dropinitiated", a human within 100 m "supplies_incoming".
 	static std::string strikeStatusVoice(CommanderAbility ability, bool commander, bool bot, float distance);
 	// Our player made the team's commander: those three start reloading.
 	void noteCommanderAssigned(int team);

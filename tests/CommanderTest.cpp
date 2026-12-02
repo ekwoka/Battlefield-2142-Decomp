@@ -855,6 +855,59 @@ TEST(Commander_ArtilleryHeadsUp)
 	}
 }
 
+// The team's notices of a supply drop (HUD 2/0x53, 0x0075834b) and a UAV (2/0x29, 0x007585ee), by the AI commander
+// too; and a leader's request radio with no commander (0x007c7690: value 0, still sent, his own echo).
+TEST(Commander_AssetNoticeVoices)
+{
+	using G = game::GameWorld;
+	CHECK(G::strikeStatusVoice(Ability::Supplies, false, false, 99.9f) == "supplies_incoming");
+	CHECK(G::strikeStatusVoice(Ability::Supplies, false, false, 100.1f).empty());
+	CHECK(G::strikeStatusVoice(Ability::Supplies, true, false, 1000) == "supplies_dropinitiated");
+	CHECK(G::strikeStatusVoice(Ability::Supplies, true, true, 0).empty());
+	CHECK(G::strikeStatusVoice(Ability::Uav, false, false, 5000) == "uav_online");
+	CHECK(G::strikeStatusVoice(Ability::Uav, false, true, 0).empty());
+
+	// The crate starts 50 m up: a soldier under it is 50 m away, one 90 m aside about 103 m.
+	for (const float away : {0.0f, 90.0f}) {
+		Field field;
+		if (!field.loaded) {
+			return;
+		}
+		game::GameWorld& world = *field.world;
+		world.setCommanderEnabled(true);
+		const int me = world.joinPlayer(2);
+		world.spawnSoldier(me);
+		game::GameWorld::PlayerInfo info;
+		world.playerInfo(me, info);
+		world.setSoldierPosition(info.soldier, {40 + away, 0, 41});
+		world.takeRadioHeard();
+		CHECK(world.commanderAction(2, Ability::Supplies, 40, 41, true)); // the AI commander's
+		bool incoming = false;
+		for (const auto& heard : world.takeRadioHeard()) {
+			incoming |= heard.receiver == me && heard.voice == "supplies_incoming";
+		}
+		CHECK(incoming == (away < 50));
+		const auto notices = world.takeStrikeNotices();
+		CHECK(notices.size() == 1 && notices[0].ability == Ability::Supplies && notices[0].target.y == 50);
+	}
+
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	game::GameWorld& world = *field.world;
+	world.setCommanderEnabled(true);
+	const int leader = field.soldier(2, 10, 10);
+	world.joinSquad(leader, 1);
+	menu::SquadRequests requests(world);
+	requests.noCommanderNeeded = true; // sp1 / gpm_sp / gpm_coop
+	requests.localPlayer = leader;
+	std::vector<std::pair<std::string, int>> said;
+	requests.leaderRadio = [&](const std::string& voice, int value) { said.emplace_back(voice, value); };
+	CHECK(requests.send(leader, 2, 40, 41));
+	CHECK(said.size() == 1 && said[0].first == "PLAYER_REQUEST_requestuav" && said[0].second == 0);
+}
+
 TEST(Commander_UavAndSatelliteDoNotCreateOrdinarySpots)
 {
 	Field field;

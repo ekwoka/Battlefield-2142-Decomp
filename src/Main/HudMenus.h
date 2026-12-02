@@ -442,6 +442,11 @@ public:
 	std::function<std::string(const std::string&)> localize;
 	std::function<void(const std::string&)> onPersonal; // slot 0x170 (PersonalList)
 	std::function<void(const std::string&)> onInfo;     // slot 0x15c (the chat's game line)
+	// The leader's radio for his stored request (2/0x1e -> 0x007c7690 -> the
+	// client's slot 0x50 with the local echo and the spam check): TCPlayer
+	// to the team's commander, value 0 with none.
+	std::function<void(const std::string& voice, int value)> leaderRadio;
+	static const char* requestVoice(int kind); // "req_artillery", ..., "PLAYER_REQUEST_requestsupplies"
 	int localPlayer = -1;  // whose HUD (the commander's lines)
 	bool noCommanderNeeded = false; // sp1, gpm_sp, gpm_coop
 	int maxRequests = 6;            // sv.radioMaxSpamFlagCount

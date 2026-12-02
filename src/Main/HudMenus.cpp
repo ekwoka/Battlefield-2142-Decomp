@@ -1328,20 +1328,29 @@ bool SquadRequests::send(int player, int kind, float x, float z)
 		return false;
 	}
 	// 2/0x1e to the leader: his line and his radio to the commander
-	// (0x007c7690, TCPlayer 0xe with the commander as the value).
-	static const char* const kVoices[] = {"req_artillery", "PLAYER_REQUEST_TM_requestforcestrike", "PLAYER_REQUEST_requestuav",
-		"PLAYER_REQUEST_requestsupplies"};
+	// (0x007c7690, TCPlayer 0xe with the commander as the value; with none
+	// the value stays 0 and it still goes, the leader hearing his own).
 	if (player == localPlayer && onPersonal) {
 		onPersonal(text("HUD_HUD_SQUAD_REQUEST_TO_COMMANDER"));
 	}
-	if (commander >= 0) {
-		m_round.radioMessage(player, 14, kVoices[kind], commander);
+	const int to = commander >= 0 ? commander : 0;
+	if (leaderRadio) {
+		leaderRadio(requestVoice(kind), to);
+	} else {
+		m_round.radioMessage(player, 14, requestVoice(kind), to); // no HUD (tests): the send without the echo
 	}
 	// 2/0x1d to the commander (0x007c8f10).
 	if (commander >= 0 && commander == localPlayer) {
 		received(me.team, me.squad, kind);
 	}
 	return true;
+}
+
+const char* SquadRequests::requestVoice(int kind)
+{
+	static const char* const kVoices[] = {"req_artillery", "PLAYER_REQUEST_TM_requestforcestrike", "PLAYER_REQUEST_requestuav",
+		"PLAYER_REQUEST_requestsupplies"};
+	return kVoices[kind >= 0 && kind < 4 ? kind : 0];
 }
 
 bool SquadRequests::count()

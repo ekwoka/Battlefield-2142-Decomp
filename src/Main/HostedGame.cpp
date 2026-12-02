@@ -1619,12 +1619,8 @@ void HostedGame::event(int id, const net::GameEvent& e)
 		}
 		const net::Vec3f at = order.point();
 		if (m_round->storeSquadRequest(order.team, order.squad, order.kind, {at.x, at.y, at.z})) {
-			// The leader's radio to the commander (0x007c7690, TCPlayer).
-			static const char* const kVoices[] = {"req_artillery", "PLAYER_REQUEST_TM_requestforcestrike",
-				"PLAYER_REQUEST_requestuav", "PLAYER_REQUEST_requestsupplies"};
-			if (const int commander = m_round->commander(me.team); commander >= 0) {
-				m_round->radioMessage(player, 14, kVoices[order.kind], commander);
-			}
+			// The leader's radio to the commander comes from his own client on
+			// our 2/0x1e (0x007c7690), as a retail client's does.
 			if (onLog) {
 				onLog("player " + std::to_string(player) + " requests " + std::to_string(order.kind) + " for squad "
 					+ std::to_string(order.squad));
@@ -1942,7 +1938,11 @@ void HostedGame::sendStrikeNotices()
 	using Ability = game::GameWorld::CommanderAbility;
 	for (const auto& notice : m_round->takeStrikeNotices()) {
 		const auto tool = notice.ability == Ability::OrbitalStrike ? net::CommanderToolUse::OrbitalStrike : net::CommanderToolUse::Artillery;
-		const net::GameEvent event = net::makeCommanderStrikeStatus({tool, true, {notice.target.x, notice.target.y, notice.target.z}});
+		const net::Vec3f at {notice.target.x, notice.target.y, notice.target.z};
+		const bool point = notice.ability == Ability::Uav || notice.ability == Ability::Supplies; // 0x29 / 0x53: the point alone
+		const net::GameEvent event = point
+			? net::makePostRemote(2, notice.ability == Ability::Uav ? 0x29 : 0x53, std::string(reinterpret_cast<const char*>(&at), 12))
+			: net::makeCommanderStrikeStatus({tool, true, at});
 		for (const auto& [id, client] : m_clients) {
 			game::GameWorld::PlayerInfo info;
 			if (client.stage == Client::Stage::Playing && m_round->playerInfo(client.player, info) && info.team == notice.team) {

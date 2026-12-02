@@ -744,8 +744,8 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 	CHECK(pumpUntil(step, [&] { return tools.size() == 2; }));
 	CHECK(tools.size() == 2 && !std::get<2>(tools[1]));
 
-	// Only the requesting commander gets strike status. A refusal must
-	// produce a reply too, without scheduling or starting a strike timer.
+	// A refusal goes to the requesting commander alone and must produce a
+	// reply too, without scheduling or starting a strike timer.
 	const auto strikeStatuses = [](const std::vector<net::PostRemoteInfo>& messages) {
 		std::vector<net::CommanderStrikeStatus> statuses;
 		for (const auto& message : messages) {
@@ -769,7 +769,8 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesA).size() == 2; }));
 	const auto replies = strikeStatuses(messagesA);
 	CHECK(replies.size() == 2 && replies[1].accepted && replies[1].target.x == 75 && replies[1].target.z == -25);
-	CHECK(strikeStatuses(messagesB).empty());
+	// A strike taken goes to the whole team (0x005a0980): B, A's teammate, gets the accepted status; refusals only A.
+	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesB).size() == 1; }) && strikeStatuses(messagesB)[0].accepted);
 	CHECK(round.strikes().size() == 1);
 	using Ability = dice::hfe::game::GameWorld::CommanderAbility;
 	CHECK(round.abilityState(team, Ability::OrbitalStrike).timeUntilReady > 0);
