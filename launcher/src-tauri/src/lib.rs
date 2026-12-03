@@ -7,7 +7,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -251,8 +252,44 @@ fn binary_exists(build_dir: String) -> bool {
     binary_path(&build_dir).is_file()
 }
 
-fn emit_line(app: &AppHandle, text: String, stderr: bool) {
-    let _ = app.emit("log", LogLine { text, stderr });
+fn emit_line(tx: &Sender<LogLine>, text: String, stderr: bool) {
+    let _ = tx.send(LogLine { text, stderr });
+}
+
+// Most lines the window keeps; a bigger batch is cut to its tail.
+const MAX_BATCH: usize = 5000;
+
+// Sends the lines to the window as one "log" event every 100 ms, so a game
+// flooding its output can't swamp the window with an event per line.
+fn flusher(app: AppHandle, rx: mpsc::Receiver<LogLine>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        // Ends once every sender is gone and the channel is drained.
+        while let Ok(first) = rx.recv() {
+            thread::sleep(Duration::from_millis(100));
+            let mut batch: Vec<LogLine> = std::iter::once(first).chain(rx.try_iter()).collect();
+            if batch.len() > MAX_BATCH {
+                let skipped = batch.len() - MAX_BATCH;
+                batch.drain(..skipped);
+                batch.insert(0, LogLine { text: format!("… {skipped} lines skipped"), stderr: true });
+            }
+            let _ = app.emit("log", batch);
+        }
+    })
+}
+
+// An app started from Finder only gets launchd's /usr/bin:/bin:/usr/sbin:/sbin,
+// without Homebrew's cmake and ninja.
+fn tool_path() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let mut dirs: Vec<String> = std::env::var("PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()).map(String::from).collect();
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            if !dirs.iter().any(|d| d == extra) {
+                dirs.push(extra.into());
+            }
+        }
+        dirs.join(":")
+    })
 }
 
 fn describe(cmd: &Command) -> String {
@@ -262,14 +299,14 @@ fn describe(cmd: &Command) -> String {
     parts.join(" ")
 }
 
-fn pipe(app: AppHandle, stream: Option<impl Read + Send + 'static>, stderr: bool) -> Option<thread::JoinHandle<()>> {
+fn pipe(tx: Sender<LogLine>, stream: Option<impl Read + Send + 'static>, stderr: bool) -> Option<thread::JoinHandle<()>> {
     let stream = stream?;
     Some(thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
         while reader.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
             let text = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
-            emit_line(&app, text, stderr);
+            emit_line(&tx, text, stderr);
             buf.clear();
         }
     }))
@@ -286,21 +323,24 @@ fn start_job(app: AppHandle, jobs: &Jobs, kind: &str, steps: Vec<Command>) -> Re
     let kind = kind.to_string();
     let root = repo_root();
     thread::spawn(move || {
+        let (tx, rx) = mpsc::channel();
+        let flush = flusher(app.clone(), rx);
         let mut ok = true;
         let mut code = None;
         for mut cmd in steps {
-            emit_line(&app, format!("$ {}", describe(&cmd)), false);
+            emit_line(&tx, format!("$ {}", describe(&cmd)), false);
+            cmd.env("PATH", tool_path());
             cmd.current_dir(&root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(e) => {
-                    emit_line(&app, format!("could not start: {e}"), true);
+                    emit_line(&tx, format!("could not start: {e}"), true);
                     ok = false;
                     break;
                 }
             };
-            let out = pipe(app.clone(), child.stdout.take(), false);
-            let err = pipe(app.clone(), child.stderr.take(), true);
+            let out = pipe(tx.clone(), child.stdout.take(), false);
+            let err = pipe(tx.clone(), child.stderr.take(), true);
             *slot.lock().unwrap() = Some(child);
             let status = loop {
                 {
@@ -328,6 +368,8 @@ fn start_job(app: AppHandle, jobs: &Jobs, kind: &str, steps: Vec<Command>) -> Re
                 break;
             }
         }
+        drop(tx);
+        let _ = flush.join();
         busy.store(false, Ordering::SeqCst);
         let _ = app.emit("job-finished", Finished { kind, ok, code });
     });

@@ -629,15 +629,16 @@ fn Launcher(loaded: Loaded) -> impl IntoView {
     let built = RwSignal::new(false);
     let running = RwSignal::new(None::<String>);
     let log = RwSignal::new(Vec::<(String, bool)>::new());
-    let push_log = move |text: String, stderr: bool| {
+    let push_lines = move |lines: Vec<(String, bool)>| {
         log.update(|l| {
-            l.push((text, stderr));
+            l.extend(lines);
             if l.len() > MAX_LOG_LINES {
                 let over = l.len() - MAX_LOG_LINES;
                 l.drain(..over);
             }
         })
     };
+    let push_log = move |text: String, stderr: bool| push_lines(vec![(text, stderr)]);
     let check_built = move || {
         let dir = build_dir.get_untracked();
         spawn_local(async move {
@@ -652,8 +653,8 @@ fn Launcher(loaded: Loaded) -> impl IntoView {
     // The backend's output and the end of each build or run.
     spawn_local(async move {
         let on_log = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
-            if let Ok(e) = serde_wasm_bindgen::from_value::<TauriEvent<LogLine>>(event) {
-                push_log(e.payload.text, e.payload.stderr);
+            if let Ok(e) = serde_wasm_bindgen::from_value::<TauriEvent<Vec<LogLine>>>(event) {
+                push_lines(e.payload.into_iter().map(|l| (l.text, l.stderr)).collect());
             }
         });
         listen("log", &on_log).await;
