@@ -668,7 +668,8 @@ void LevelRenderer::renderEnhancedPrepass(SDL_GPUCommandBuffer* commands, const 
 
 // enhanced.gtaoResolutionScale's half grid and its two targets for a full
 // target of width x height (remade when it changes); null when the GPU took
-// none (the full size then, and from then on without the pipelines).
+// none of the pipelines or the targets: the full size then, and from then on
+// (not made again every frame).
 rt::RtHalfRes* LevelRenderer::ensureGtaoHalf(uint32_t width, uint32_t height)
 {
 	if (m_enh.gtaoHalfFailed) {
@@ -685,8 +686,14 @@ rt::RtHalfRes* LevelRenderer::ensureGtaoHalf(uint32_t width, uint32_t height)
 		m_enh.gtaoHalf = std::move(made);
 	}
 	rt::RtHalfRes& half = *m_enh.gtaoHalf;
-	if (!half.ensure(width, height)) {
+	const auto fail = [this](const std::string& what) {
+		std::fprintf(stderr, "enhanced.gtaoResolutionScale: no half-size targets (%s); the full size instead\n",
+			what.c_str());
+		m_enh.gtaoHalfFailed = true;
 		return nullptr;
+	};
+	if (!half.ensure(width, height)) {
+		return fail(half.error());
 	}
 	if (!m_enh.gtaoHalfRaw || !m_enh.gtaoUp || m_enh.gtaoSize[0] != width || m_enh.gtaoSize[1] != height) {
 		SDL_GPUDevice* device = m_gpu.device();
@@ -705,7 +712,10 @@ rt::RtHalfRes* LevelRenderer::ensureGtaoHalf(uint32_t width, uint32_t height)
 		m_enh.gtaoSize[0] = width;
 		m_enh.gtaoSize[1] = height;
 	}
-	return m_enh.gtaoHalfRaw && m_enh.gtaoUp ? &half : nullptr;
+	if (!m_enh.gtaoHalfRaw || !m_enh.gtaoUp) {
+		return fail(SDL_GetError());
+	}
+	return &half;
 }
 
 void LevelRenderer::releaseGtaoHalf()

@@ -21,6 +21,7 @@
 
 #include <array>
 #include <functional>
+#include <memory>
 #include <cstdint>
 #include <vector>
 
@@ -114,6 +115,18 @@ constexpr uint32_t kReachTexels = 16384;
 // takes), as rt_skin.comp decides it: true when it might, false when no
 // AO ray can reach the object.
 bool surfaceInReach(const GBuffer& g, const SurfaceReach& reach, uint32_t step);
+
+// One skinned instance's BLAS for RtGpu::deform (RtGpu.h) to write (enhanced.rtaoSkinned):
+// its model's topology, its place in the scene's deformable room
+// (Scene::allocateDeformable's), and its palette, topology->paletteSize
+// matrices from `paletteFirst` in deform's.
+struct DeformJob {
+	std::shared_ptr<const DeformTopology> topology;
+	uint32_t nodeBase = 0, triangleBase = 0, paletteFirst = 0;
+	// With DeformCull: where its AO rays can reach a visible surface
+	// (surfaceReach of its placed box); none: not skinned, left out of every ray.
+	SurfaceReach reach;
+};
 
 struct AoResult {
 	std::vector<float> ao; // width x height, 0..1

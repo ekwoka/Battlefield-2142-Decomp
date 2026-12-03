@@ -11,7 +11,10 @@ the paper's approximate mode stays in the benchmark and the tests.
 Nothing here touches the simulation, physics, hit detection or Retail. Every
 part is behind `enhanced.enabled`, `enhanced.ssao` and `enhanced.rtao`, all of
 which Retail leaves off; with any of them off nothing is built, allocated or
-dispatched (`LevelRenderer::rtaoBytes()` is 0, which a test checks).
+dispatched (`LevelRenderer::rtaoBytes()` is 0, which a test checks). One
+part is shared and does run without it: `RtHalfRes` (the half-size
+downsample and depth- and normal-aware upsample) also carries half-size GTAO,
+`enhanced.gtaoResolutionScale`, which is 0.5 by default.
 
 ## Options
 
@@ -53,7 +56,7 @@ Where it stands:
 | `RtScene.h/.cpp` | The two-level BVH: one bottom level (BLAS) per mesh, shared, and a top level (TLAS) over the instances. Binned SAH, depth capped at 48 so the 64-entry stack never overflows, 32-byte nodes, 48-byte triangles, 64-byte instances. The terrain as a heightfield, walked cell by cell. The CPU reference traversal (closest hit, any hit, the steps it took). |
 | `RtAo.h/.cpp`, `RtBlueNoise.cpp` | The AO on the CPU, as the shader does it: spatiotemporal blue noise (two 64×64 void-and-cluster masks, shifted by an R2 sequence each frame), cosine-weighted rays, the closest hit weighted by distance (1 − (t/R)²), an origin offset that grows with the pixel's footprint and grazing angle. GTAO ported from `gtao.frag` for comparison, SSIM and PSNR. `bluenoise.py` makes the masks. |
 | `RtBma.h/.cpp` | BMA: 8×8 tiles, each sampled with one ray to find the subtree most of its rays end in (3×3 neighbourhood, threshold 0.85). Exact mode traverses that subtree first, then the rest of the tree with the subtree skipped and the ray shortened to the hit found. Approximate mode traverses the subtree only. |
-| `RtGpu.h/.cpp` | The GPU side: buffers, the compute pipelines and dispatch. `rtao.comp` traces; `rtao_temporal.comp` and `rtao_atrous.comp` denoise; `bma_sample.comp` and `bma_map.comp` are created only when BMA is on and released when it goes off. Every buffer creation, map, acquire and copy is checked; a failure releases what was made and the renderer falls back to GTAO. |
+| `RtGpu.h/.cpp` | The GPU side: buffers, the compute pipelines and dispatch. `rtao.comp` traces; `rtao_temporal.comp` and `rtao_atrous.comp` denoise; `bma_sample.comp` and `bma_map.comp` are created the first time BMA is on and kept; its buffers are released when it goes off. Every buffer creation, map, acquire and copy is checked; a failure releases what was made and the renderer falls back to GTAO. |
 | `RtLevel.h/.cpp` | A level's input: static meshes re-read from their files (opaque materials, the LOD as drawn) and the primary heightmap as a heightfield (no triangles). |
 | `../LevelRendererRt.cpp` | The renderer's side: when to build, what counts as static, the dispatch into the AO blur GTAO uses. |
 | `RtTestScenes.h/.cpp`, `rtbench.cpp` | Synthetic scenes (a city block, a corridor) and the benchmark. |

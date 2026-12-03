@@ -10,10 +10,12 @@
 // prepass, such as the commander's overhead view). The simulation never sees
 // any of it (hit detection and physics keep their own collision meshes).
 //
-// What occludes: static meshes (Static kind, LOD as drawn, opaque materials
+// The static tree: static meshes (Static kind, LOD as drawn, opaque materials
 // only) where they stood when the scene was built, and the primary heightmap
 // as a heightfield. Bundled and skinned meshes (vehicles, soldiers), the
-// Titans' hulls, debris and a round's placed templates move, so they don't.
+// Titans' hulls, debris and a round's placed templates move, so they aren't
+// in it; enhanced.rtaoDynamic and enhanced.rtaoSkinned (below, both on by
+// default) add all but the debris.
 // The scene is rebuilt when the static instances (which meshes, where) have
 // changed and then held for kRtSettle frames; each mesh's BLAS is built once
 // and kept, so a rebuild redoes only the top level.
@@ -30,7 +32,8 @@
 // (the G-buffer's surface, so a mesh doesn't shade itself from a coarser
 // copy), else the instance's own. A geometry read for the first time is in
 // the scene from the next rebuild, once none has come for kRtSettle frames.
-// Soldiers (skinned) and debris don't occlude yet.
+// Soldiers (skinned) occlude with enhanced.rtaoSkinned, deformed on the GPU
+// each frame (RtGpu::deform); debris doesn't yet.
 //
 // enhanced.rtaoResolutionScale 0.5 traces and denoises on a half-size grid
 // (RtHalfRes) and upsamples into the same full-size target; its textures
@@ -77,8 +80,6 @@ void mix(uint64_t& hash, const void* data, size_t size)
 	}
 }
 
-// The geometry, its index and LOD that LevelRenderer::mesh's key names:
-// "name" (geometry -1, LOD 0) or "name#g/l"; false for the overgrowth's.
 // What the BVH holds (LevelRenderer::Instance's, a private type).
 template <class Instance>
 bool isRtStatic(const Instance& instance)
@@ -98,6 +99,8 @@ bool isRtDynamic(const Instance& instance)
 		(mesh->bundled || mesh->titanInterior || mesh->titanExterior || instance.placed);
 }
 
+// The geometry, its index and LOD that LevelRenderer::mesh's key names:
+// "name" (geometry -1, LOD 0) or "name#g/l"; false for the overgrowth's.
 bool parseMeshKey(const std::string& key, std::string& name, int& geometry, int& lod)
 {
 	if (key.find("#overgrowth") != std::string::npos) {
@@ -666,6 +669,9 @@ bool LevelRenderer::dispatchRtao(SDL_GPUCommandBuffer* commands)
 		}
 	}
 	if (half && !m_enh.rtHalf->ensure(m_enh.size[0], m_enh.size[1])) {
+		std::fprintf(stderr, "enhanced.rtaoResolutionScale: no half-size targets (%s); the full size instead\n",
+			m_enh.rtHalf->error().c_str());
+		m_enh.rtHalfFailed = true; // not remade (pipelines and all) every frame
 		half = false;
 	}
 	if (!half) {
