@@ -467,8 +467,17 @@ bool RtGpu::addTopologies(const std::vector<DeformJob>& jobs, uint32_t& bytes)
 		m_topologies.emplace(t, std::move(place));
 		added = true;
 	}
+	// Nothing new and the pools on the GPU (or none yet): as they are. After a
+	// failed upload the pools are tried again 120 frames later (below), so
+	// the soldiers come back without an upload a frame while memory is short.
 	if (!added) {
-		return m_topologyNodes != nullptr;
+		if (m_topologyNodes || m_poolNodes.empty()) {
+			return m_topologyNodes != nullptr;
+		}
+		if (m_topologyRetryIn > 0) {
+			--m_topologyRetryIn;
+			return false;
+		}
 	}
 	// The pools again, whole (a new model joins rarely: once per model and LOD).
 	for (SDL_GPUBuffer** b : {&m_topologyNodes, &m_corners, &m_skinVertices, &m_levels}) {
@@ -483,7 +492,11 @@ bool RtGpu::addTopologies(const std::vector<DeformJob>& jobs, uint32_t& bytes)
 			static_cast<uint32_t>(std::max<size_t>(m_poolLevels.size(), 1) * sizeof(uint32_t))},
 	};
 	if (!uploadParts(parts, std::size(parts))) {
-		std::fprintf(stderr, "enhanced.rtaoSkinned: the topologies (%s)\n", m_error.c_str());
+		if (added) { // a retry's failure stays quiet: it was said
+			std::fprintf(stderr, "enhanced.rtaoSkinned: the topologies (%s); tried again later\n", m_error.c_str());
+		}
+		constexpr uint32_t kTopologyRetryFrames = 120;
+		m_topologyRetryIn = kTopologyRetryFrames;
 		return false;
 	}
 	for (const Part& part : parts) {
@@ -683,6 +696,7 @@ void RtGpu::releaseDeform()
 		m_skinSampler = nullptr;
 	}
 	m_topologies.clear();
+	m_topologyRetryIn = 0;
 	m_poolNodes = {};
 	m_poolCorners = {};
 	m_poolVertices = {};

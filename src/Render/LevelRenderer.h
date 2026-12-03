@@ -1004,12 +1004,12 @@ private:
 		// enhanced.rtaoResolutionScale 0.5: the half G-buffer and AO, upsampled
 		// into rtRaw; made on first use, released at 1.
 		std::shared_ptr<rt::RtHalfRes> rtHalf;
-		bool rtHalfFailed = false; // no pipelines for it: the full size from then on
+		bool rtHalfFailed = false; // no pipelines or targets for it: the full size from then on
 		// enhanced.gtaoResolutionScale 0.5: GTAO into gtaoHalfRaw on the half
 		// grid, blurred there and upsampled into gtaoUp (R32F: R8 takes no
 		// storage writes), which the lit variants then read in ao's place.
 		std::shared_ptr<rt::RtHalfRes> gtaoHalf;
-		bool gtaoHalfFailed = false;
+		bool gtaoHalfFailed = false; // no pipelines or targets for it: the full size from then on
 		SDL_GPUTexture* gtaoHalfRaw = nullptr;
 		SDL_GPUTexture* gtaoUp = nullptr;
 		uint32_t gtaoSize[2] {};

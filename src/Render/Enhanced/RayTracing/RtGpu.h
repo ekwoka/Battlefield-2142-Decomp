@@ -91,18 +91,6 @@ struct RtExecuted {
 	bool motion = false;   // its history reprojected by the motion vectors
 };
 
-// One skinned instance's BLAS for RtGpu::deform to write (enhanced.rtaoSkinned):
-// its model's topology, its place in the scene's deformable room
-// (Scene::allocateDeformable's), and its palette, topology->paletteSize
-// matrices from `paletteFirst` in deform's.
-struct DeformJob {
-	std::shared_ptr<const DeformTopology> topology;
-	uint32_t nodeBase = 0, triangleBase = 0, paletteFirst = 0;
-	// With DeformCull: where its AO rays can reach a visible surface
-	// (surfaceReach of its placed box); none: not skinned, left out of every ray.
-	SurfaceReach reach;
-};
-
 // enhanced.rtaoCull: the G-buffer the trace will read, already drawn when
 // deform's pass runs, and `step`, the texels it reads (2 at half size).
 struct DeformCull {
@@ -111,7 +99,6 @@ struct DeformCull {
 	uint32_t step = 1;
 };
 
-// What RtGpu::deform did.
 // What RtGpu::deform runs. The game runs all of it in one dispatch; rtbench
 // times the stages apart (the skinning, then the refit, over what the last
 // full run left), each in a submit of its own.
@@ -260,6 +247,7 @@ private:
 	std::vector<BvhNode> m_poolNodes;
 	std::vector<uint32_t> m_poolCorners, m_poolVertices, m_poolLevels; // uvec4s, SkinVertex's 8 words, uints
 	SDL_GPUBuffer* m_topologyNodes = nullptr;
+	uint32_t m_topologyRetryIn = 0; // frames until the pools that failed to upload are tried again
 	SDL_GPUBuffer* m_corners = nullptr;
 	SDL_GPUBuffer* m_skinVertices = nullptr;
 	SDL_GPUBuffer* m_levels = nullptr;

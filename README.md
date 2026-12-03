@@ -558,6 +558,7 @@ The rest only change what you see or hear.
 | `enabled` | off | all | The master switch. Off, none of the options below apply. | — |
 | `taa` | on | graphics | Temporal anti-aliasing (camera jitter and a history buffer). The world is then drawn single-sampled: TAA replaces the MSAA setting. | no |
 | `ssao` | on | graphics | Ground-truth ambient occlusion (GTAO) darkens the lit shaders' ambient term. | no |
+| `gtaoResolutionScale` | 0.5 | graphics | GTAO's resolution: 0.5 half each way, then upsampled by depth and normal (the same pass as `rtaoResolutionScale`'s); 1 the full size. Other values snap to the nearer. If the GPU can't make the half-size targets, GTAO stays at the full size. | no |
 | `csm` | on | graphics | Cascaded sun shadows with PCF filtering. | no |
 | `lightRank` | on | graphics | A mesh's point lights are ranked by distance over reach, so a small flash doesn't push out a wall light. | no |
 | `staticShadows` | on | graphics | The terrain and lightmapped surfaces also take the static meshes' and the terrain's cascade shadows, over their baked ones (with `csm`). | no |

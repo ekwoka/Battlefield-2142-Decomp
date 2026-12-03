@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Measures RTAO on this machine's GPU (Metal on a Mac, Vulkan on Linux and
 # Windows) and writes everything to rt-measure-<host>/, with summary.txt to
-# send back. On the PR's branch, from anywhere in the repository:
+# send back. From anywhere in the repository:
 #
-#   git fetch origin && git switch feature/enhanced-raytracing && git pull --ff-only
 #   bash src/Render/Enhanced/RayTracing/measure.sh
 #   bash src/Render/Enhanced/RayTracing/measure.sh --game "$PWD/source/Battlefield 2142" --demo cerbere
 #

@@ -204,7 +204,7 @@ struct LevelRenderer::FpsText {
 
 namespace {
 // Not retail: BF2142_PERF_OVERLAY=1 draws a frame-time graph, resolution and
-// refresh rate in the HUD's top-left corner, in retail and enhanced modes.
+// refresh rate in the HUD's bottom-left corner, in retail and enhanced modes.
 bool perfOverlayOn()
 {
 	static const bool on = [] {
