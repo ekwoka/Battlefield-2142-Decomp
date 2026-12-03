@@ -329,7 +329,10 @@ fn start_job(app: AppHandle, jobs: &Jobs, kind: &str, steps: Vec<Command>) -> Re
         let mut code = None;
         for mut cmd in steps {
             emit_line(&tx, format!("$ {}", describe(&cmd)), false);
-            cmd.env("PATH", tool_path());
+            // A PATH the user gave Run wins.
+            if !cmd.get_envs().any(|(name, _)| name == "PATH") {
+                cmd.env("PATH", tool_path());
+            }
             cmd.current_dir(&root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
@@ -397,13 +400,16 @@ fn build(app: AppHandle, jobs: State<Jobs>, build_dir: String) -> Result<(), Str
 }
 
 #[tauri::command]
-fn run_game(app: AppHandle, jobs: State<Jobs>, build_dir: String, args: Vec<String>) -> Result<(), String> {
+fn run_game(app: AppHandle, jobs: State<Jobs>, build_dir: String, args: Vec<String>, env: Vec<(String, String)>) -> Result<(), String> {
     let binary = binary_path(&build_dir);
     if !binary.is_file() {
         return Err(format!("{} isn't built yet", binary.display()));
     }
+    if let Some((name, _)) = env.iter().find(|(n, v)| n.is_empty() || n.contains(['=', '\0']) || v.contains('\0')) {
+        return Err(format!("bad environment variable {name:?}"));
+    }
     let mut cmd = Command::new(binary);
-    cmd.args(args);
+    cmd.args(args).envs(env);
     start_job(app, &jobs, "run", vec![cmd])
 }
 

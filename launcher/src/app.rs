@@ -171,6 +171,7 @@ struct PreviewArgs {
 struct RunArgs {
     build_dir: String,
     args: Vec<String>,
+    env: Vec<(String, String)>,
 }
 
 // The choices kept between launches.
@@ -182,6 +183,9 @@ struct Saved {
     enhanced_flags: BTreeMap<String, bool>,
     options: BTreeMap<String, SavedOpt>,
     extra: String,
+    // Environment variables for Run, as typed (parse_env).
+    #[serde(default)]
+    env: String,
     // What Run opens: "play", "menu", "view" or "none" (start_with_saved).
     #[serde(default)]
     start_mode: String,
@@ -490,6 +494,17 @@ fn shell_quote(arg: &str) -> String {
     }
 }
 
+// "NAME=value NAME2='a b'", split like the extra arguments; a word without
+// a name and "=" is left out (the Command shown tells what is passed).
+fn parse_env(text: &str) -> Vec<(String, String)> {
+    split_args(text)
+        .iter()
+        .filter_map(|word| word.split_once('='))
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
 #[derive(Clone)]
 struct OptState {
     opt: Opt,
@@ -523,6 +538,7 @@ fn Launcher(loaded: Loaded) -> impl IntoView {
     let build_dir = RwSignal::new(saved.build_dir.clone().unwrap_or_else(|| "build/release".to_string()));
     let enhanced = RwSignal::new(saved.enhanced);
     let extra = RwSignal::new(saved.extra.clone());
+    let env = RwSignal::new(saved.env.clone());
     let start_with = RwSignal::new(start_with_saved(&saved));
     let map = MapChoice::new(&saved.map);
     let demo = DemoChoice::new(&saved.demo);
@@ -618,6 +634,7 @@ fn Launcher(loaded: Loaded) -> impl IntoView {
                 enhanced_flags: flags.iter().map(|f| (f.flag.name.clone(), f.on.get())).collect(),
                 options: options.iter().map(|o| (o.opt.name.clone(), SavedOpt { on: o.on.get(), value: o.value.get() })).collect(),
                 extra: extra.get(),
+                env: env.get(),
                 start_mode: start_with.get(),
                 start: String::new(),
                 map: map.saved(),
@@ -682,11 +699,12 @@ fn Launcher(loaded: Loaded) -> impl IntoView {
         running.set(Some(kind.to_string()));
         let dir = build_dir.get_untracked();
         let run_args = args.get_untracked();
+        let run_env = parse_env(&env.get_untracked());
         spawn_local(async move {
             let result = if kind == "build" {
                 call::<_, ()>("build", &DirArgs { build_dir: dir }).await
             } else {
-                call::<_, ()>("run_game", &RunArgs { build_dir: dir, args: run_args }).await
+                call::<_, ()>("run_game", &RunArgs { build_dir: dir, args: run_args, env: run_env }).await
             };
             if let Err(e) = result {
                 push_log(format!("— {kind}: {e}"), true);
@@ -714,7 +732,9 @@ fn Launcher(loaded: Loaded) -> impl IntoView {
     let command = move || {
         // As run from the repository root.
         let dir = build_dir.get();
-        let mut line = vec![shell_quote(&format!("{}/src/Main/bf2142", dir.trim().trim_end_matches('/')))];
+        // Only the value is quoted: a quoted "NAME=value" would run as a command.
+        let mut line: Vec<String> = parse_env(&env.get()).iter().map(|(n, v)| format!("{n}={}", shell_quote(v))).collect();
+        line.push(shell_quote(&format!("{}/src/Main/bf2142", dir.trim().trim_end_matches('/'))));
         line.extend(args.get().iter().map(|a| shell_quote(a)));
         line.join(" ")
     };
@@ -890,6 +910,12 @@ fn Launcher(loaded: Loaded) -> impl IntoView {
                 "Extra arguments"
                 <input type="text" placeholder="anything else, e.g. --console \"sv.timeLimit 600\""
                     prop:value=move || extra.get() on:input=move |ev| extra.set(event_target_value(&ev)) />
+            </label>
+
+            <label class="wide">
+                "Environment variables (Run only)"
+                <input type="text" placeholder="NAME=value, e.g. BF2142_PERF_OVERLAY=1 NAME2='a b'"
+                    prop:value=move || env.get() on:input=move |ev| env.set(event_target_value(&ev)) />
             </label>
 
             <h3 class="row">
@@ -1416,6 +1442,18 @@ mod tests {
         assert!(back.demo == demo);
         let old: Saved = serde_json::from_str("{\"enhanced\":false,\"enhanced_flags\":{},\"options\":{},\"extra\":\"\"}").unwrap();
         assert!(old.demo == SavedDemo::default());
+    }
+
+    #[test]
+    fn environment_variables() {
+        let pair = |n: &str, v: &str| (n.to_string(), v.to_string());
+        assert_eq!(
+            parse_env("A=1 B='x y' C= D=a=b junk =2"),
+            [pair("A", "1"), pair("B", "x y"), pair("C", ""), pair("D", "a=b")]
+        );
+        // Choices saved before the field existed still load.
+        let old: Saved = serde_json::from_str("{\"enhanced\":true,\"enhanced_flags\":{},\"options\":{},\"extra\":\"x\"}").unwrap();
+        assert!(old.enhanced && old.env.is_empty());
     }
 
     #[test]
