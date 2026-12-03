@@ -914,7 +914,10 @@ void EffectManager::spawnTemplate(const world::ObjectTemplate& t, const Vec3& po
 		return;
 	}
 	if (type == "Sound") {
-		if (depth > 0) {
+		const std::string* files = setting(t, "soundFilename");
+		// Generated start sounds can have an empty file list. In particular,
+		// tracking those with loopCount 0 would keep a silent record per start.
+		if (depth > 0 && (!files || files->find_first_not_of(" ,\"") != std::string::npos)) {
 			m_startedSounds.push_back({t.name(), position});
 		}
 		return;

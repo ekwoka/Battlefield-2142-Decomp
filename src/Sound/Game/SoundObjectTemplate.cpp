@@ -67,6 +67,7 @@ SoundObjectTemplate::SoundObjectTemplate(ISoundEngine* engine, uint32_t classId,
 	std::string name, uint32_t id)
 	: ObjectTemplate(classId, std::move(typeName), std::move(name), id)
 {
+	settings()["soundFilename"] = {};
 	if (engine) {
 		m_sound = engine->createTemplate();
 	}
@@ -92,6 +93,7 @@ SoundObjectTemplate::~SoundObjectTemplate()
 void SoundObjectTemplate::setSoundFilenames(const std::string& list)
 {
 	m_filenameText = list;
+	settings()["soundFilename"] = list; // effect bundles also read the authored file list
 	if (!m_sound) {
 		return;
 	}

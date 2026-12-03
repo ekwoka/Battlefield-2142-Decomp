@@ -1366,6 +1366,42 @@ TEST(GameAudio_ConstantEffectLoopFollowsPod)
 	CHECK(effects.bundleLoops().empty());
 }
 
+TEST(GameAudio_TitanMuzzleFireSkipsEmptyLoop)
+{
+	Sounds sounds;
+	Console console;
+	sound::registerSoundConsoleMethods(console, sounds.manager);
+	auto* silent = sounds.templates.create(sound::SoundObjectTemplate::kClassId, "S_e_muzz_titan_aa_Start");
+	CHECK(silent != nullptr);
+	std::string out;
+	CHECK(console.execute("ObjectTemplate.soundFilename \"\"", out) == ConsoleResult::Ok);
+	CHECK(console.execute("ObjectTemplate.loopCount 0", out) == ConsoleResult::Ok);
+
+	auto* muzzle = sounds.templates.create("EffectBundle", "muzzle");
+	muzzle->children().push_back({"S_e_muzz_titan_aa_Start", {}, {}});
+	auto* flash = sounds.templates.create("SpriteParticleSystem", "flash");
+	flash->settings()["textureName"] = "flash";
+	muzzle->children().push_back({"flash", {}, {}});
+	auto* gun = sounds.templates.create("GenericFireArm", "aa_gun");
+	gun->children().push_back({"muzzle", {}, {}});
+	auto* titan = sounds.templates.create("Bundle", "titan");
+	titan->children().push_back({"aa_gun", {}, {}});
+
+	effects::EffectManager manager(sounds.templates);
+	effects::ObjectEffects objects(sounds.templates);
+	effects::ObjectEffects::ObjectState state;
+	state.id = 7;
+	state.objectTemplate = titan;
+	objects.update({state}, manager);
+	state.firedWeapons = {{"aa_gun", ""}};
+	for (int shot = 0; shot < 32; ++shot) {
+		objects.update({state}, manager);
+	}
+	CHECK(manager.emitterList().size() == 32);
+	CHECK(manager.takeSounds().empty());
+	CHECK(manager.bundleLoops().empty());
+}
+
 // A magazine-sized burst (the Titan ground cannon: burst 10, magazine 10)
 // starts its reload with the last round. The reload sound (0x005dbfe0) ends
 // the burst's skips, so it must follow that round's fire sound: one play per
