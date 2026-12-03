@@ -12376,3 +12376,51 @@ TEST(Weapons_MotionMineBaitPullsTheMine)
 	CHECK(!mine());
 }
 
+
+// The walkers' ADS (ads_land, protectionRadius 6): the shield's radius is
+// the tree's (objectRadius - 0.1, 0x006f6b90), so a Nekomata shell
+// (activeDefenseEnabled) aimed low or to the side from any bearing goes off
+// on it; the EU walker's lower hull lay outside its hull LOD's radius.
+TEST(Vehicles_WalkerActiveDefenceCoversHull)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* name : {"us_heavy_mech", "as_heavy_mech"}) {
+			for (int az = 0; az < 360; az += 45) {
+				Garage g(gameDir(), mod);
+				if (!g.loaded || !g.templates.find(name) || !g.templates.find("AS_TANK_Turretfirearm_Projectile")) continue;
+				const uint32_t v = g.start(name, {0, 4, 6});
+				CHECK(g.enter(v));
+				g.run(2);
+				game::SoldierInput flare;
+				flare.flareFire = true;
+				g.world->setPlayerInput(flare);
+				g.world->tick(1 / 30.0f);
+				g.world->setPlayerInput({});
+				g.world->tick(1 / 30.0f);
+				CHECK(g.world->shieldRadius(v) > 5.5f && g.world->shieldRadius(v) <= 6);
+				const physics::Vec3 at = g.position(v);
+				const float a = static_cast<float>(az) * 0.0174533f;
+				const physics::Vec3 dir {std::sin(a), 0, std::cos(a)};
+				const physics::Vec3 side {dir.z, 0, -dir.x};
+				const size_t before = g.world->impacts().size();
+				for (float h = -3; h <= 3; h += 1.5f) {
+					for (float o : {-3.0f, 0.0f, 3.0f}) {
+						CHECK(g.world->launchProjectile("AS_TANK_Turretfirearm_Projectile",
+							at + physics::Vec3 {0, h, 0} + side * o + dir * 40, dir * -300));
+					}
+				}
+				g.run(0.4f);
+				for (size_t i = before; i < g.world->impacts().size(); ++i) {
+					const auto& im = g.world->impacts()[i];
+					if (im.object == v && im.material != 2142) {
+						std::fprintf(stderr, "  %s %s bearing %d: hull hit, material %u, %.0f damage\n", mod, name, az,
+							im.material, im.damage);
+						CHECK(false);
+					}
+				}
+			}
+		}
+	}
+}

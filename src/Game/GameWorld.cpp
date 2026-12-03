@@ -16119,11 +16119,9 @@ void GameWorld::fireSeatWeapon(Player& player, Body& body, const SeatLayout& sea
 // cleared (slot 0x118 with 0). "ads-draw-sphere" (a debug switch) draws it.
 void GameWorld::raiseShield(Body& body, const SeatWeapon& w, const FireArm& firearm)
 {
-	float radius = 0;
-	for (const physics::Vec3& point : body.points) {
-		radius = std::max(radius, std::sqrt(physics::lengthSquared(point)));
-	}
-	body.shieldRadius = std::min(w.protectionRadius, radius - 0.1f);
+	// The tree's radius (objectRadius), not the hull LOD's: the walker's
+	// hull reaches past its own LOD's radius - 0.1 and its legs farther.
+	body.shieldRadius = std::min(w.protectionRadius, body.objectRadius - 0.1f);
 	body.shieldMaterial = w.detonateMaterial;
 	body.shieldLeft = 60.0f / static_cast<float>(std::max(firearm.settings().roundsPerMinute, 1));
 }
