@@ -4613,11 +4613,30 @@ TEST(Vehicles_SoldierParachuteOpensFallsAndLands)
 	CHECK(a.y - b.y > 0.5f && a.y - b.y < 15);
 	CHECK(g.world->parachutes()[0].state == 1); // high
 	bool landing = false;
+	float along = -1, chuteAlong = 0;
+	const auto horizontal = [](const physics::Vec3& v) { return std::sqrt(v.x * v.x + v.z * v.z); };
 	for (int i = 0; i < 60 * 30 && !g.world->parachutes().empty(); ++i) {
+		const physics::Vec3 before = g.position(open[0].object);
+		// Steered forward, so the canopy still glides at the landing; let
+		// go just before it, so his own input moves nothing.
+		game::SoldierInput glide;
+		glide.throttle = before.y > 4 ? 1.0f : 0.0f;
+		g.world->setPlayerInput(glide);
 		g.world->tick(1 / 30.0f);
 		landing = landing || (!g.world->parachutes().empty() && g.world->parachutes()[0].state == 2 && playing("landing"));
+		if (along < 0 && !g.world->ridingParachute(me.id)) {
+			const physics::SoldierBody* body = g.world->soldierBody(me.id);
+			along = body ? horizontal(body->velocity) : 0;
+			chuteAlong = horizontal(g.position(open[0].object) - before) * 30;
+		}
 	}
 	CHECK(landing); // under 8 m: message 2
+	// The landing timer's exit leaves him at rest (0x005cff20 -> the game's
+	// 0x004a96a0, whose reset 0x0057bb40 zeroes the velocity the occupant
+	// exit gave him), whatever the canopy still carried.
+	CHECK(chuteAlong > 1);
+	std::fprintf(stderr, "  landed: the parachute at %.2f m/s along the ground, its rider out at %.2f m/s\n", chuteAlong, along);
+	CHECK(along >= 0 && along < 0.01f);
 	CHECK(g.world->parachutes().empty());
 	CHECK(g.objects.find(open[0].object) == nullptr);
 	g.world->playerInfo(g.world->localPlayer(), me);

@@ -3191,41 +3191,17 @@ void GameWorld::stepPods(float seconds)
 						at.y = std::max(at.y, m_ground.height(at.x, at.z) + 1.0f); // port: feet not under the terrain
 					}
 					player->body.position = at;
-					// The rider takes the pod's velocity: retail puts him out at the
-					// landing timer's end (0x005d01c0 below 0 -> 0x005cff20 -> the
-					// game's slot 0xac), whose occupant exit (0x005cfd70) sets his
-					// node's velocity (slot 0x5c) to the pod node's (slot 0x58), as
-					// the seat exit's exitSpeedMod 1 does (0x004bb570), and queues
-					// the removal 0.1 s on (timer event 0x21, 0x005cff90: an occupant
-					// left in it, the dead one's, made a ragdoll at the pod's
-					// velocity).
-					player->body.velocity = body ? body->body.velocity : physics::Vec3 {};
-					// A port addition: only the speed into the surface is taken
-					// away, relative to it. The pod's landing and contact are
-					// retail's: the landing (0x005cf750) starts the 0.05 s timer
-					// in the physics, the update after next ends it (0x005d01c0,
-					// this one after the physics, the same single solve between),
-					// and the node's step (0x006c8380) adds a contact's impulse
-					// only at the next step, its y halved (0x00a84b74, as
-					// RigidBody::stepLinear). So the pod node still moves at about
-					// half its impact speed at the exit (15-27 m/s down in the
-					// landing tests), in retail too by that reading, and taken
-					// whole it drives the rider into the ground under
-					// 0x005a3db0's 9.1 m/s rule (Titan_PodArrayDropsASoldier dies).
-					// Retail's riders walk away; what spares them (the soldier's
-					// exit placement or his first contact) wasn't found.
-					const float into = physics::dot(player->body.velocity - pod.landingSurfaceVelocity, pod.landingNormal);
-					if (pod.landing >= 0 && into < 0) player->body.velocity = player->body.velocity - pod.landingNormal * into;
-					// enhanced.podExitAtRest (not retail): the rider leaves a
-					// landed pod at rest on what it landed on, so a pod still
-					// sliding after a slanting approach (up to 5 m/s along the
-					// roof in Titan_PodRidersStayOnTheDeck, 12-17 m/s down the
-					// rear deck) doesn't throw him off the deck. On a Titan, which carries him from the next
-					// tick (SoldierBody::carry), his own velocity is relative to
-					// it: none; elsewhere it is the world's, the surface's.
-					if (pod.landing >= 0 && podExitAtRest()) {
-						player->body.velocity = pod.landingOnTitan ? physics::Vec3 {} : pod.landingSurfaceVelocity;
-					}
+					// The rider leaves at rest. Retail puts him out at the landing
+					// timer's end (0x005d01c0 below 0 -> 0x005cff20 -> the game's
+					// slot 0xac, 0x004a96a0). Its occupant exit (0x005cfd70) does set
+					// his node's velocity to the pod node's (0x005cfe06), but once
+					// it returns, 0x004a96a0 resets the player's new control object,
+					// the soldier (0x0057bb40 -> node slot 0x148, 0x006c9a00 ->
+					// 0x006c6080), which zeroes that velocity before his first step.
+					// A Titan or vehicle under him still carries him from the next
+					// tick (SoldierBody::carry). A seat exit (0x004bb570) writes its
+					// exitSpeedMod velocity after slot 0xac, so it keeps it.
+					player->body.velocity = {};
 					soldier->setPosition({at.x, at.y - 1.0f, at.z});
 				}
 				raise("ExitVehicle", {ScriptValue::player(player->id), ScriptValue::object(pod.object)});

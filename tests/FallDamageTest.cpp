@@ -207,27 +207,22 @@ PodRide podRide(TitanLevel& level, uint32_t titan, const physics::Vec3& spot, co
 // the push under 60 %) from several directions. The rider comes out where
 // the pod was, his physics origin 0.5 m up and so his feet half a metre
 // under it (0x005cea00's place: 0x005cc9a0 -> 0x005c71a0 with the pod's
-// soldierExitLocation, none), taking nothing at the exit. Retail
-// hands him the pod's own velocity (0x005cfd70: the pod node's slot 0x58
-// into his node's slot 0x5c, 0x006c5a90, after the 0.05 s landing timer,
-// 0x005d01c0), and a pod that came in at a slant is still sliding over the
-// deck then, so its rider goes on along the deck (here up to 5 m/s, 12-17
-// m/s for a pod sliding down the rear deck): off the edge
-// from near it. With enhanced.podExitAtRest he gets out at rest on the deck
-// and every rider stays there, unhurt.
+// soldierExitLocation, none), taking nothing at the exit, and at rest: the
+// occupant exit (0x005cfd70) hands him the pod's velocity, but the game's
+// exit (0x004a96a0) then resets him (0x0057bb40 -> 0x006c6080), so a pod
+// still sliding over the deck after a slanting approach doesn't throw him
+// along it. Every rider stays where he got out, unhurt.
 TEST(Titan_PodRidersStayOnTheDeck)
 {
 	const char* dir = std::getenv("BF2142_GAME_DIR");
 	if (!dir) {
 		return;
 	}
-	for (const bool rest : {false, true}) {
+	{
 		TitanLevel level(dir, "Minsk", 48);
 		if (!level.loaded || !level.templates.find("eu_apc_pods")) {
 			return;
 		}
-		const bool yes = true;
-		level.world->setPodExitAtRest(&rest, &yes);
 		CHECK(level.world->moveTitan(1, 300, -200) == game::GameWorld::TitanMove::Accepted);
 		level.run(10);
 		const auto pac = *level.titan(1);
@@ -249,9 +244,9 @@ TEST(Titan_PodRidersStayOnTheDeck)
 				const physics::Vec3 moved = r.restAt - r.exitAt;
 				const bool stayed = r.alive && r.hurt == 0 && r.restAt.y > 5 && moved.x * moved.x + moved.z * moved.z < 1.5f * 1.5f;
 				std::fprintf(stderr,
-					"  podExitAtRest %d, over %2.0f/%3.0f at %3.0f/%3.0f/%3.0f (Titan %.2f m/s): out %.2f/%.2f/%.2f from the pod at %4.1f m/s along the deck, "
+					"  over %2.0f/%3.0f at %3.0f/%3.0f/%3.0f (Titan %.2f m/s): out %.2f/%.2f/%.2f from the pod at %4.1f m/s along the deck, "
 					"at %5.1f/%5.1f/%5.1f, 3 s on at %5.1f/%5.1f/%5.1f, hurt %3.0f%s\n",
-					rest, spot.x, spot.z, v.x, v.y, v.z, r.titanSpeed, r.exitFromPod.x, r.exitFromPod.y, r.exitFromPod.z, along, r.exitAt.x, r.exitAt.y,
+					spot.x, spot.z, v.x, v.y, v.z, r.titanSpeed, r.exitFromPod.x, r.exitFromPod.y, r.exitFromPod.z, along, r.exitAt.x, r.exitAt.y,
 					r.exitAt.z, r.restAt.x, r.restAt.y, r.restAt.z, r.hurt, stayed ? "" : r.alive ? " MOVED OFF" : " DEAD");
 				// Where the pod was (sampled a tick before it went), the feet
 				// half a metre under it: the shipped pods' place 0.5 m up is
@@ -260,17 +255,12 @@ TEST(Titan_PodRidersStayOnTheDeck)
 				CHECK(r.exitHurt == 0);
 				flung += along > 4 ? 1 : 0;
 				fell += stayed ? 0 : 1;
-				if (rest) {
-					CHECK(along < 0.01f);
-					CHECK(stayed);
-				}
+				CHECK(along < 0.01f);
+				CHECK(stayed);
 			}
 		}
-		std::fprintf(stderr, "  podExitAtRest %d: %d of %d riders left their pod faster than 4 m/s along the deck, %d didn't stay on it\n", rest, flung,
+		std::fprintf(stderr, "  %d of %d riders left their pod faster than 4 m/s along the deck, %d didn't stay on it\n", flung,
 			rides, fell);
 		CHECK(rides == 12);
-		if (!rest) {
-			CHECK(flung >= 2 && fell >= 1); // retail's: the pod's slide carries over
-		}
 	}
 }
