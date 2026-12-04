@@ -3566,6 +3566,13 @@ private:
 	// on a face it may stick to, set down upright on it and stopped.
 	void stickBody(uint32_t self, uint32_t other, const physics::Vec3& normal, const physics::Vec3& point,
 		uint32_t otherMaterial);
+	// A contact's friction and elasticity (0x006ba4c0): the materials' pair
+	// friction (MaterialManager slot 0x88) and their elasticities' mean
+	// (slot 0x80); without materials, ContactMaterial's defaults.
+	physics::ContactMaterial contactMaterial(uint32_t first, uint32_t second) const;
+	// A body's ground pass's contacts (0x006b9260 -> 0x006ba4c0): each
+	// point's material against the terrain's under it.
+	physics::GroundMaterial groundMaterial(const std::vector<uint32_t>& pointMaterials) const;
 	uint32_t materialImpactIndex(uint32_t first, uint32_t second, const physics::Vec3& velocity,
 		const physics::Vec3& normal) const;
 	bool materialImpactInView(const physics::Vec3& point) const;

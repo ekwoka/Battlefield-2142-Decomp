@@ -564,14 +564,7 @@ void GameWorld::buildStaticCollision()
 	debris.collisionMesh = [this](const std::string& name) {
 		return m_collisionTemplates && m_files ? m_collisionTemplates->mesh(name, *m_files) : nullptr;
 	};
-	debris.material = [this](uint32_t piece, uint32_t surface) {
-		physics::ContactMaterial material;
-		if (m_materials) {
-			material.friction = m_materials->friction(piece, surface);
-			material.elasticity = (m_materials->elasticity(piece) + m_materials->elasticity(surface)) * 0.5f;
-		}
-		return material;
-	};
+	debris.material = [this](uint32_t piece, uint32_t surface) { return contactMaterial(piece, surface); };
 	m_effects.setDebrisWorld(std::move(debris));
 }
 
@@ -12568,12 +12561,7 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 		if (!b || asleep(*b)) {
 			return;
 		}
-		physics::ContactMaterial material;
-		if (m_materials) {
-			material.friction = m_materials->friction(ownMaterial, otherMaterial);
-			material.elasticity = (m_materials->elasticity(ownMaterial) + m_materials->elasticity(otherMaterial)) * 0.5f;
-		}
-		b->response.addContact(point - b->body.position, velocity, normal, depth, material);
+		b->response.addContact(point - b->body.position, velocity, normal, depth, contactMaterial(ownMaterial, otherMaterial));
 	};
 	// The collision events: the ground's and each object's on the soldier
 	// (0x00586a90 -> the base), and the object's own (0x006c3890).
@@ -17622,7 +17610,7 @@ bool GameWorld::stepBody(Body& b, float seconds)
 				recordContactEffect(self, own, terrain, velocity, point, normal);
 			}
 		};
-		physics::collideWithGround(body, b.response, b.points, m_ground, {}, touched);
+		physics::collideWithGround(body, b.response, b.points, m_ground, {}, touched, groundMaterial(b.pointMaterials));
 		// Buoyancy, after the ground's points (0x006b9260).
 		if (m_ground.waterLevel) {
 			const float level = m_ground.waterLevel(body.position.x, body.position.z);

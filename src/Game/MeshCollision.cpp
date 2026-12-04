@@ -632,7 +632,7 @@ void GameWorld::partsMove(Body& mover, size_t index, float seconds)
 				}
 			};
 			physics::collidePartWithGround(mover.body, part.response, *m.points, m.rotation, m.position, m_ground, {},
-				touched);
+				touched, groundMaterial(materials));
 		}
 		if (!collideCandidates(mover, index, m, CollisionPass::Part, seconds)) {
 			return;
@@ -1148,11 +1148,7 @@ physics::MassShares GameWorld::addMeshContact(MeshActor& a, MeshActor& b, const 
 	}
 	const physics::MassShares shares =
 		physics::massShares(a.node, b.node, approach, a.particle || b.particle, a.fixed, b.fixed);
-	physics::ContactMaterial material;
-	if (m_materials) {
-		material.friction = m_materials->friction(materialA, materialB);
-		material.elasticity = (m_materials->elasticity(materialA) + m_materials->elasticity(materialB)) * 0.5f;
-	}
+	const physics::ContactMaterial material = contactMaterial(materialA, materialB);
 	if (shares.wakeA && a.body) {
 		wake(*a.body);
 	}
@@ -1533,6 +1529,27 @@ void GameWorld::stickBody(uint32_t self, uint32_t other, const Vec3& normal, con
 	object->setPosition({r.position.x, r.position.y, r.position.z});
 	const Vec3 turn = r.rotation.yawPitchRoll();
 	object->setRotation({turn.x, turn.y, turn.z});
+}
+
+physics::ContactMaterial GameWorld::contactMaterial(uint32_t first, uint32_t second) const
+{
+	physics::ContactMaterial material;
+	if (m_materials) {
+		material.friction = m_materials->friction(first, second);
+		material.elasticity = (m_materials->elasticity(first) + m_materials->elasticity(second)) * 0.5f;
+	}
+	return material;
+}
+
+physics::GroundMaterial GameWorld::groundMaterial(const std::vector<uint32_t>& pointMaterials) const
+{
+	if (!m_materials) {
+		return {};
+	}
+	return [this, &pointMaterials](size_t index, const physics::Vec3& point) {
+		const uint32_t own = index < pointMaterials.size() ? pointMaterials[index] : 0;
+		return contactMaterial(own, m_ground.material ? m_ground.material(point.x, point.z) : 0);
+	};
 }
 
 // 0x005a3db0: the ground (or nothing) hurting `victim`: the material
