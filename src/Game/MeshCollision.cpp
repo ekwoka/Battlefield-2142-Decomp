@@ -1327,6 +1327,33 @@ void GameWorld::addStaticPart(StaticPart part)
 	m_staticParts.push_back(std::move(part));
 }
 
+bool GameWorld::treeNear(const physics::Vec3& at, float radius) const
+{
+	const int x0 = static_cast<int>(std::floor((at.x - radius) / kStaticCell));
+	const int x1 = static_cast<int>(std::floor((at.x + radius) / kStaticCell));
+	const int z0 = static_cast<int>(std::floor((at.z - radius) / kStaticCell));
+	const int z1 = static_cast<int>(std::floor((at.z + radius) / kStaticCell));
+	for (int x = x0; x <= x1; ++x) {
+		for (int z = z0; z <= z1; ++z) {
+			const auto cell = m_staticGrid.find(gridKey(x, z));
+			if (cell == m_staticGrid.end()) {
+				continue;
+			}
+			for (const uint32_t i : cell->second) {
+				const StaticPart& part = m_staticParts[i];
+				if (part.removed || !part.shape || (!part.shape->trunkFromTypeFour && part.trunkRadius <= 0)) {
+					continue;
+				}
+				const float dx = part.position.x - at.x, dz = part.position.z - at.z, r = radius + part.trunkRadius;
+				if (dx * dx + dz * dz < r * r) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 // A collision mesh's vehicle LOD in its object's space, shared by the
 // objects that use it with the same materials.
 std::shared_ptr<const GameWorld::MeshShape> GameWorld::meshShape(const physics::CollisionMeshFile& file,

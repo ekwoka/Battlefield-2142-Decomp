@@ -2133,6 +2133,11 @@ void BotManager::update(float seconds)
 		// drops in a pod, riding it down without steering.
 		physics::Vec3 podEntry;
 		float podRadius = 0;
+		// A pod ride over: the next drop chooses its place afresh (not one chosen for this one within podLanding's 20 s).
+		if (bot.podRide && !m_world.ridingPod(self->id)) {
+			bot.podRide = 0;
+			bot.podLandingAt = -1e9f;
+		}
 		if (driveToMesh(bot, *self, input) || titanPod(bot, *self, input, elapsed)) {
 			bot.lastInput = input;
 			m_world.setInput(self->id, input);

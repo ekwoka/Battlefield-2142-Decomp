@@ -915,6 +915,10 @@ public:
 	// `seenThrough` tells whether one lay on the way (the out flag: the
 	// nearest such face before the ray's end).
 	bool lineOfSight(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore, bool& seenThrough, uint32_t alsoIgnore = 0) const;
+	// A static tree (a treeCollisionDiameter, or a trunk LOD) standing within
+	// `radius` of `at` across the ground: a pod comes down on its crown, which
+	// no sight ray meets (BotsTitan.cpp's podLanding).
+	bool treeNear(const physics::Vec3& at, float radius) const;
 	// Whether a team's soldier could pass from one point to the other through
 	// the moving objects' soldier meshes (a Titan's: with the other team's
 	// forcefields, not its own).

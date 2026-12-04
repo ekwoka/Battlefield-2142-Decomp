@@ -1645,6 +1645,7 @@ void BotManager::chooseRespawn(const GameWorld::PlayerInfo& self)
 		return;
 	}
 	r.chosen = true;
+	r.vehicle = 0;
 	ensureAreas();
 	struct Spawn {
 		physics::Vec3 at;

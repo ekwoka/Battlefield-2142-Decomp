@@ -1397,6 +1397,8 @@ private:
 		float titanSortieUntil = 0; // over the silo: wait for riders until then
 		int titanSupportSilo = -1, titanSupportStep = 0;
 		float titanSupportUntil = 0;
+		float titanLayerJitter = 0; // titanLayer's 0..5 m, drawn for each leg
+		int titanDropRiders = 0;   // riders left aboard at the drop (fewer as they go)
 		uint32_t meshVehicle = 0;  // driveToMesh: the vehicle it drives, and whether that has been on the vehicle mesh
 		bool meshReached = false;
 		std::vector<physics::Vec3> meshWay; // what is left of its way there
@@ -1878,6 +1880,7 @@ private:
 		bool chosen = false;
 		int controlPoint = -1;
 		int kit = -1;
+		uint32_t vehicle = 0; // titanSortieSpawn's transport, a seat claimed until the spawn
 	};
 	std::map<int, Respawn> m_respawn;
 	std::array<std::vector<std::pair<std::string, std::string>>, 3> m_teamKits; // (kit, soldier) by kit index
@@ -2276,6 +2279,8 @@ private:
 	bool driveToMesh(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& input);
 	std::set<uint32_t> m_meshGaveUp; // vehicles a driver could not bring to the mesh in a minute: left, and not taken again
 	bool titanRespawn(const GameWorld::PlayerInfo& self);
+	bool titanSortieSpawn(const GameWorld::PlayerInfo& self);
+	float titanLayer(const Bot& bot, const GameWorld::PlayerInfo& self);
 	// enhanced.botTitanRepair: whether a kit carries the repair tool; whether `team`'s Titan has a gun down (a wreck, or
 	// under half its hit points) with fewer than two engineers aboard or on the way (spawned there in the last 20 s).
 	bool kitRepairs(const std::string& kit) const;

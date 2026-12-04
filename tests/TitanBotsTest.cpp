@@ -117,12 +117,19 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 			std::vector<int> crew;
 			bool gunshipFlown = false, transportFlown = false, normalFlight = false, restartedSortie = false;
 			bool spawnChecked = false, spawnedInFlight = false;
-			int pilot = -1, normalTicks = 0, supportHoldTicks = 0;
+			int pilot = -1, normalTicks = 0, supportHoldTicks = 0, supportAboard = 0;
+			bool supporting = false;
 			int maxRiders = 0, drops = 0;
 			uint32_t gunShots = 0;
 			physics::Vec3 supportAt;
 			bool supportStarted = false, supportHeld = false, repositioned = false, gunnersRetained = false;
 			std::map<int, bool> rode;
+			// A crew bot not in it, killed once the transport has dropped its riders (seats free), respawns in it
+			// (a mobile spawn point), is flown to a silo again and drops.
+			int late = -1, lateSeat = -1;
+			bool lateKilled = false, lateInTransport = false, lateDropped = false;
+			physics::Vec3 parkedAt;
+			float seatedAt = -1, offDeckAt = -1; // its pilot in; 30 m from where it was parked
 		};
 		std::map<int, Team> teams;
 		for (int team : {1, 2}) {
@@ -138,6 +145,9 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 				(name.find("_ag") != std::string::npos ? t.gunship : t.transport) = v.object;
 			}
 			CHECK(t.gunship && t.transport);
+			for (const auto& v : level.world->vehicleList()) {
+				if (v.object == t.transport) t.parkedAt = v.position;
+			}
 			for (int i = 0; i < kDeckBots; ++i) {
 				const int id = level.world->addPlayer("Air" + std::to_string(team) + std::to_string(i), team, true);
 				CHECK(level.world->spawnSoldier(id));
@@ -184,8 +194,10 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 			}
 		}
 		bool departed[3] = {};
+		float now = 0;
 		level.afterTick = [&] {
 			bots.update(1 / 30.0f);
+			now += 1 / 30.0f;
 			for (auto& [team, t] : teams) {
 				const auto* titan = level.titan(team);
 				if (!titan) continue;
@@ -209,8 +221,29 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 						t.rode[id] = false;
 					}
 				}
+				if (transportPiloted && t.seatedAt < 0) t.seatedAt = now;
+				game::GameWorld::PlayerInfo late;
+				if (t.supportStarted && !t.lateKilled) {
+					for (int id : t.crew) {
+						if (t.late < 0 && level.world->playerInfo(id, late) && late.alive && late.vehicle != t.transport) {
+							t.late = id;
+							level.world->suicide(late.soldier);
+							t.lateKilled = true;
+						}
+					}
+				} else if (t.lateKilled && level.world->playerInfo(t.late, late)) {
+					if (!t.lateInTransport && late.alive && late.vehicle == t.transport) t.lateSeat = late.seat;
+					t.lateInTransport = t.lateInTransport || (late.alive && late.vehicle == t.transport);
+					// Out mid-air: its pod, or a parachute where something under the hull keeps the pod in (launchPod's room).
+					t.lateDropped = t.lateDropped || (t.lateInTransport && late.alive && late.vehicle != t.transport
+						&& late.position.y - level.world->terrainHeight(late.position.x, late.position.z) > 20);
+				}
 				for (const auto& v : level.world->vehicleList()) {
 					const float away = std::sqrt(std::pow(v.position.x - titan->position.x, 2.0f) + std::pow(v.position.z - titan->position.z, 2.0f));
+					if (v.object == t.transport && t.seatedAt >= 0 && t.offDeckAt < 0
+						&& std::pow(v.position.x - t.parkedAt.x, 2.0f) + std::pow(v.position.z - t.parkedAt.z, 2.0f) > 30 * 30) {
+						t.offDeckAt = now;
+					}
 					if (v.object == t.gunship && gunshipPiloted && away > 250) t.gunshipFlown = true;
 					if (v.object == t.transport && transportPiloted && away > 250) {
 						t.transportFlown = true;
@@ -220,10 +253,17 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 						game::GameWorld::PlayerInfo pilot;
 						if (level.world->playerInfo(t.pilot, pilot) && pilot.vehicle == t.transport && pilot.seat == 0) {
 							const bool sortie = bots.behaviour(t.pilot) == "TitanSortie";
+							const auto seated = level.world->vehicleOccupants(t.transport);
+							const int aboard = static_cast<int>(std::count_if(seated.begin() + (seated.empty() ? 0 : 1), seated.end(), [](int p) { return p >= 0; }));
+							// Back to a silo after 30 ticks of other flight only for riders more than it kept on the
+							// support leg (the late bot, the reinforcement).
+							if (sortie && t.normalTicks >= 30 && aboard <= t.supportAboard) t.restartedSortie = true;
 							t.normalTicks = sortie ? 0 : t.normalTicks + 1;
 							if (t.normalTicks >= 30) t.normalFlight = true;
-							if (t.normalFlight && sortie) t.restartedSortie = true;
-							if (bots.behaviour(t.pilot) == "TitanSupport") {
+							const bool support = bots.behaviour(t.pilot) == "TitanSupport";
+							t.supportAboard = support && t.supporting ? std::min(t.supportAboard, aboard) : support ? aboard : t.supportAboard;
+							t.supporting = support;
+							if (support) {
 								t.gunnersRetained = t.gunnersRetained || riders >= 2;
 								if (!t.supportStarted) {
 									t.supportStarted = true;
@@ -273,15 +313,16 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 			for (const auto& [team, t] : teams) {
 				const bool done = gunship ? t.gunshipFlown
 					: t.transportFlown && t.maxRiders >= 1 && t.drops >= 1 && t.normalFlight && t.supportStarted && t.supportHeld
-						&& t.repositioned && t.gunnersRetained && t.gunShots > 0 && t.spawnedInFlight;
+						&& t.repositioned && t.gunnersRetained && t.gunShots > 0 && t.spawnedInFlight && t.lateDropped;
 				if (!done) return false;
 			}
 			return true;
 		});
 		std::fprintf(stderr, "  %s: %.0f s\n", mod, ran);
 		for (const auto& [team, t] : teams) {
-			std::fprintf(stderr, "  %s team %d: gunship flown %d, transport flown %d with up to %d riders, %d pod drops, support %d, held %d (%d ticks), repositioned %d, retained gunners %d, %u gun rounds, restarted %d, mobile spawn %d\n",
-				mod, team, t.gunshipFlown, t.transportFlown, t.maxRiders, t.drops, t.normalFlight, t.supportHeld, t.supportHoldTicks, t.repositioned, t.gunnersRetained, t.gunShots, t.restartedSortie, t.spawnedInFlight);
+			std::fprintf(stderr, "  %s team %d: gunship flown %d, transport flown %d with up to %d riders, %d pod drops, support %d, held %d (%d ticks), repositioned %d, retained gunners %d, %u gun rounds, restarted %d, mobile spawn %d, off the deck %.1f s after its pilot sat, late bot respawned in it %d (seat %d) and dropped %d\n",
+				mod, team, t.gunshipFlown, t.transportFlown, t.maxRiders, t.drops, t.normalFlight, t.supportHeld, t.supportHoldTicks, t.repositioned, t.gunnersRetained, t.gunShots, t.restartedSortie, t.spawnedInFlight,
+				t.offDeckAt - t.seatedAt, t.lateInTransport, t.lateSeat, t.lateDropped);
 			if (gunship) {
 				CHECK(t.gunshipFlown);
 				continue;
@@ -295,6 +336,8 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 			CHECK(t.gunShots > 0);
 			CHECK(!t.restartedSortie);
 			CHECK(t.spawnedInFlight);
+			CHECK(t.lateInTransport && t.lateDropped);
+			CHECK(t.offDeckAt > t.seatedAt && t.offDeckAt - t.seatedAt < 10); // a mobile spawn point: 3 s once a rider is in, and its take-off
 		}
 	}
 }
