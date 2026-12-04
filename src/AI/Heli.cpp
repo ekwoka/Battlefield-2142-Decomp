@@ -93,13 +93,20 @@ float HeliPilot::yawTo(const Vec3& dir)
 //             pitch rate) / 0.6 [0x1012ad28])
 //   PIRoll = -sq((-0.5 x clamp(right.y / 0.3) - roll rate) / 0.6)
 //   PIYaw = 0 (the bias global 0x10139540 is 0)
+// The original never presses the collective down: with PIThrottle 0 the
+// vehicle's regulateVerticalPos holds it, and it sinks some 1 m/s.
+// sense.descend (not the original's) lets it go to -1.
 void HeliPilot::holdHeight(float wantY)
 {
 	if (!m_state.airborne && heightAboveGround() > 5) {
 		m_state.airborne = true;
 	}
+	if (m_sense.climb != 0) {
+		const float ground = m_sense.position.y - heightAboveGround();
+		wantY = m_sense.climb > 0 ? wantY + m_sense.climb : std::max(wantY + m_sense.climb, std::min(wantY, ground + 20));
+	}
 	const float wantVy = 5.0f * clamp1((wantY - m_sense.position.y) / 5.0f);
-	float throttle = std::clamp(clamp1((wantVy - m_sense.velocity.y) / 2.0f), 0.0f, 1.0f);
+	float throttle = std::clamp(clamp1((wantVy - m_sense.velocity.y) / 2.0f), m_sense.descend ? -1.0f : 0.0f, 1.0f);
 	if (wantVy > 0 && m_sense.velocity.y < 0 && m_sense.up.y > 0) {
 		throttle = 1;
 	}

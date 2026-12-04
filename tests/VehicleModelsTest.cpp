@@ -1731,8 +1731,9 @@ struct Flight {
 	physics::Vec3 end;
 	float topSpeed = 0;
 	float lowest = 1e9f; // the least height over the ground after take-off
+	float level = -1;    // the first second within 10 m of the goal's height
 };
-Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float margin, float seconds)
+Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float margin, float seconds, bool descend = false)
 {
 	ai::HeliState state;
 	Flight flight;
@@ -1757,6 +1758,7 @@ Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float 
 		sense.acceleration = {a.x, a.y, a.z};
 		last = me.velocity;
 		sense.terrain = [](float, float) { return 0.0f; };
+		sense.descend = descend;
 		ai::HeliPilot pilot(state, sense);
 		pilot.flyTo({goal.x, goal.y, goal.z}, margin);
 		game::SoldierInput input;
@@ -1772,6 +1774,9 @@ Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float 
 		flight.topSpeed = std::max(flight.topSpeed, std::sqrt(physics::lengthSquared(me.velocity)));
 		if (state.airborne) {
 			flight.lowest = std::min(flight.lowest, at.y);
+		}
+		if (flight.level < 0 && std::fabs(at.y - goal.y) < 10) {
+			flight.level = static_cast<float>(i) / 30;
 		}
 	}
 	flight.end = g.position(vehicle);
@@ -1805,6 +1810,37 @@ TEST(Vehicles_BotPilotsFlyToAPointAndHover)
 		CHECK(flight.closest < 10);
 		CHECK(off < (name[3] == 'a' && name[4] == 'g' ? 5.0f : 45.0f));
 		CHECK(flight.end.y > 12 && flight.end.y < 40);
+	}
+}
+
+// Not the original's: sense.descend (the enhanced bot flight) presses the
+// collective down (S). The transports' regulateVerticalPos holds them at
+// PIThrottle 0, so from 120 m the original's pilot, which only lets it go,
+// never gets down to 30 m; with S they come down and hold the new height
+// without going under it. (The gunships sink at 0 and aren't given S.)
+TEST(Vehicles_BotPilotsDescendToALowerHeight)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* name : {"as_at", "eu_at"}) {
+		float level[2] = {}, lowest[2] = {};
+		for (int descend = 0; descend < 2; ++descend) {
+			Garage g(gameDir());
+			if (!g.loaded) {
+				return;
+			}
+			const uint32_t v = g.start(name, {0, 4, 6});
+			CHECK(g.enter(v));
+			pilotFlies(g, v, {0, 120, 60}, 25, 30);
+			const Flight down = pilotFlies(g, v, {0, 30, 60}, 25, 40, descend != 0);
+			level[descend] = down.level < 0 ? 99 : down.level;
+			lowest[descend] = down.lowest;
+		}
+		std::fprintf(stderr, "  %s: 120 m to 30 m in %.1f s (held: %.1f s), lowest %.1f m\n", name, level[1], level[0], lowest[1]);
+		CHECK(level[0] > 30);
+		CHECK(level[1] < 25);
+		CHECK(lowest[1] > 15);
 	}
 }
 

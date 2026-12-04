@@ -1466,6 +1466,9 @@ private:
 		float heliWaitUntil = -1;
 		physics::Vec3 heliLastVelocity;
 		float heliLastAt = -1;
+		float airAvoidUntil = -1, airAvoidClimb = 0; // avoidAircraft's last way round, kept for a few seconds
+		float airBreakUntil = -1;                    // avoidAircraft's break-off, flown toward airBreak (level)
+		physics::Vec3 airBreak;
 		float heliLastDirY = 0;
 		int heliRun = 0;        // the moves' Serial: 0 away, 1 back (0x1007f180)
 		int heliTarget = -1, heliWeapon = -1; // the plan's target and weapon (its keeper 0x1007f9d0 rebuilds on a change)
@@ -2068,6 +2071,8 @@ private:
 	BotSettings m_settings;
 	std::vector<GameWorld::PlayerInfo> m_players;   // as of this update
 	std::vector<GameWorld::VehicleInfo> m_vehicles; // as of this update
+	std::vector<size_t> m_aircraft; // m_vehicles' piloted aircraft (avoidAircraft), made at m_aircraftAt
+	float m_aircraftAt = -1;
 	std::map<int, Bot> m_bots;
 	// enhanced.botThreat: each player's kills of the last 60 s (their times) and its kill count at the last
 	// update; threat() weighs a target by them.
@@ -2161,6 +2166,9 @@ private:
 	// enhanced.botPilots (BotsPilot.cpp): a gunship pilot locked on or hit hard turns away and dives for a few
 	// seconds, and one badly damaged flies to a supply object that mends it; false when neither (the hunt flies).
 	bool evade(Bot& bot, const GameWorld::PlayerInfo& self, const GameWorld::VehicleInfo& vehicle, ai::HeliPilot& pilot);
+	// enhanced.botPilots or botTitan (BotsPilot.cpp): metres a bot pilot adds to the height it holds to pass
+	// another aircraft above or under it (0: none in its way).
+	float avoidAircraft(Bot& bot, const GameWorld::VehicleInfo& own);
 	// $BF2142_BOT_STATS's engagements: seconds a bot ran Fire with a
 	// target, by where it sat, the target's CombatStrengthType and range;
 	// and of those on foot, the seconds zoomed in.

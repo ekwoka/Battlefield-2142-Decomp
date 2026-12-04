@@ -3847,6 +3847,7 @@ physics::Vec3 flatUnit(const physics::Vec3& v)
 // (strafe), PIRoll (the mouse's x, 5 degrees a unit) and PIPitch.
 bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& input, float seconds)
 {
+	TP("fly");
 	const std::string& pattern = bot.pattern;
 	const int titanMode = bot.titanFlyMode; // BotsTitan.cpp's order for this tick
 	bot.titanFlyMode = 0;
@@ -3902,6 +3903,17 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 		rootAi = aiTemplateOf(object->objectTemplate()->name());
 	}
 	const bool armed = m_settings.plugin(rootAi, "Armament") != nullptr;
+	// The enhanced flight (not retail): S to sink, only where the vehicle's
+	// regulateVerticalPos holds it at PIThrottle 0 (the transports: 120 m to
+	// 30 m in 14 s, never without; the gunships sink at 0, 18 s, and with S
+	// held 120 m: VehicleModelsTest), and out of other aircraft's way
+	// (BotsPilot.cpp avoidAircraft), not while held or parked on a deck.
+	if (m_settings.pilotsHunt() || m_settings.titanPlay()) {
+		const world::Object* object = m_world.objects().find(vehicle->object);
+		const world::ObjectTemplate* t = object ? object->objectTemplate() : nullptr;
+		const bool flying = titanMode == 0 || titanMode == 2 || titanMode == 4; // not held or parked on a deck
+		sense.climb = flying && self.seat == 0 && bot.heli.airborne && hag > 10 ? avoidAircraft(bot, *vehicle) : 0.0f;
+	}
 	if (m_stats) {
 		m_pilotStats[rootAi].patterns[titanMode ? "titan " + std::to_string(titanMode) : pattern] += seconds;
 		if (bot.heliSeating != bot.seatedAt) {
@@ -3922,10 +3934,14 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 	// Titan's sortie has it or it sits out the take-off wait.
 	const bool waiting = pattern.rfind("BBPGotoWaypoint", 0) == 0 && m_time < bot.heliWaitUntil;
 	// It evades a lock or a heavy hit and flies off to be mended first (BotsPilot.cpp evade).
-	const bool own = !titanMode && armed && self.seat == 0 && !waiting && m_settings.pilotsHunt();
+	const bool breaking = sense.climb != 0 && m_time < bot.airBreakUntil; // avoidAircraft's break-off
+	const bool own = !titanMode && armed && self.seat == 0 && !waiting && !breaking && m_settings.pilotsHunt();
 	const bool evading = own && (bot.heli.airborne || hag > 5) && evade(bot, self, *vehicle, pilot);
 	const bool hunting = evading || (own && hunt(bot, self, *vehicle, pilot, rootAi, dt, seconds, input));
-	if (hunting) {
+	if (breaking) {
+		bot.flyState = "break off";
+		pilot.flyTo(toAi(at + bot.airBreak * 150.0f + physics::Vec3 {0, sense.climb, 0}), 25);
+	} else if (hunting) {
 		bot.heliPlanned = false; // the plans start afresh after the hunt
 	} else if (titanMode == 2 || titanMode == 4) {
 		bot.flyState = "titan sortie";

@@ -2,6 +2,7 @@
 // 0x1007ec50), shared by the retail plan in BotManager::fly and by
 // enhanced.botPilots' own hunt (not retail).
 #include "Bots.h"
+#include "TickProf.h"
 
 #include "World/Object.h"
 #include "World/ObjectTemplateManager.h"
@@ -155,6 +156,62 @@ bool BotManager::pilotStrike(Bot& bot, const GameWorld::VehicleInfo& vehicle, ai
 		}
 	}
 	return true;
+}
+
+// enhanced.botPilots or botTitan (not retail: the original's pilots fly
+// through each other). Each piloted aircraft's straight line over the next
+// 6 s against this one's: one closing on it at 3 m/s or more (not two
+// parked on a walking Titan's deck or hovering side by side) to pass within 30 m across and 20 m up or
+// down, the higher of the two climbs 25 m and the lower sinks 25 m (the same
+// heights tie on the vehicle id), held 3 s after the last such pass. One
+// that close within 3 s (a head-on run closes at 70 m/s) also has the bot
+// break off for 1.5 s (fly's airBreakUntil), across away from the other's
+// pass (both to the right when it comes straight on), whatever it was
+// flying. The other may be anyone's, human or bot; each bot keeps its side.
+float BotManager::avoidAircraft(Bot& bot, const GameWorld::VehicleInfo& own)
+{
+	TP("avoidAircraft");
+	if (m_aircraftAt != m_time) {
+		m_aircraftAt = m_time;
+		m_aircraft.clear();
+		for (size_t i = 0; i < m_vehicles.size(); ++i) {
+			const GameWorld::VehicleInfo& v = m_vehicles[i];
+			const world::Object* o = v.working && !v.driverFree ? m_world.objects().find(v.object) : nullptr;
+			if (o && o->objectTemplate() && (m_settings.typeFlags(aiTemplateOf(o->objectTemplate()->name())) & kITAir)) {
+				m_aircraft.push_back(i);
+			}
+		}
+	}
+	float climb = 0, soonest = 3;
+	for (const size_t i : m_aircraft) {
+		const GameWorld::VehicleInfo& v = m_vehicles[i];
+		const physics::Vec3 d = v.position - own.position, w = v.velocity - own.velocity;
+		if (v.object == own.object || physics::lengthSquared(d) > 500.0f * 500.0f) {
+			continue;
+		}
+		const float ww = physics::lengthSquared(w), closing = -physics::dot(d, w);
+		const float t = ww > 0.01f ? std::min(closing / ww, 6.0f) : 0.0f;
+		const physics::Vec3 miss = d + w * t;
+		if (closing * closing < 9 * physics::lengthSquared(d) || closing <= 0 || miss.x * miss.x + miss.z * miss.z > 30.0f * 30.0f || std::fabs(miss.y) > 20) { // only closing on it
+			continue;
+		}
+		const bool higher = d.y < 0 || (d.y == 0 && own.object > v.object);
+		climb = climb == 0 ? (higher ? 25.0f : -25.0f) : std::max(climb, higher ? 25.0f : -25.0f); // over one, under another: up
+		if (t < soonest && m_time >= bot.airBreakUntil) {
+			soonest = t;
+			// Away from where the other passes, else (dead ahead) to the right.
+			const physics::Vec3 right = flat(own.right);
+			const float across = miss.x * right.x + miss.z * right.z;
+			const physics::Vec3 side = std::fabs(across) > 3 ? right * (across > 0 ? -1.0f : 1.0f) : right;
+			bot.airBreak = flat(flat(own.forward) + side * 1.5f);
+			bot.airBreakUntil = m_time + 1.5f;
+		}
+	}
+	if (climb != 0) {
+		bot.airAvoidClimb = climb;
+		bot.airAvoidUntil = m_time + 3;
+	}
+	return m_time < bot.airAvoidUntil ? bot.airAvoidClimb : 0.0f;
 }
 
 // enhanced.botPilots (not retail: BBPHeliFire3d's plan, 0x1007f180, flies its

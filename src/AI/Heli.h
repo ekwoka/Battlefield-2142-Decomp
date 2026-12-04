@@ -47,6 +47,12 @@ struct HeliSense {
 	// read by 0x10031760 / 0x10031a10, 9999 without the file); the
 	// rewrite reads the terrain itself.
 	std::function<float(float x, float z)> terrain;
+	// Not the original's (the enhanced bot flight, Bots.cpp fly): holdHeight
+	// presses the collective down (S) to sink as fast as it climbs, and adds
+	// `climb` metres to every height it holds (the avoidance's, never under
+	// 20 m over the ground when it is negative).
+	bool descend = false;
+	float climb = 0;
 };
 
 struct HeliState {
