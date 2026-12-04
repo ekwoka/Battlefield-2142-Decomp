@@ -3035,6 +3035,19 @@ public:
 	// For a player in a Titan pod array's seat: where its pod would leave and
 	// the way it would fly (the launcher's posed transform, as launchPod fires).
 	bool podArrayAim(int player, physics::Vec3& from, physics::Vec3& direction) const;
+	// enhanced.botTitan's landing planner: how far, horizontally, a pod from
+	// the player's pod array (his seat's, else his Titan's nearest) carries
+	// before it falls to `groundY`, steered at full throttle along its way or
+	// left to fall, measured from the array's pivot (`from`); 0 without an
+	// array. Not retail.
+	float podArrayReach(int player, float groundY, bool steered, physics::Vec3* from = nullptr) const;
+	// A pod's flight without contacts (podArrayReach's): its gravity x
+	// gravityModifier, drag (applyDrag, upright, its collision box), the
+	// PIThrottle ForceObject's push along its way when steered and the
+	// tick's damping, at 30 Hz; the horizontal distance when it is down to
+	// `groundY` (0 without a collision mesh).
+	float podFlightReach(const world::ObjectTemplate& pod, physics::Vec3 from, physics::Vec3 velocity, float groundY,
+		bool steered) const;
 	// For the help manager's tick (0x00646cb0), on foot: a ladder (class
 	// 0x9c40) whose object lies within `radius` of the soldier (0x00646880;
 	// case 0x43 asks 3 m), and a vehicle with a free seat whose entry point

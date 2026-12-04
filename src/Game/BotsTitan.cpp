@@ -1324,26 +1324,58 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 		spot = bot.podLanding;
 		return true;
 	}
+	if (m_time - bot.podLandingFailedAt < 1) {
+		return false;
+	}
 	// From the launcher (a seated soldier's position is his Titan's, tens of metres off).
-	const physics::Vec3 origin = launcher ? *launcher : self.position;
-	const GameWorld::ControlPointInfo* goal = nullptr;
+	physics::Vec3 origin = launcher ? *launcher : self.position;
+	float water = -kInfinity;
+	m_world.waterLevel(water);
+	// The pod's steered reach from its array down to a goal's height (its launcher's speed and
+	// angle, the pod's drag and thrust: GameWorld::podArrayReach, a little short of what a pod
+	// flies), measured from the array's pivot. Without an array (a transport's pods): 110 m,
+	// Wake's, within 250.
+	physics::Vec3 pivot;
+	const auto reachTo = [&](const physics::Vec3& at) { return m_world.podArrayReach(self.id, at.y, true, &pivot); };
+	// The control point the bot was sent to (its strategy's area or a commander's order) when
+	// a pod gets there and the Titan isn't over it; else the nearest one the team doesn't
+	// hold. A formation slot or a script's goal is no objective (a squad's slot can be by
+	// the other Titan's beach).
 	const std::vector<GameWorld::ControlPointInfo> points = m_world.controlPointList();
-	float best = kInfinity;
+	physics::Vec3 goal;
+	float reach = 0;
+	bool ordered = false;
+	for (const GameWorld::ControlPointInfo& p : points) {
+		if (bot.hasGoal && p.id == bot.goalControlPoint && horizontal(p.position - origin) > 60) {
+			reach = reachTo(p.position);
+			ordered = reach > 0 && horizontal(p.position - pivot) <= reach;
+			goal = ordered ? p.position : goal;
+		}
+	}
+	float best = ordered ? 0 : kInfinity;
 	for (const GameWorld::ControlPointInfo& p : points) {
 		const float d = horizontal(p.position - origin) + (p.team == self.team || !p.capturable ? 1e5f : 0.0f);
 		if (d < best) {
 			best = d;
-			goal = &p;
+			goal = p.position;
 		}
 	}
-	if (!goal) {
+	if (best >= kInfinity) {
 		return false;
 	}
-	float water = -kInfinity;
-	m_world.waterLevel(water);
-	// A pod left to fall carries about 77 m from Wake's Titans; steered, further. Past
-	// that reach: the nearest dry place, whatever the objective, as close as it gets.
-	constexpr float kReach = 110;
+	if (!ordered) {
+		reach = reachTo(goal);
+	}
+	// Past the reach: the nearest dry place, whatever the objective, as close as it gets.
+	// shortcut: the flight model falls 7-11 % short of a steered pod (Wake 225 m of 242,
+	// Suez 284 of 315-320), so that last resort looks 15 % further; refit if the pods change.
+	float search = reach * 1.15f;
+	if (reach > 0) {
+		origin = pivot;
+	} else {
+		reach = 110;
+		search = 250;
+	}
 	// Dry ground on the infantry mesh (within 2 m of it: not a slope or ledge beside it), there and
 	// 10 m all round: a pod comes down within a few metres of where it was steered.
 	const auto standable = [&](float x, float z) {
@@ -1351,25 +1383,36 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 		return y >= water + 1 && (!m_navMesh || m_navMesh->findPolygon(ai::Vec3 {x, y, z}, 2.0f) >= 0);
 	};
 	best = kInfinity;
-	for (float r = 30; r <= 250; r += 10) {
-		for (int k = 0; k < 72; ++k) {
-			physics::Vec3 p = origin + physics::Vec3 {std::sin(k * 0.08726646f), 0, std::cos(k * 0.08726646f)} * r;
+	// A 5 m grid fixed to the world (the places don't move with the launcher: a beach a few
+	// metres wide is found from either array), 30 m out to the search's reach.
+	for (float x = std::floor((origin.x - search) / 5) * 5; x <= origin.x + search; x += 5) {
+		for (float z = std::floor((origin.z - search) / 5) * 5; z <= origin.z + search; z += 5) {
+			physics::Vec3 p {x, 0, z};
+			const float r = horizontal(p - origin);
+			if (r < 30 || r > search) {
+				continue;
+			}
 			p.y = m_world.terrainHeight(p.x, p.z);
 			if (!standable(p.x, p.z) || !standable(p.x + 10, p.z) || !standable(p.x - 10, p.z) || !standable(p.x, p.z + 10)
 				|| !standable(p.x, p.z - 10)) {
 				continue;
 			}
-			const float d = r <= kReach ? horizontal(p - goal->position) : 1e5f + r;
-			// Nothing on it from above (the ray down meets a top's front faces):
-			// the terrain's mesh runs on under what stands there (a silo's
-			// frame, a roof), which would take the pod.
-			if (d < best && m_world.lineOfSight(p + physics::Vec3 {0, 300, 0}, p + physics::Vec3 {0, 0.5f, 0}, self.vehicle)) {
+			const float d = r <= reach ? horizontal(p - goal) : 1e5f + r;
+			// Nothing on it or 10 m round from above (the ray down meets a top's
+			// front faces): the terrain's mesh runs on under what stands there (a
+			// silo's frame, a roof), which would take the pod.
+			const auto open = [&](float dx, float dz) {
+				const physics::Vec3 q {p.x + dx, m_world.terrainHeight(p.x + dx, p.z + dz), p.z + dz};
+				return m_world.lineOfSight(q + physics::Vec3 {0, 300, 0}, q + physics::Vec3 {0, 0.5f, 0}, self.vehicle);
+			};
+			if (d < best && open(0, 0) && open(10, 0) && open(-10, 0) && open(0, 10) && open(0, -10)) {
 				best = d;
 				spot = p;
 			}
 		}
 	}
 	if (best >= kInfinity) {
+		bot.podLandingFailedAt = m_time;
 		return false;
 	}
 	bot.podLanding = spot;

@@ -1137,6 +1137,77 @@ TEST(Titan_BotsPodToWalkableGroundOnMolokaiTitan)
 	CHECK(stuck == 0);
 }
 
+// Suez Canal, Titan mode: the EU Titan flies some 115 m over the ground (Wake's
+// stand 30 m over the sea), so a steered pod carries some 300 m. A bot dropping
+// for Outer Bridge Lock (silo 2, about 270 m off) comes down beside it, not at a
+// reach measured on Wake (110 m: 163 m short).
+TEST(Titan_BotsPodReachOuterBridgeLockOnSuez)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Suez_Canal", 48, true, "mods/Project_Remaster_v17_Final", true);
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	level.world->setWaterLevel(level.heightmaps.seaWaterLevel());
+	int team = 0;
+	for (int side : {1, 2}) {
+		const auto* t = level.titan(side);
+		const auto* o = t ? level.objects.find(t->object) : nullptr;
+		team = o && o->objectTemplate()->name().find("eu_") == 0 ? side : team;
+	}
+	CHECK(team != 0);
+	if (!team) return;
+	const auto silos = level.world->missileSilos();
+	const auto silo = std::find_if(silos.begin(), silos.end(), [](const auto& s) { return s.controlPoint == 903; });
+	CHECK(silo != silos.end());
+	if (silo == silos.end()) return;
+	game::BotSettings settings;
+	const bool enhanced = true;
+	settings.enhanced = &enhanced;
+	settings.botTitan = &enhanced;
+	game::BotManager bots(*level.world, settings);
+	std::vector<uint8_t> qtr, clb;
+	const std::string base = "Levels/Suez_Canal/AIPathFinding/";
+	CHECK(level.files.readFile(base + "Infantry.qtr", qtr) && level.files.readFile(base + "Infantry.clb", clb));
+	auto mesh = ai::parseNavMesh(qtr, clb);
+	CHECK(mesh.has_value());
+	bots.setNavMesh(mesh ? &*mesh : nullptr);
+	const int id = level.world->addPlayer("Rider", team, true);
+	CHECK(level.world->spawnSoldier(id));
+	game::GameWorld::PlayerInfo info;
+	CHECK(level.world->playerInfo(id, info));
+	CHECK(level.world->setSoldierPosition(info.soldier, level.world->titanToWorld(level.titan(team)->object, {0, 11.5f, -40})));
+	physics::Vec3 entry;
+	float radius = 0;
+	CHECK(level.world->titanPodEntry(id, entry, radius));
+	CHECK(level.world->setSoldierPosition(info.soldier, entry));
+	bool rode = false, out = false;
+	physics::Vec3 first, last;
+	for (int i = 0; i < 900 && !out; ++i) {
+		bots.update(1 / 30.0f);
+		level.run(1 / 30.0f);
+		level.world->playerInfo(id, info);
+		if (level.world->ridingPod(id)) {
+			for (const auto& pod : level.world->pods()) {
+				if (pod.player == id) {
+					first = rode ? first : pod.position;
+					last = pod.position;
+					rode = true;
+				}
+			}
+		}
+		out = rode && !level.world->ridingPod(id);
+	}
+	CHECK(out);
+	const float flew = std::hypot(last.x - first.x, last.z - first.z);
+	const float off = std::hypot(last.x - silo->position.x, last.z - silo->position.z);
+	std::fprintf(stderr, "  suez: the pod flew %.0f m and came down %.0f m from Outer Bridge Lock, at y %.1f (water %.1f)\n", flew, off,
+		last.y, level.heightmaps.seaWaterLevel());
+	CHECK(off < 40);
+	CHECK(last.y > level.heightmaps.seaWaterLevel() + 1);
+}
+
 // enhanced.botCommander: with no commander a bot team's Titan is moved
 // towards a silo, to a spot that leaves every friendly silo's missile path
 // (the climb, then straight at the enemy's middle) clear of its box, and
