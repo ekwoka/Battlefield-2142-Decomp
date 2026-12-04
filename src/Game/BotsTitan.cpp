@@ -1402,14 +1402,40 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 			const physics::Vec3 shortOf = origin + (p - origin) * 0.9f;
 			const float d = (r <= reach ? horizontal(p - goal) : 1e5f + r) + (m_world.terrainHeight(shortOf.x, shortOf.z) < water + 1 ? 5e4f : 0.0f);
 			// Nothing on it or 10 m round from above (the ray down meets a top's
-			// front faces): the terrain's mesh runs on under what stands there (a
-			// silo's frame, a roof), which would take the pod. No tree within 3 m
-			// either: a palm's crown holds a pod up, and no sight ray meets it.
+			// front faces; and the vehicle LOD the pod collides with, which the
+			// sight rays' projectile LOD can leave out: a frame by a Molokai silo): the
+			// terrain's mesh runs on under what stands there (a silo's frame, a
+			// roof), which would take the pod. No tree within 3 m either: a palm's
+			// crown holds a pod up, and no sight ray meets it.
 			const auto open = [&](float dx, float dz) {
 				const physics::Vec3 q {p.x + dx, m_world.terrainHeight(p.x + dx, p.z + dz), p.z + dz};
-				return m_world.lineOfSight(q + physics::Vec3 {0, 300, 0}, q + physics::Vec3 {0, 0.5f, 0}, self.vehicle);
+				return m_world.lineOfSight(q + physics::Vec3 {0, 300, 0}, q + physics::Vec3 {0, 0.5f, 0}, self.vehicle)
+					&& !m_world.staticOver(q);
 			};
-			if (d < best && open(0, 0) && open(10, 0) && open(-10, 0) && open(0, 10) && open(0, -10) && !m_world.treeNear(p, 3)) {
+			// The way there clear of the ground: a pod's arc runs over the line from its launcher down to the
+			// spot, and a hill rising over that line from half way to 90 % takes it (Molokai's ridge, 70 m
+			// short of a silo). A low launcher's line runs just over a flat beach (Wake's Titan, 30 m up).
+			const auto overGround = [&] {
+				for (int i = 10; i <= 18; ++i) {
+					const physics::Vec3 q = origin + (p - origin) * (0.05f * static_cast<float>(i));
+					if (m_world.terrainHeight(q.x, q.z) > q.y) {
+						return false;
+					}
+				}
+				return true;
+			};
+			// Nor a structure's edge within the 3 m a pod comes down off its spot (a ray down each way round).
+			const auto clearRound = [&] {
+				for (int k = 0; k < 8; ++k) {
+					const float a = 0.785398f * static_cast<float>(k), x = p.x + 3 * std::sin(a), z = p.z + 3 * std::cos(a);
+					if (m_world.staticOver({x, m_world.terrainHeight(x, z), z})) {
+						return false;
+					}
+				}
+				return true;
+			};
+			if (d < best && open(0, 0) && open(10, 0) && open(-10, 0) && open(0, 10) && open(0, -10) && !m_world.treeNear(p, 3)
+				&& clearRound() && overGround()) {
 				best = d;
 				spot = p;
 			}

@@ -1180,6 +1180,29 @@ TEST(Titan_BotsPodToWalkableGroundOnMolokaiTitan)
 	CHECK(stuck == 0);
 }
 
+// GameWorld::staticOver (podLanding's look down at a landing spot and 3 m round it): on
+// Molokai a transport's pod steered to 0/150, where the sight ray down meets nothing, came
+// down 1 m off on the frame there, 8 m over the ground (its vehicle LOD; the projectile LOD
+// the sight rays use has only parts of it). Open ground by a silo has nothing over it.
+TEST(Titan_StaticOverSeesMolokaiStructures)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Molokai", 48, true, "mods/Project_Remaster_v17_Final", true, nullptr, "gpm_ti");
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	level.run(0.1f);
+	const auto at = [&](float x, float z) { return physics::Vec3 {x, level.world->terrainHeight(x, z), z}; };
+	const auto sky = [&](const physics::Vec3& p) {
+		return level.world->lineOfSight(p + physics::Vec3 {0, 300, 0}, p + physics::Vec3 {0, 0.5f, 0}, 0);
+	};
+	CHECK(sky(at(0, 150))); // what podLanding looked at before
+	CHECK(level.world->staticOver(at(0, 150)));
+	CHECK(level.world->staticOver(at(-1, 151))); // where the pod came down
+	CHECK(sky(at(20, 165)) && !level.world->staticOver(at(20, 165)));
+}
+
 // Suez Canal, Titan mode: the EU Titan flies some 115 m over the ground (Wake's
 // stand 30 m over the sea), so a steered pod carries some 300 m. A bot dropping
 // for Outer Bridge Lock (silo 2, about 270 m off) comes down beside it, not at a

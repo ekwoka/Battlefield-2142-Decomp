@@ -1354,6 +1354,26 @@ bool GameWorld::treeNear(const physics::Vec3& at, float radius) const
 	return false;
 }
 
+bool GameWorld::staticOver(const physics::Vec3& at) const
+{
+	const auto cell = m_staticGrid.find(gridKey(static_cast<int>(std::floor(at.x / kStaticCell)), static_cast<int>(std::floor(at.z / kStaticCell))));
+	if (cell == m_staticGrid.end()) {
+		return false;
+	}
+	const physics::Vec3 from {at.x, at.y + 300, at.z}, to {at.x, at.y + 0.5f, at.z};
+	for (const uint32_t i : cell->second) {
+		const StaticPart& part = m_staticParts[i];
+		if (part.removed || !part.shape || !part.shape->mesh) {
+			continue;
+		}
+		physics::CollisionWorld::Hit hit {};
+		if (part.shape->mesh->raycastShared(part.rotation.untransform(from - part.position), part.rotation.untransform(to - part.position), hit)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // A collision mesh's vehicle LOD in its object's space, shared by the
 // objects that use it with the same materials.
 std::shared_ptr<const GameWorld::MeshShape> GameWorld::meshShape(const physics::CollisionMeshFile& file,

@@ -919,6 +919,9 @@ public:
 	// `radius` of `at` across the ground: a pod comes down on its crown, which
 	// no sight ray meets (BotsTitan.cpp's podLanding).
 	bool treeNear(const physics::Vec3& at, float radius) const;
+	// A static object's vehicle LOD over `at` (a ray from 300 m above down to 0.5 m over it): what a pod comes
+	// down on, which the sight rays' projectile LOD can leave out (a frame by a Molokai silo; BotsTitan.cpp's podLanding).
+	bool staticOver(const physics::Vec3& at) const;
 	// Whether a team's soldier could pass from one point to the other through
 	// the moving objects' soldier meshes (a Titan's: with the other team's
 	// forcefields, not its own).
