@@ -3171,9 +3171,11 @@ void GameWorld::stepPods(float seconds)
 					// interface's slot 0x50, 0x005cc9a0 -> object slot 0x184,
 					// 0x005c71a0 with 0): the template's soldierExitLocation
 					// (+0x308; zero: its root PlayerControlObject's) through the
-					// pod's matrix, 0.5 m up. The shipped pods set none, so the
-					// rider's feet are 0.5 m over the pod's origin, where the pod
-					// was (put out of the collision below).
+					// pod's matrix, 0.5 m up, as the soldier's matrix translation:
+					// his physics origin, a metre over his feet (as a seat's exit,
+					// GameWorld::enterOrLeaveVehicle). The shipped pods set none,
+					// so the rider's feet are half a metre under the pod's origin,
+					// where the pod was (put out of the collision below).
 					physics::Vec3 offset;
 					const world::Object* podObject = m_objects.find(pod.object);
 					if (const world::ObjectTemplate* t = podObject ? podObject->objectTemplate() : nullptr) {
@@ -3184,7 +3186,10 @@ void GameWorld::stepPods(float seconds)
 					const physics::Mat3 frame = body ? body->body.rotation
 						: podObject ? physics::Mat3::fromYawPitchRoll({podObject->rotation().x, podObject->rotation().y, podObject->rotation().z})
 									: physics::Mat3 {};
-					const physics::Vec3 at = pod.position + frame.transform(offset) + physics::Vec3 {0, 0.5f + 1.0f, 0};
+					physics::Vec3 at = pod.position + frame.transform(offset) + physics::Vec3 {0, 0.5f, 0};
+					if (m_ground.height) {
+						at.y = std::max(at.y, m_ground.height(at.x, at.z) + 1.0f); // port: feet not under the terrain
+					}
 					player->body.position = at;
 					// The rider takes the pod's velocity: retail puts him out at the
 					// landing timer's end (0x005d01c0 below 0 -> 0x005cff20 -> the

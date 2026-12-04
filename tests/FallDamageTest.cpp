@@ -205,8 +205,9 @@ PodRide podRide(TitanLevel& level, uint32_t titan, const physics::Vec3& spot, co
 // P-1 and P-2's pod exit: drop pods landing on the enemy PAC Titan's roof
 // (its shield just down, the Titan coasting to a stop: 0x005aca70 stops
 // the push under 60 %) from several directions. The rider comes out where
-// the pod was, 0.5 m up (0x005cea00's place: 0x005cc9a0 -> 0x005c71a0 with
-// the pod's soldierExitLocation, none), taking nothing at the exit. Retail
+// the pod was, his physics origin 0.5 m up and so his feet half a metre
+// under it (0x005cea00's place: 0x005cc9a0 -> 0x005c71a0 with the pod's
+// soldierExitLocation, none), taking nothing at the exit. Retail
 // hands him the pod's own velocity (0x005cfd70: the pod node's slot 0x58
 // into his node's slot 0x5c, 0x006c5a90, after the 0.05 s landing timer,
 // 0x005d01c0), and a pod that came in at a slant is still sliding over the
@@ -252,9 +253,10 @@ TEST(Titan_PodRidersStayOnTheDeck)
 					"at %5.1f/%5.1f/%5.1f, 3 s on at %5.1f/%5.1f/%5.1f, hurt %3.0f%s\n",
 					rest, spot.x, spot.z, v.x, v.y, v.z, r.titanSpeed, r.exitFromPod.x, r.exitFromPod.y, r.exitFromPod.z, along, r.exitAt.x, r.exitAt.y,
 					r.exitAt.z, r.restAt.x, r.restAt.y, r.restAt.z, r.hurt, stayed ? "" : r.alive ? " MOVED OFF" : " DEAD");
-				// Where the pod was (sampled a tick before it went), 0.5 m up:
-				// the shipped pods' place. Nothing taken at the exit.
-				CHECK(std::fabs(r.exitFromPod.x) < 0.2f && std::fabs(r.exitFromPod.z) < 0.2f && std::fabs(r.exitFromPod.y - 0.5f) < 0.15f);
+				// Where the pod was (sampled a tick before it went), the feet
+				// half a metre under it: the shipped pods' place 0.5 m up is
+				// his origin, a metre over them. Nothing taken at the exit.
+				CHECK(std::fabs(r.exitFromPod.x) < 0.2f && std::fabs(r.exitFromPod.z) < 0.2f && std::fabs(r.exitFromPod.y + 0.5f) < 0.15f);
 				CHECK(r.exitHurt == 0);
 				flung += along > 4 ? 1 : 0;
 				fell += stayed ? 0 : 1;
