@@ -869,6 +869,24 @@ TEST(HudVehicle_SeatsAndMarkers)
 	CHECK(green[1] > green[0] && green[1] > green[2]);
 	CHECK(red[0] > red[1] && red[0] > red[2]);
 	CHECK(neutral[0] == 1 && neutral[1] == 1 && neutral[2] == 1);
+	// A vehicle's colour comes from its rider (0x00781900): the local player's own (a Titan's
+	// gun seat) is the team's blue, or his squad's green, not the neutral white.
+	menu::MateInput self;
+	self.sharesVehicle = true;
+	CHECK(menu::vehicleMapColor(R::Own, &self) == blue);
+	self.localSquad = self.squad = 2;
+	CHECK(menu::vehicleMapColor(R::Own, &self) == green);
+	menu::MateInput mate;
+	mate.localSquad = 2;
+	mate.squad = 3;
+	CHECK(menu::vehicleMapColor(R::Friendly, &mate) == blue);
+	mate.squad = 2;
+	CHECK(menu::vehicleMapColor(R::Friendly, &mate) == green);
+	CHECK(menu::vehicleMapColor(R::Enemy, &mate) == red);
+	CHECK(menu::vehicleMapColor(R::Friendly, nullptr) == blue);
+	CHECK(menu::vehicleMapColor(R::Neutral, nullptr) == neutral);
+	// The radio line's flash: yellow the first half of each second, for its 12 s.
+	CHECK(menu::radioFlashOn(12, 3.25f) && !menu::radioFlashOn(12, 3.75f) && !menu::radioFlashOn(0, 3.25f));
 	world::ObjectTemplateManager templates;
 	world::ObjectManager objects;
 	templates.registerType(1, "PlayerControlObject");

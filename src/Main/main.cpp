@@ -754,6 +754,8 @@ void updateTeams(hud::HudManager& hud, const host::HudWorld& world, const game::
 // A player's voice box on the scoreboard (column 6: the voice client's
 // mute and talk state; "" none), set while a joined game has voice.
 std::function<std::string(int player)> g_scoreboardVoice;
+// A joined game's voice: the player talks now and isn't muted (player slots 0x2f4 / 0x2f0); unset without voice.
+std::function<bool(int player)> g_mapVoiceTalking;
 
 void updateScoreboard(hud::HudManager& hud, const host::HudWorld& world, const world::ObjectManager& objects)
 {
@@ -996,6 +998,8 @@ dice::hfe::menu::MapCalls g_mapCalls;
 dice::hfe::menu::MapPointSpots g_mapPointSpots;
 std::vector<std::pair<int, int>> g_mapCallsHeard;
 float g_mapCallsTime = -1;
+// The radio lines' map flashes (menu::radioFlashOn): the speaker, the seconds left.
+std::map<int, float> g_mapRadioFlashes;
 // A radio call heard (0x33..0x37): the caller's name tag (0x100f19c0) and
 // the map's marker (0x007918d0); `local` the local player's own.
 void heardCall(int caller, int code, bool local)
@@ -1207,6 +1211,30 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			break;
 		}
 	}
+	// A player as a teammate on the map (menu::mateMarker), for the soldiers and the vehicles' riders.
+	const auto mateInput = [&me](const game::GameWorld::PlayerInfo& player) {
+		dice::hfe::menu::MateInput in;
+		in.commander = player.commander;
+		in.squadLeader = player.squadLeader;
+		in.squad = player.squad;
+		in.localSquad = me.squad;
+		in.sharesVehicle = me.alive && me.vehicle != 0 && player.vehicle == me.vehicle;
+		in.onFoot = player.vehicle == 0 || player.ladder != 0;
+		in.yaw = player.yaw;
+		return in;
+	};
+	// A teammate talking on the voice gets the same 12 s marker as a radio line, not restarted while
+	// it lasts (0x00793364 / 0x00794a60: not the local player, not muted; 0x00790d60).
+	const auto radioFlash = [&hud, &me](int player) {
+		if (g_mapVoiceTalking && player != me.id && g_mapVoiceTalking(player)) {
+			g_mapRadioFlashes.emplace(player, 12.0f);
+		}
+		const auto flash = g_mapRadioFlashes.find(player);
+		return flash != g_mapRadioFlashes.end() && dice::hfe::menu::radioFlashOn(flash->second, hud.clock());
+	};
+	constexpr float kRadioFlashColor[4] = {1, 1, 0, 1}; // 0x00a0bf80
+	// The local player's icons go over his view cone (see below).
+	std::vector<hud::HudManager::MapMarker> localPlayerMarkers;
 	// The vehicles (Bf2MenuMapNode 0x00793b60; see HudMenusVehicles.h): by
 	// their relation to the player, filtered by Minimap.setPaintVehicle's
 	// vehicleType bits, tinted by the table 0x00b3be30 (no team
@@ -1227,17 +1255,40 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 				commanderScreen && hud.commanderMapZoom() == 2)) {
 			continue;
 		}
-		int occupantTeam = 0;
+		// 0x00781680's player: of the players in the seats of the vehicle's own PlayerControlObject
+		// (0x0042b2f0, its slot 0x64 list), the local player, else one of them. A seat of a
+		// PlayerControlObject under it (a Titan's gun hubs, a tank's cupola) has its own list, so
+		// its gunner is no rider: the Titan stays the team's blue, squad or not.
+		const auto seats = round.vehicleSeats(vehicle.object);
+		const auto rootSeat = [&](const game::GameWorld::PlayerInfo& who) {
+			if (who.seat < 0 || static_cast<size_t>(who.seat) >= seats.size()) {
+				return true; // the seat unknown (a joined game's): as before
+			}
+			const std::string& a = seats[static_cast<size_t>(who.seat)].name;
+			const std::string& b = t.name();
+			return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+				return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+			});
+		};
+		game::GameWorld::PlayerInfo rider;
 		bool occupied = false;
 		for (const int occupant : world.vehicleOccupants(vehicle.object)) {
 			game::GameWorld::PlayerInfo who;
-			if (occupant >= 0 && world.playerInfo(occupant, who)) {
+			if (occupant >= 0 && world.playerInfo(occupant, who) && rootSeat(who)) {
+				if (!occupied || who.id == me.id) {
+					rider = who;
+				}
 				occupied = true;
-				occupantTeam = who.team;
-				break;
 			}
 		}
-		const bool mine = me.alive && me.vehicle == vehicle.object;
+		const bool mine = me.alive && me.vehicle == vehicle.object && rootSeat(me);
+		if (mine) {
+			rider = me;
+		}
+		// The rider's radio or voice marker (0x007841e0 by his soldier); never the local
+		// player's own vehicle (0x00794a29, relation 0x25).
+		const bool flashing = occupied && !mine && radioFlash(rider.id);
+		const int occupantTeam = rider.team;
 		const auto relation = dice::hfe::menu::vehicleRelation(occupied, mine, occupantTeam, object->team(), me.team);
 		if (scanMap && (occupied ? occupantTeam : object->team()) == enemyTeam && scanEligible(object)) {
 			satelliteTargets.push_back({vehicle.object, vehicle.position.x, vehicle.position.z});
@@ -1248,7 +1299,42 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		// camera is inside any Titan, on any map; whose vehicle it is plays
 		// no part.
 		const bool inside = insideTitan != 0;
-		if (!dice::hfe::menu::vehicleMarker(t, relation, inside, false, look) || (look.asPlayer && occupied)) {
+		if (!dice::hfe::menu::vehicleMarker(t, relation, inside, false, look)) {
+			continue;
+		}
+		dice::hfe::menu::MateInput riderIn = mateInput(rider);
+		auto color = dice::hfe::menu::vehicleMapColor(relation, occupied || mine ? &riderIn : nullptr);
+		if (flashing) {
+			std::copy(kRadioFlashColor, kRadioFlashColor + 4, color.begin());
+		}
+		// vehicleHud.usePlayerIcon (the stationary AA; 0x00794e53 -> 0x00794f9e): its rider's own
+		// icon (slot 0x138, 0x0077d9f0) at his soldier, and his heading arrow when he has one,
+		// turned by his camera (player slot 0x1b4(0)); the vehicle's icon not at all.
+		if (look.asPlayer && (occupied || mine)) {
+			const bool local = rider.id == me.id;
+			float seatTurn = 0;
+			if (local) {
+				riderIn.yaw = viewHeading.value_or(me.yaw);
+			} else if (round.seatYaw(vehicle.object, rider.seat, seatTurn)) {
+				// His camera (player slot 0x1b4(0)) turns with his seat's yaw bundle.
+				riderIn.yaw = vehicle.yaw + seatTurn;
+			}
+			const dice::hfe::menu::MateMarker seated = dice::hfe::menu::mateMarker(riderIn);
+			auto& list = local ? localPlayerMarkers : markers;
+			if (seated.arrow) {
+				hud::HudManager::MapMarker arrow {seated.arrowTexture, rider.position.x, rider.position.z, seated.arrowSize,
+					seated.arrowYaw};
+				arrow.color[0] = arrow.color[1] = arrow.color[2] = 0;
+				arrow.clamp = true;
+				arrow.iconAlpha = seated.iconAlpha;
+				list.push_back(arrow);
+			}
+			hud::HudManager::MapMarker icon {seated.texture, rider.position.x, rider.position.z, seated.size, seated.yaw};
+			std::copy(color.begin(), color.end(), icon.color);
+			icon.clamp = true;
+			icon.iconAlpha = seated.iconAlpha;
+			icon.upright = seated.arrow;
+			list.push_back(icon);
 			continue;
 		}
 		// vehicleHud.useVehicleCameraRotation (0x00794f03): turned by its
@@ -1258,7 +1344,6 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			&& !std::isnan(vehicle.cameraYaw)) {
 			iconYaw = vehicle.cameraYaw; // a sentry drone's gun (GameWorld::mapObjects)
 		} else if (!bundle.empty()) {
-			const auto seats = round.vehicleSeats(vehicle.object);
 			for (size_t i = 0; i < seats.size(); ++i) {
 				float turn = 0;
 				if (seats[i].yawBundle == bundle && round.seatYaw(vehicle.object, static_cast<int>(i), turn)) {
@@ -1272,7 +1357,6 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		icon.offsetX = look.offsetX;
 		icon.offsetY = look.offsetY;
 		icon.zoomWithMap = icons.zoomOnMinimap;
-		const auto color = dice::hfe::menu::mapRelationColor(relation);
 		std::copy(color.begin(), color.end(), icon.color);
 		markers.push_back(icon);
 	}
@@ -1321,6 +1405,10 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		const float now = round.roundTime();
 		g_mapPointSpots.tick(g_mapCallsTime < 0 || now < g_mapCallsTime ? 0.0f : now - g_mapCallsTime);
 		g_mapCalls.tick(g_mapCallsTime < 0 || now < g_mapCallsTime ? 0.0f : now - g_mapCallsTime);
+		for (auto flash = g_mapRadioFlashes.begin(); flash != g_mapRadioFlashes.end();) {
+			flash->second -= g_mapCallsTime < 0 || now < g_mapCallsTime ? 0.0f : now - g_mapCallsTime;
+			flash = flash->second > 0 ? std::next(flash) : g_mapRadioFlashes.erase(flash);
+		}
 		g_mapCallsTime = now;
 		const dice::hfe::menu::MapCalls::Kit myKit = mapCallKit(round, me.kit);
 		for (const auto& [caller, code] : g_mapCallsHeard) {
@@ -1346,20 +1434,12 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	// arrow and the icon, kept on the map; one with a call's marker over
 	// the rest (0x007841e0, 0x007829c0).
 	const dice::hfe::menu::MapCalls::Kit localKit = mapCallKit(round, me.kit);
-	std::vector<hud::HudManager::MapMarker> localPlayerMarkers;
 	for (const auto& player : players) {
 		if (!player.alive || player.team != me.team) {
 			continue;
 		}
 		const bool local = player.id == me.id;
-		dice::hfe::menu::MateInput in;
-		in.commander = player.commander;
-		in.squadLeader = player.squadLeader;
-		in.squad = player.squad;
-		in.localSquad = me.squad;
-		in.sharesVehicle = me.alive && me.vehicle != 0 && player.vehicle == me.vehicle;
-		in.onFoot = player.vehicle == 0 || player.ladder != 0;
-		in.yaw = player.yaw;
+		dice::hfe::menu::MateInput in = mateInput(player);
 		if (!local) {
 			in.call = g_mapCalls.icon(player.id);
 		}
@@ -1412,6 +1492,9 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		}
 		hud::HudManager::MapMarker mate {look.texture, player.position.x, player.position.z, look.size, look.yaw};
 		std::copy(look.color, look.color + 4, mate.color);
+		if (in.call.empty() && radioFlash(player.id)) {
+			std::copy(kRadioFlashColor, kRadioFlashColor + 4, mate.color);
+		}
 		mate.clamp = true;
 		mate.iconAlpha = look.iconAlpha;
 		mate.upright = look.arrow || !in.call.empty(); // the heading is on the arrow, or there is none
@@ -7270,8 +7353,15 @@ int runGame(Options& options, Session& session)
 			hudPlayer(hudLocal(), me);
 			// Another player's message (0x0042bef0 kind 3) flashes his tag
 			// (local message 2/0x41, ECHudHEFireFlashStart).
-			if (g_nametags && sender != me.id) {
-				g_nametags->radioFlash(sender);
+			if (sender != me.id) {
+				if (g_nametags) {
+					g_nametags->radioFlash(sender);
+				}
+				// The map's marker for him (0x007918d0 case 0x41): one at a time, not restarted.
+				g_mapRadioFlashes.emplace(sender, 12.0f);
+				if (g_inputTrace) {
+					std::printf("map-radio-flash player=%d id=%s\n", sender, id.c_str());
+				}
 			}
 			using Speaker = dice::hfe::menu::HudChat::Speaker;
 			const Speaker speaker = from.commander ? Speaker::Commander
@@ -11356,6 +11446,7 @@ int runGame(Options& options, Session& session)
 		g_mapCalls.clear(); // a new map node's list (0x00784cf0)
 		g_reviveCalls.clear();
 		g_mapCallsHeard.clear();
+		g_mapRadioFlashes.clear();
 		g_mapCallsTime = -1;
 		struct TagsReset {
 			~TagsReset() { g_nametags = nullptr; }
@@ -11492,8 +11583,12 @@ int runGame(Options& options, Session& session)
 			}
 			// A joined game's scoreboard has the players' voice boxes.
 			g_scoreboardVoice = nullptr;
+			g_mapVoiceTalking = nullptr;
 			squadMenu.voiceState = nullptr;
 			if (session.client && session.voice) {
+				g_mapVoiceTalking = [&session](int id) {
+					return session.voice->client().talking(id) && !session.voice->client().muted(id);
+				};
 				squadMenu.voiceState = [&session, &squadMenu](int id) {
 					game::GameWorld::PlayerInfo info;
 					if (!squadMenu.playerInfoFor(id, info) || info.ai) {

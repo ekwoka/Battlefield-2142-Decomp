@@ -590,6 +590,36 @@ TEST(Vehicles_HoverTankDirectBarrelLosesThePitchInputUnderEmp)
 	}
 }
 
+// The minimap's rider (0x00781680) sits in a seat of the vehicle's own PlayerControlObject: the
+// stationary AA's one seat is, with a yaw bundle to turn his arrow by; a Titan's gun hubs and the
+// tank's cupola are PlayerControlObjects of their own (SeatLayout::name), so their gunners aren't.
+TEST(Vehicles_MinimapRiderSeats)
+{
+	if (!gameDir()) return;
+	const char* mod = "mods/bf2142";
+	if (!test::runs(mod)) return;
+	Garage g(gameDir(), mod);
+	CHECK(g.loaded);
+	if (!g.loaded) return;
+	const auto names = [&](const char* name) {
+		const uint32_t id = g.start(name, {0, 3, 6});
+		std::vector<std::string> out;
+		for (const auto& seat : g.world->vehicleSeats(id)) {
+			out.push_back(seat.name);
+		}
+		return std::make_pair(g.world->vehicleSeats(id), out);
+	};
+	const auto aa = names("static_aa");
+	CHECK(aa.second.size() == 1 && aa.second[0] == "static_aa" && !aa.first[0].yawBundle.empty());
+	const auto tank = names("eu_tank");
+	CHECK(tank.second.size() >= 2 && tank.second[0] == "eu_tank");
+	CHECK(std::any_of(tank.second.begin(), tank.second.end(), [](const std::string& n) { return n != "eu_tank"; }));
+	// The Titan's AA gun seat belongs to its hub, a PlayerControlObject of its own.
+	const auto hub = names("eu_aacannon_hub");
+	CHECK(!hub.second.empty() && hub.second[0] == "eu_aacannon_hub");
+	CHECK(g.templates.find("eu_aacannon_hub") && g.templates.find("eu_aacannon_hub")->typeName() == "PlayerControlObject");
+}
+
 TEST(Vehicles_HoverTankGunFollowsHullAfterSteering)
 {
 	if (!gameDir()) return;

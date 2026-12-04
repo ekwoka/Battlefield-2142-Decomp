@@ -1032,6 +1032,22 @@ struct MateMarker {
 	float discColor[4] = {1, 0, 0, 1};
 };
 MateMarker mateMarker(const MateInput& in);
+// A vehicle icon's colour (0x00793b60 at 0x007950bc -> slot 0xf0,
+// 0x00781900, with the player 0x00781680 picked: the local player when
+// he is inside, else an occupant): with a player, his colour as a
+// teammate's (mateMarker: the squad's green when he shares the local
+// player's vehicle or squad, else the team's blue; table 0x00b3c260[1]
+// red for another team's); without one, mapRelationColor. So the local
+// player's own vehicle, a Titan's gun seat included, stays blue (or
+// green), never the neutral white.
+std::array<float, 4> vehicleMapColor(MapRelation relation, const MateInput* occupant);
+// Another player's radio line (local message 2/0x41 -> 0x007918d0 case
+// 0x41, 0x00791bd3) puts a type 1 marker on him (0x00790d60: +0xac8 =
+// 12 s); while it lasts his soldier's or vehicle's icon (0x007841e0 case
+// 1) turns (1, 1, 0) (0x00a0bf80 via 0x00b3bf40) in the first half of
+// each second (+0xab4 by +0xac0 0.5 / +0xac4 1.0, 0x0078f778) and keeps
+// its own colour in the second. `clock` the HUD's seconds.
+bool radioFlashOn(float flashLeft, float clock);
 // The disc's share for a teammate (none: not measured): his soldier's
 // health share (-1 without armour) and the weapon in his hand's
 // magazines (with the gun's), nrOfMags and magSize (-1 without a

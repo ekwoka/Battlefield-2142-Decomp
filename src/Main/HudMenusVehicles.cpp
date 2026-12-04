@@ -1583,6 +1583,22 @@ std::string MapCalls::icon(int player) const
 	return {};
 }
 
+std::array<float, 4> vehicleMapColor(MapRelation relation, const MateInput* occupant)
+{
+	if (!occupant || relation == MapRelation::Neutral || relation == MapRelation::Enemy) {
+		return mapRelationColor(relation);
+	}
+	MateInput in = *occupant;
+	in.call.clear();
+	const MateMarker look = mateMarker(in);
+	return {look.color[0], look.color[1], look.color[2], look.color[3]};
+}
+
+bool radioFlashOn(float flashLeft, float clock)
+{
+	return flashLeft > 0 && std::fmod(clock, 1.0f) <= 0.5f;
+}
+
 MateMarker mateMarker(const MateInput& in)
 {
 	MateMarker m;
