@@ -3090,6 +3090,16 @@ void GameWorld::stepPods(float seconds)
 			pod.removeIn -= seconds;
 			if (pod.removeIn <= 0) {
 				throwSeatCorpse(pod.object, pod.velocity); // event 0x21 (0x005cff90), as a parachute's
+				// Deleting it (0x004a5f90 -> ObjectManager slot 0x14) runs its
+				// armour's removal (0x00655720): in a running round (game slot
+				// 0x164 == 1), unless the deleter cleared its flag (+0x284, slot
+				// 0x158) as the quiet removals do, the hit points go to
+				// -wreckHitPoints (slot 0x38) and the armour effects play
+				// (0x006549a0): the pod's level 0, p_wreck_eu_pod, bursting where
+				// it landed.
+				if (const world::Object* o = m_objects.find(pod.object); o && o->objectTemplate() && m_state == RoundState::Playing) {
+					staticArmorEffectsAfterDamage(pod.object, -armorEffectList(*o->objectTemplate()).wreckHitPoints);
+				}
 				m_objects.remove(pod.object);
 				it = m_pods.erase(it);
 				continue;
@@ -3182,26 +3192,13 @@ void GameWorld::stepPods(float seconds)
 				player->seat = -1;
 				if (soldier) {
 					soldier->setHidden(false);
-					// The place (0x005cea00's matrix: its translation from the
-					// interface's slot 0x50, 0x005cc9a0 -> object slot 0x184,
-					// 0x005c71a0 with 0): the template's soldierExitLocation
-					// (+0x308; zero: its root PlayerControlObject's) through the
-					// pod's matrix, 0.5 m up, as the soldier's matrix translation:
-					// his physics origin, a metre over his feet (as a seat's exit,
-					// GameWorld::enterOrLeaveVehicle). The shipped pods set none,
-					// so the rider's feet are half a metre under the pod's origin,
-					// where the pod was (put out of the collision below).
-					physics::Vec3 offset;
-					const world::Object* podObject = m_objects.find(pod.object);
-					if (const world::ObjectTemplate* t = podObject ? podObject->objectTemplate() : nullptr) {
-						if (const auto found = t->settings().find("soldierExitLocation"); found != t->settings().end()) {
-							offset = vec3Of(found->second);
-						}
-					}
-					const physics::Mat3 frame = body ? body->body.rotation
-						: podObject ? physics::Mat3::fromYawPitchRoll({podObject->rotation().x, podObject->rotation().y, podObject->rotation().z})
-									: physics::Mat3 {};
-					physics::Vec3 at = pod.position + frame.transform(offset) + physics::Vec3 {0, 0.5f, 0};
+					// The place (0x005cea00's matrix): the occupant exit (0x005cfd70)
+					// keeps the soldier's own matrix translation (slot 0x60, pod
+					// +0x26c, flag +0x278), which 0x005cea00 takes over the
+					// interface's exit location (0x005c71a0) and clears; so he comes
+					// out where he sat, his physics origin at the pod's (a metre over
+					// his feet, as a seat's exit, GameWorld::enterOrLeaveVehicle).
+					physics::Vec3 at = pod.position;
 					if (m_ground.height) {
 						at.y = std::max(at.y, m_ground.height(at.x, at.z) + 1.0f); // port: feet not under the terrain
 					}

@@ -205,9 +205,10 @@ PodRide podRide(TitanLevel& level, uint32_t titan, const physics::Vec3& spot, co
 // P-1 and P-2's pod exit: drop pods landing on the enemy PAC Titan's roof
 // (its shield just down, the Titan coasting to a stop: 0x005aca70 stops
 // the push under 60 %) from several directions. The rider comes out where
-// the pod was, his physics origin 0.5 m up and so his feet half a metre
-// under it (0x005cea00's place: 0x005cc9a0 -> 0x005c71a0 with the pod's
-// soldierExitLocation, none), taking nothing at the exit, and at rest: the
+// he sat, his physics origin at the pod's and so his feet a metre under it
+// (0x005cea00's place: the soldier's own matrix translation the occupant
+// exit 0x005cfd70 kept, not the exit location 0x005c71a0), taking nothing
+// at the exit, and at rest: the
 // occupant exit (0x005cfd70) hands him the pod's velocity, but the game's
 // exit (0x004a96a0) then resets him (0x0057bb40 -> 0x006c6080), so a pod
 // still sliding over the deck after a slanting approach doesn't throw him
@@ -248,10 +249,10 @@ TEST(Titan_PodRidersStayOnTheDeck)
 					"at %5.1f/%5.1f/%5.1f, 3 s on at %5.1f/%5.1f/%5.1f, hurt %3.0f%s\n",
 					spot.x, spot.z, v.x, v.y, v.z, r.titanSpeed, r.exitFromPod.x, r.exitFromPod.y, r.exitFromPod.z, along, r.exitAt.x, r.exitAt.y,
 					r.exitAt.z, r.restAt.x, r.restAt.y, r.restAt.z, r.hurt, stayed ? "" : r.alive ? " MOVED OFF" : " DEAD");
-				// Where the pod was (sampled a tick before it went), the feet
-				// half a metre under it: the shipped pods' place 0.5 m up is
-				// his origin, a metre over them. Nothing taken at the exit.
-				CHECK(std::fabs(r.exitFromPod.x) < 0.2f && std::fabs(r.exitFromPod.z) < 0.2f && std::fabs(r.exitFromPod.y + 0.5f) < 0.15f);
+				// Where the pod was (sampled a tick before it went), the feet a
+				// metre under it: his origin is where he sat, the pod's, a
+				// metre over them. Nothing taken at the exit.
+				CHECK(std::fabs(r.exitFromPod.x) < 0.2f && std::fabs(r.exitFromPod.z) < 0.2f && std::fabs(r.exitFromPod.y + 1.0f) < 0.15f);
 				CHECK(r.exitHurt == 0);
 				flung += along > 4 ? 1 : 0;
 				fell += stayed ? 0 : 1;

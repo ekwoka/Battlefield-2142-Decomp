@@ -1988,15 +1988,33 @@ TEST(Titan_ApcPodLandsAndDisappearsOnDeck)
 		const uint32_t pod = level.world->pods().back().object;
 		CHECK(level.world->setBodyVelocity(pod, {0, -15, 0}));
 		int ticks = 0;
-		while (ticks < 180 && level.world->ridingPod(player)) { level.run(1 / 30.0f); ++ticks; }
+		physics::Vec3 landed;
+		while (ticks < 180 && level.world->ridingPod(player)) {
+			for (const auto& p : level.world->pods()) if (p.object == pod) landed = p.position;
+			level.run(1 / 30.0f);
+			++ticks;
+		}
 		// Put out (0x005cff20): hidden and out of the collision for its last 0.1 s.
 		CHECK(level.objects.find(pod) && level.objects.find(pod)->hidden() && !level.world->setBodyVelocity(pod, {}));
 		game::GameWorld::PlayerInfo info; level.world->playerInfo(player, info);
-		std::fprintf(stderr, "  %s: rider left after %.2f s at y %.1f (Titan %.1f)\n", mod, ticks / 30.0f, info.position.y, titan.position.y);
+		std::fprintf(stderr, "  %s: rider left after %.2f s at y %.1f (pod %.1f, Titan %.1f)\n", mod, ticks / 30.0f, info.position.y,
+			landed.y, titan.position.y);
 		CHECK(!level.world->ridingPod(player) && info.alive && info.vehicle == 0);
 		CHECK(info.position.y > titan.position.y + 3 && info.position.y < titan.position.y + 18);
+		// Out where he sat (0x005cfd70 keeps his own place): his feet a metre
+		// under the pod's origin, not half a metre over that.
+		CHECK(std::fabs(info.position.y - (landed.y - 1)) < 0.5f);
+		const size_t debrisBefore = level.world->effects().debris().size();
 		level.run(0.3f);
 		CHECK(level.objects.find(pod) == nullptr);
+		// Deleted in a running round, its armour bursts into its wreck
+		// (0x00655720: p_wreck_eu_pod's petals, top and base) where it was.
+		int near = 0;
+		for (const auto& piece : level.world->effects().debris()) {
+			near += physics::lengthSquared(piece.position - landed) < 64 ? 1 : 0;
+		}
+		std::fprintf(stderr, "  %s: %d wreck pieces near the pod (%zu before)\n", mod, near, debrisBefore);
+		CHECK(near >= 6);
 	}
 }
 
