@@ -4917,11 +4917,14 @@ private:
 		std::vector<Body::BonePart>& parts);
 	// Soldiers killed in a seat that has a die bundle: the body stays,
 	// slumped by the seat's animation system (0x005cea00, 0x005ed890),
-	// counted down by its armour as any body (0x00652380).
+	// counted down by its armour as any body (0x00652380). A pod's hidden
+	// rider (flag 1: 0x005cea00 skips its died exit) stays too, unposed
+	// (no animation), until the pod's timer event 0x21 (throwSeatCorpse).
 	struct SeatCorpse {
 		uint32_t object = 0;
 		uint32_t vehicle = 0;
 		int seat = -1;
+		int player = -1;
 		double diedAt = 0;        // the armour's wreck time (+0x60)
 		float stayAsWreck = 20;   // armor.timeToStayAsWreck (+0x158)
 		float afterDestroyed = 0; // armor.timeToStayAfterDestroyed (+0x15c)
@@ -4989,6 +4992,11 @@ private:
 	WeaponSoundEvent* weaponSound(WeaponSoundEvent::Kind kind, const Player& player, uint32_t object,
 		const std::string& weapon, const physics::Vec3& position, int fireMode = -1);
 	void stepSeatCorpses(float seconds);
+	// The timer event 0x21 (0x005cff90) of a parachute or pod whose occupant
+	// died in it: the body leaves the seat as a thrown ragdoll.
+	void throwSeatCorpse(uint32_t vehicle, const physics::Vec3& velocity);
+	// finishDeath's corpse: the body with its ragdoll, counted down by stepCorpses.
+	void keepCorpse(Player& victim);
 	// Bodies after PlayerDeath, with their ragdolls (the soldier's armour
 	// stays a wreck until its countdown, 0x00652380, removes the object).
 	struct Corpse {
@@ -5605,6 +5613,7 @@ private:
 		int player = -1;       // the rider, -1 once he is out
 		float landing = -1;    // the landing timer (+0x45c; 0x005cf750 sets it, 0x005d01c0 runs it)
 		float removeIn = -1;   // to the timer event 0x21 (0x005cff20: 0.1 s), which takes it away
+		physics::Vec3 velocity; // the canopy's when the landing timer ended, for event 0x21
 		int state = 0;         // 0x005cfbb0's message (+0x460): 1 high, 2 near the ground, 4 landing
 		float stateTimer = 1.0f / 3.0f; // to the next timer event 0x20 (0x005cf6d0 / 0x005d0220: 1/3 s)
 		// The canopy: its AnimatedBundle child (animatedparachute; object

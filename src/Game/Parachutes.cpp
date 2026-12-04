@@ -545,10 +545,12 @@ void GameWorld::stepParachutes(float seconds)
 {
 	for (auto it = m_parachutes.begin(); it != m_parachutes.end();) {
 		Parachute& chute = *it;
-		// The timer event 0x21: gone (put out, out of the collision).
+		// The timer event 0x21: gone (put out, out of the collision), and a
+		// rider who died under it falls (0x005cff90).
 		if (chute.removeIn >= 0) {
 			chute.removeIn -= seconds;
 			if (chute.removeIn <= 0) {
+				throwSeatCorpse(chute.object, chute.velocity);
 				m_objects.remove(chute.object);
 				it = m_parachutes.erase(it);
 				continue;
@@ -602,6 +604,7 @@ void GameWorld::stepParachutes(float seconds)
 				if (rider) {
 					leaveParachute(*rider, chute, true);
 				}
+				chute.velocity = body->body.velocity;
 				putOutOfCollision(chute.object);
 				chute.removeIn = kRemoveDelay;
 			}

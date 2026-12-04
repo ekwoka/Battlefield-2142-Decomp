@@ -9426,6 +9426,7 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 	// vehicle) as a corpse (stepCorpses). In a vehicle that is destroyed,
 	// the occupants die and are deleted (0x005cacf0): gone at once.
 	bool slumped = false, thrown = false, deleted = false;
+	bool thrownLater = false; // in a parachute or pod: thrown out at its event 0x21 (throwSeatCorpse)
 	if (victim.vehicle) {
 		deleted = true;
 		if (Body* body = findBody(victim.vehicle);
@@ -9437,11 +9438,33 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 			}
 			if (body->wreckTime >= 0) {
 				// deleted with the vehicle
+			} else if (ridingPod(victim.id)) {
+				// A pod's rider is hidden (flag 1, set on entering a seat with
+				// no seat parent, 0x005ce178), so the died exit does nothing
+				// (0x005cef07): he stays in the pod, its occupant, until the
+				// pod's timer event 0x21 throws him out (throwSeatCorpse).
+				SeatCorpse corpse;
+				corpse.object = soldier;
+				corpse.vehicle = victim.vehicle;
+				corpse.seat = victim.seat;
+				corpse.player = victim.id;
+				corpse.skeleton = victim.skeleton;
+				if (victim.skeleton) {
+					// Not posed while hidden (poseSeated): the skeleton's setup pose.
+					corpse.pose = anim::setupPose(*victim.skeleton);
+					corpse.worldPose = anim::worldMatrices(*victim.skeleton, corpse.pose);
+				}
+				corpse.diedAt = victim.diedAt;
+				m_seatCorpses.push_back(std::move(corpse));
+				slumped = true;
+				thrownLater = true;
+				deleted = false;
 			} else if (victim.seatAnimation && victim.skeleton && victim.seatAnimation->play("die")) {
 				SeatCorpse corpse;
 				corpse.object = soldier;
 				corpse.vehicle = victim.vehicle;
 				corpse.seat = victim.seat;
+				corpse.player = victim.id;
 				corpse.animation = std::move(victim.seatAnimation);
 				corpse.skeleton = victim.skeleton;
 				corpse.pose = victim.pose;
@@ -9454,6 +9477,8 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 				m_seatCorpses.push_back(std::move(corpse));
 				victim.seatAnimationPath.clear();
 				slumped = true;
+				thrownLater = std::any_of(m_parachutes.begin(), m_parachutes.end(),
+					[&victim](const Parachute& chute) { return chute.object == victim.vehicle; });
 				deleted = false;
 			} else if (world::Object* corpse = m_objects.find(soldier)) {
 				// Out at the seat's exit, facing as the vehicle (enterOrLeaveVehicle's
@@ -9486,7 +9511,7 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 	const bool onFoot = !victim.vehicle;
 	// The body keeps wearing the kit until it has landed, then the kit falls
 	// where it lies (0x0058da3f, Kits.cpp); killed in a seat it goes with the body.
-	const bool keepKit = onFoot || thrown;
+	const bool keepKit = onFoot || thrown || thrownLater;
 	if (!keepKit && victim.kitObject) {
 		raise("DropKit", {ScriptValue::player(victim.id), ScriptValue::object(victim.kitObject)});
 	}
@@ -9585,11 +9610,28 @@ void GameWorld::stepSeatCorpses(float seconds)
 			soldier->setFade(std::clamp(static_cast<float>(left / it->afterDestroyed), 0.0f, 1.0f));
 		}
 		const bool gone = it->fadeFrom >= 0 && it->afterDestroyed + it->fadeFrom - m_time <= 0;
+		// A parachute or pod put out of the collision (its landing timer's
+		// end, 0x005cff20) still has its occupant until its event 0x21.
+		if (!body && soldier && !gone && m_objects.find(it->vehicle)) {
+			++it;
+			continue;
+		}
 		if (!body || !soldier || !vehicleObject || body->wreckTime >= 0 || taken || gone) {
 			if (soldier) {
 				m_objects.remove(it->object);
 			}
+			// A parachute's or pod's body goes with the kit it still wears.
+			if (Player* p = findPlayer(it->player); p && !p->alive && !p->object && p->kitObject) {
+				m_objects.remove(p->kitObject);
+				p->kitObject = 0;
+			}
 			it = m_seatCorpses.erase(it);
+			continue;
+		}
+		if (!it->animation) {
+			// The pod's hidden rider goes with it.
+			soldier->setPosition({body->body.position.x, body->body.position.y, body->body.position.z});
+			++it;
 			continue;
 		}
 		const VehicleLayout& layout = vehicleLayout(*vehicleObject->objectTemplate());
@@ -9609,6 +9651,47 @@ void GameWorld::stepSeatCorpses(float seconds)
 	}
 }
 
+// The timer event 0x21 (0x005cff90) with the occupant (+0x1a4) still set,
+// which only the died exit leaves so: the seat lets the body go (+0x280
+// slot 0xf4), and it falls as a ragdoll, thrown (+0x2eb = 1, then
+// 0x005f0a00: rd_dieInVehicleForce along its forward). 0x005f0a00 seeds
+// it with the soldier node's velocity measured from its moves (+0x78, node
+// slot 0x19c), or its own (+0x20) if far larger; the node is then given
+// the vehicle's (0x005d003f). The port seeds it with the vehicle's
+// velocity: the measured one of a body that moved with it, if slot 0x19c
+// runs for an attached soldier (not traced; less likely for a pod's hidden
+// rider, whose node is out of the manager). A player who is gone, or has a
+// body again, leaves it to go with the vehicle.
+void GameWorld::throwSeatCorpse(uint32_t vehicle, const physics::Vec3& velocity)
+{
+	const auto it = std::find_if(m_seatCorpses.begin(), m_seatCorpses.end(),
+		[vehicle](const SeatCorpse& c) { return c.vehicle == vehicle; });
+	if (it == m_seatCorpses.end()) {
+		return;
+	}
+	Player* victim = findPlayer(it->player);
+	world::Object* soldier = m_objects.find(it->object);
+	if (!victim || victim->alive || victim->object || !soldier) {
+		return;
+	}
+	victim->object = it->object;
+	victim->skeleton = it->skeleton;
+	victim->pose = std::move(it->pose);
+	victim->worldPose = std::move(it->worldPose);
+	m_seatCorpses.erase(it);
+	victim->body.velocity = velocity;
+	soldier->setHidden(false);
+	if (startRagDoll(*victim, true)) {
+		keepCorpse(*victim); // with the kit it wore
+	} else {
+		dropKit(*victim);
+		m_hitPoints.erase(victim->object);
+		m_objects.remove(victim->object);
+	}
+	victim->ragDoll.reset();
+	victim->object = 0;
+}
+
 // The end of man down (its time is up, the body is finished off, or the
 // player spawns again): the scripts hear PlayerDeath (a ticket lost in
 // conquest). The body stays as a corpse with its ragdoll until its
@@ -9621,36 +9704,15 @@ void GameWorld::finishDeath(Player& victim, BodyFate fate)
 	victim.manDownLeft = 0;
 	raise("PlayerDeath", {ScriptValue::player(victim.id), ScriptValue::object(soldier)});
 	// A body that goes, or has already landed, lets its kit go now; a falling
-	// corpse keeps wearing it (stepCorpses).
-	if (victim.kitObject && !(fate == BodyFate::Corpse && soldier && m_objects.find(soldier) && !bodyLanded(victim.id))) {
+	// corpse keeps wearing it (stepCorpses), as does one in a parachute or pod
+	// (a seat death's kit is otherwise gone already, kill), thrown out later.
+	if (victim.kitObject && fate != BodyFate::Seat
+		&& !(fate == BodyFate::Corpse && soldier && m_objects.find(soldier) && !bodyLanded(victim.id))) {
 		dropKit(victim);
 	}
 	if (soldier) {
 		if (fate == BodyFate::Corpse && m_objects.find(soldier)) {
-			// A wreck: its armour stays at 0 or below.
-			m_hitPoints[soldier] = std::min(0.0f, m_hitPoints.count(soldier) ? m_hitPoints[soldier] : 0.0f);
-			Corpse corpse;
-			corpse.object = soldier;
-			corpse.ragDoll = std::move(victim.ragDoll);
-			corpse.skeleton = victim.skeleton;
-			corpse.pose = victim.pose;
-			corpse.worldPose = victim.worldPose;
-			corpse.diedAt = victim.diedAt;
-			corpse.player = victim.id;
-			if (victim.kitObject) {
-				corpse.kit = packKit(victim);
-			}
-			// The soldier object's own template (its armour's).
-			const world::ObjectTemplate* t = m_objects.find(soldier)->objectTemplate();
-			if (!t && !victim.soldierTemplate.empty()) {
-				t = m_templates.find(victim.soldierTemplate);
-			}
-			if (t) {
-				corpse.landedDelay = number(*t, "ragdollLandedDelay", 4);
-				corpse.stayAsWreck = number(*t, "armor.timeToStayAsWreck", 20);       // 0x00630040: 20
-				corpse.afterDestroyed = number(*t, "armor.timeToStayAfterDestroyed", 0); // and 0
-			}
-			m_corpses.push_back(std::move(corpse));
+			keepCorpse(victim);
 		} else {
 			m_hitPoints.erase(soldier);
 			if (fate == BodyFate::Remove) {
@@ -9660,6 +9722,35 @@ void GameWorld::finishDeath(Player& victim, BodyFate fate)
 	}
 	victim.ragDoll.reset();
 	victim.object = 0;
+}
+
+void GameWorld::keepCorpse(Player& victim)
+{
+	const uint32_t soldier = victim.object;
+	// A wreck: its armour stays at 0 or below.
+	m_hitPoints[soldier] = std::min(0.0f, m_hitPoints.count(soldier) ? m_hitPoints[soldier] : 0.0f);
+	Corpse corpse;
+	corpse.object = soldier;
+	corpse.ragDoll = std::move(victim.ragDoll);
+	corpse.skeleton = victim.skeleton;
+	corpse.pose = victim.pose;
+	corpse.worldPose = victim.worldPose;
+	corpse.diedAt = victim.diedAt;
+	corpse.player = victim.id;
+	if (victim.kitObject) {
+		corpse.kit = packKit(victim);
+	}
+	// The soldier object's own template (its armour's).
+	const world::ObjectTemplate* t = m_objects.find(soldier)->objectTemplate();
+	if (!t && !victim.soldierTemplate.empty()) {
+		t = m_templates.find(victim.soldierTemplate);
+	}
+	if (t) {
+		corpse.landedDelay = number(*t, "ragdollLandedDelay", 4);
+		corpse.stayAsWreck = number(*t, "armor.timeToStayAsWreck", 20);       // 0x00630040: 20
+		corpse.afterDestroyed = number(*t, "armor.timeToStayAfterDestroyed", 0); // and 0
+	}
+	m_corpses.push_back(std::move(corpse));
 }
 
 // The soldier's armour once it is a wreck (0x00654d80 -> 0x00652380 while

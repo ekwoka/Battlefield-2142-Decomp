@@ -4695,6 +4695,124 @@ TEST(Vehicles_ParachuteCanopyDeploysIdlesAndCollapses)
 	CHECK(collapsed);
 	CHECK(g.world->parachutes().empty() && ticks <= 7);
 	CHECK(g.objects.find(chute) == nullptr);
+	// The canopy's timer event 0x21 (0x005cff90) throws the dead rider out
+	// of his seat as a ragdoll; the body stays and falls.
+	const std::vector<uint32_t> bodies = g.world->corpses();
+	const world::Object* body = g.objects.find(me.soldier);
+	CHECK(body && !body->hidden());
+	CHECK(std::find(bodies.begin(), bodies.end(), me.soldier) != bodies.end());
+	CHECK(g.world->ragDoll(me.soldier) != nullptr);
+	if (!body) {
+		return;
+	}
+	const float from = body->position().y;
+	g.run(1);
+	body = g.objects.find(me.soldier);
+	std::fprintf(stderr, "  the body: %.1f m up, a second on %.1f m\n", from, body ? body->position().y : -1.0f);
+	CHECK(body && body->position().y < from - 3);
+	// It wore its kit down; landed, the kit lies by it (stepCorpses).
+	g.run(5);
+	const std::vector<uint32_t> kits = g.world->droppedKits();
+	body = g.objects.find(me.soldier);
+	const world::Object* kit = g.objects.find(me.kit);
+	CHECK(me.kit && std::find(kits.begin(), kits.end(), me.kit) != kits.end());
+	CHECK(body && kit);
+	if (body && kit) {
+		const float apart = std::hypot(kit->position().x - body->position().x, kit->position().z - body->position().z);
+		std::fprintf(stderr, "  the kit lies %.1f m from the body\n", apart);
+		CHECK(apart < 3);
+	}
+}
+
+// A drop pod whose rider dies in flight: the rider is hidden in it, so the
+// died exit leaves him there (0x005cea00 at 0x005cef07); the died slot
+// (0x005cfe40) starts the landing timer (0.05 s), whose end puts the pod
+// out (0x005cff20), and its timer event 0x21 0.1 s on (0x005cff90) throws
+// the body out as a ragdoll and takes the pod away.
+TEST(Vehicles_PodRiderKilledInFlightFallsOut)
+{
+	if (!gameDir()) {
+		return;
+	}
+	Garage g(gameDir());
+	if (!g.loaded || !g.templates.find("eu_apc_pods")) {
+		return;
+	}
+	const uint32_t apc = g.start("eu_apc_pods", {0, 2, 6}, 3);
+	g.animate();
+	CHECK(g.enter(apc));
+	game::SoldierInput seat;
+	seat.switchSeat = 4; // a pod seat (F3)
+	g.world->setPlayerInput(seat);
+	g.world->tick(1 / 30.0f);
+	g.world->setPlayerInput({});
+	g.run(0.5f);
+	game::SoldierInput fire;
+	fire.altFire = true;
+	fire.aimPitch = 60;
+	g.world->setPlayerInput(fire);
+	g.world->tick(1 / 30.0f);
+	g.world->setPlayerInput({});
+	g.run(1);
+	game::GameWorld::PlayerInfo me;
+	g.world->playerInfo(g.world->localPlayer(), me);
+	const uint32_t pod = me.vehicle;
+	CHECK(pod != 0 && pod != apc && g.world->ridingPod(g.world->localPlayer()));
+	if (!pod || pod == apc) {
+		return;
+	}
+	const physics::Vec3 at = g.position(pod);
+	g.world->setHitPoints(me.soldier, 0);
+	int ticks = 0;
+	physics::Vec3 podVelocity; // the pod's last, as event 0x21 hands it on
+	for (; ticks < 30 && g.objects.find(pod); ++ticks) {
+		for (const auto& p : g.world->pods()) {
+			podVelocity = p.object == pod ? p.velocity : podVelocity;
+		}
+		g.world->tick(1 / 30.0f);
+		if (g.objects.find(pod)) {
+			CHECK(g.objects.find(me.soldier) && g.objects.find(me.soldier)->hidden()); // still in it
+		}
+	}
+	const world::Object* body = g.objects.find(me.soldier);
+	const std::vector<uint32_t> bodies = g.world->corpses();
+	std::fprintf(stderr, "  the pod %.1f m up, gone after %d ticks; the body %s\n", at.y, ticks,
+		body ? (body->hidden() ? "hidden" : "out") : "gone");
+	CHECK(ticks >= 4 && ticks <= 6);
+	CHECK(body && !body->hidden());
+	CHECK(std::find(bodies.begin(), bodies.end(), me.soldier) != bodies.end());
+	CHECK(g.world->ragDoll(me.soldier) != nullptr);
+	if (!body) {
+		return;
+	}
+	const physics::Vec3 out {body->position().x, body->position().y, body->position().z};
+	CHECK(physics::lengthSquared(out - at) < 15 * 15);
+	// The pod was still climbing; the body flies on up with its velocity
+	// (the rd_dieInVehicleForce throw is level), then falls. (The port's
+	// seed: retail's, 0x005f0a00's +0x78, is not traced for a hidden rider.)
+	float top = out.y;
+	for (int i = 0; i < 60 && body; ++i) {
+		g.world->tick(1 / 30.0f);
+		body = g.objects.find(me.soldier);
+		top = body ? std::max(top, body->position().y) : top;
+	}
+	std::fprintf(stderr, "  out %.1f m up at %.1f/%.1f/%.1f m/s: up to %.1f m, 2 s on %.1f m\n", out.y, podVelocity.x,
+		podVelocity.y, podVelocity.z, top, body ? body->position().y : -1.0f);
+	CHECK(podVelocity.y > 5);
+	CHECK(top > out.y + 1.5f);
+	CHECK(body && body->position().y < top - 3);
+	// It wore its kit out of the pod; landed, the kit lies by it.
+	g.run(4);
+	const std::vector<uint32_t> kits = g.world->droppedKits();
+	body = g.objects.find(me.soldier);
+	const world::Object* kit = g.objects.find(me.kit);
+	CHECK(me.kit && std::find(kits.begin(), kits.end(), me.kit) != kits.end());
+	CHECK(body && kit);
+	if (body && kit) {
+		const float apart = std::hypot(kit->position().x - body->position().x, kit->position().z - body->position().z);
+		std::fprintf(stderr, "  the kit lies %.1f m from the body, %.1f m up\n", apart, kit->position().y);
+		CHECK(apart < 3);
+	}
 }
 
 // The parachute's room (0x005e45e0 / 0x006f2760): the round's collision

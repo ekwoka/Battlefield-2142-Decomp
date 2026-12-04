@@ -3089,6 +3089,7 @@ void GameWorld::stepPods(float seconds)
 		if (pod.removeIn >= 0) {
 			pod.removeIn -= seconds;
 			if (pod.removeIn <= 0) {
+				throwSeatCorpse(pod.object, pod.velocity); // event 0x21 (0x005cff90), as a parachute's
 				m_objects.remove(pod.object);
 				it = m_pods.erase(it);
 				continue;
@@ -3160,6 +3161,20 @@ void GameWorld::stepPods(float seconds)
 			}
 		} else if (!body) {
 			done = true;
+		} else if (player && !player->alive && pod.removeIn < 0) {
+			// Its rider died in it: the died slot (0x005cfe40) starts the
+			// landing timer (0.05 s, *0x00a02004) unless it runs; it runs on
+			// with the pod empty, then the pod is put out as after a landing.
+			if (pod.landing < 0) {
+				pod.landing = 0.05f;
+			}
+			pod.velocity = body->body.velocity;
+			pod.landing -= seconds;
+			if (pod.landing > 0) {
+				++it;
+				continue;
+			}
+			pod.landing = 0;
 		}
 		if (done) {
 			if (player && player->vehicle == pod.object) {
