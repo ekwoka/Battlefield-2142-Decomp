@@ -5111,6 +5111,9 @@ private:
 		RandomDistribution recoilUp, recoilLeftRight;
 		float recoilForceUp = 0, recoilForceLeftRight = 0;
 		int ticksSinceShot = 1000;
+		// Another's rounds stray by this (0x005c3ecf: the firing loop runs
+		// the deviation's update itself, no movement, turn or misc).
+		SoldierDeviation deviation;
 	};
 	std::map<uint32_t, RemoteSoldier> m_remoteSoldiers;
 	float m_ownKickPitch = 0, m_ownKickTurn = 0;

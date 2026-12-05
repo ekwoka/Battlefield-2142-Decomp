@@ -409,6 +409,12 @@ private:
 		uint32_t ticksStarved = 0;               // for the log
 		size_t mostWaiting = 0;                  // the most moves waiting at once, for the log
 		uint32_t movesFolded = 0;                // moves folded into the next to drain a backlog, for the log
+		// The weapon in hand's zoom, stepped by the moves' alternate fire (stepZoom).
+		std::string zoomWeapon;
+		anim::ZoomSettings zoomSettings;
+		anim::ZoomState zoom;
+		anim::FieldOfView fov;
+		bool altFireWas = false, zoomReloadWas = false;
 		int historySlot = 7;                     // the record's slot (0x00580830: +0x20f8)
 		// The relative records (0x00580830's other path): the slot the
 		// client has acknowledged (+0x20f0, -1 none), how many relative
@@ -531,6 +537,7 @@ private:
 	void sendDatabase(int client);
 	void sendLevel(int client); // the map list and the level block
 	void applyMoves();
+	void stepZoom(Client& client, const game::GameWorld::PlayerInfo& self, bool altFire);
 	void trackObjects();
 	void trackPlayers();
 	net::GhostBlock ghostsFor(int client, size_t budgetBits);

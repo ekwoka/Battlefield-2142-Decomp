@@ -7927,6 +7927,7 @@ int runGame(Options& options, Session& session)
 			game::SoldierDeviation deviation;
 			const world::ObjectTemplate* weapon = nullptr;
 			float lastPitch = 0;
+			uint32_t shots = 0; // our weapon's rounds built up so far (GameWorld::RemoteWeapon::shots)
 		} remoteDeviation;
 		// Our soldier's fire and reload as each move takes them up (what the
 		// server steps; a replay's are the recording's): the client's run of
@@ -7948,6 +7949,7 @@ int runGame(Options& options, Session& session)
 				// (followPredictedLook) climbs and swings at once and the server's record, its own kick
 				// in it, takes its place.
 				const float kickPitch = round.takeOwnKickPitch(), kickTurn = round.takeOwnKickTurn();
+				prediction.setZoomed(playerCamera.zoomLevel() > 0, playerCamera.mouseScale());
 				const host::SoldierPrediction::Feel feel = prediction.step(move, kickPitch, kickTurn);
 				carPrediction.step(move);
 				remoteDeviation.inputs.stance.prone = feel.prone;
@@ -9152,6 +9154,7 @@ int runGame(Options& options, Session& session)
 				state.firePresses = p.firePresses;
 				state.rounds = p.fire[0].on ? p.fire[0].rounds : -1;
 				state.fireMode = p.fire[0].on ? p.fire[0].fireMode : -1;
+				state.zoomed = body->weaponZoom > 0; // the soldier's weapon zoom (0x005fc1a0)
 				if (p.local && prediction.active()) {
 					// The look as the view has it (followPredictedLook: the
 					// prediction's, with the turn not yet sent), and the eye the
@@ -9228,6 +9231,15 @@ int runGame(Options& options, Session& session)
 				round.animateRemoteSoldier(found->second, state, 1.0f / 30.0f);
 				animated.insert(found->second);
 				if (p.local) {
+					// Each of our rounds builds the deviation up (0x005f5540
+					// adds the fire deviation a round, on whichever machine
+					// fires it); the next move's update takes it in.
+					if (game::GameWorld::RemoteWeapon run; round.remoteWeapon(found->second, run)) {
+						for (uint32_t i = remoteDeviation.shots; i < run.shots && remoteDeviation.deviation.present; ++i) {
+							remoteDeviation.deviation.fire.fired();
+						}
+						remoteDeviation.shots = run.shots;
+					}
 					// Our reload press (c_PIReload, the firearm's action 10 on
 					// the press, as the server's soldier takes it): our weapon
 					// reloads at once, unless reloading or full; the server's

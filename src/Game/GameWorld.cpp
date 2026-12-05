@@ -11390,7 +11390,18 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 				remote.weapon = std::make_unique<anim::AnimationState>(*m_animationSystems, *weapon);
 			}
 			loadRecoil(*held, remote.recoil, remote.recoilGraph, remote.recoilUp, remote.recoilLeftRight);
+			remote.deviation = SoldierDeviation::fromTemplate(*held);
+		} else {
+			remote.deviation = {};
 		}
+	}
+	// Another's deviation, a tick (0x005c3ecf..0x005c3f43: the firearm's
+	// update when no input stepped it, an all-zero input, the firing flag,
+	// the stance and the zoom); our own is the moves' (main.cpp's).
+	if (!state.hasEye && remote.deviation.present) {
+		const int stance = state.pose == SoldierPose::Crouch ? 1 : state.pose == SoldierPose::Prone ? 2 : 0;
+		remote.deviation.update(0, 0, 0, 0, false, state.firing, SoldierDeviation::stanceIndex(stance, state.onGround, false),
+			state.zoomed);
 	}
 	// Our own soldier's recoil kick (as stepWeaponRecoil): 0x0058a6d0 adds
 	// 0x00586140's (the firearm's vt+0x120, the left-right force) to the turn
@@ -11498,7 +11509,11 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			input.pulses |= 1;
 			round(WeaponSoundEvent::Fire);
 			++remote.shots;
-			fireRemoteRound(remote, object, muzzle, turnTo, state.velocity, state.hasEye ? state.deviation : 0.0f);
+			fireRemoteRound(remote, object, muzzle, turnTo, state.velocity,
+				state.hasEye ? state.deviation : remote.deviation.present ? remote.deviation.deviation() : 0.0f);
+			if (!state.hasEye && remote.deviation.present) {
+				remote.deviation.fire.fired(); // 0x005f5540: each round builds it up
+			}
 			if (state.own && remote.recoil.hasRecoilForce) { // the shot's forces (0x005dd3f0)
 				const float zoomScale = state.zoomed ? remote.recoil.zoomModifier : 1.0f;
 				remote.recoilForceUp = remote.recoilUp.sample(m_random) * zoomScale;

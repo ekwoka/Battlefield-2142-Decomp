@@ -95,6 +95,9 @@ public:
 	// so the moves the server hasn't answered carry it and a record's angles
 	// already hold the server's own for the moves it took.
 	Feel step(const net::PlayerMove& move, float kickPitch = 0, float kickTurn = 0);
+	// The weapon's zoom for the moves to come (the zoomed speed and no
+	// sprint), as the server's soldier takes it (HostedGame::stepZoom).
+	void setZoomed(bool zoomed, float lookScale) { m_control.setZoomed(zoomed, lookScale); }
 	// A control-object record: the server's state after move `lastMove`.
 	void reconcile(int32_t lastMove, const net::NetworkableState& state, const net::Vec3f& feet);
 
