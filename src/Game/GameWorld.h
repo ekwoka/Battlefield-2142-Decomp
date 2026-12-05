@@ -3048,6 +3048,16 @@ public:
 	// left to fall, measured from the array's pivot (`from`); 0 without an
 	// array. Not retail.
 	float podArrayReach(int player, float groundY, bool steered, physics::Vec3* from = nullptr) const;
+	// enhanced.botTitan's landing planner: how much further from `spot` a pod from that array
+	// (podArrayReach's) comes down for its yaw bundle's minRotation..maxRotation than one fired straight
+	// at it, both steered there as a bot steers (podFlight): a bot fires where the array stops turning
+	// (Molokai's PAC array, 62 degrees short of an inland silo, put a pod 63 m off). 0 within the
+	// limits; infinite without an array. Not retail.
+	float podArrayMiss(int player, const physics::Vec3& spot) const;
+	// The headings (degrees, atan2(x, z) from its pivot) that array's launcher turns through: from `from`,
+	// `sweep` degrees (signed, the way it turns with its yaw bundle's angle); false without an array or
+	// limits. Not retail.
+	bool podArrayArc(int player, float& from, float& sweep) const;
 	// A pod's flight without contacts (podArrayReach's): its gravity x
 	// gravityModifier, drag (applyDrag, upright, its collision box), the
 	// PIThrottle ForceObject's push along its way when steered and the
@@ -5545,6 +5555,14 @@ private:
 	static int titanMeshState(const Titan& titan, const TitanMesh& m);
 	Titan* titanByObject(uint32_t object);
 	const Titan* titanByObject(uint32_t object) const;
+	// podArrayReach's array: the player's seat's, else (on foot) his Titan's nearest; its
+	// Titan's body, seat and yaw pivot.
+	const Titan::PodArray* podArrayOf(const Player& player, const Body*& body, int& seat, physics::Vec3& pivot) const;
+	// podFlightReach's flight, steered at full throttle along its way or, with `steerTo`, as a bot steers
+	// to it (BotManager::steerPod: the PIThrottle and PIYaw ForceObjects' pushes ahead and across the
+	// way it left); where it comes down to `groundY`. False without a collision mesh.
+	bool podFlight(const world::ObjectTemplate& pod, physics::Vec3 from, physics::Vec3 velocity, float groundY, bool steered,
+		const physics::Vec3* steerTo, physics::Vec3& landing) const;
 	bool titanPart(uint32_t id, Titan*& titan, int& part);
 	bool titanPart(uint32_t id, const Titan*& titan, int& part) const;
 	float titanPercent(const TitanPart& part) const;

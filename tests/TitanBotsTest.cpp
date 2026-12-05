@@ -1042,6 +1042,7 @@ struct PodDrop {
 	bool wet = false, walksOut = false;
 	physics::Vec3 from, at;
 	float nearestPoint = 1e9f;
+	float missed = 0; // how far (horizontally) from the spot its bot steered it to (BotManager::podSpot), 0 for none
 };
 
 static std::vector<PodDrop> runPodDrops(const char* gameDir, const std::string& map, int size, const char* mode, float seconds)
@@ -1075,7 +1076,7 @@ static std::vector<PodDrop> runPodDrops(const char* gameDir, const std::string& 
 		CHECK(mesh.has_value());
 		bots.setNavMesh(mesh ? &*mesh : nullptr);
 	}
-	struct Crew { int team = 0, slot = 0; bool riding = false; physics::Vec3 from; };
+	struct Crew { int team = 0, slot = 0; bool riding = false, steered = false; physics::Vec3 from, spot; };
 	std::map<int, Crew> crew;
 	const auto aboard = [&](int id) {
 		const Crew& c = crew[id];
@@ -1106,11 +1107,13 @@ static std::vector<PodDrop> runPodDrops(const char* gameDir, const std::string& 
 			game::GameWorld::PlayerInfo info;
 			if (!level.world->playerInfo(id, info)) continue;
 			if (riding && !c.riding) c.from = info.position;
+			if (riding) c.steered = bots.podSpot(id, c.spot);
 			if (!riding && c.riding && info.alive) {
 				PodDrop d;
 				d.team = c.team;
 				d.from = c.from;
 				d.at = info.position;
+				d.missed = c.steered ? std::hypot(d.at.x - c.spot.x, d.at.z - c.spot.z) : 0.0f;
 				drops.push_back(d);
 				aboard(id);
 			}
@@ -1163,18 +1166,26 @@ TEST(Titan_BotsPodToLandOnWakeCoop)
 
 // Molokai, Titan mode: the Titans fly over the island's buildings (the command
 // centre's roof, 36 m up, has no infantry mesh); a drop from its own Titan
-// comes down where the mesh is underfoot.
+// comes down where the mesh is underfoot, and where it was steered to: the PAC
+// array the bots board turns no further than 62 degrees short of the way to the
+// silo at -165/0, and a pod fired there (where it stopped turning) came down 63 m
+// off its spot, on dry ground. Aimed straight, a pod comes down 3.5-8.4 m short;
+// fired where the array stops and steered back (podArrayMiss), up to about 10 m.
 TEST(Titan_BotsPodToWalkableGroundOnMolokaiTitan)
 {
 	REMASTER_ONLY();
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");
 	if (!gameDir) return;
 	int landed = 0, stuck = 0;
+	float missed = 0;
 	for (const PodDrop& d : runPodDrops(gameDir, "Molokai", 48, "gpm_ti", 240)) {
 		++landed;
 		stuck += !d.walksOut;
 		CHECK(!d.wet);
+		CHECK(d.missed < 20);
+		missed = std::max(missed, d.missed);
 	}
+	std::fprintf(stderr, "  molokai titan: a pod came down at most %.1f m from where it was steered\n", missed);
 	std::fprintf(stderr, "  molokai titan: %d pod landings, %d off the mesh\n", landed, stuck);
 	CHECK(landed >= 4);
 	CHECK(stuck == 0);

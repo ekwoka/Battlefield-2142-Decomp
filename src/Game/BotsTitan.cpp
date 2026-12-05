@@ -1370,7 +1370,8 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 	// shortcut: the flight model falls 7-11 % short of a steered pod (Wake 225 m of 242,
 	// Suez 284 of 315-320), so that last resort looks 15 % further; refit if the pods change.
 	float search = reach * 1.15f;
-	if (reach > 0) {
+	const bool arrayed = reach > 0;
+	if (arrayed) {
 		origin = pivot;
 	} else {
 		reach = 110;
@@ -1382,7 +1383,65 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 		const float y = m_world.terrainHeight(x, z);
 		return y >= water + 1 && (!m_navMesh || m_navMesh->findPolygon(ai::Vec3 {x, y, z}, 2.0f) >= 0);
 	};
+	// A place's look round, taken only for one nearer than the best yet (its sight rays are the search's cost).
+	const auto clear = [&](const physics::Vec3& p) {
+		// Nothing on it or 10 m round from above (the ray down meets a top's
+		// front faces; and the vehicle LOD the pod collides with, which the
+		// sight rays' projectile LOD can leave out: a frame by a Molokai silo): the
+		// terrain's mesh runs on under what stands there (a silo's frame, a
+		// roof), which would take the pod. No tree within 3 m either: a palm's
+		// crown holds a pod up, and no sight ray meets it.
+		const auto open = [&](float dx, float dz) {
+			const physics::Vec3 q {p.x + dx, m_world.terrainHeight(p.x + dx, p.z + dz), p.z + dz};
+			return m_world.lineOfSight(q + physics::Vec3 {0, 300, 0}, q + physics::Vec3 {0, 0.5f, 0}, self.vehicle)
+				&& !m_world.staticOver(q);
+		};
+		// The way there clear of the ground: a pod's arc runs over the line from its launcher down to the
+		// spot, and a hill rising over that line from half way to 90 % takes it (Molokai's ridge, 70 m
+		// short of a silo). A low launcher's line runs just over a flat beach (Wake's Titan, 30 m up).
+		const auto overGround = [&] {
+			for (int i = 10; i <= 18; ++i) {
+				const physics::Vec3 q = origin + (p - origin) * (0.05f * static_cast<float>(i));
+				if (m_world.terrainHeight(q.x, q.z) > q.y) {
+					return false;
+				}
+			}
+			return true;
+		};
+		// Nor a structure's edge within the 3 m a pod comes down off its spot (a ray down each way round).
+		const auto clearRound = [&] {
+			for (int k = 0; k < 8; ++k) {
+				const float a = 0.785398f * static_cast<float>(k), x = p.x + 3 * std::sin(a), z = p.z + 3 * std::cos(a);
+				if (m_world.staticOver({x, m_world.terrainHeight(x, z), z})) {
+					return false;
+				}
+			}
+			return true;
+		};
+		// Nor one on the way in, 4 and 8 m back towards the launcher: a pod comes down short of its spot along it
+		// (array pods 3.5-8.4 m; a transport's riders 7 m, onto the frame by a Molokai silo).
+		const auto shortClear = [&] {
+			const float r = horizontal(p - origin);
+			for (const float back : {4.0f, 8.0f}) {
+				const float x = p.x + (origin.x - p.x) * back / r, z = p.z + (origin.z - p.z) * back / r;
+				if (m_world.staticOver({x, m_world.terrainHeight(x, z), z})) {
+					return false;
+				}
+			}
+			return true;
+		};
+		return open(0, 0) && open(10, 0) && open(-10, 0) && open(0, 10) && open(0, -10) && !m_world.treeNear(p, 3) && clearRound()
+			&& shortClear() && overGround();
+	};
+	// The headings its array turns through (podArrayArc): a place past them is flown after.
+	float arcFrom = 0, arcSweep = 360;
+	const bool arc = arrayed && m_world.podArrayArc(self.id, arcFrom, arcSweep);
+	const auto turnsTo = [&](const physics::Vec3& p) {
+		const float off = (arcSweep < 0 ? -1.0f : 1.0f) * (std::atan2(p.x - origin.x, p.z - origin.z) * 57.29578f - arcFrom);
+		return std::fmod(std::fmod(off, 360.0f) + 360.0f, 360.0f) <= std::fabs(arcSweep);
+	};
 	best = kInfinity;
+	std::vector<std::pair<float, physics::Vec3>> past; // those past where the array turns, flown after
 	// A 5 m grid fixed to the world (the places don't move with the launcher: a beach a few
 	// metres wide is found from either array), 30 m out to the search's reach.
 	for (float x = std::floor((origin.x - search) / 5) * 5; x <= origin.x + search; x += 5) {
@@ -1401,45 +1460,53 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 			// before it, where there is any in reach (Wake's Titan stands off the coast: every way in crosses it).
 			const physics::Vec3 shortOf = origin + (p - origin) * 0.9f;
 			const float d = (r <= reach ? horizontal(p - goal) : 1e5f + r) + (m_world.terrainHeight(shortOf.x, shortOf.z) < water + 1 ? 5e4f : 0.0f);
-			// Nothing on it or 10 m round from above (the ray down meets a top's
-			// front faces; and the vehicle LOD the pod collides with, which the
-			// sight rays' projectile LOD can leave out: a frame by a Molokai silo): the
-			// terrain's mesh runs on under what stands there (a silo's frame, a
-			// roof), which would take the pod. No tree within 3 m either: a palm's
-			// crown holds a pod up, and no sight ray meets it.
-			const auto open = [&](float dx, float dz) {
-				const physics::Vec3 q {p.x + dx, m_world.terrainHeight(p.x + dx, p.z + dz), p.z + dz};
-				return m_world.lineOfSight(q + physics::Vec3 {0, 300, 0}, q + physics::Vec3 {0, 0.5f, 0}, self.vehicle)
-					&& !m_world.staticOver(q);
-			};
-			// The way there clear of the ground: a pod's arc runs over the line from its launcher down to the
-			// spot, and a hill rising over that line from half way to 90 % takes it (Molokai's ridge, 70 m
-			// short of a silo). A low launcher's line runs just over a flat beach (Wake's Titan, 30 m up).
-			const auto overGround = [&] {
-				for (int i = 10; i <= 18; ++i) {
-					const physics::Vec3 q = origin + (p - origin) * (0.05f * static_cast<float>(i));
-					if (m_world.terrainHeight(q.x, q.z) > q.y) {
-						return false;
-					}
-				}
-				return true;
-			};
-			// Nor a structure's edge within the 3 m a pod comes down off its spot (a ray down each way round).
-			const auto clearRound = [&] {
-				for (int k = 0; k < 8; ++k) {
-					const float a = 0.785398f * static_cast<float>(k), x = p.x + 3 * std::sin(a), z = p.z + 3 * std::cos(a);
-					if (m_world.staticOver({x, m_world.terrainHeight(x, z), z})) {
-						return false;
-					}
-				}
-				return true;
-			};
-			if (d < best && open(0, 0) && open(10, 0) && open(-10, 0) && open(0, 10) && open(0, -10) && !m_world.treeNear(p, 3)
-				&& clearRound() && overGround()) {
+			if (d >= best) {
+				continue;
+			}
+			if (arc && !turnsTo(p)) {
+				past.emplace_back(d, p);
+			} else if (clear(p)) {
 				best = d;
 				spot = p;
 			}
 		}
+	}
+	// And where the array turns to: it fires where it stops turning, and the pod is steered back from there.
+	// A spot past that, nearer than the best it turns to, flown (podArrayMiss) nearest first: taken when the
+	// limit puts the pod no more than 10 m further off than one fired straight at it. Measured: Wake's array
+	// 41 degrees short, 95 m out, +1.8 m (it lands 5 m off); Suez's 13 degrees, 277 m, -1.1 (12 m off);
+	// Molokai's 19 degrees, 269 m, -1.2 (6.6 m off), and 51.7 degrees, 200 m, +9.8 (8.8 m off); 62 degrees,
+	// 272 m, +73 (63 m off). With none it turns to, the nearest regardless, as before (with no spot at all
+	// the array fires unaimed).
+	std::sort(past.begin(), past.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+	float nearest = kInfinity;
+	physics::Vec3 regardless;
+	int flown = 0;
+	for (const auto& [d, p] : past) {
+		if (d >= best) {
+			break;
+		}
+		if (!clear(p)) {
+			continue;
+		}
+		if (nearest >= kInfinity) {
+			nearest = d;
+			regardless = p;
+		}
+		// shortcut: no more than 8 flown (two flights each; a round's first tick has every bot choosing),
+		// then the best it turns to; raise it if a level's good ground lies further past an array's turn.
+		if (++flown > 8) {
+			break;
+		}
+		if (m_world.podArrayMiss(self.id, p) <= 10) {
+			best = d;
+			spot = p;
+			break;
+		}
+	}
+	if (best >= kInfinity && nearest < kInfinity) {
+		best = nearest;
+		spot = regardless;
 	}
 	if (best >= kInfinity) {
 		bot.podLandingFailedAt = m_time;

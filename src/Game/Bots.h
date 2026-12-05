@@ -889,6 +889,14 @@ public:
 	// What a bot does now (for tests and debugging): the running
 	// behaviour's name (MoveTo, Idle, Fire, Change, Revive, Flee, ...).
 	std::string behaviour(int player) const;
+	// Where a bot's ride from its own Titan's array is steered (podLanding), for tests; false for none.
+	bool podSpot(int player, physics::Vec3& spot) const
+	{
+		const auto it = m_bots.find(player);
+		if (it == m_bots.end() || !it->second.podRideSteered) return false;
+		spot = it->second.podLanding;
+		return true;
+	}
 	// What a bot pilot's fly() did last (a hunt's leg, a plan's move, an evasion), "" for none.
 	std::string flyState(int player) const
 	{
