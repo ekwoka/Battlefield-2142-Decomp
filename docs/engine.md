@@ -5541,7 +5541,30 @@ The native on-foot path exposes the level as `PlayerInfo::empLevel`.
 The tinnitus event's sender is the blast shake
 (no `sound-tinnitus-range` setting exists in BF2142.exe): `0x005a6e70` posts
 event 0xd for a local soldier on foot within 0.6 × a blast's radius (see
-**Blast shake**; `GameWorld::takeTinnitus`, the setup's 1 + 2 + 4 s). The view's
+**Blast shake**; `GameWorld::takeTinnitus`, the setup's 1 + 2 + 4 s). Just
+before posting it, the blast shake starts the ringing sound itself
+(`0x005a718c`: SoundManager `DAT_00b43878` slot `0x7c`, `0x007f9720`, calls
+the audio engine's slot `0x68`, BF2142Audio `0x10004830`, with the setup's
++0x64..+0x70 and sample 0, and sets +0x60 to 1; slot `0x78`, `0x0059afa0`,
+hands +0x60 over as the event's data). Without sound the manager is the stub
+vtable `0x009bd2c8`, whose slot `0x7c` returns at once. The engine keeps the
+level (envelope × 0.82) at +0x180, and each sample's update reads it
+(`0x10013f76`: × the template's occlusion factor, slot `0xbc`): without EAX
+its gain is 1 − 0.9 × that (`0x10013fd2`), with EAX it is the occlusion
+muffle (`0x10013280`). `GameWorld::takeTinnitusSound` → `stepSounds` →
+`SoundManager::startTinnitus` (each template's factor starts at 1, BF2142Audio
+`0x1001838e`; the ringing voice's is 0, `0x100047c0`). A joined client
+runs it too: the detonation `0x005e9300` hands every round to the game
+logic's slot `0xe8` (`0x005e950d`, `DAT_00a1c170`), the client's
+(`0x004cc4c0`, vtable `0x0092a530`) straight to the blast shake; the port's
+visual rounds do it in `GameWorld::explodeEffects`, for the client's player
+as the server's records give it (`setJoinedLocal`). A client has no vehicle
+bodies, so a blast in its vehicle's box isn't its own there, and a remote
+round counts as instigated (its shooter isn't sent). Two other retail senders of event 0xd are
+not ported: the active camouflage (`0x005d8ec0`, also a start through slot
+`0x7c`) and the soldier's interface `+0x18c` slot 31 (`0x00585ee0`: slot
+`0x80`, `0x007f9770`, stops the ringing at once, state 2; its trigger isn't
+traced). The view's
 tint is the player's camera's (ICamera slots 0x84 / 0x7c / 0x80,
 `0x006105a0` / `0x00610580` / `0x00610590`): the Camera template's
 useColorTransform (`+0x444`), colorTransform (`+0x434`) and saturation

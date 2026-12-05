@@ -2361,10 +2361,17 @@ public:
 	void bundleCameraShake(const std::string& bundle, const physics::Vec3& at);
 	// The tinnitus the local player's ears got this tick (the game
 	// logic's event 0xd, ECGameLogicGLTinnitus, which RendDX9's post
-	// production and the sound engine take; see cameraShake). Its seconds
-	// (the Sound.tinnitusSetup fades summed, 1 + 2 + 4), 0 for none;
-	// taken once.
+	// production takes; see cameraShake). Its seconds (the
+	// Sound.tinnitusSetup fades summed, 1 + 2 + 4), 0 for none; taken once.
 	float takeTinnitus() { return std::exchange(m_tinnitus, 0.0f); }
+	// The same blast's ringing sound: 0x005a6e70 itself starts it through
+	// the SoundManager (DAT_00b43878 slot 0x7c, 0x007f9720) just before it
+	// posts event 0xd. Taken once, by the sound side.
+	bool takeTinnitusSound() { return std::exchange(m_tinnitusSound, false); }
+	// A joined client's own player as the server's records give it (the
+	// round has no Player of ours there), for the blasts' shake and
+	// tinnitus here; null when unknown.
+	void setJoinedLocal(const PlayerInfo* me) { m_joinedLocal = me ? std::optional<PlayerInfo>(*me) : std::nullopt; }
 	// What a vehicle's driver inputs are scaled by (0x005ca2e0): EMP and
 	// critical damage; see GameWorld.cpp.
 	static float driverInputScale(float empLevel, float hitPoints, const world::ObjectTemplate& vehicle);
@@ -4464,6 +4471,8 @@ private:
 	};
 	std::map<std::pair<int, int>, SquadOrderScore> m_squadOrderScores;
 	float m_tinnitus = 0;
+	bool m_tinnitusSound = false;
+	std::optional<PlayerInfo> m_joinedLocal; // setJoinedLocal
 	float m_cameraShake = 0;
 	uint32_t m_blastSelf = 0; // the object whose own blast explode() runs (its rays pass it)
 	void raise(const std::string& event, const ScriptArgs& args)
@@ -5113,8 +5122,11 @@ private:
 	void fireRemoteRound(RemoteSoldier& remote, uint32_t object, const physics::Vec3& muzzle, const physics::Mat3& turn,
 		const physics::Vec3& velocity, float deviation = 0);
 	// A visual projectile's detonation: its end effect and the ambient
-	// triggers' event, nothing hurt.
-	void explodeEffects(const physics::Vec3& at, const ProjectileSettings& settings, const physics::Vec3* up = nullptr);
+	// triggers' event, nothing hurt; and, as the client's game logic slot
+	// 0xe8 (0x004cc4c0) runs it, the blast's shake and tinnitus for our
+	// own player (cameraShake).
+	void explodeEffects(const physics::Vec3& at, const ProjectileSettings& settings, const physics::Vec3* up = nullptr,
+		uint32_t hitObject = 0);
 	// A hit round's detonation (0x005e9300): the depth test
 	// (maxDepthForExplosion) and the end effect's up (useCollisionNormal);
 	// false when it doesn't go off.

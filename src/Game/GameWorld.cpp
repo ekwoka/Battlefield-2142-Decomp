@@ -2992,17 +2992,22 @@ void GameWorld::cameraShake(const ShakeSource& source)
 		}
 	}
 	const Player* local = m_player;
-	if (!local || !local->alive) {
+	// A joined client's own player is the server's (setJoinedLocal).
+	const PlayerInfo* joined = !local && m_joinedLocal ? &*m_joinedLocal : nullptr;
+	if (joined ? !joined->alive : !local || !local->alive) {
 		return;
 	}
 	// The local player's control object: its soldier, or the vehicle it is in.
-	const Body* vehicle = local->vehicle ? findBody(local->vehicle) : nullptr;
-	const bool onFoot = vehicle == nullptr;
-	const physics::Vec3 from = onFoot ? local->body.position : vehicle->body.position;
-	bool own = !onFoot && source.hitObject != 0 && source.hitObject == local->vehicle;
+	const uint32_t self = joined ? joined->soldier : local->object;
+	const uint32_t seatedIn = joined ? joined->vehicle : local->vehicle;
+	const Body* vehicle = seatedIn ? findBody(seatedIn) : nullptr;
+	// shortcut: a joined client has no vehicle bodies, so a blast inside its vehicle's box isn't its own unless it hit the vehicle; give the client the box if that matters.
+	const bool onFoot = joined ? seatedIn == 0 : vehicle == nullptr;
+	const physics::Vec3 from = joined ? joined->position : onFoot ? local->body.position : vehicle->body.position;
+	bool own = !onFoot && source.hitObject != 0 && source.hitObject == seatedIn;
 	if (onFoot) {
-		own = source.hitObject != 0 && source.hitObject == local->object;
-	} else {
+		own = source.hitObject != 0 && source.hitObject == self;
+	} else if (vehicle) {
 		// 0x005a60a0: the blast inside the vehicle's box (its frame).
 		const physics::Vec3 p = vehicle->body.rotation.untransform(source.at - vehicle->body.position);
 		if (p.x >= vehicle->boxMin.x && p.y >= vehicle->boxMin.y && p.z >= vehicle->boxMin.z && p.x <= vehicle->boxMax.x
@@ -3023,6 +3028,7 @@ void GameWorld::cameraShake(const ShakeSource& source)
 	}
 	if (source.material != -1 && onFoot && distance < source.radius * 0.6f) {
 		m_tinnitus = 1 + 2 + 4; // event 0xd
+		m_tinnitusSound = true; // 0x005a718c: SoundManager slot 0x7c first
 	}
 }
 
@@ -3346,7 +3352,7 @@ bool GameWorld::detonateHit(Projectile& p, const physics::Vec3& point, const phy
 	const physics::Vec3 at = detonationPoint(point, normal, p.velocity);
 	const physics::Vec3 up = p.settings->useCollisionNormal ? normal : p.velocity;
 	if (p.visual) {
-		explodeEffects(at, *p.settings, &up);
+		explodeEffects(at, *p.settings, &up, hitObject);
 	} else {
 		explode(at, *p.settings, p.player, p.yaw, 0, hitObject, &up);
 	}
@@ -11755,12 +11761,27 @@ bool GameWorld::fireRemoteSeatRound(uint32_t vehicle, int seat, const std::strin
 	return true;
 }
 
-void GameWorld::explodeEffects(const physics::Vec3& at, const ProjectileSettings& settings, const physics::Vec3* up)
+void GameWorld::explodeEffects(const physics::Vec3& at, const ProjectileSettings& settings, const physics::Vec3* up,
+	uint32_t hitObject)
 {
 	if (!settings.endEffect.empty()) {
 		m_effects.spawn(settings.endEffect, at, up ? standingOn(*up) : physics::Mat3 {});
 	}
 	ambientExplosion(at); // the triggers' event 8 (0x005a6e70)
+	// The client's game logic slot 0xe8 (0x004cc4c0) hands the detonation
+	// to the blast shake as the server's does (explode); an EMP doesn't.
+	if (!settings.emp) {
+		ShakeSource shake;
+		shake.at = at;
+		shake.material = settings.explosionMaterial;
+		shake.radius = settings.explosionRadius;
+		shake.damage = settings.explosionDamage;
+		shake.force = settings.explosionForce;
+		// shortcut: a remote round doesn't carry its shooter here, so it counts as instigated (x 1, not x 0.1); send the owner if unowned rounds matter.
+		shake.instigated = true;
+		shake.hitObject = hitObject;
+		cameraShake(shake);
+	}
 }
 
 void GameWorld::reloadRemoteSoldier(uint32_t object, int serverRounds, int player)

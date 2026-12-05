@@ -16,6 +16,7 @@
 #include "Main/GameAudio.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "Sound/Game/GameSounds.h"
+#include "Sound/SoundEngine/BfSoundEngine.h"
 #include "Sound/SoundEngine/EnhancedAudio.h"
 #include "Sound/Game/SoundConsole.h"
 #include "Sound/Game/SoundManager.h"
@@ -343,6 +344,42 @@ TEST(SoundConsole_GlobalEffectLevelIsTheEnginesOcclusionFactor)
 	CHECK(sound && sound->engineTemplate() && sound->engineTemplate()->occlusionFactor() == 0.25f);
 	CHECK(console.execute("ObjectTemplate.globalEffectLevel", out, ConsoleAccess::Anyone) != ConsoleResult::Error);
 	CHECK(out.find("0.25") != std::string::npos);
+}
+
+// A blast's ringing (SoundManager slot 0x7c, 0x007f9720 -> BF2142Audio
+// 0x10004830, updated by 0x10004ce0): Sound.tinnitusSetup's 1 2 4 0.82 is
+// a 1 s rise to 0.82, a 2 s hold and a 4 s fade, 7 x 30 ticks in all; the
+// level is what muffles the other sounds (0x10013f76).
+TEST(SoundManager_TinnitusEnvelope)
+{
+	const char* dir = std::getenv("BF2142_SOUND_TEST_DIR");
+	if (!dir) return;
+	test::setEnv("ALSOFT_DRIVERS", "null");
+	auto* engine = sound::getSoundEngine();
+	CHECK(engine->initialize(0, "Software Audio", 16) == 0);
+	{
+		world::ObjectTemplateManager templates;
+		sound::SoundManager manager(engine, templates);
+		const auto* bf = dynamic_cast<sound::BfSoundEngine*>(engine);
+		CHECK(bf != nullptr);
+		manager.setupTinnitus(std::string(dir) + "/Soldier/States/Tinnitus.wav", 1, 2, 4, 0.82f);
+		engine->reloadSoundFiles();
+		manager.startTinnitus();
+		// Tick by tick, as the game updates it (the level trails a tick).
+		const auto ticks = [&](int n) {
+			for (int i = 0; i < n; ++i) manager.update(1);
+			return bf ? bf->tinnitusLevel() : -1.0f;
+		};
+		float level = ticks(16);
+		std::fprintf(stderr, "  tinnitus at 0.5 s %.3f\n", level);
+		CHECK(std::fabs(level - 0.41f) < 0.03f); // half the rise
+		CHECK(std::fabs(ticks(45) - 0.82f) < 1e-3f); // held
+		level = ticks(120);
+		CHECK(level > 0.1f && level < 0.82f); // fading
+		CHECK(ticks(31) == 0); // stopped after 7 s
+	}
+	engine->shutdown();
+	sound::shutdownSoundEngine();
 }
 
 // DefaultSoundComp (0x005dbdc0, 0x005dbfe0, 0x005dc1d0): the shooter's own
