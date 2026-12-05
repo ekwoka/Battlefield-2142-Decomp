@@ -602,9 +602,16 @@ bool SoldierBody::hasStanceClearance(int nextStance) const
 	return contacts.empty();
 }
 
-// The server checks the path after the collision solve for tunnelling
-// (retail 0x006c48c0). While prone, trace the centre of the contact sphere:
-// retail's fixed origin can cross a low overhang that the sphere clears.
+// The server's segment test (0x006c48c0's end, top-level solve only,
+// game logic slot 0x144): the origin's way from before the last
+// integration to now, less the object's own motion, crossing a face of a
+// Titan's soldier LOD (slot 0xc4(2), mesh slot 0x58 with LOD 2) kills the
+// soldier (1000, no one credited). Only the Titans: the object manager's
+// query (slot 0x134 = 0x006feec0) returns the two teams' Titans
+// (0x005628f0 -> 0x00561d50) whose radius holds the soldier, nothing
+// else; the static world and other movers (a thrown medic pack) are never
+// tested. While prone, trace the centre of the contact sphere: retail's
+// fixed origin can cross a low overhang that the sphere clears.
 void SoldierBody::segmentTest(float seconds)
 {
 	if (!server || !onCrushed) {
@@ -612,16 +619,14 @@ void SoldierBody::segmentTest(float seconds)
 	}
 	const Vec3 offset {0, stance == 2 ? soldier::kRadius - 1.0f : 0, 0};
 	const Vec3 from = m_lastPosition + offset;
-	const Vec3 to = position + offset;
-	const Vec3 way = to - from;
+	const Vec3 way = position - m_lastPosition;
 	SphereContact contact;
-	if (world && lengthSquared(way) > 0 && world->segmentContact(from, to, contact)) {
-		onCrushed(0);
-		return;
-	}
 	for (const Mover& mover : movers) {
+		if (!mover.titan || mover.part || !mover.mesh) {
+			continue;
+		}
 		const Vec3 relative = way - mover.pointVelocity(mover.position) * seconds;
-		if (mover.mesh && lengthSquared(relative) > 0
+		if (lengthSquared(relative) > 0
 			&& mover.mesh->segmentContact(from, from + relative, mover.rotation, mover.position, contact)) {
 			onCrushed(0);
 			return;

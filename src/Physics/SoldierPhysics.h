@@ -156,6 +156,7 @@ public:
 		// Its root is a Titan (0x00561d90 on the candidate's root,
 		// 0x006f1d70): what stands on or in it is carried (below).
 		bool titan = false;
+		bool part = false; // one of its root's collisionPart children
 		// The soldier is inside its hull (0x006c3890's start: the candidate
 		// has the hull's collision LOD type 5, slot 0xc4(5), and
 		// 0x006f2b00's rays find the soldier's origin inside it); taken
@@ -179,7 +180,7 @@ public:
 	std::function<void(const Vec3&)> onPush;
 	// 1000 damage through the game logic (slot 0xe4): squashed by a heavy
 	// object (its owner), run over (0x006c2e50; its owner) or through a
-	// mesh by the server's segment test (no one: 0).
+	// Titan's hull by the server's segment test (no one: 0).
 	std::function<void(uint32_t attacker)> onCrushed;
 
 	// Check the extra space occupied when rising out of a lower stance.

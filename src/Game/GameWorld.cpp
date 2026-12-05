@@ -18081,6 +18081,7 @@ void GameWorld::soldierMovers(const physics::Vec3& origin, int team, uint32_t ve
 					continue;
 				}
 				physics::SoldierBody::Mover p = mover;
+				p.part = true;
 				p.keep = part.physics[state].soldier;
 				p.mesh = p.keep.get();
 				p.rotation = part.rotation * b.body.rotation;

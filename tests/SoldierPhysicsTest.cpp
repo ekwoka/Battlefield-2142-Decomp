@@ -1124,6 +1124,38 @@ TEST(SoldierPhysics_ProneClearsOverhang)
 	}
 }
 
+// The server's segment test (0x006c48c0's end) only tests the Titans'
+// hulls (the object manager's query 0x006feec0 returns the two Titans).
+// A thrown medic pack still in its launcher-ignore window doesn't hold the
+// soldier, who walks through it in a tick: no kill (the native test once
+// killed for it, 1000 uncredited). The same crossing of a Titan's own
+// soldier LOD kills; of a Titan's collisionPart child, not.
+TEST(SoldierPhysics_SegmentTestOnlyTitans)
+{
+	physics::CollisionWorld plate;
+	plate.addMesh(boxMesh({-2, 0, 0.5f}, {2, 3, 0.52f}), physics::CollisionUser::Soldier, {}, {});
+	enum class Kind { Pack, Titan, TitanPart };
+	for (const Kind kind : {Kind::Pack, Kind::Titan, Kind::TitanPart}) {
+		physics::SoldierBody body;
+		body.position = {0, 1, 0};
+		body.step(1 / 30.0f, slope(0));
+		physics::SoldierBody::Mover mover;
+		mover.mesh = &plate;
+		mover.owner = 9;
+		mover.mass = kind == Kind::Pack ? 50.0f : 100000.0f;
+		mover.titan = kind != Kind::Pack;
+		mover.part = kind == Kind::TitanPart;
+		mover.ignoring = mover.ignoresThis = true; // its contacts don't hold the soldier
+		body.movers = {mover};
+		int killed = 0;
+		body.onCrushed = [&](uint32_t by) { killed += by == 0; };
+		body.velocity = {0, 0, 30}; // a metre a tick
+		body.step(1 / 30.0f, slope(0));
+		CHECK(body.position.z > 0.6f); // it did cross the plate
+		CHECK(killed == (kind == Kind::Titan ? 1 : 0));
+	}
+}
+
 // A wall that reaches the prone sphere still stops a fast crawl.
 TEST(SoldierPhysics_ProneStopsAtSolidWall)
 {
