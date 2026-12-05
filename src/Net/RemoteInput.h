@@ -147,4 +147,18 @@ inline game::SoldierInput soldierInputFromMove(const PlayerMove& move, MoveInput
 	return input;
 }
 
+// Folds `older` into the move after it, for a server that steps two moves in
+// one tick (HostedGame drains a backlog so): the look is the two together
+// and a key held in either is held, so a tap and a turn still reach the
+// soldier. The rest (throttle, strafe) is the newer move's.
+inline void foldMove(const PlayerMove& older, PlayerMove& newer)
+{
+	for (const int look : {kPIMouseLookX, kPIMouseLookY}) {
+		const auto i = static_cast<size_t>(look);
+		newer.axes[i] = static_cast<int16_t>(std::clamp(newer.axes[i] + older.axes[i], -32767, 32767));
+	}
+	newer.triggersLow |= older.triggersLow;
+	newer.triggersHigh |= older.triggersHigh;
+}
+
 } // namespace dice::hfe::net

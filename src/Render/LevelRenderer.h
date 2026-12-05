@@ -79,6 +79,14 @@ struct WaterSettings;
 
 namespace dice::hfe::render {
 
+namespace rt {
+class RtGpu;
+class RtHalfRes;
+struct MeshCache;
+struct DynamicMeshes;
+struct View;
+}
+
 struct Camera {
 	Vec3f position;
 	float yaw = 0;   // radians, 0 looks along +z
@@ -131,6 +139,7 @@ struct FirstPersonScene {
 	float farPlane = 15.0f;
 	std::vector<FirstPersonModel> models;
 	bool weaponZoomed = false;
+	bool cloaked = false;
 	// Effects of the first-person models (the muzzle flash), drawn in the
 	// same pass; may be null.
 	const effects::EffectManager* effects = nullptr;
@@ -163,12 +172,17 @@ struct LevelSources {
 	// Object slot 0x8c: the collision-based radius including its children.
 	// Zero means no physics body; use the render mesh's radius instead.
 	std::function<float(uint32_t object)> objectRadius;
+	// The same radius for an object of a template on its own (GameWorld::templateRadius).
+	std::function<float(const world::ObjectTemplate&)> templateRadius;
 	// All mesh-part transforms of an object (relative to it) when the game
 	// places them itself (held weapons); false otherwise.
 	std::function<bool(uint32_t object, std::vector<anim::Matrix>& parts)> partTransforms;
 	// Parts the game moves (wheels, steering): an offset and yaw/pitch/roll
 	// before the part's placement in its parent; asked each frame.
 	std::function<bool(uint32_t object, const std::string& part, world::Vec3& offset, world::Vec3& rotation)> partPose;
+	// False when partBone / partPose can only place the object's LookAtObject
+	// and silo parts (GameWorld::posesParts); unset: ask for every part.
+	std::function<bool(uint32_t object)> partsPosed;
 	// A Titan part's look by its template's name: 0 whole, 1 wrecked (its wreck geometry), 2 gone (hidden).
 	std::function<int(uint32_t object, const std::string& part)> partLook;
 	// Ordinary vehicle armour's wreck look (including its delay/opt-out).
@@ -183,6 +197,9 @@ struct LevelSources {
 	// The HUD drawn over the frame (quads in its 800 x 600 screen), asked
 	// each frame with the seconds since the last one.
 	std::function<std::vector<hud::HudQuad>(float seconds)> overlay;
+	// The console window's quads, drawn over everything else, HUD or not (RendDX9 0x1002cef0 draws it last
+	// in the frame, 0x1002ba20, while MainConsole is open); empty while it is closed.
+	std::function<void(std::vector<hud::HudQuad>& quads)> console;
 	// Remaster's widescreen HUD fix (Shaders_client_hudfix.zip's PortedMenuShader.fx vsFFP): every HUD vertex's
 	// x times fAspectComp (12/16) about the screen's centre, except its markers (hudfixMarkers); 1 without it.
 	float hudXScale = 1.0f;
@@ -208,6 +225,7 @@ struct LevelSources {
 		effects::Vec3 position;
 		effects::Mat3 rotation; // rows x, y, z
 		uint32_t key = 0;       // a round's serial: drawn between its last two ticks (0: as given)
+		int geometryIndex = -1; // the mesh's geometry (-1: the exterior)
 	};
 	std::function<void(std::vector<PlacedTemplate>& out)> placedTemplates;
 	// Filled by syncObjects: the moving objects' drawn positions this frame
@@ -220,8 +238,9 @@ struct LevelSources {
 	std::function<bool(uint32_t object)> hiddenInView;
 	// The geometry and LOD an object's meshes with more than one geometry
 	// draw instead of the exterior (a vehicle's cockpit seen from inside,
-	// BF2142.exe 0x00612880); false for the default. Asked by syncObjects.
-	std::function<bool(uint32_t object, const std::string& source, int& geometry, int& lod)> geometryFor;
+	// BF2142.exe 0x00612880); false for the default. Asked by syncObjects,
+	// with playerView false when the commander camera owns the world view.
+	std::function<bool(uint32_t object, const std::string& source, bool playerView, int& geometry, int& lod)> geometryFor;
 	// The vehicle the view is inside (its cockpit drawn), 0 for none.
 	std::function<uint32_t()> cockpitVehicle;
 	// Rain and snow (rainManager.*), if any.
@@ -312,6 +331,28 @@ public:
 
 	void build(const LevelSources& sources);
 	const LevelStats& stats() const { return m_stats; }
+	// enhanced.rtao: what its BVH and buffers take on the GPU now (0 while it is off).
+	uint64_t rtaoBytes() const;
+	// enhanced.rtaoMotion: whether the last frame's RTAO history followed the motion vectors.
+	bool rtaoByMotion() const;
+	// enhanced.rtaoDynamic: last frame's moving objects in RTAO's scene.
+	struct RtaoDynamicStats {
+		bool on = false;          // the scene has their room
+		uint32_t placed = 0;      // BLAS instances (a vehicle's parts each) in their tree
+		uint32_t leftOut = 0;     // past the room, or their geometry not in the scene yet
+		uint32_t geometries = 0;  // moving geometries read (every LOD, by part)
+		bool rebuilt = false;     // their tree built afresh (else refitted)
+		double cpuMs = 0;         // placing them and updating the tree
+		uint32_t uploadBytes = 0; // their tree's nodes and instances, uploaded
+		// enhanced.rtaoSkinned: the drawn soldiers (skinned meshes) in it,
+		// those past the deformable room or whose BLAS couldn't be written,
+		// the models (meshes by LOD) read, their triangles, and the palettes
+		// and jobs uploaded (no triangles: rt_skin.comp skins them).
+		bool skinnedOn = false;
+		uint32_t skinnedPlaced = 0, skinnedLeftOut = 0, skinnedModels = 0, skinnedTriangles = 0;
+		uint32_t skinnedUploadBytes = 0;
+	};
+	RtaoDynamicStats rtaoDynamic() const { return m_enh.rtDynamicStats; }
 
 	// A camera position above the middle of the placed objects.
 	Camera suggestedCamera() const;
@@ -360,7 +401,7 @@ private:
 		int alphaMode = 0; // the material's: 0 opaque, 1 blended, 2 alpha tested (RendDX9's +0x15c)
 		bool skadiReticle = false;
 		bool glow = false; // an "alpha_one" technique: BMadditive's defaultTechnique (MeshQueues.h glowFadeStep)
-		float uvScroll[2] = {0, 0}; // additive: simpleUVTranslation, per second
+		float uvScroll[2] = {0, 0}; // alpha mode 1: simpleUVTranslation, per second
 		// Where the texture lies in an atlas (the overgrowth's distant trees'
 		// textures, OvergrowthAtlas.tai): scale, then offset.
 		float uvAtlas[4] = {1, 1, 0, 0};
@@ -478,6 +519,7 @@ private:
 		Vec3f objectOrigin {};
 		float cullRadius = -1;
 		bool cullActor = false;
+		bool cullChild = false; // a child object under 0.8 x its group's radius (0x006fb280's second record)
 		const world::ObjectTemplate* partsTemplate = nullptr; // whose children place the parts
 		std::string source; // the child template it was made from (empty for the object's own)
 		// A child under a RotationalBundle (a Titan gun's wreck HUD on its
@@ -615,6 +657,7 @@ private:
 		const Mat4& objectWorld, uint32_t object, int depth, const std::string& path = {},
 		const std::string& inheritedSkeleton = {});
 	void addObject(const LevelSources& sources, const world::Object& object);
+	void preloadKits(const LevelSources& sources);
 	// A posed child's placement relative to its object: each level's child
 	// placement, then its part's pose or bone (as collectParts places parts).
 	Mat4 posedLocal(const world::ObjectTemplate& root, const std::vector<uint16_t>& path, uint32_t object) const;
@@ -627,7 +670,7 @@ private:
 	};
 	void collectParts(const LevelSources& sources, const world::ObjectTemplate& objectTemplate, const Mat4& relative,
 		std::vector<Mat4>& parts, int depth, uint32_t object = 0,
-		std::vector<AnimatedUVPart>* animated = nullptr, NodeTickBlend* tick = nullptr) const;
+		std::vector<AnimatedUVPart>* animated = nullptr, NodeTickBlend* tick = nullptr, bool posed = true) const;
 	// A template's animatedUV* and Spring rotateUV values, read once.
 	struct AnimatedUVLook {
 		AnimatedUVSettings settings;
@@ -635,9 +678,21 @@ private:
 	};
 	const AnimatedUVLook& animatedUVLook(const world::ObjectTemplate& objectTemplate) const;
 	mutable std::unordered_map<const world::ObjectTemplate*, AnimatedUVLook> m_animatedUVLooks;
-	// Whether retail blends a template's nodes between ticks (0x0043dc40), read once.
-	bool blendsBetweenTicks(const world::ObjectTemplate& objectTemplate) const;
-	mutable std::unordered_map<const world::ObjectTemplate*, bool> m_blendsBetweenTicks;
+	// What collectParts reads of a template's child that the template alone
+	// decides, resolved on first use (retail keeps parts as linked child
+	// objects, 0x0043ef30, and looks nothing up by name each frame).
+	struct PartChild { // one per objectTemplate.children() entry, in order
+		const world::ObjectTemplate* resolved; // null: not found then, looked up again each walk
+		std::string poseName;                  // for LevelSources::partPose
+		Mat4 node;                             // its placement in its parent
+		int part = -1;                         // geometryPart, -1 if none in range
+		bool blends = false;                   // blendsBetweenTicks
+		bool keepsTurn = false;                // a Spring with rotateUV: the set rotation skipped
+		bool asksAnyway = false;               // a LookAtObject or a silo's base or barrel (posesParts)
+		const AnimatedUVLook* look = nullptr;  // only when it animates its UVs
+	};
+	const std::vector<PartChild>& partChildren(const LevelSources& sources, const world::ObjectTemplate& objectTemplate) const;
+	mutable std::unordered_map<const world::ObjectTemplate*, std::vector<PartChild>> m_partChildren;
 	std::vector<AnimatedUVPart> m_animatedUVParts; // syncObjects' scratch
 	// Each object's transform at the last two ticks and as drawn (TickBlend.h).
 	using ObjectBlend = render::ObjectBlend;
@@ -648,6 +703,7 @@ private:
 	// syncPlaced's: the templates asked for this frame, and each template's
 	// parts at rest (collectParts without an object).
 	std::vector<LevelSources::PlacedTemplate> m_placedScratch;
+	std::vector<uint8_t> m_partsDoneScratch; // syncObjects' blendParts, per instance
 	std::map<const world::ObjectTemplate*, std::vector<Mat4>> m_placedParts;
 	bool m_hadPlaced = false;
 	void buildTerrain(const LevelSources& sources);
@@ -716,6 +772,7 @@ private:
 	// 0x00897af0); RendDX9's scene filters pass 2 (0x101aa0a0), so the
 	// original's overhead view fades by its own camera.
 	bool m_distanceFadeOn = true;
+	bool m_playerObjectView = true;
 	// This frame's VideoSettings view distance scale (frameViewDistanceScale:
 	// 1 under the overhead view).
 	float m_viewDistanceScale = 1;
@@ -839,15 +896,23 @@ private:
 	bool m_historyValid = false; // the frames above hold a running tinnitus's
 	SDL_GPUTexture* m_camoMask = nullptr;
 	SDL_GPUTexture* m_postTextures[4] = {}; // noise, random, frame, scanline
-	PostProductionState m_postState;
+	// One EMP flicker and swing for the process (RendDX9's globals).
+	static EmpScreenState& empScreen()
+	{
+		static EmpScreenState state;
+		return state;
+	}
+	PostProductionState m_postState {&empScreen()};
 	uint64_t m_lastPostTicks = 0;
 	std::vector<DrawItem> m_cloakedList;
 	bool postEnabled() const;
 	void ensurePostTargets(uint32_t width, uint32_t height);
 	void loadPostTextures(const LevelSources& sources);
-	// Draws the cloaked meshes into the mask (the world's depth loaded;
+	// Draws the cloaked meshes into the mask (third-person against the world's
+	// depth, first-person with its own cleared depth and projection;
 	// multisampled, into m_multisampleCamo resolved to the mask).
-	void drawCamouflage(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* depth, const Mat4& viewProjection, float seconds);
+	void drawCamouflage(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* depth, const Mat4& viewProjection, float seconds,
+		bool firstPerson, const Camera& camera, float aspect);
 
 	// The antialiasing (VideoSettings.setAntialiasing, GpuContext::
 	// setWorldSamples): with more than one sample the world, shimmer,
@@ -870,6 +935,10 @@ private:
 	bool m_coverageTextures = false;
 	// The bloom chain and the tinnitus's history from m_sceneColor, then
 	// the post pass into `pass` (already begun on the target).
+	// The post-production's state for this frame (before the overlay: the
+	// name tags take its EMP), then its GPU passes.
+	void stepPost();
+	PostUniforms m_postFrame;
 	PostUniforms preparePost(SDL_GPUCommandBuffer* commands, bool cloaked);
 	void drawPost(SDL_GPUCommandBuffer* commands, SDL_GPURenderPass* pass, const PostUniforms& uniforms);
 	void fullscreenPass(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* target, SDL_GPUTexture* source,
@@ -881,24 +950,14 @@ private:
 	// prepass with view-space normals and motion vectors, GTAO on the lit
 	// shaders' ambient term, TAA before the post-production, cascaded sun
 	// shadows. Off, none of it runs and the frame is drawn as before.
-	struct EnhancedShadowUniforms { // enhanced_shadow.glsl's Shadows block
-		ShadowUniforms base;
-		Mat4 cascadeMatrix[4];
-		float cascadeFar[4] {};
-		float cascadeBias[4] {};
-		float cascadeParams[4] {}; // cascades, an atlas texel in uv, 1 with the static atlas
-		float viewEye[4] {};
-		float viewForward[4] {};
-		float aoParams[4] {}; // 1 / width, 1 / height, 1 to apply, strength
-		Mat4 titanMatrix[2];
-		float titanParams[4] {}; // Titans mapped, a texel in uv, depth bias
-		float cascadeTexel[4] {}; // metres a texel, each cascade
-		float softParams[4] {};   // the light's depth a metre, penumbra a metre (0: plain PCF), TAA's frame
-	};
 	struct Enhanced {
 		bool on = false; // this frame's passes
 		bool taa = false, ssao = false, csm = false, prepass = false;
-		bool titanShadows = false, particleShadows = false, particleLights = false;
+		// The moving meshes' motion drawn over the camera's: for TAA, or for
+		// RTAO's denoiser (enhanced.rtaoMotion 1) with TAA off.
+		bool motionVectors = false;
+		bool motionCut = false; // the camera cut: this frame's motion is none (previousViewProjection reset)
+		bool titanShadows = false, particleShadows = false, particleVertexShadows = false, particleLights = false;
 		bool jittered = false;
 		Mat4 jitter;                 // post-multiplied onto the view-projections
 		Mat4 projection;             // the world's, unjittered
@@ -935,6 +994,45 @@ private:
 		bool staticMeshesValid = false;
 		size_t staticInstances = 0;
 		EnhancedShadowUniforms shadows;
+		// enhanced.rtao (Enhanced/RayTracing): the AO ray traced in compute in
+		// place of GTAO. The BVH of the static opaque meshes and the terrain,
+		// its GPU buffers and the AO target exist only while it is on.
+		bool rtao = false;
+		std::shared_ptr<rt::RtGpu> rt;
+		std::shared_ptr<rt::MeshCache> rtMeshes;
+		SDL_GPUTexture* rtRaw = nullptr;
+		// enhanced.rtaoResolutionScale 0.5: the half G-buffer and AO, upsampled
+		// into rtRaw; made on first use, released at 1.
+		std::shared_ptr<rt::RtHalfRes> rtHalf;
+		bool rtHalfFailed = false; // no pipelines or targets for it: the full size from then on
+		// enhanced.gtaoResolutionScale 0.5: GTAO into gtaoHalfRaw on the half
+		// grid, blurred there and upsampled into gtaoUp (R32F: R8 takes no
+		// storage writes), which the lit variants then read in ao's place.
+		std::shared_ptr<rt::RtHalfRes> gtaoHalf;
+		bool gtaoHalfFailed = false; // no pipelines or targets for it: the full size from then on
+		SDL_GPUTexture* gtaoHalfRaw = nullptr;
+		SDL_GPUTexture* gtaoUp = nullptr;
+		uint32_t gtaoSize[2] {};
+		SDL_GPUTexture* aoSampled = nullptr; // this frame's AO for the lit variants: ao or gtaoUp
+		uint32_t rtSize[2] {};
+		uint64_t rtBuiltSignature = 0; // the static instances (meshes and placements) at the build
+		uint64_t rtSeenSignature = 0;  // and this frame (rebuilt once it holds for kRtSettle frames)
+		unsigned rtSettled = 0;
+		bool rtBuilt = false;
+		bool rtFailed = false;    // the backend took no compute pipelines: GTAO from then on
+		// enhanced.rtaoDynamic: the moving geometries' BLASes, the scene's CPU
+		// side and the moving objects' tree; a newly read geometry rebuilds
+		// the scene once none has come for kRtSettle frames (rtDynamicQuiet).
+		std::shared_ptr<rt::DynamicMeshes> rtDynamic;
+		unsigned rtDynamicQuiet = 0;
+		RtaoDynamicStats rtDynamicStats;
+		// The last frame RTAO ran, and its view: the denoiser's history
+		// reprojects from it (a gap, as in the commander's view, starts over).
+		unsigned rtLastFrame = 0;
+		bool rtLastValid = false;
+		bool rtLastHalf = false;
+		Mat4 rtLastView, rtLastProjection;
+		float rtLastJitter[2] {};
 	};
 	Enhanced m_enh;
 	// What the bloom, the tinnitus's history and post.frag read: the scene,
@@ -960,6 +1058,23 @@ private:
 		bool hemi, bool undergrowth);
 	void ensureEnhancedTargets(uint32_t width, uint32_t height);
 	void releaseEnhancedTargets();
+	// enhanced.rtao: its pipelines, target and scene for this frame (false:
+	// GTAO draws), and the scene's BVH from the level's static meshes and terrain.
+	bool planRtao(uint32_t width, uint32_t height);
+	void buildRtScene(bool dynamic, bool skinned);
+	void releaseRtao();
+	// enhanced.gtaoResolutionScale 0.5's half grid and targets (LevelRendererEnhanced.cpp).
+	rt::RtHalfRes* ensureGtaoHalf(uint32_t width, uint32_t height);
+	void releaseGtaoHalf();
+	// enhanced.rtaoDynamic: the moving objects placed in the scene's room
+	// and uploaded on `commands` (before the RTAO passes).
+	void placeRtDynamic(SDL_GPUCommandBuffer* commands, uint32_t cullStep);
+	// enhanced.rtaoSkinned: the drawn soldiers' BLASes into the deformable
+	// room (written by rt_skin.comp) and among the moving objects.
+	void placeRtSkinned(SDL_GPUCommandBuffer* commands, const rt::View& view, uint32_t cullStep);
+	// Records the RTAO passes into m_enh.rtRaw (the prepass's normals read);
+	// false when the GPU took none (GTAO this frame).
+	bool dispatchRtao(SDL_GPUCommandBuffer* commands);
 
 	GpuContext& m_gpu;
 	std::map<std::string, std::unique_ptr<GpuMesh>> m_meshes; // by geometry name (lower case)
@@ -1014,6 +1129,9 @@ private:
 		// sprites (ParticleFog.h); the additive techniques, like Rain.fx, set
 		// it FALSE.
 		bool fogged = false;
+		// Screen-aligned sprites: four vertices each (corners 0..3), drawn
+		// with GpuContext::quadIndices; otherwise a triangle list.
+		bool quads = false;
 	};
 	SDL_GPUBuffer* m_particleVertices = nullptr;
 	// The heat shimmer's sprites (ParticleHeatShimmer) and the copy of the
@@ -1060,6 +1178,7 @@ private:
 	SDL_GPUTexture* menuTexture(const std::shared_ptr<const ui::MenuImage>& image);
 	void buildMenu(float seconds);
 	std::vector<OverlayGroup> m_overlayGroups;
+	std::vector<Vertex> m_overlayScratch; // buildOverlay's vertices, reused each frame
 	uint64_t m_lastOverlayTicks = 0;
 	uint64_t m_lastMenuTicks = 0;
 	void buildOverlay();
@@ -1124,7 +1243,10 @@ private:
 		const scene::LightSettings& lights, std::initializer_list<const effects::EffectManager*> managers);
 	// Effect managers' particles into a buffer (released and rebuilt).
 	void buildParticleBuffer(std::initializer_list<const effects::EffectManager*> managers, SDL_GPUBuffer*& buffer,
-		std::vector<ParticleGroup>& groups, const Camera& camera, bool weather = false, bool zoomed = false);
+		std::vector<ParticleGroup>& groups, const Camera& camera, bool weather = false, bool zoomed = false,
+		float aspect = 0); // aspect > 0: counts the overdraw (BF2142_FRAME_STATS)
+	void countParticleCoverage(const std::vector<Vertex>& vertices, const std::vector<ParticleGroup>& groups,
+		const Camera& camera, float aspect) const;
 	// Rain and snow (LevelSources::rain), stepped by buildParticles.
 	effects::Weather m_weather;
 	uint64_t m_lastWeatherTicks = 0;
@@ -1150,6 +1272,7 @@ private:
 		SDL_GPUBuffer* vertices = nullptr;
 		SDL_GPUBuffer* indices = nullptr;
 		uint32_t indexCount = 0;
+		SDL_GPUTexture* lightmap = nullptr; // the terrain patch's; none outside the primary heightmap
 		Vec3f boundsMin, boundsMax;
 	};
 	std::vector<WaterBlock> m_waterBlocks;

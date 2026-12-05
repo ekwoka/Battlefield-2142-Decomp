@@ -358,8 +358,14 @@ public:
 // the point's velocity and the ground's normal): the collision events and
 // the contact effects.
 using GroundTouch = std::function<void(size_t index, const Vec3& point, const Vec3& velocity, const Vec3& normal)>;
+// The contact's material, when set, instead of `material`: the original's
+// ground pass (0x006b9260) hands the response's slot 0x2c (0x006ba4c0) the
+// point's material and the terrain's under it, which looks up the pair's
+// friction and the mean of their elasticities.
+using GroundMaterial = std::function<ContactMaterial(size_t index, const Vec3& point)>;
 void collideWithGround(RigidBody& body, ContactResponse& response, const std::vector<Vec3>& points,
-	const Ground& ground, const ContactMaterial& material, const GroundTouch& touched = {});
+	const Ground& ground, const ContactMaterial& material, const GroundTouch& touched = {},
+	const GroundMaterial& materialAt = {});
 // The same for a part of `root` (a mover part's slot 0x28, 0x006b9260 on
 // the part): its points at the part's world frame (`rotation`, `position`),
 // each contact's point velocity the root's, its offset from the part's
@@ -367,6 +373,6 @@ void collideWithGround(RigidBody& body, ContactResponse& response, const std::ve
 // 0x60); the solve applies it to the root. The root isn't lifted.
 void collidePartWithGround(const RigidBody& root, ContactResponse& response, const std::vector<Vec3>& points,
 	const Mat3& rotation, const Vec3& position, const Ground& ground, const ContactMaterial& material,
-	const GroundTouch& touched = {});
+	const GroundTouch& touched = {}, const GroundMaterial& materialAt = {});
 
 } // namespace dice::hfe::physics

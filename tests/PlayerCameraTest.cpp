@@ -335,6 +335,8 @@ TEST(PlayerCamera_ParachuteStaysFirstPerson)
 	world::ObjectTemplate* chute = templates.create("Parachute", "parachute");
 	chute->settings()["seatInformation"] = "Parachute 0/-2/0 0/0/0";
 	world::ObjectTemplate* soldier = templates.create("Soldier", "infantry");
+	soldier->settings()["poseCameraPosition.0"] = "0/0.47/0.1";
+	soldier->settings()["poseCameraPosition.1"] = "0/-0.05/0.1";
 	const uint32_t vehicle = objects.create(chute, {0, 100, 0})->id();
 	const uint32_t rider = objects.create(soldier, {0, 100, 0})->id();
 	game::GameWorld round(templates, objects);
@@ -349,7 +351,15 @@ TEST(PlayerCamera_ParachuteStaysFirstPerson)
 	camera.tick(1 / 30.0f);
 	PlayerCamera::View eye;
 	CHECK(camera.insideView() && camera.view(eye, 4.0f / 3.0f)); // else the renderer falls back to third person
-	CHECK(eye.position[1] > 100);
+	// Seated (pose 1) at the hanging seat, not the standing eye up in the lines.
+	CHECK(std::fabs(eye.position[1] - 99.95f) < 0.001f);
+	CHECK(std::fabs(eye.roll) < 0.001f && std::fabs(eye.pitch) < 0.001f); // level canopy: level view
+	// The view hangs under the canopy (0x005890a0 is a local pitch x yaw):
+	// steered into a bank, it rolls with it; the look's own pitch stays.
+	objects.find(vehicle)->setRotation({0, 0, 20}); // facing where the rider looks
+	CHECK(camera.view(eye, 4.0f / 3.0f));
+	CHECK(std::fabs(std::fabs(eye.roll) - 20 * 3.14159265f / 180) < 0.001f);
+	CHECK(std::fabs(eye.yaw) < 0.001f && std::fabs(eye.pitch) < 0.001f);
 	camera.toggleMode();
 	CHECK(camera.firstPerson);
 	CHECK(!camera.selectView(2));

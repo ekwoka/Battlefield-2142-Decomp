@@ -352,6 +352,16 @@ void GameWorld::registerTitan(uint32_t id, int controlPoint)
 	titan.serial = m_titanSerial++;
 	m_titans.push_back(std::move(titan));
 	buildTitanParts(m_titans.back());
+	// Retail gives each mobile PCO with SpawnPoint children its own first-free
+	// id in 0xc0..0xff. The Titan's interior points leave their spawner CP's
+	// stationary group and follow the Titan as one group.
+	{
+		std::vector<uint32_t> points;
+		for (const Titan::Spawn& spawn : m_titans.back().spawnPoints) {
+			points.push_back(spawn.object);
+		}
+		registerMobileSpawnGroup(id, {}, {}, points);
+	}
 	// The Python component's onSpawnEvent (28, VehicleSpawn): gpm_ti.py
 	// sets the team's tickets from the Titan's armour, scoringCommon.py
 	// keeps it in its Titans' list.
@@ -2071,9 +2081,9 @@ void GameWorld::titanArmorEffects(Titan& titan, int index)
 	}
 	const uint32_t tag = 0x7e000000u + static_cast<uint32_t>(index);
 	if (part.effects.front().level < now) {
-		if (part.effectLevel != 0) {
+		if (part.effectLevel != kNoArmorEffect) {
 			m_effects.stopAttached(titan.object, tag);
-			part.effectLevel = 0;
+			part.effectLevel = kNoArmorEffect;
 		}
 		return;
 	}
@@ -3079,6 +3089,17 @@ void GameWorld::stepPods(float seconds)
 		if (pod.removeIn >= 0) {
 			pod.removeIn -= seconds;
 			if (pod.removeIn <= 0) {
+				throwSeatCorpse(pod.object, pod.velocity); // event 0x21 (0x005cff90), as a parachute's
+				// Deleting it (0x004a5f90 -> ObjectManager slot 0x14) runs its
+				// armour's removal (0x00655720): in a running round (game slot
+				// 0x164 == 1), unless the deleter cleared its flag (+0x284, slot
+				// 0x158) as the quiet removals do, the hit points go to
+				// -wreckHitPoints (slot 0x38) and the armour effects play
+				// (0x006549a0): the pod's level 0, p_wreck_eu_pod, bursting where
+				// it landed.
+				if (const world::Object* o = m_objects.find(pod.object); o && o->objectTemplate() && m_state == RoundState::Playing) {
+					staticArmorEffectsAfterDamage(pod.object, -armorEffectList(*o->objectTemplate()).wreckHitPoints);
+				}
 				m_objects.remove(pod.object);
 				it = m_pods.erase(it);
 				continue;
@@ -3150,6 +3171,20 @@ void GameWorld::stepPods(float seconds)
 			}
 		} else if (!body) {
 			done = true;
+		} else if (player && !player->alive && pod.removeIn < 0) {
+			// Its rider died in it: the died slot (0x005cfe40) starts the
+			// landing timer (0.05 s, *0x00a02004) unless it runs; it runs on
+			// with the pod empty, then the pod is put out as after a landing.
+			if (pod.landing < 0) {
+				pod.landing = 0.05f;
+			}
+			pod.velocity = body->body.velocity;
+			pod.landing -= seconds;
+			if (pod.landing > 0) {
+				++it;
+				continue;
+			}
+			pod.landing = 0;
 		}
 		if (done) {
 			if (player && player->vehicle == pod.object) {
@@ -3157,60 +3192,28 @@ void GameWorld::stepPods(float seconds)
 				player->seat = -1;
 				if (soldier) {
 					soldier->setHidden(false);
-					// The place (0x005cea00's matrix: its translation from the
-					// interface's slot 0x50, 0x005cc9a0 -> object slot 0x184,
-					// 0x005c71a0 with 0): the template's soldierExitLocation
-					// (+0x308; zero: its root PlayerControlObject's) through the
-					// pod's matrix, 0.5 m up. The shipped pods set none, so the
-					// rider's feet are 0.5 m over the pod's origin, where the pod
-					// was (put out of the collision below).
-					physics::Vec3 offset;
-					const world::Object* podObject = m_objects.find(pod.object);
-					if (const world::ObjectTemplate* t = podObject ? podObject->objectTemplate() : nullptr) {
-						if (const auto found = t->settings().find("soldierExitLocation"); found != t->settings().end()) {
-							offset = vec3Of(found->second);
-						}
+					// The place (0x005cea00's matrix): the occupant exit (0x005cfd70)
+					// keeps the soldier's own matrix translation (slot 0x60, pod
+					// +0x26c, flag +0x278), which 0x005cea00 takes over the
+					// interface's exit location (0x005c71a0) and clears; so he comes
+					// out where he sat, his physics origin at the pod's (a metre over
+					// his feet, as a seat's exit, GameWorld::enterOrLeaveVehicle).
+					physics::Vec3 at = pod.position;
+					if (m_ground.height) {
+						at.y = std::max(at.y, m_ground.height(at.x, at.z) + 1.0f); // port: feet not under the terrain
 					}
-					const physics::Mat3 frame = body ? body->body.rotation
-						: podObject ? physics::Mat3::fromYawPitchRoll({podObject->rotation().x, podObject->rotation().y, podObject->rotation().z})
-									: physics::Mat3 {};
-					const physics::Vec3 at = pod.position + frame.transform(offset) + physics::Vec3 {0, 0.5f + 1.0f, 0};
 					player->body.position = at;
-					// The rider takes the pod's velocity: retail puts him out at the
-					// landing timer's end (0x005d01c0 below 0 -> 0x005cff20 -> the
-					// game's slot 0xac), whose occupant exit (0x005cfd70) sets his
-					// node's velocity (slot 0x5c) to the pod node's (slot 0x58), as
-					// the seat exit's exitSpeedMod 1 does (0x004bb570), and queues
-					// the removal 0.1 s on (timer event 0x21, 0x005cff90: an occupant
-					// left in it, the dead one's, made a ragdoll at the pod's
-					// velocity).
-					player->body.velocity = body ? body->body.velocity : physics::Vec3 {};
-					// A port addition: only the speed into the surface is taken
-					// away, relative to it. The pod's landing and contact are
-					// retail's: the landing (0x005cf750) starts the 0.05 s timer
-					// in the physics, the update after next ends it (0x005d01c0,
-					// this one after the physics, the same single solve between),
-					// and the node's step (0x006c8380) adds a contact's impulse
-					// only at the next step, its y halved (0x00a84b74, as
-					// RigidBody::stepLinear). So the pod node still moves at about
-					// half its impact speed at the exit (15-27 m/s down in the
-					// landing tests), in retail too by that reading, and taken
-					// whole it drives the rider into the ground under
-					// 0x005a3db0's 9.1 m/s rule (Titan_PodArrayDropsASoldier dies).
-					// Retail's riders walk away; what spares them (the soldier's
-					// exit placement or his first contact) wasn't found.
-					const float into = physics::dot(player->body.velocity - pod.landingSurfaceVelocity, pod.landingNormal);
-					if (pod.landing >= 0 && into < 0) player->body.velocity = player->body.velocity - pod.landingNormal * into;
-					// enhanced.podExitAtRest (not retail): the rider leaves a
-					// landed pod at rest on what it landed on, so a pod still
-					// sliding after a slanting approach (up to 5 m/s along the
-					// roof in Titan_PodRidersStayOnTheDeck, 12-17 m/s down the
-					// rear deck) doesn't throw him off the deck. On a Titan, which carries him from the next
-					// tick (SoldierBody::carry), his own velocity is relative to
-					// it: none; elsewhere it is the world's, the surface's.
-					if (pod.landing >= 0 && podExitAtRest()) {
-						player->body.velocity = pod.landingOnTitan ? physics::Vec3 {} : pod.landingSurfaceVelocity;
-					}
+					// The rider leaves at rest. Retail puts him out at the landing
+					// timer's end (0x005d01c0 below 0 -> 0x005cff20 -> the game's
+					// slot 0xac, 0x004a96a0). Its occupant exit (0x005cfd70) does set
+					// his node's velocity to the pod node's (0x005cfe06), but once
+					// it returns, 0x004a96a0 resets the player's new control object,
+					// the soldier (0x0057bb40 -> node slot 0x148, 0x006c9a00 ->
+					// 0x006c6080), which zeroes that velocity before his first step.
+					// A Titan or vehicle under him still carries him from the next
+					// tick (SoldierBody::carry). A seat exit (0x004bb570) writes its
+					// exitSpeedMod velocity after slot 0xac, so it keeps it.
+					player->body.velocity = {};
 					soldier->setPosition({at.x, at.y - 1.0f, at.z});
 				}
 				raise("ExitVehicle", {ScriptValue::player(player->id), ScriptValue::object(pod.object)});
@@ -3232,6 +3235,214 @@ void GameWorld::stepPods(float seconds)
 bool GameWorld::ridingPod(int player) const
 {
 	return std::any_of(m_pods.begin(), m_pods.end(), [player](const Pod& pod) { return pod.player == player; });
+}
+
+float GameWorld::podSteerLead(float above, float vy, float gravity)
+{
+	const float g = -gravity;
+	if (g <= 0) {
+		return 1.5f;
+	}
+	return std::clamp((vy + std::sqrt(std::max(vy * vy + 2 * g * above, 0.0f))) / g, 0.0f, 1.5f);
+}
+
+float GameWorld::podLead(int player, const physics::Vec3& spot) const
+{
+	for (const Pod& pod : m_pods) {
+		// The pod's rigid body (its Mesh physics' gravityModifier); Pod::gravityModifier is not filled.
+		if (const Body* body = pod.player == player ? const_cast<GameWorld*>(this)->findBody(pod.object) : nullptr) {
+			return podSteerLead(body->body.position.y - spot.y, body->body.velocity.y, physics::tuning::kGravity * body->body.gravityModifier);
+		}
+	}
+	return 1.5f;
+}
+
+const GameWorld::Titan::PodArray* GameWorld::podArrayOf(const Player& player, const Body*& body, int& seat, physics::Vec3& pivot) const
+{
+	// His seat's array, else (on foot) his Titan's nearest.
+	const Titan::PodArray* array = nullptr;
+	float best = 1e30f;
+	for (const Titan& titan : m_titans) {
+		const world::Object* root = m_objects.find(titan.object);
+		const Body* b = const_cast<GameWorld*>(this)->findBody(titan.object);
+		if (!root || !b || titan.wrecked || titan.team != player.team || (player.vehicle && player.vehicle != titan.object)) {
+			continue;
+		}
+		const auto& seats = const_cast<GameWorld*>(this)->vehicleLayout(*root->objectTemplate()).seats;
+		for (const Titan::PodArray& a : titan.podArrays) {
+			for (size_t i = 0; i < seats.size(); ++i) {
+				if (!sameName(seats[i].name, a.seat)) {
+					continue;
+				}
+				const physics::Vec3 at = b->body.position + b->body.rotation.transform(seats[i].yawPivot);
+				const float d = player.vehicle ? (static_cast<int>(i) == player.seat ? 0.0f : 1e31f)
+											   : physics::lengthSquared(at - player.body.position);
+				if (d < best) {
+					best = d;
+					array = &a;
+					body = b;
+					seat = static_cast<int>(i);
+					pivot = at;
+				}
+			}
+		}
+	}
+	return array;
+}
+
+float GameWorld::podArrayMiss(int id, const physics::Vec3& spot) const
+{
+	const Player* player = findPlayer(id);
+	const Body* body = nullptr;
+	int seat = -1;
+	physics::Vec3 pivot;
+	const Titan::PodArray* array = player ? podArrayOf(*player, body, seat, pivot) : nullptr;
+	const world::Object* root = body ? m_objects.find(body->object) : nullptr;
+	const world::ObjectTemplate* pod = array ? m_templates.find(array->projectile) : nullptr;
+	const Titan* titan = body ? titanByObject(body->object) : nullptr;
+	if (!root || !pod || !titan) {
+		return std::numeric_limits<float>::infinity();
+	}
+	const SeatLayout& s = const_cast<GameWorld*>(this)->vehicleLayout(*root->objectTemplate()).seats[static_cast<size_t>(seat)];
+	if (!std::isfinite(s.minYaw)) {
+		return 0;
+	}
+	// As a bot turns it (Bots.cpp, in the array's seat): from the bundle's angle now, the shortest way
+	// round to the heading from the launcher to the spot, held at its limits.
+	const auto turned = [&](float yaw) { return body->body.rotation.transform(physics::Mat3::fromYawPitchRoll({yaw, 0, 0}).transform(array->direction)); };
+	const auto heading = [&](float yaw) { const physics::Vec3 way = turned(yaw); return std::atan2(way.x, way.z) * 57.29578f; };
+	const auto launcher = [&](float yaw) {
+		return body->body.position
+			+ body->body.rotation.transform(s.yawPivot + physics::Mat3::fromYawPitchRoll({yaw, 0, 0}).transform(array->launcher - s.yawPivot));
+	};
+	world::Vec3 offset, angles;
+	const float now = partPose(body->object, s.yawBundle, offset, angles, seat) ? angles.x : 0.0f;
+	const float sense = std::remainder(heading(now + 1) - heading(now), 360.0f) < 0 ? -1.0f : 1.0f;
+	const physics::Vec3 at = launcher(now);
+	const float aimed = now + sense * std::remainder(std::atan2(spot.x - at.x, spot.z - at.z) * 57.29578f - heading(now), 360.0f);
+	if (aimed >= s.minYaw && aimed <= s.maxYaw) {
+		return 0;
+	}
+	const float stops = std::clamp(aimed, s.minYaw, s.maxYaw);
+	const auto miss = [&](float yaw) {
+		physics::Vec3 landing;
+		return podFlight(*pod, launcher(yaw), turned(yaw) * array->velocity + titan->velocity, spot.y, true, &spot, landing)
+			? std::hypot(landing.x - spot.x, landing.z - spot.z)
+			: std::numeric_limits<float>::infinity();
+	};
+	// Against one fired straight at it: the flight model's own miss (a few metres short) is no limit's.
+	return miss(stops) - miss(aimed);
+}
+
+bool GameWorld::podArrayArc(int id, float& now, float& lo, float& hi) const
+{
+	const Player* player = findPlayer(id);
+	const Body* body = nullptr;
+	int seat = -1;
+	physics::Vec3 pivot;
+	const Titan::PodArray* array = player ? podArrayOf(*player, body, seat, pivot) : nullptr;
+	const world::Object* root = body ? m_objects.find(body->object) : nullptr;
+	if (!array || !root) {
+		return false;
+	}
+	const SeatLayout& s = const_cast<GameWorld*>(this)->vehicleLayout(*root->objectTemplate()).seats[static_cast<size_t>(seat)];
+	if (!std::isfinite(s.minYaw)) {
+		return false;
+	}
+	const auto heading = [&](float yaw) {
+		const physics::Vec3 way = body->body.rotation.transform(physics::Mat3::fromYawPitchRoll({yaw, 0, 0}).transform(array->direction));
+		return std::atan2(way.x, way.z) * 57.29578f;
+	};
+	world::Vec3 offset, angles;
+	const float yaw = partPose(body->object, s.yawBundle, offset, angles, seat) ? angles.x : 0.0f;
+	const float sense = std::remainder(heading(yaw + 1) - heading(yaw), 360.0f) < 0 ? -1.0f : 1.0f;
+	now = heading(yaw);
+	lo = std::min(sense * (s.minYaw - yaw), sense * (s.maxYaw - yaw));
+	hi = std::max(sense * (s.minYaw - yaw), sense * (s.maxYaw - yaw));
+	return true;
+}
+
+float GameWorld::podArrayReach(int id, float groundY, bool steered, physics::Vec3* leaves) const
+{
+	const Player* player = findPlayer(id);
+	const Body* body = nullptr;
+	int seat = -1;
+	physics::Vec3 pivot;
+	const Titan::PodArray* array = player ? podArrayOf(*player, body, seat, pivot) : nullptr;
+	const world::ObjectTemplate* pod = array ? m_templates.find(array->projectile) : nullptr;
+	if (!pod || !body) {
+		return 0;
+	}
+	// The array turns its launcher about the pivot to aim: measured from the pivot, the reach
+	// is the flight's plus how far ahead of it the launcher leaves (at its rest yaw: the
+	// flight hardly turns with it). ThrownFireComp's launch (0x005e5720): the way x the speed
+	// (the root node's velocity, a moving Titan's, left out).
+	const physics::Vec3 from = body->body.position + body->body.rotation.transform(array->launcher);
+	const physics::Vec3 way = body->body.rotation.transform(array->direction);
+	const float across = std::hypot(way.x, way.z);
+	const float lead = across > 1e-3f ? ((from.x - pivot.x) * way.x + (from.z - pivot.z) * way.z) / across : 0.0f;
+	if (leaves) {
+		*leaves = pivot;
+	}
+	return podFlightReach(*pod, from, way * array->velocity, groundY, steered) + lead;
+}
+
+float GameWorld::podFlightReach(const world::ObjectTemplate& pod, physics::Vec3 from, physics::Vec3 velocity, float groundY,
+	bool steered) const
+{
+	physics::Vec3 landing;
+	return podFlight(pod, from, velocity, groundY, steered, nullptr, landing) ? std::hypot(landing.x - from.x, landing.z - from.z) : 0.0f;
+}
+
+bool GameWorld::podFlight(const world::ObjectTemplate& pod, physics::Vec3 from, physics::Vec3 velocity, float groundY, bool steered,
+	const physics::Vec3* steerTo, physics::Vec3& landing) const
+{
+	const auto meshName = pod.settings().find("collisionMesh");
+	const physics::CollisionMeshFile* mesh = meshName == pod.settings().end() || !m_collisionTemplates || !m_files
+		? nullptr
+		: m_collisionTemplates->mesh(meshName->second, *m_files);
+	Body box;
+	if (!mesh || !const_cast<GameWorld*>(this)->setBodyLods(box, *mesh, materialMap(pod), 0)) {
+		return false;
+	}
+	float push = 0, strafe = 0;
+	for (const world::ChildTemplate& child : pod.children()) {
+		const world::ObjectTemplate* c = m_templates.find(child.name);
+		const std::string* input = c ? setting(*c, "input") : nullptr;
+		if (c && input && sameName(c->typeName(), "ForceObject") && (sameName(*input, "PIThrottle") || sameName(*input, "PIYaw"))) {
+			float& f = sameName(*input, "PIThrottle") ? push : strafe;
+			f = number(*c, "force", 0) + number(*c, "constantForce", 0);
+			if (const float most = number(*c, "maxForceOnObject", 0); most != 0) {
+				f = std::clamp(f, -most, most);
+			}
+		}
+	}
+	physics::RigidBody body;
+	body.position = from;
+	body.velocity = velocity;
+	body.gravityModifier = number(pod, "gravityModifier", 1);
+	body.acceleration.y = physics::tuning::kGravity * body.gravityModifier; // the last tick's gravity
+	const float drag = number(pod, "drag", 0), mass = number(pod, "mass", 1);
+	const std::string* modifier = setting(pod, "dragModifier");
+	const physics::Vec3 dragModifier = modifier ? vec3Of(*modifier) : physics::Vec3 {1, 1, 1};
+	const float h = std::atan2(velocity.x, velocity.z);
+	const physics::Vec3 ahead {std::sin(h), 0, std::cos(h)}, right {std::cos(h), 0, -std::sin(h)};
+	for (int tick = 0; tick < 30 * 60 && (body.position.y > groundY || body.velocity.y > 0); ++tick) {
+		physics::applyDrag(body, drag, mass, dragModifier, box.boxMax - box.boxMin, 0);
+		const float across = std::sqrt(body.velocity.x * body.velocity.x + body.velocity.z * body.velocity.z);
+		if (steerTo) {
+			// As a bot steers (BotManager::steerPod), its thrusters fixed to the way it left.
+			const physics::Vec3 want = *steerTo - body.position
+				- body.velocity * podSteerLead(body.position.y - steerTo->y, body.velocity.y, physics::tuning::kGravity * body.gravityModifier);
+			body.acceleration += ahead * (push * std::clamp(physics::dot(want, ahead) / 8, -1.0f, 1.0f))
+				+ right * (strafe * std::clamp(physics::dot(want, right) / 8, -1.0f, 1.0f));
+		} else if (steered && across > 1e-3f) {
+			body.acceleration += physics::Vec3 {body.velocity.x, 0, body.velocity.z} * (std::fabs(push) / across);
+		}
+		body.step(1 / 30.0f);
+	}
+	landing = body.position;
+	return true;
 }
 
 bool GameWorld::podArrayAim(int id, physics::Vec3& from, physics::Vec3& direction) const
@@ -3520,12 +3731,13 @@ namespace dice::hfe::game {
 
 int GameWorld::titanPartLook(uint32_t object, const std::string& path) const
 {
-	std::string key = path;
-	std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 	for (const Titan& titan : m_titans) {
 		if (titan.object != object) {
 			continue;
 		}
+		// Lowered only for a Titan's part: the renderer asks for every object's child parts each frame.
+		std::string key = path;
+		std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 		const auto found = titan.nodes.find(key);
 		if (found == titan.nodes.end()) {
 			return 0;

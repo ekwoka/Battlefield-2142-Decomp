@@ -996,6 +996,18 @@ TEST(Effects_WheelBundlesFollowTheirContact)
 	state.velocity = {0, 0, -5};
 	objects.update({state}, manager);
 	CHECK(directionZ() == -1);
+
+	objects.setGround(
+		[](const effects::Vec3& from, const effects::Vec3&, uint32_t, effects::Vec3& hit, uint32_t& material) {
+			hit = {from.x, 0.25f, from.z};
+			material = 1;
+			return true;
+		},
+		[](uint32_t bundle, uint32_t ground) { return bundle == 67 && ground == 1 ? std::string("e_puff") : std::string(); });
+	objects.update({state}, manager);
+	CHECK(std::any_of(manager.emitterList().begin(), manager.emitterList().end(), [](const auto& emitter) {
+		return emitter->anchor == 8 && emitter->tag == 1 && emitter->position().y == 0.25f;
+	}));
 }
 
 // The WindAffector winds (0x0064b5f0) and the WindManager's sum (0x00703b20).
@@ -1143,6 +1155,36 @@ TEST(Effects_SpriteDrawAndCollision)
 	CHECK(drawn == 0);
 }
 
+// An impact bundle's systems bounce on the struck surface's plane
+// (BF2142.exe 0x00586fd0 -> 0x00618df0 -> the system's slot 0x48; RendDX9
+// 0x10144110 / 0x1013f0c0), not on the terrain under it: a helipad's sparks
+// stay on the pad. Without a plane, the terrain.
+TEST(Effects_ParticlesBounceOnTheStruckSurface)
+{
+	world::ObjectTemplateManager templates;
+	world::ObjectTemplate* puff = addPuff(templates);
+	puff->settings()["collisionEnable"] = "1";
+	puff->settings()["gravity"] = "-10";
+	const auto lowest = [&templates](const effects::Vec3* surface) {
+		effects::EffectManager manager(templates);
+		manager.setGround([](float, float) { return 0.0f; });
+		manager.spawn("e_puff", {0, 1.5f, 0}, {}, effects::EffectManager::View::Any, surface);
+		for (int i = 0; i < 60; ++i) {
+			manager.update(1 / 30.0f);
+		}
+		float y = 10;
+		for (const effects::Particle& p : manager.emitterList()[0]->particles()) {
+			y = std::min(y, p.position.y);
+		}
+		return y;
+	};
+	const effects::Vec3 up {0, 2, 0}; // any length
+	const float onPad = lowest(&up);
+	CHECK(onPad >= 1.5f - 1e-3f && onPad < 1.51f);
+	const float onTerrain = lowest(nullptr); // through the pad, bouncing on the terrain
+	CHECK(onTerrain >= -1e-3f && onTerrain < 1.0f);
+}
+
 // RendDX9's collector (0x10130bd0) culls on the particle's alpha (+0x2c:
 // its alpha intensity, +0x58, by the LOD fade); the transparency graph is
 // the vertex shader's and never culls. The gunships' jet hotspot
@@ -1174,6 +1216,40 @@ TEST(Effects_AlphaCullIgnoresTheTransparencyGraph)
 		manager.update(1 / 30.0f);
 	}
 	CHECK(sprites(manager).empty());
+}
+
+// A sprite system of particleShaderType 0 rolls its particles' intensity
+// once, rand() % 3600 / 3600 (RendDX9 0x1013f6a0 +0x230, read at birth by
+// 0x1013fec1): each system's sprites share one colour scale below 1, and
+// systems differ.
+TEST(Effects_SpriteSystemsRollTheirIntensity)
+{
+	world::ObjectTemplateManager templates;
+	world::ObjectTemplate* puff = addPuff(templates);
+	puff->settings()["color1"] = "0.5/0.5/0.5";
+	puff->settings()["color2"] = "0.5/0.5/0.5";
+	puff->settings()["emitSpeed"] = "0";
+	effects::EffectManager manager(templates);
+	for (uint32_t i = 0; i < 4; ++i) {
+		manager.setAnchor(10 + i, {static_cast<float>(i) * 100.0f, 0, 0}, {});
+		CHECK(manager.spawnAttached("e_puff", 10 + i, {}, {}, effects::EffectManager::View::Any, 1));
+	}
+	for (int i = 0; i < 6; ++i) {
+		manager.update(1 / 30.0f);
+	}
+	float scale[4] = {-1, -1, -1, -1};
+	for (const auto& s : sprites(manager)) {
+		const int system = static_cast<int>(std::lround(s.position.x / 100.0f));
+		CHECK(system >= 0 && system < 4);
+		const float c = s.color[0] / 0.5f;
+		CHECK(c >= 0 && c < 1);
+		if (scale[system] < 0) {
+			scale[system] = c;
+		}
+		CHECK(std::fabs(c - scale[system]) < 1e-5f); // one roll per system
+	}
+	CHECK(scale[0] >= 0 && scale[1] >= 0 && scale[2] >= 0 && scale[3] >= 0);
+	CHECK(scale[0] != scale[1] || scale[1] != scale[2] || scale[2] != scale[3]);
 }
 
 // An emit time of 0 isn't run down (RendDX9 0x10140590): an attached

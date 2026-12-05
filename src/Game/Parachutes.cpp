@@ -459,16 +459,10 @@ void GameWorld::parachuteCollision(uint32_t self, uint32_t other, const physics:
 			return;
 		}
 	}
-	if (pod) {
-		pod->landingNormal = other ? normal : physics::Vec3 {0, 1, 0};
-		const Body* surface = other ? findBody(other) : nullptr;
-		pod->landingSurfaceVelocity = surface ? surface->body.velocity : physics::Vec3 {};
-		pod->landingOnTitan = other != 0 && titanByObject(other) != nullptr;
-	}
 	*landing = kLandingTime;
 }
 
-void GameWorld::leaveParachute(Player& player, Parachute& chute)
+void GameWorld::leaveParachute(Player& player, Parachute& chute, bool landed)
 {
 	chute.player = -1;
 	Body* body = findBody(chute.object);
@@ -504,7 +498,11 @@ void GameWorld::leaveParachute(Player& player, Parachute& chute)
 		return;
 	}
 	// setSoldierExitLocation (0.044/-1.607/0.261 under the canopy), on the
-	// ground at least; his velocity the parachute's (0x005cff90).
+	// ground at least. His velocity: the parachute's, as the occupant exit
+	// (0x005cfd70) gives it, unless he landed. The landing timer's exit goes
+	// through the game's slot 0xac (0x004a96a0), which resets the soldier
+	// once the occupant exit returns (0x0057bb40 -> 0x006c6080) and so
+	// leaves him at rest, as a pod's rider (GameWorld::stepPods).
 	const world::Object* object = m_objects.find(chute.object);
 	physics::Vec3 exit {0, -1.6f, 0};
 	if (const world::ObjectTemplate* t = object ? object->objectTemplate() : nullptr) {
@@ -526,7 +524,7 @@ void GameWorld::leaveParachute(Player& player, Parachute& chute)
 	}
 	at.y += 1.0f;
 	player.body.position = at;
-	player.body.velocity = body->body.velocity;
+	player.body.velocity = landed ? physics::Vec3 {} : body->body.velocity;
 	player.body.yawDegrees = body->body.rotation.yawPitchRoll().x;
 	if (soldier) {
 		soldier->setPosition({at.x, at.y - 1.0f, at.z});
@@ -547,10 +545,12 @@ void GameWorld::stepParachutes(float seconds)
 {
 	for (auto it = m_parachutes.begin(); it != m_parachutes.end();) {
 		Parachute& chute = *it;
-		// The timer event 0x21: gone (put out, out of the collision).
+		// The timer event 0x21: gone (put out, out of the collision), and a
+		// rider who died under it falls (0x005cff90).
 		if (chute.removeIn >= 0) {
 			chute.removeIn -= seconds;
 			if (chute.removeIn <= 0) {
+				throwSeatCorpse(chute.object, chute.velocity);
 				m_objects.remove(chute.object);
 				it = m_parachutes.erase(it);
 				continue;
@@ -602,8 +602,9 @@ void GameWorld::stepParachutes(float seconds)
 			if (chute.landing <= 0) {
 				chute.landing = -1;
 				if (rider) {
-					leaveParachute(*rider, chute);
+					leaveParachute(*rider, chute, true);
 				}
+				chute.velocity = body->body.velocity;
 				putOutOfCollision(chute.object);
 				chute.removeIn = kRemoveDelay;
 			}

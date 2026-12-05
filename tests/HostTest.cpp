@@ -13,6 +13,7 @@
 #include "Main/HudWorld.h"
 #include "Main/Prediction.h"
 #include "Main/RemoteGuns.h"
+#include "Main/SpawnGroupMarkers.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "Physics/MaterialManager.h"
 #include "Net/BitStream.h"
@@ -26,6 +27,7 @@
 #include "World/ObjectTemplateManager.h"
 #include "World/TemplateFiles.h"
 #include "World/WorldConsole.h"
+#include "TitanLevel.h"
 
 #include <algorithm>
 #include <chrono>
@@ -35,9 +37,11 @@
 #include <fstream>
 #include <sstream>
 #include <cmath>
+#include <limits>
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <thread>
 #include <tuple>
 
@@ -394,6 +398,10 @@ TEST(NetHost_HostedGameJoin)
 TEST(NetHost_JoinedHudStateAndRequests)
 {
 	dice::hfe::world::ObjectTemplateManager templates;
+	templates.registerType(1, "SupplyObject");
+	auto* targetTemplate = templates.create("SupplyObject", "order_target");
+	targetTemplate->settings()["sharedStorageSize"] = "500";
+	targetTemplate->settings()["networkableInfo"] = "BasicInfo";
 	dice::hfe::world::ObjectManager objects;
 	dice::hfe::game::GameWorld round(templates, objects);
 	dice::hfe::game::GameLogic logic;
@@ -471,6 +479,50 @@ TEST(NetHost_JoinedHudStateAndRequests)
 	CHECK(pumpUntil(step, [&] { return client.world().squadRequests(1).size() == 1; }));
 	round.removeSquadRequest(1, 1, 3);
 	CHECK(pumpUntil(step, [&] { return client.world().squadRequests(1).empty(); }));
+	// The leader's Request event of kind 1 (0x00512100): in a mode the AI answers (co-op) it reaches the AI as an event
+	// for his squad; in conquest nothing follows.
+	round.setAiRunning(true);
+	round.setGameMode("gpm_coop");
+	client.squadRequest(1);
+	std::vector<std::pair<int, int>> asked;
+	CHECK(pumpUntil(step, [&] {
+		for (const auto& a : round.takeNewOrderRequests()) {
+			asked.push_back(a);
+		}
+		return !asked.empty();
+	}));
+	CHECK(asked[0] == std::make_pair(1, 1));
+	round.setGameMode("gpm_cq");
+	for (int i = 0; i < 30; ++i) {
+		step();
+	}
+	round.takeNewOrderRequests();
+	client.squadRequest(1);
+	for (int i = 0; i < 60; ++i) {
+		step();
+	}
+	CHECK(round.takeNewOrderRequests().empty());
+	// A leader's order on an object (the record's object bit and ghost, no point): the host keeps the object and the
+	// object's position, and sends the ghost back to everyone.
+	{
+		dice::hfe::world::Object* target = objects.create(targetTemplate, {40, 0, 50});
+		CHECK(target != nullptr);
+		const uint32_t targetId = target ? target->id() : 0;
+		CHECK(pumpUntil(step, [&] { return hosted.ghostOfObject(targetId) != 0; }));
+		const uint16_t ghost = hosted.ghostOfObject(targetId);
+		CHECK(ghost != 0);
+		if (ghost != 0) {
+			client.issueOrder(0, 1, 5, {0, 0, 0}, ghost);
+			CHECK(pumpUntil(step, [&] {
+				const auto* o = round.squadLeaderOrder(1, 1);
+				return o && o->object == targetId && std::fabs(o->position.x - 40) < 0.01f;
+			}));
+			CHECK(pumpUntil(step, [&] {
+				const net::RemoteWorld::SquadOrder* o = client.world().squadOrder(1, 1, 0);
+				return o && o->object == ghost && o->kind == 5;
+			}));
+		}
+	}
 	// The host's own player's votes: its replies come to onVoteReply (here
 	// the bot stands in for the host's player: a kick vote, refused or
 	// started, answers it).
@@ -507,6 +559,17 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 		camera->settings()["height"] = "260";
 		camera->settings()["networkableInfo"] = "GhostAlwaysWithPrediction";
 	}
+	templates.registerType(3, "SimpleObject");
+	templates.registerType(4, "RemoteControlledObject");
+	templates.registerType(5, "GenericFireArm");
+	auto* station = templates.create("SimpleObject", "emp_station");
+	auto* control = templates.create("RemoteControlledObject", "emp_control");
+	control->settings()["rcType"] = "RCOrbitalStrike";
+	control->settings()["minTimeBetweenActivation"] = "5";
+	auto* fireArm = templates.create("GenericFireArm", "emp_firearm");
+	fireArm->settings()["fire.fireLaunchDelay"] = "2";
+	station->children().push_back({control->name(), {}, {}});
+	station->children().push_back({fireArm->name(), {}, {}});
 	dice::hfe::world::ObjectManager objects;
 	dice::hfe::game::GameWorld round(templates, objects);
 	dice::hfe::game::GameLogic logic;
@@ -547,7 +610,7 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 	options.playerName = "Bravo";
 	CHECK(b.connect("127.0.0.1", hosted.gamePort(), options));
 	std::vector<net::GameEvent> heardA, heardB;
-	std::vector<net::PostRemoteInfo> messagesA;
+	std::vector<net::PostRemoteInfo> messagesA, messagesB;
 	const auto step = [&] {
 		a.update();
 		b.update();
@@ -561,6 +624,9 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 		}
 		for (const net::PostRemoteInfo& m : a.world().takeMessages()) {
 			messagesA.push_back(m);
+		}
+		for (const net::PostRemoteInfo& m : b.world().takeMessages()) {
+			messagesB.push_back(m);
 		}
 	};
 	CHECK(pumpUntil(step, [&] {
@@ -678,6 +744,38 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 	CHECK(pumpUntil(step, [&] { return tools.size() == 2; }));
 	CHECK(tools.size() == 2 && !std::get<2>(tools[1]));
 
+	// A refusal goes to the requesting commander alone and must produce a
+	// reply too, without scheduling or starting a strike timer.
+	const auto strikeStatuses = [](const std::vector<net::PostRemoteInfo>& messages) {
+		std::vector<net::CommanderStrikeStatus> statuses;
+		for (const auto& message : messages) {
+			if (net::CommanderStrikeStatus status; net::parseCommanderStrikeStatus(message, status)) {
+				statuses.push_back(status);
+			}
+		}
+		return statuses;
+	};
+	a.commanderTool(net::CommanderToolUse::OrbitalStrike, 75, -25);
+	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesA).size() == 1; }));
+	const auto refused = strikeStatuses(messagesA);
+	CHECK(refused.size() == 1 && refused[0].tool == net::CommanderToolUse::OrbitalStrike && !refused[0].accepted);
+	CHECK(round.strikes().empty());
+	objects.create(station, {0, 0, 0})->setTeam(team);
+	for (int i = 0; i < 35; ++i) {
+		step();
+	}
+	b.commanderTool(net::CommanderToolUse::OrbitalStrike, -100, -100);
+	a.commanderTool(net::CommanderToolUse::OrbitalStrike, 75, -25);
+	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesA).size() == 2; }));
+	const auto replies = strikeStatuses(messagesA);
+	CHECK(replies.size() == 2 && replies[1].accepted && replies[1].target.x == 75 && replies[1].target.z == -25);
+	// A strike taken goes to the whole team (0x005a0980): B, A's teammate, gets the accepted status; refusals only A.
+	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesB).size() == 1; }) && strikeStatuses(messagesB)[0].accepted);
+	CHECK(round.strikes().size() == 1);
+	using Ability = dice::hfe::game::GameWorld::CommanderAbility;
+	CHECK(round.abilityState(team, Ability::OrbitalStrike).timeUntilReady > 0);
+	CHECK(round.abilityState(team, Ability::OrbitalStrike).timeUntilReady <= 5);
+
 	// B makes squad 1 by naming it and invites a bot: the invite only marks
 	// the bot's mask (0x004c3190; no AI path answers it), so he stays out
 	// until he joins; then B removes him (LeaveSquad with the member).
@@ -707,10 +805,44 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 		const net::RemoteWorld::SquadOrder* o = b.world().squadOrder(team, 1, 1);
 		return round.squadOrder(team, 1) && o && o->kind == 6 && std::abs(o->point.z - 60) < 0.01f && !o->accepted;
 	}));
+	// The squad's leader hears 2/0x1a with the squad (0x004c5530's member loop).
+	const auto orderNotices = [&](const std::vector<net::PostRemoteInfo>& heard) {
+		return std::count_if(heard.begin(), heard.end(), [](const net::PostRemoteInfo& m) {
+			return m.category == 2 && m.id == 0x1a && m.payloadInt(0) == 1;
+		});
+	};
+	CHECK(pumpUntil(step, [&] { return orderNotices(messagesB) == 1; }));
+	// The commander hears 2/0x1b with the squad (0x004c5530's order sent).
+	CHECK(pumpUntil(step, [&] {
+		return std::any_of(messagesA.begin(), messagesA.end(), [](const net::PostRemoteInfo& m) {
+			return m.category == 2 && m.id == 0x1b && m.payloadInt(0) == 1;
+		});
+	}));
+	const uint32_t firstSerial = b.world().squadOrder(team, 1, 1)->serial;
 	b.answerOrder(1, 6, true);
 	CHECK(pumpUntil(step, [&] {
 		const net::RemoteWorld::SquadOrder* o = a.world().squadOrder(team, 1, 1);
 		return round.squadOrder(team, 1) && round.squadOrder(team, 1)->accepted && o && o->accepted;
+	}));
+	// An identical order issued again is a new one (retail sends it again):
+	// the answer is gone, the notice comes again.
+	a.issueOrder(1, 1, 6, {50, 0, 60});
+	CHECK(pumpUntil(step, [&] {
+		const net::RemoteWorld::SquadOrder* o = b.world().squadOrder(team, 1, 1);
+		return orderNotices(messagesB) == 2 && o && o->serial != firstSerial && !o->accepted;
+	}));
+	// The host relays a leader's Request to the commander as 2/0x19 (squad, -, state): B asks for
+	// orders (1), A's map node holds the state.
+	b.squadRequest(1);
+	CHECK(pumpUntil(step, [&] { return a.world().squadOrderState(1) == 1; }));
+	// A client leader's yes (0x0079d6e0 case 2): his own order to the squad
+	// (store 0), then the commander's cleared (SetAcceptOrder 0): here and there.
+	b.issueOrder(0, 1, 6, {50, 0, 60});
+	b.answerOrder(1, 6, false);
+	CHECK(pumpUntil(step, [&] {
+		const net::RemoteWorld::SquadOrder* o = a.world().squadOrder(team, 1, 0);
+		return round.squadLeaderOrder(team, 1) && !round.squadOrder(team, 1) && o && o->kind == 6
+			&& !a.world().squadOrder(team, 1, 1);
 	}));
 	b.issueOrder(0, 1, 4, {-20, 0, 5});
 	CHECK(pumpUntil(step, [&] {
@@ -799,6 +931,114 @@ float distance(const net::Vec3f& a, const dice::hfe::physics::Vec3& b)
 
 } // namespace
 
+// CP groups use compact spawn-manager ids on the wire (the 6/6 key), while
+// using the group's own networkable position even when no carrying CP ghost is present.
+TEST(NetHost_ControlPointSpawnGroupsUseCompactIdsAndMapBytes)
+{
+	HostRange range;
+	dice::hfe::world::ObjectManager objects;
+	auto* spawn = range.templates.find("sp");
+	CHECK(spawn != nullptr);
+	std::map<int, dice::hfe::physics::Vec3> spawnAt;
+	std::map<int, dice::hfe::physics::Vec3> groupAt;
+	dice::hfe::physics::Vec3 second905;
+	for (int i = 0; i < 7; ++i) {
+		const int cpId = 901 + i;
+		const float x = -300.0f + 100.0f * i;
+		const float z = 250.0f - 50.0f * i;
+		auto* cp = range.templates.create("ControlPoint", "suez_cp_" + std::to_string(cpId));
+		cp->settings()["controlPointId"] = std::to_string(cpId);
+		cp->settings()["team"] = "2";
+		cp->settings()["unableToChangeTeam"] = "1";
+		objects.create(cp, {x, 0, z});
+		objects.create(spawn, {x + 3.0f, 0, z + 5.0f})->setControlPointId(cpId);
+		spawnAt[cpId] = {x + 3.0f, 0, z + 5.0f};
+		groupAt[cpId] = spawnAt[cpId];
+		if (cpId == 905) {
+			second905 = {x + 7.0f, 0, z + 9.0f};
+			objects.create(spawn, {second905.x, second905.y, second905.z})->setControlPointId(cpId);
+			groupAt[cpId] = {x + 5.0f, 0, z + 7.0f};
+		}
+	}
+	dice::hfe::game::GameWorld round(range.templates, objects);
+	dice::hfe::physics::Ground ground;
+	ground.height = [](float, float) { return 0.0f; };
+	ground.heightAndNormal = [](float, float, dice::hfe::physics::Vec3& normal) {
+		normal = {0, 1, 0};
+		return 0.0f;
+	};
+	round.enablePhysics(range.files, range.collisionTemplates, ground);
+	round.startRound();
+	range.logic.startRound();
+	host::HostSetup setup;
+	setup.level = "Suez_Canal";
+	setup.gameMode = "gpm_ti";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	hosted.setTerrainExtent(-512.0f, -512.0f, 1024.0f);
+	CHECK(hosted.start());
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "CP group joiner";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	const auto step = [&] {
+		client.update();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	client.world().setTerrainBounds(-512.0f, -512.0f, 1024.0f, 1024.0f);
+	CHECK(client.world().spawnGroups().size() == 7);
+	std::map<uint16_t, uint32_t> ghostObjects;
+	host::RemoteHudWorld remoteHud(client.world(), round, ghostObjects);
+	CHECK(remoteHud.spawnablePoints(2).size() == 7);
+	const auto remoteGroups = remoteHud.spawnGroups();
+	const auto available = round.spawnableGroups(2);
+	for (const auto& entry : spawnAt) {
+		const int cpId = entry.first;
+		const auto local = std::find_if(available.begin(), available.end(),
+			[cpId](const auto& group) { return group.controlPoint == cpId; });
+		CHECK(local != available.end());
+		if (local == available.end()) continue;
+		const auto remote = client.world().spawnGroups().find(local->id);
+		CHECK(remote != client.world().spawnGroups().end());
+		if (remote == client.world().spawnGroups().end()) continue;
+		const auto mapped = std::find_if(remoteGroups.begin(), remoteGroups.end(), [id = local->id](const auto& group) {
+			return group.id == id;
+		});
+		CHECK(mapped != remoteGroups.end());
+		if (mapped != remoteGroups.end()) {
+			const float decodedX = -512.0f + remote->second.mapX / 255.0f * 1024.0f;
+			const float decodedZ = -512.0f + remote->second.mapZ / 255.0f * 1024.0f;
+			CHECK(mapped->team == 2 && std::abs(mapped->x - decodedX) < 0.01f
+				&& std::abs(mapped->z - decodedZ) < 0.01f);
+		}
+		const auto expectedGroupAt = groupAt.at(cpId);
+		CHECK(remote->second.mapX == std::clamp(static_cast<int>((expectedGroupAt.x + 512.0f) / 1024.0f * 255), 0, 255));
+		CHECK(remote->second.mapZ == std::clamp(static_cast<int>((expectedGroupAt.z + 512.0f) / 1024.0f * 255), 0, 255));
+		CHECK(remote->second.netId == net::spawnGroupNetId(local->id));
+	}
+	const int me = client.world().localPlayer();
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	client.selectTeam(2);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
+	const auto availableToPlayer = round.spawnableGroups(2, me);
+	const auto target = std::find_if(availableToPlayer.begin(), availableToPlayer.end(),
+		[](const auto& group) { return group.controlPoint == 905; });
+	CHECK(target != availableToPlayer.end());
+	if (target != availableToPlayer.end()) {
+		client.selectSpawnGroup(target->id);
+		CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }));
+		if (info.alive) {
+			const net::Vec3f landed {info.position.x, info.position.y, info.position.z};
+			CHECK(std::min(distance(landed, spawnAt.at(905)), distance(landed, second905)) < 4.0f);
+		}
+	}
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
+}
+
 // PlayerHealth on the local game's HUD (0x007a0f80): the soldier's hit
 // points over its maxHitPoints, not a constant full bar.
 TEST(Host_LocalHudHealthIsTheSoldiers)
@@ -830,6 +1070,101 @@ TEST(NetHost_PredictionFeelIsBeforeTheStep)
 	CHECK(up.getUp == 0 && up.onGround);
 	CHECK(prediction.control().getUpTime() > 0);
 	CHECK(prediction.step(net::PlayerMove {}).getUp > 0);
+}
+
+// A record's angles are raw floats: a misread one's NaN is left out, so the
+// look (the view's pitch, the moves sent from it) holds and the next good
+// record is taken.
+TEST(NetHost_PredictionLeavesOutARecordsNonFiniteAngles)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState level;
+	level.mask = 0x10 | 2;
+	level.aimPitch = 4;
+	level.yaw = 30;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, level, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 4.0f) < 1e-3f);
+	net::NetworkableState bad = level;
+	bad.aimPitch = std::numeric_limits<float>::quiet_NaN();
+	bad.yaw = std::numeric_limits<float>::infinity();
+	prediction.reconcile(0, bad, {0, 0, 0});
+	CHECK(std::isfinite(prediction.aimPitch()) && std::isfinite(prediction.lookYaw()));
+	net::NetworkableState good = level;
+	good.aimPitch = 6;
+	prediction.reconcile(0, good, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 6.0f) < 1e-3f);
+}
+
+// Our recoil rides on the moves the server hasn't answered: 0x0058a6d0
+// adds the firearm's kick to +0x270 on whichever machine steps the soldier,
+// the client's replay (0x004b5000) too. A record's pitch holds the server's
+// own kicks for the moves it took, so only the later moves' are added again
+// (the view's climb at once, not twice once the server answers).
+TEST(NetHost_PredictionCarriesOurRecoilUntilTheRecord)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState level;
+	level.mask = 0x10;
+	level.aimPitch = 0;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, level, {0, 0, 0});
+	net::PlayerInput up;
+	up.set(net::kPIMouseLookY, -0.2f); // the mouse up 1 degree a move
+	prediction.step(up.toMove(1), 2.0f);
+	prediction.step(up.toMove(2), 1.5f);
+	prediction.step(up.toMove(3), 0.5f);
+	CHECK(std::fabs(prediction.aimPitch() - 7.0f) < 1e-3f); // 3 of mouse, 4 of kick
+	net::NetworkableState server = level;
+	server.aimPitch = 5.4f; // moves 1 and 2: 2 of mouse, the server's 3.4 of kick
+	prediction.reconcile(2, server, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 6.9f) < 1e-3f); // move 3's mouse and kick on top
+	server.aimPitch = 7.1f;
+	prediction.reconcile(3, server, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 7.1f) < 1e-3f);
+	// The soldier's limit (0x005890a0).
+	prediction.step(up.toMove(4), 100.0f);
+	CHECK(prediction.aimPitch() == dice::hfe::game::kSoldierLookPitchLimit);
+}
+
+// The left-right kick rides on the moves too: 0x0058a6d0 adds 0x00586140's
+// (the firearm's vt+0x120) to the turn after the zoom's look scale, so
+// standing it twists the look (+0x278) within the 40 degrees and past them
+// the body turns, as a mouse turn does. The up kick and the mouse's change
+// go on +0x270 in one sum that 0x005890a0 clamps once: a kick down from
+// the top takes off the sum, not the limit.
+TEST(NetHost_PredictionCarriesOurTurnKickAndClampsThePitchOnce)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState ahead;
+	ahead.mask = 0x2 | 0x4 | 0x8 | 0x10;
+	ahead.yaw = 10;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, ahead, {0, 0, 0});
+	const net::PlayerInput still;
+	prediction.step(still.toMove(1), 0, 2.0f);
+	prediction.step(still.toMove(2), 0, 1.5f);
+	prediction.step(still.toMove(3), 0, 0.5f);
+	CHECK(std::fabs(prediction.control().twist() - 4.0f) < 1e-3f); // the look's twist, the body stays
+	CHECK(std::fabs(prediction.yaw() - 10.0f) < 1e-3f);
+	CHECK(std::fabs(prediction.lookYaw() - 14.0f) < 1e-3f);
+	net::NetworkableState server = ahead;
+	server.pitch = 3.4f; // the twist after moves 1 and 2, the server's own kicks in it
+	prediction.reconcile(2, server, {0, 0, 0});
+	CHECK(std::fabs(prediction.control().twist() - 3.9f) < 1e-3f); // move 3's kick on top
+	// Past the twist's limit the body takes the turn (as the mouse's).
+	prediction.step(still.toMove(4), 0, 50.0f);
+	CHECK(prediction.control().twist() == 40.0f);
+	CHECK(prediction.yaw() > 10.0f + 50.0f);
+
+	// The single clamp: at 84 degrees, the mouse 2 up and the kick 3 down.
+	server.mask = 0x10;
+	server.aimPitch = 84;
+	prediction.reconcile(4, server, {0, 0, 0});
+	net::PlayerInput up;
+	up.set(net::kPIMouseLookY, -0.4f);
+	prediction.step(up.toMove(5), -3.0f);
+	CHECK(std::fabs(prediction.aimPitch() - 83.0f) < 1e-3f); // not 85 - 3
 }
 
 // A record's health and pose (mask 0x40, 0x20) hold for the moves on top
@@ -1085,6 +1420,7 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	setup.gamePort = 0;
 	setup.queryPort = 0;
 	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	hosted.setTerrainExtent(-512.0f, -512.0f, 1024.0f);
 	CHECK(hosted.start());
 	// The squad's leader, a bot of team 2, walks away from the team's spawn
 	// point (0, 0, 0).
@@ -1097,7 +1433,7 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	options.playerName = "Joiner";
 	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
 	int ticks = 0;
-	bool leaderWalks = true;
+	bool leaderWalks = false;
 	const auto step = [&] {
 		client.update();
 		dice::hfe::game::SoldierInput walk;
@@ -1108,6 +1444,7 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 		++ticks;
 	};
 	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	client.world().setTerrainBounds(-512.0f, -512.0f, 1024.0f, 1024.0f);
 	const int me = client.world().localPlayer();
 	dice::hfe::game::GameWorld::PlayerInfo info;
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.name == "Joiner"; }));
@@ -1127,6 +1464,22 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
 	client.joinSquad(1);
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.squad == 1; }));
+	int group = -1;
+	CHECK(pumpUntil(step, [&] {
+		for (const auto& [id, g] : client.world().spawnGroups()) {
+			group = g.squad == 1 && g.team == 2 ? id : group;
+		}
+		return group >= 0;
+	}));
+	CHECK(pumpUntil(step, [&] { const auto* g = client.world().spawnGroup(group); return g && g->active; }));
+	CHECK(group >= 0xc0 && group <= 0xff);
+	const auto initialMobileGroup = client.world().spawnGroups().find(group);
+	CHECK(initialMobileGroup != client.world().spawnGroups().end());
+	CHECK(initialMobileGroup != client.world().spawnGroups().end()
+		&& initialMobileGroup->second.mapX == 127 && initialMobileGroup->second.mapZ == 127
+		&& initialMobileGroup->second.netId == net::spawnGroupNetId(group)
+		&& initialMobileGroup->second.squad == 1 && initialMobileGroup->second.active);
+	leaderWalks = true;
 	for (int i = 0; i < 30 * 6; ++i) {
 		step();
 	}
@@ -1134,19 +1487,11 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	dice::hfe::game::GameWorld::PlayerInfo lead;
 	CHECK(round.playerInfo(leader, lead) && lead.alive && lead.squadLeader);
 	CHECK(std::hypot(lead.position.x, lead.position.z) > 12);
-	// The squad's group, at the leader's soldier ghost.
-	uint16_t leaderGhost = 0;
-	int group = -1;
-	CHECK(pumpUntil(step, [&] {
-		for (const net::RemotePlayer& p : client.world().playerList()) {
-			leaderGhost = p.name == "Leader" ? p.soldierGhost : leaderGhost;
-		}
-		for (const auto& [id, g] : client.world().spawnGroups()) {
-			group = leaderGhost && g.ghost == leaderGhost && g.team == 2 ? id : group;
-		}
-		return group >= 0;
-	}));
-	CHECK(group >= 0xc0 && group <= 0xff);
+	// The squad's own networkable follows its leader's position.
+	CHECK(client.world().spawnGroup(group) != nullptr);
+	CHECK(client.world().spawnGroup(group)
+		&& distance({client.world().spawnGroup(group)->position.x, client.world().spawnGroup(group)->position.y,
+			client.world().spawnGroup(group)->position.z}, lead.position) < 8);
 	client.selectSpawnGroup(group);
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }));
 	round.playerInfo(leader, lead);
@@ -1166,6 +1511,136 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	client.selectSpawnGroup(-1);
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }));
 	CHECK(ticks - diedAt >= 2 * 30 - 1);
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
+}
+
+// A thrown squad beacon takes over the squad spawn point when its leader
+// dies (0x004c7f10). The member chooses that same group through 6/6 and
+// lands beside the beacon, even though the leader's corpse is elsewhere.
+TEST(NetHost_SquadBeaconGroupMovesAfterLeaderDies)
+{
+	HostRange range;
+	range.templates.registerType(4, "GenericFireArm");
+	range.templates.registerType(5, "GenericProjectile");
+	range.templates.registerType(6, "Kit");
+	auto* beaconWeapon = range.templates.create("GenericFireArm", "test_beacon");
+	beaconWeapon->settings()["itemIndex"] = "8";
+	beaconWeapon->settings()["projectileTemplate"] = "test_spawn_beacon";
+	beaconWeapon->settings()["ammo.magSize"] = "1";
+	range.templates.create("GenericProjectile", "test_spawn_beacon")->settings()["armor.holdsSlBeacon"] = "1";
+	auto* kit = range.templates.create("Kit", "test_beacon_kit");
+	kit->children().push_back({"test_beacon", {}, {}});
+	auto& round = *range.round;
+	round.autoRespawn = false;
+	round.setManDownTime(0);
+	round.setSpawnTime(0);
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	hosted.setTerrainExtent(-512.0f, -512.0f, 1024.0f);
+	CHECK(hosted.start());
+	const int leader = round.addPlayer("Leader", 2, true);
+	CHECK(round.joinSquad(leader, 1));
+	round.setKit(leader, "test_beacon_kit", "us_light_soldier");
+	CHECK(round.spawnSoldier(leader));
+	dice::hfe::game::GameWorld::PlayerInfo lead;
+	CHECK(round.playerInfo(leader, lead));
+	round.setSoldierPosition(lead.soldier, {100, 0, 100});
+
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Beacon member";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	client.world().setTerrainBounds(-512.0f, -512.0f, 1024.0f, 1024.0f);
+	const auto step = [&] {
+		client.update();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int member = client.world().localPlayer();
+	dice::hfe::game::GameWorld::PlayerInfo mate;
+	client.selectTeam(2);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(member, mate) && mate.team == 2; }));
+	client.joinSquad(1);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(member, mate) && mate.squad == 1; }));
+
+	dice::hfe::game::SoldierInput input;
+	input.selectItem = 8;
+	round.setInput(leader, input);
+	step();
+	round.setInput(leader, {});
+	step();
+	input = {};
+	input.fire = true;
+	round.setInput(leader, input);
+	step();
+	round.setInput(leader, {});
+	step();
+	const uint32_t beaconId = round.squadBeacon(2, 1);
+	CHECK(beaconId != 0);
+	const dice::hfe::world::Object* beacon = round.objects().find(beaconId);
+	CHECK(beacon != nullptr);
+	if (!beacon) {
+		client.disconnect();
+		return;
+	}
+	const auto beaconWorldPosition = beacon->position();
+	const dice::hfe::physics::Vec3 beaconPosition {
+		beaconWorldPosition.x, beaconWorldPosition.y, beaconWorldPosition.z};
+	// Move the leader far enough that a successful landing cannot be mistaken
+	// for a spawn on the leader.
+	round.setSoldierPosition(lead.soldier, {300, 0, 300});
+	CHECK(pumpUntil(step, [&] {
+		for (const auto& [id, group] : client.world().spawnGroups()) {
+			if (id >= 0xc0 && group.team == 2 && group.squad == 1 && group.active) return true;
+		}
+		return false;
+	}));
+	int squadGroup = -1;
+	for (const auto& [id, group] : client.world().spawnGroups()) {
+		if (id >= 0xc0 && group.team == 2 && group.squad == 1) squadGroup = id;
+	}
+	CHECK(squadGroup >= 0xc0);
+	const net::SpawnGroupInfo* initialGroup = client.world().spawnGroup(squadGroup);
+	CHECK(initialGroup != nullptr);
+	if (initialGroup) {
+		CHECK(initialGroup->netId == static_cast<uint16_t>(0x202 + squadGroup - 0x80));
+		CHECK(initialGroup->active && initialGroup->squad == 1);
+	}
+	round.suicide(lead.soldier);
+	CHECK(pumpUntil(step, [&] {
+		return round.playerInfo(leader, lead) && !lead.alive;
+	}));
+	// F2 replicates the moving group's own position and state. Its map bytes
+	// and decoded position should point to the beacon after the leader dies.
+	const auto expectedByte = [](float coordinate) {
+		return std::clamp(static_cast<int>((coordinate + 512.0f) / 1024.0f * 255), 0, 255);
+	};
+	CHECK(pumpUntil(step, [&] {
+		const net::SpawnGroupInfo* group = client.world().spawnGroup(squadGroup);
+		return group && group->mapX == expectedByte(beaconPosition.x)
+			&& group->mapZ == expectedByte(beaconPosition.z)
+			&& std::abs(group->position.x - (-512.0f + group->mapX / 255.0f * 1024.0f)) < 0.01f
+			&& std::abs(group->position.z - (-512.0f + group->mapZ / 255.0f * 1024.0f)) < 0.01f
+			&& group->squad == 1 && group->active;
+	}));
+	const net::SpawnGroupInfo* beaconGroup = client.world().spawnGroup(squadGroup);
+	CHECK(beaconGroup != nullptr);
+	if (beaconGroup) {
+		CHECK(beaconGroup->netId == static_cast<uint16_t>(0x202 + squadGroup - 0x80));
+		CHECK(distance(beaconGroup->position, beaconPosition) < 5.0f);
+	}
+	client.selectSpawnGroup(squadGroup);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(member, mate) && mate.alive; }));
+	if (mate.alive) {
+		CHECK(distance({mate.position.x, mate.position.y, mate.position.z}, beaconPosition) < 10.0f);
+		CHECK(distance({mate.position.x, mate.position.y, mate.position.z}, lead.position) > 100.0f);
+	}
 	client.disconnect();
 	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
 }
@@ -1213,14 +1688,10 @@ TEST(NetHost_RejectedSpawnGroupDropsTheRequest)
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
 	client.joinSquad(1);
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.squad == 1; }));
-	uint16_t leaderGhost = 0;
 	int group = -1;
 	CHECK(pumpUntil(step, [&] {
-		for (const net::RemotePlayer& p : client.world().playerList()) {
-			leaderGhost = p.name == "Leader" ? p.soldierGhost : leaderGhost;
-		}
 		for (const auto& [id, g] : client.world().spawnGroups()) {
-			group = leaderGhost && g.ghost == leaderGhost && g.team == 2 ? id : group;
+			group = g.squad == 1 && g.team == 2 ? id : group;
 		}
 		return group >= 0;
 	}));
@@ -1230,12 +1701,187 @@ TEST(NetHost_RejectedSpawnGroupDropsTheRequest)
 	round.setHitPoints(lead.soldier, 0);
 	CHECK(round.playerInfo(leader, lead) && !lead.alive);
 	client.selectSpawnGroup(group);
-	CHECK(pumpUntil(step, [&] { return cleared == 1; })); // 6/6 back: the group is gone
+	CHECK(pumpUntil(step, [&] { return cleared == 1; })); // 6/6 back: the group is unavailable
+	CHECK(pumpUntil(step, [&] {
+		const auto* inactive = client.world().spawnGroup(group);
+		return inactive && !inactive->active;
+	})); // inactive groups keep their marker and identity
 	CHECK(round.playerInfo(me, info) && !info.alive);
 	// Back, the leader isn't spawned on: the request went with the group.
 	CHECK(round.spawnSoldier(leader));
 	for (int i = 0; i < 60; ++i) step();
 	CHECK(round.playerInfo(me, info) && !info.alive && cleared == 1);
+	// -1 is not a rejected pick: it asks the host for a random team spawn.
+	// The joined UI must therefore suppress it when an explicit marker fails
+	// to resolve, as covered by DeploymentScreen_UnmatchedJoinedPickStaysOpen.
+	client.selectSpawnGroup(-1);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }));
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
+}
+
+// A CP group removed from the client's received state is a genuinely stale
+// compact ID. Unlike an inactive squad group, it no longer exists in the map.
+TEST(NetHost_RemovedControlPointSpawnGroupDropsTheRequest)
+{
+	HostRange range;
+	dice::hfe::game::GameWorld& round = *range.round;
+	round.autoRespawn = false;
+	round.setManDownTime(0);
+	round.setSpawnTime(0);
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Removed group joiner";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	int rejected = 0;
+	client.onEvent = [&rejected](const net::GameEvent& e) {
+		net::PostRemoteInfo post;
+		rejected += net::parsePostRemote(e, post) && post.category == net::kMsgNetworkCategory
+			&& post.id == net::kNeSelectSpawnGroup;
+	};
+	const auto step = [&] {
+		client.update();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int me = client.world().localPlayer();
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	client.selectTeam(2);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
+	int staleGroup = -1;
+	CHECK(pumpUntil(step, [&] {
+		for (const auto& [id, group] : client.world().spawnGroups()) {
+			if (id < 0xc0 && group.team == 2) staleGroup = id;
+		}
+		return staleGroup >= 0;
+	}));
+	CHECK(client.world().spawnGroup(staleGroup) != nullptr);
+
+	// A neutral CP is not held by either playable team, so the host removes
+	// its compact group instead of retaining an inactive marker.
+	round.setControlPointTeam(2, 0);
+	CHECK(pumpUntil(step, [&] { return client.world().spawnGroup(staleGroup) == nullptr; }));
+	client.selectSpawnGroup(staleGroup);
+	CHECK(pumpUntil(step, [&] { return rejected == 1; }));
+	for (int i = 0; i < 60; ++i) step();
+	CHECK(round.playerInfo(me, info) && !info.alive);
+	CHECK(client.world().spawnGroup(staleGroup) == nullptr);
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
+}
+
+TEST(NetHost_TitanMobileSpawnGroupsAndInteriorSelection)
+{
+	using namespace dice::hfe;
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	titantest::TitanLevel level(gameDir, "Suez_Canal", 48);
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	game::GameLogic logic;
+	logic.startRound();
+	level.world->setSpawnTime(0);
+	level.world->autoRespawn = false;
+	host::HostSetup setup;
+	setup.level = "Suez_Canal";
+	setup.gameMode = "gpm_ti";
+	setup.gamePort = setup.queryPort = 0;
+	host::HostedGame hosted(*level.world, logic, level.templates, setup);
+	hosted.setTerrainExtent(-1024.0f, -1024.0f, 2048.0f);
+	CHECK(hosted.start());
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Titan deploy";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	const auto step = [&] {
+		client.update();
+		hosted.tick();
+		level.world->tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	client.world().setTerrainBounds(-1024.0f, -1024.0f, 2048.0f, 2048.0f);
+	const int player = client.world().localPlayer();
+	client.selectTeam(1);
+	game::GameWorld::PlayerInfo info;
+	CHECK(pumpUntil(step, [&] { return level.world->playerInfo(player, info) && info.team == 1; }));
+	std::map<uint32_t, int> titanGroups;
+	CHECK(pumpUntil(step, [&] {
+		titanGroups.clear();
+		for (const auto& titan : level.world->titans()) {
+			if (titan.team != 1 && titan.team != 2) continue;
+			const auto localGroups = level.world->spawnGroups(titan.team);
+			const auto local = std::find_if(localGroups.begin(), localGroups.end(), [&](const auto& entry) {
+				return entry.mobileObject == titan.object;
+			});
+			if (local == localGroups.end()) continue;
+			for (const auto& [id, group] : client.world().spawnGroups()) {
+				const float dx = group.position.x - local->position.x;
+				const float dz = group.position.z - local->position.z;
+				if (id >= 0xc0 && group.team == titan.team && group.squad < 0 && dx * dx + dz * dz < 100.0f) {
+					titanGroups[titan.object] = id;
+				}
+			}
+		}
+		return titanGroups.size() == 2;
+	}));
+	CHECK(titanGroups.size() == 2);
+	std::set<int> allocatedTitanGroups;
+	for (const auto& [object, group] : titanGroups) {
+		(void)object;
+		CHECK(group >= 0xc0 && group <= 0xff);
+		CHECK(allocatedTitanGroups.insert(group).second);
+	}
+	const auto titans = level.world->titans();
+	for (const auto& titan : titans) {
+		const auto selectedGroup = titanGroups.find(titan.object);
+		if (selectedGroup == titanGroups.end()) continue;
+		const auto networkGroup = client.world().spawnGroups().find(selectedGroup->second);
+		CHECK(networkGroup != client.world().spawnGroups().end());
+		if (networkGroup != client.world().spawnGroups().end()) {
+			const auto localGroups = level.world->spawnGroups(titan.team);
+			const auto local = std::find_if(localGroups.begin(), localGroups.end(), [&](const auto& entry) {
+				return entry.mobileObject == titan.object;
+			});
+			CHECK(local != localGroups.end());
+			if (local != localGroups.end()) {
+				const int expectedX = std::clamp(static_cast<int>((local->position.x + 1024.0f) / 2048.0f * 255), 0, 255);
+				const int expectedZ = std::clamp(static_cast<int>((local->position.z + 1024.0f) / 2048.0f * 255), 0, 255);
+				CHECK(networkGroup->second.mapX == expectedX && networkGroup->second.mapZ == expectedZ);
+			}
+		}
+	}
+	const auto pac = std::find_if(titans.begin(), titans.end(), [](const auto& titan) { return titan.team == 1; });
+	CHECK(pac != titans.end() && titanGroups.count(pac->object));
+	if (pac != titans.end() && titanGroups.count(pac->object)) {
+		const auto interiors = level.world->titanSpawnPoints(1);
+		for (int i = 0; i < 6; ++i) {
+			client.selectSpawnGroup(titanGroups[pac->object]);
+			CHECK(pumpUntil(step, [&] { return level.world->playerInfo(player, info) && info.alive; }));
+			CHECK(level.world->spawnTitan(player) == pac->object);
+			float nearest = std::numeric_limits<float>::max();
+			for (uint32_t point : interiors) {
+				const world::Object* spawn = level.objects.find(point);
+				if (spawn) {
+					const physics::Vec3 at {spawn->position().x, spawn->position().y, spawn->position().z};
+					nearest = std::min(nearest, std::sqrt(physics::lengthSquared(info.position - at)));
+				}
+			}
+			CHECK(nearest < 2.0f);
+			if (i != 5) {
+				client.suicide();
+				CHECK(pumpUntil(step, [&] { return level.world->playerInfo(player, info) && !info.alive; }));
+			}
+		}
+	}
 	client.disconnect();
 	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
 }
@@ -3495,13 +4141,23 @@ TEST(Host_StrikeFireEventAndRemoteStrikes)
 	client::RemoteStrikes rounds;
 	rounds.fired(templates, 7, *asset, 120.5f, -64, 500);
 	std::vector<client::RemoteStrikes::Round> due = rounds.step(1 / 30.0f);
-	CHECK(due.size() == 1 && due[0].asset == 7 && due[0].fireArm == "test_strike_arm" && due[0].at.y == 500
+	CHECK(due.size() == 2 && due[0].asset == 7 && due[0].fireArm == "test_strike_arm" && due[0].at.y == 500
 		&& due[0].at.x == 120.5f && due[0].at.z == -64);
 	int later = 0;
 	for (int i = 0; i < 30 * 3; ++i) {
 		later += static_cast<int>(rounds.step(1 / 30.0f).size());
 	}
 	CHECK(later == 2); // the burst's other two, a second apart
+	// With a launch delay the burst waits its ticks + 1 after the extra round.
+	arm->settings()["fire.fireLaunchDelay"] = "1.5";
+	arm->settings()["fire.burstSize"] = "1";
+	rounds.fired(templates, 7, *asset, 0, 0, 500);
+	CHECK(rounds.step(1 / 30.0f).size() == 1);
+	int ticks = 1;
+	while (rounds.step(1 / 30.0f).empty() && ticks < 120) {
+		++ticks;
+	}
+	CHECK(ticks == 46); // the burst on the 46th tick after the extra round
 	// An asset without a firearm fires nothing.
 	world::ObjectTemplate* bare = templates.create("PlayerControlObject", "test_bare");
 	rounds.fired(templates, 8, *bare, 0, 0, 500);
@@ -3637,12 +4293,8 @@ TEST(Host_RemoteSeatGunsStrayByTheClientsDeviation)
 	}
 }
 
-// A retail server's control point spawn group names its place only in its
-// map bytes (its ghost is the group's own networkable, 0x00632e50 sends
-// its netId): the joined spawn screen's point takes the group whose bytes
-// are the point's, so clicking it asks for that group (6/6), not 1000 +
-// the point's ghost, which no server spawns at.
-TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
+// Joined deployment draws the group's own map bytes and submits its compact id.
+TEST(Host_JoinedSpawnMarkersUseTheGroupMapBytes)
 {
 	using namespace dice::hfe;
 	net::RemoteWorld world;
@@ -3665,7 +4317,7 @@ TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
 		g.hasPoints = true;
 		g.mapX = x;
 		g.mapZ = z;
-		g.ghost = ghost;
+		g.netId = ghost;
 		world.apply(net::makeCreateSpawnGroup(g));
 	};
 	// Map origin -512, size 1024: x 100 -> 152.4, z -200 -> 77.7.
@@ -3676,12 +4328,18 @@ TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
 	game::GameWorld round(templates, objects);
 	std::map<uint16_t, uint32_t> ghostObjects;
 	host::RemoteHudWorld hud(world, round, ghostObjects);
-	auto points = hud.controlPointList();
-	CHECK(points.size() == 1 && points[0].id == 1000 + 1530); // no map yet: unmatched
-	hud.mapOrigin[0] = hud.mapOrigin[1] = -512;
-	hud.mapSize[0] = hud.mapSize[1] = 1024;
-	points = hud.controlPointList();
-	CHECK(points.size() == 1 && points[0].id == 3);
+	world.setTerrainBounds(-512, -512, 1024, 1024);
+	const auto points = hud.controlPointList();
+	CHECK(points.size() == 1 && points[0].id == 1000 + 1530);
+	const auto markers = main::joinedSpawnGroupMarkers(hud.spawnGroups(), 2, 0, 3);
+	CHECK(markers.size() == 2);
+	const auto selected = std::find_if(markers.begin(), markers.end(), [](const auto& marker) { return marker.selected; });
+	CHECK(selected != markers.end());
+	if (selected != markers.end()) {
+		CHECK(selected->id == 3);
+		CHECK(std::abs(selected->x - point.position.x) < 4);
+		CHECK(std::abs(selected->z - point.position.z) < 4);
+	}
 }
 
 // A joined client's round has no players: the ghosts' soldiers and kits

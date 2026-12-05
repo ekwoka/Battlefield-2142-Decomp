@@ -137,6 +137,7 @@ struct WaterUniforms {
 	float specularColor[4];  // w: intensity
 	float parameters[4];     // alpha add, alpha height multiplier, specular power, has an env map
 	float animation[4];      // waterScroll xy, WaterCycleTime, 1 with the volume (the 3D variants)
+	float options[4];        // x: 1 with enhanced.clearWater
 };
 
 // Particle vertex shader uniforms.
@@ -255,6 +256,24 @@ struct ShadowUniforms {
 	float extra[4] {0, 0.8f, 0, 0}; // x: shadowIntensityBias, y: the fade's start, z: 1 for the undergrowth
 };
 
+// The enhanced mode's (Enhanced/enhanced_shadow.glsl's Shadows block): the
+// fragment stage's slot 1 for the lit variants, the vertex stage's for
+// enh_particle_vs.vert (enhanced.particleVertexShadows).
+struct EnhancedShadowUniforms {
+	ShadowUniforms base;
+	Mat4 cascadeMatrix[4];
+	float cascadeFar[4] {};
+	float cascadeBias[4] {};
+	float cascadeParams[4] {}; // cascades, an atlas texel in uv, 1 with the static atlas
+	float viewEye[4] {};
+	float viewForward[4] {};
+	float aoParams[4] {}; // 1 / width, 1 / height, 1 to apply, strength
+	Mat4 titanMatrix[2];
+	float titanParams[4] {}; // Titans mapped, a texel in uv, depth bias
+	float cascadeTexel[4] {}; // metres a texel, each cascade
+	float softParams[4] {};   // the light's depth a metre, penumbra a metre (0: plain PCF), TAA's frame
+};
+
 // The sky dome (sky.frag).
 struct SkyUniforms {
 	float domeCenter[4] {};   // xyz, w: the cloud layers
@@ -345,6 +364,8 @@ public:
 	SDL_GPUGraphicsPipeline* coverageMeshPipeline() const { return world().coverageMesh; }
 	SDL_GPUGraphicsPipeline* coverageUndergrowthPipeline() const { return world().coverageUndergrowth; }
 	SDL_Window* window() const { return m_window; }
+	// The swapchain's present mode: vsync, or with BF2142_NO_VSYNC immediate or mailbox.
+	const char* presentMode() const { return m_presentMode; }
 	SDL_GPUGraphicsPipeline* meshPipeline() const { return m_samples.enhancedLit() ? m_enhanced.mesh : world().mesh; }
 	SDL_GPUGraphicsPipeline* terrainPipeline() const { return m_samples.enhancedLit() ? m_enhanced.terrain : world().terrain; }
 	// The surrounding terrain (secondary heightmaps): terrain.vert with
@@ -470,6 +491,9 @@ public:
 		SDL_GPUGraphicsPipeline* roadMesh = nullptr;
 		// The blended particles' (Enhanced/particle.*.patch): the cascades' shadow at the particle.
 		SDL_GPUGraphicsPipeline* particle = nullptr;
+		// enhanced.particleVertexShadows (Enhanced/particle_vs.*.patch): the same
+		// with the shadow taken once a vertex and interpolated.
+		SDL_GPUGraphicsPipeline* particleVertexShadows = nullptr;
 		// The prepass's depth (mesh.vert / shadowcaster.frag, terrain.vert /
 		// depth.frag) into shadowDepthFormat(); the cascades' terrain casters.
 		SDL_GPUGraphicsPipeline* depth = nullptr;
@@ -516,6 +540,13 @@ public:
 	// releaseDynamicBuffer.
 	void uploadDynamic(SDL_GPUBuffer*& buffer, SDL_GPUBufferUsageFlags usage, const void* data, uint32_t size);
 	void releaseDynamicBuffer(SDL_GPUBuffer*& buffer);
+	// 32-bit indices drawing quads of four vertices (corners 0, 1, 2, 3
+	// counter-clockwise) as the triangles 0 1 2 and 0 2 3, for at least
+	// `quads` quads: the particle sprites, drawn indexed so each corner is
+	// shaded once, not six vertices a sprite. Grown by doubling, never shrunk;
+	// a new buffer's upload goes with the others (flushUploads). quadIndices(0)
+	// is the buffer as it stands (null before the first call with quads).
+	SDL_GPUBuffer* quadIndices(uint32_t quads);
 	// A 2D texture, or with `cube` a cube map (null if the file is the other kind).
 	SDL_GPUTexture* createTexture(const texture::DdsTexture& texture, bool cube = false);
 	SDL_GPUTexture* createRgbaTexture(uint32_t width, uint32_t height, const void* pixels);
@@ -552,6 +583,7 @@ private:
 	WorldPipelines m_singleSampled;
 	WorldPipelines m_multisampled; // at m_multisampledCount
 	uint32_t m_multisampledCount = 1;
+	const char* m_presentMode = "vsync";
 	WorldSamples m_samples; // the world's count, and whether the enhanced variants draw
 	SDL_GPUGraphicsPipeline* m_uiPipeline = nullptr;
 	SDL_GPUGraphicsPipeline* m_uiSubmitPipeline = nullptr;
@@ -564,6 +596,8 @@ private:
 	SDL_GPUTextureFormat m_shadowDepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 	SDL_GPUSampler* m_shadowSampler = nullptr;
 	SDL_GPUTexture* m_emptyShadowMap = nullptr;
+	SDL_GPUBuffer* m_quadIndices = nullptr;
+	uint32_t m_quadIndexQuads = 0;
 	SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
 	SDL_GPUSampler* m_repeatSampler = nullptr;
 	SDL_GPUSampler* m_clampSampler = nullptr;

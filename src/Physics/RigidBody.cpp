@@ -487,7 +487,7 @@ namespace {
 // offset from the frame's origin.
 void groundContacts(const RigidBody& body, ContactResponse& response, const std::vector<Vec3>& points,
 	const Mat3& rotation, const Vec3& position, const Ground& ground, const ContactMaterial& material,
-	const GroundTouch& touched)
+	const GroundTouch& touched, const GroundMaterial& materialAt)
 {
 	for (size_t index = 0; index < points.size(); ++index) {
 		const Vec3& point = points[index];
@@ -502,7 +502,8 @@ void groundContacts(const RigidBody& body, ContactResponse& response, const std:
 			if (touched) {
 				touched(index, contactPoint, velocity, normal);
 			}
-			response.addContact(contactPoint - position, velocity, normal, depth, material);
+			response.addContact(contactPoint - position, velocity, normal, depth,
+				materialAt ? materialAt(index, contactPoint) : material);
 		}
 	}
 }
@@ -510,21 +511,22 @@ void groundContacts(const RigidBody& body, ContactResponse& response, const std:
 } // namespace
 
 void collideWithGround(RigidBody& body, ContactResponse& response, const std::vector<Vec3>& points,
-	const Ground& ground, const ContactMaterial& material, const GroundTouch& touched)
+	const Ground& ground, const ContactMaterial& material, const GroundTouch& touched,
+	const GroundMaterial& materialAt)
 {
 	// An object below the ground is lifted onto it first.
 	const float floor = ground.height(body.position.x, body.position.z);
 	if (body.position.y < floor) {
 		body.position.y = floor;
 	}
-	groundContacts(body, response, points, body.rotation, body.position, ground, material, touched);
+	groundContacts(body, response, points, body.rotation, body.position, ground, material, touched, materialAt);
 }
 
 void collidePartWithGround(const RigidBody& root, ContactResponse& response, const std::vector<Vec3>& points,
 	const Mat3& rotation, const Vec3& position, const Ground& ground, const ContactMaterial& material,
-	const GroundTouch& touched)
+	const GroundTouch& touched, const GroundMaterial& materialAt)
 {
-	groundContacts(root, response, points, rotation, position, ground, material, touched);
+	groundContacts(root, response, points, rotation, position, ground, material, touched, materialAt);
 }
 
 bool SleepState::sample(const Vec3& position, const Vec3& angularVelocity, float seconds)

@@ -23,6 +23,15 @@ namespace dice::hfe::game {
 
 namespace {
 
+bool isStrikeTool(GameWorld::CommanderAbility ability)
+{
+	return ability == GameWorld::CommanderAbility::OrbitalStrike || ability == GameWorld::CommanderAbility::Artillery;
+}
+
+} // namespace
+
+namespace {
+
 float number(const world::ObjectTemplate& t, const char* name, float fallback)
 {
 	const auto it = t.settings().find(name);
@@ -341,9 +350,20 @@ GameWorld::CommanderAbilityState GameWorld::abilityState(int team, CommanderAbil
 	const CommanderTeam& side = m_commanders[team];
 	const int index = static_cast<int>(ability);
 	float recharge = commanderRecharge(team, ability);
+	double last = side.lastUse[index];
 	// A use counts against the recharge it had then.
-	if (side.lastUse[index] > -1e8) {
+	if (last > -1e8) {
 		recharge = side.minTime[index];
+	} else if (isStrikeTool(ability)) {
+		// Before the first use: the strike controller (0x005a15c0) starts
+		// with its last fire at tick 0 and its launch time 60 ticks, and
+		// the tick restarts with the round (gameLogic::reset 0x004ce910).
+		// 0x005a1270 refuses while tick < interval - 60 ticks.
+		last = m_commanderRoundStart - 2.0;
+	} else if (ability == CommanderAbility::Supplies) {
+		// The supply manager's last drops start at 0.0 on the game clock
+		// (0x0043d4c0); 0x0043d6d0 refuses while less than 59.9 s since.
+		last = m_commanderRoundStart;
 	}
 	if (ability == CommanderAbility::Supplies) {
 		state.available = true;
@@ -356,7 +376,7 @@ GameWorld::CommanderAbilityState GameWorld::abilityState(int team, CommanderAbil
 		const float most = t ? number(*t, "armor.maxHitPoints", 0) : 0;
 		state.armor = most > 0 ? std::clamp(hitPoints(asset->object) / most, 0.0f, 1.0f) : 1.0f;
 	}
-	const float since = static_cast<float>(m_time - side.lastUse[index]);
+	const float since = static_cast<float>(m_time - last);
 	state.timeUntilReady = std::max(0.0f, recharge - since);
 	state.reloaded = recharge > 0 ? std::clamp(since / recharge, 0.0f, 1.0f) : 1.0f;
 	state.ready = state.available && state.timeUntilReady <= 0;
@@ -376,6 +396,102 @@ GameWorld::CommanderAbilityState GameWorld::abilityState(int team, CommanderAbil
 		break;
 	}
 	return state;
+}
+
+namespace {
+
+// The human commander's HUD keeps its own reload timers: EMP 120 s,
+// artillery 90 s, supply drop 60 s (0x008f5d30, 0x008f5d10, 0x008f5d50,
+// read into the HUD by 0x007ad150). The server and AI keep the asset
+// intervals independently. -1: a tool the HUD doesn't time (UAV, scan).
+constexpr std::array<float, 3> kInterfaceReload {120, 90, 60};
+
+int interfaceTimer(GameWorld::CommanderAbility ability)
+{
+	switch (ability) {
+	case GameWorld::CommanderAbility::OrbitalStrike: return 0;
+	case GameWorld::CommanderAbility::Artillery: return 1;
+	case GameWorld::CommanderAbility::Supplies: return 2;
+	default: return -1;
+	}
+}
+
+} // namespace
+
+GameWorld::CommanderAbilityState GameWorld::commanderInterfaceState(int team, CommanderAbility ability) const
+{
+	CommanderAbilityState state = abilityState(team, ability);
+	const int timer = interfaceTimer(ability);
+	if ((team == 1 || team == 2) && timer >= 0) {
+		const double left = m_commanders[team].interfaceReadyAt[timer] - m_time;
+		state.timeUntilReady = static_cast<float>(std::max(0.0, left));
+		state.reloaded = std::clamp(1.0f - state.timeUntilReady / kInterfaceReload[timer], 0.0f, 1.0f);
+		state.ready = state.available && left <= 0;
+	}
+	return state;
+}
+
+bool GameWorld::useCommanderAbility(int team, CommanderAbility ability, float x, float z)
+{
+	if (interfaceTimer(ability) >= 0 && commanderInterfaceState(team, ability).timeUntilReady > 0) {
+		return false;
+	}
+	if (!commanderAction(team, ability, x, z)) {
+		return false;
+	}
+	noteCommanderStrikeAccepted(team, ability);
+	return true;
+}
+
+// The server's success reply (PostRemote HUD 2/0x2b artillery, 2/0x2c EMP,
+// 2/0x53 supply drop; 0x00751e6f) starts that tool's timer.
+void GameWorld::noteCommanderStrikeAccepted(int team, CommanderAbility ability)
+{
+	const int timer = interfaceTimer(ability);
+	if ((team == 1 || team == 2) && timer >= 0) {
+		m_commanders[team].interfaceReadyAt[timer] = m_time + kInterfaceReload[timer];
+	}
+}
+
+std::string GameWorld::strikeStatusVoice(CommanderAbility ability, bool commander, bool bot, float distance)
+{
+	if (ability == CommanderAbility::Uav) {
+		return bot ? "" : "uav_online"; // 0x007585ee: every human of the team
+	}
+	if (ability == CommanderAbility::Supplies) { // 0x0075834b: the bot test first, the crate within HUD +0x2ec
+		return bot ? "" : commander ? "supplies_dropinitiated" : distance <= 100.0f ? "supplies_incoming" : "";
+	}
+	const bool artillery = ability == CommanderAbility::Artillery;
+	if (commander) {
+		return artillery ? "artillery_fire" : "orbbomblaunch";
+	}
+	if (bot || !(distance <= 100.0f)) { // 0x42c80000
+		return {};
+	}
+	return artillery ? "COMMSL_COMRADIO_artilleryheadsup" : "COMMSL_FSTRIKE_orbbombcondred";
+}
+
+// The round plays (gameLogic::reset's restart of the tick, 0x004ce910;
+// the HUD's game status 0/1 = 1, 0x0075b7ee -> 0x00753500, starts the
+// EMP, artillery and supply timers on every player's commander HUD).
+void GameWorld::startCommanderRound()
+{
+	m_commanderRoundStart = m_time;
+	for (int team = 1; team <= 2; ++team) {
+		noteCommanderAssigned(team);
+	}
+}
+
+// Made commander (HUD 2/0x21 for our player, 0x00756e07 -> 0x00756eb7..
+// 0x00756ed1): the HUD starts the artillery, supply and EMP timers at once,
+// so a new commander begins with all three reloading.
+void GameWorld::noteCommanderAssigned(int team)
+{
+	if (team == 1 || team == 2) {
+		for (size_t i = 0; i < kInterfaceReload.size(); ++i) {
+			m_commanders[team].interfaceReadyAt[i] = m_time + kInterfaceReload[i];
+		}
+	}
 }
 
 // The server's side of the commander's tool event (vtable 0x0091e42c,
@@ -416,6 +532,19 @@ bool GameWorld::commanderAction(int team, CommanderAbility ability, float x, flo
 	CommanderTeam& side = m_commanders[team];
 	const int index = static_cast<int>(ability);
 	const CommanderAsset* asset = intactAsset(team, ability);
+	// The status to the team (HUD 2/0x2b, 0x2c, 0x29, 0x53); the local player's HUD answers at once.
+	const auto notifyTeam = [&](const physics::Vec3& at) {
+		m_strikeNotices.push_back({team, ability, at});
+		if (m_strikeNotices.size() > 16) {
+			m_strikeNotices.erase(m_strikeNotices.begin());
+		}
+		if (PlayerInfo me; playerInfo(localPlayer(), me) && me.team == team) {
+			const world::Object* held = m_objects.find(me.heldVehicle);
+			const world::Vec3 from = held ? held->position() : world::Vec3 {};
+			const float distance = held ? std::sqrt(physics::lengthSquared(physics::Vec3 {from.x, from.y, from.z} - at)) : INFINITY;
+			hearRadio(me.id, 2, strikeStatusVoice(ability, me.commander, me.ai, distance));
+		}
+	};
 	switch (ability) {
 	case CommanderAbility::OrbitalStrike:
 	case CommanderAbility::Artillery: {
@@ -425,13 +554,27 @@ bool GameWorld::commanderAction(int team, CommanderAbility ability, float x, flo
 		}
 		const float delay = std::nearbyint(number(*fireArm, "fire.fireLaunchDelay", 0));
 		const int burst = std::max(1, integer(*fireArm, "fire.burstSize", 1));
-		m_strikes.push_back({ability, team, target, delay, burst});
+		// 0x005a0e50 presses fire (action 7) with no player, input 0x40.
+		// That matches the fire component's alt-fire input too: its
+		// default is 0x40 (0x005f2b2a). So 0x005c50e0 makes two fire
+		// attempts (0x005c5655, 0x005c56a1).
+		// - With a launch delay: the first starts the wait (0x005d4e37),
+		//   and the second launches at once (0x005d4ebd). The waiting
+		//   launch goes too, launchDelay ticks + 1 later (slot 0x14,
+		//   0x005d3ab0). The EMP fires twice, 46 ticks apart.
+		// - Without one: both launch on the same tick. The orbital
+		//   strike gets one extra salvo, then its burst.
+		const int launchTicks = static_cast<int>(number(*fireArm, "fire.fireLaunchDelay", 0) * 30);
+		const float launchGap = launchTicks > 0 ? (launchTicks + 0.5f) / 30.0f : 0.0f; // fires on tick launchTicks + 1
+		m_strikes.push_back({ability, team, target, delay, burst + 1, launchGap});
 		m_strikeFire.push_back({fireArm->name(), side.commander, 0, 0, DeviationBuildUp::fromTemplate(*fireArm), asset->object});
+		notifyTeam(target); // 0x005a0980
 		break;
 	}
 	case CommanderAbility::Uav:
 		side.uavAt = target;
 		launchUavDrone(team, target);
+		notifyTeam(target); // 0x005a2570
 		break;
 	case CommanderAbility::Satellite:
 		break;
@@ -464,6 +607,7 @@ bool GameWorld::commanderAction(int team, CommanderAbility ability, float x, flo
 		dropped.timeLeft = commanderSettings.supplyDropNumSecsToLive;
 		dropped.commanderDrop = true;
 		m_crates.push_back(std::move(dropped));
+		notifyTeam({x, ground + commanderSettings.supplyDropHeight, z}); // 0x0043cf80: the crate's starting point
 		break;
 	}
 	}
@@ -474,7 +618,7 @@ bool GameWorld::commanderAction(int team, CommanderAbility ability, float x, flo
 	return true;
 }
 
-void GameWorld::noteCommanderUse(int team, CommanderAbility ability)
+void GameWorld::noteCommanderUse(int team, CommanderAbility ability, float x, float z)
 {
 	if (team != 1 && team != 2) {
 		return;
@@ -487,6 +631,9 @@ void GameWorld::noteCommanderUse(int team, CommanderAbility ability)
 	const int index = static_cast<int>(ability);
 	side.minTime[index] = commanderRecharge(team, ability);
 	side.lastUse[index] = m_time;
+	if (ability == CommanderAbility::Uav) {
+		side.uavAt = {x, terrainHeight(x, z), z};
+	}
 }
 
 // The UAV's drone (the UAV manager, ctor 0x005a1a00, vtable 0x00967f68).
@@ -551,8 +698,6 @@ void GameWorld::launchUavDrone(int team, const physics::Vec3& at)
 	}
 	CommanderTeam& side = m_commanders[team];
 	side.uavDrone = placed->id();
-	side.uavYawRate = rate;
-	side.uavSpeed = speed;
 	side.uavTurnRate = std::fabs(rate);
 	side.uavCircle = side.uavTurnRate > 0 ? speed / side.uavTurnRate : 0;
 	side.uavCentre = {at.x + radius - side.uavCircle, height, at.z};
@@ -592,31 +737,34 @@ void GameWorld::flyUavDrones(float seconds)
 			removeUavDrone(team);
 			continue;
 		}
-		// eu_drone is a mobile Mesh node (hasMobilePhysics 1, physicsType
-		// Mesh): 0x005a1f70 sets its node's angular velocity (slot 0x6c,
-		// 0x006c9530) to (0, +0x188, 0) and its velocity (slot 0x5c,
-		// 0x006c5a90) to its forward (the matrix's third row, slot 0x34)
-		// x uavVehicleSpeed, and the node's own step moves it, gravity
-		// and all; so the body the rounds meet is where the drone flies.
-		// It does so for a wreck too, until the armour removes it
-		// (timeToStayAsWreck 0: at once).
-		if (Body* body = findBody(side.uavDrone)) {
-			body->body.angularVelocity = {0, side.uavYawRate, 0};
-			body->body.velocity = body->body.rotation.rows[2] * side.uavSpeed;
-			continue;
-		}
-		if (m_files && number(*drone->objectTemplate(), "hasMobilePhysics", 0) != 0) {
+		Body* body = findBody(side.uavDrone);
+		if (!body && m_files && number(*drone->objectTemplate(), "hasMobilePhysics", 0) != 0) {
 			continue; // its node comes at the next addBodies
 		}
-		// Without physics: the same circle, placed.
+		// Commander UAVs are excluded from generic physics movement. Advance
+		// the world object and its collision body on the same orbit.
 		if (drone->destroyed()) {
 			removeUavDrone(team);
 			continue;
 		}
 		side.uavAngle += side.uavTurnRate * seconds;
 		const float c = std::cos(side.uavAngle), s = std::sin(side.uavAngle);
-		drone->setPosition({side.uavCentre.x + side.uavCircle * c, side.uavCentre.y, side.uavCentre.z + side.uavCircle * s});
-		drone->setRotation({std::atan2(-s, c) * 57.29578f, 0, 0}); // along (-sin, cos)
+		const physics::Vec3 at {side.uavCentre.x + side.uavCircle * c, side.uavCentre.y,
+			side.uavCentre.z + side.uavCircle * s};
+		const float yaw = std::atan2(-s, c) * 57.29578f;
+		// The commander supplies the flight motion before the soldier and
+		// projectile collision passes. Their meshes use the same pose.
+		if (body) {
+			const float speed = side.uavCircle * side.uavTurnRate;
+			body->lastPosition = body->body.position;
+			body->body.position = at;
+			body->body.rotation = physics::Mat3::fromYawPitchRoll({yaw, 0, 0});
+			body->body.velocity = body->body.averageVelocity = {-s * speed, 0, c * speed};
+			body->body.angularVelocity = {0, -side.uavTurnRate, 0};
+			body->partsPosed = 0xffffffffu;
+		}
+		drone->setPosition({at.x, at.y, at.z});
+		drone->setRotation({yaw, 0, 0});
 	}
 }
 
@@ -641,21 +789,6 @@ bool GameWorld::uavArea(int team, physics::Vec3& at, float& radius) const
 }
 
 bool GameWorld::satelliteScanActive(int team) const { return abilityState(team, CommanderAbility::Satellite).active; }
-
-std::vector<int> GameWorld::scannedPlayers(int viewer) const
-{
-	std::vector<int> players;
-	const Player* p = findPlayer(viewer);
-	if (!p || (p->team != 1 && p->team != 2) || commander(p->team) != viewer || !satelliteScanActive(p->team)) {
-		return players;
-	}
-	for (const auto& owned : m_players) {
-		if (owned->alive && owned->team != p->team && (owned->team == 1 || owned->team == 2)) {
-			players.push_back(owned->id);
-		}
-	}
-	return players;
-}
 
 std::vector<uint32_t> GameWorld::supplyCrates() const
 {
@@ -734,7 +867,7 @@ void GameWorld::fireStrike(Strike& strike, StrikeFire& fire)
 	// (e_geb_emp_strike_dirt's rings, dust and shimmer pillar), as the
 	// round leaves (ObjectEffects::weaponFiredAt). Once per round of the
 	// burst, not per projectile of the batch.
-	m_strikeFires.push_back({fire.asset, fire.fireArm, from, strike.salvosLeft == std::max(1, integer(*t, "fire.burstSize", 1))});
+	m_strikeFires.push_back({fire.asset, fire.fireArm, from, strike.salvosLeft == std::max(1, integer(*t, "fire.burstSize", 1)) + 1});
 	if (m_strikeFires.size() > 16) {
 		m_strikeFires.erase(m_strikeFires.begin());
 	}
@@ -821,7 +954,11 @@ void GameWorld::stepCommander(float seconds)
 			--strike.salvosLeft;
 			const world::ObjectTemplate* t = m_templates.find(m_strikeFire[i].fireArm);
 			const float rate = t ? number(*t, "fire.roundsPerMinute", 600) : 600;
-			strike.fireIn += rate > 0 ? 60.0f / rate : 0.1f;
+			if (strike.launchGap >= 0) {
+				strike.fireIn = std::exchange(strike.launchGap, -1.0f); // counted from the extra round's tick
+			} else {
+				strike.fireIn += rate > 0 ? 60.0f / rate : 0.1f;
+			}
 		}
 		if (strike.salvosLeft <= 0) {
 			m_strikes.erase(m_strikes.begin() + static_cast<long>(i));
@@ -831,28 +968,6 @@ void GameWorld::stepCommander(float seconds)
 		}
 	}
 	flyUavDrones(seconds);
-	for (int team = 1; team <= 2; ++team) {
-		physics::Vec3 at;
-		float radius = 0;
-		if (!uavArea(team, at, radius)) {
-			continue;
-		}
-		for (const auto& owned : m_players) {
-			const Player& player = *owned;
-			if (!player.alive || player.team == team) {
-				continue;
-			}
-			const world::Object* object = m_objects.find(player.vehicle ? player.vehicle : player.object);
-			if (!object) {
-				continue;
-			}
-			const physics::Vec3 p {object->position().x, object->position().y, object->position().z};
-			if (physics::lengthSquared(p - at) <= radius * radius) {
-				float& left = m_revealed[{player.id, team}];
-				left = std::max(left, 2 * seconds);
-			}
-		}
-	}
 	stepCrates(seconds);
 }
 
@@ -1139,7 +1254,7 @@ void GameWorld::stepCrates(float seconds)
 // 0x004c5530 → the squad's commander order, 0x004c3e40): the commander
 // hears HUD_HUD_SQUAD_ORDER_SENT_SQUAD (PostRemote 0x1b), the squad's
 // leader HUD_HUD_SQUAD_RECIEVED_NEW_ORDER_COMMANDER (0x1a) and answers it.
-bool GameWorld::issueOrder(int team, int squad, OrderType type, float x, float z, int from)
+bool GameWorld::issueOrder(int team, int squad, OrderType type, float x, float z, int from, uint32_t object)
 {
 	if ((team != 1 && team != 2) || squadMembers(team, squad).empty()) {
 		return false;
@@ -1155,7 +1270,12 @@ bool GameWorld::issueOrder(int team, int squad, OrderType type, float x, float z
 	SquadOrder order;
 	order.type = type;
 	order.position = {x, m_ground.height ? m_ground.height(x, z) : 0.0f, z};
+	if (const world::Object* target = object ? m_objects.find(object) : nullptr) {
+		order.object = object;
+		order.position = {target->position().x, target->position().y, target->position().z};
+	}
 	order.fromCommander = true;
+	order.serial = ++m_orderSerial;
 	m_orders[key] = order;
 	return true;
 }
@@ -1180,6 +1300,22 @@ void GameWorld::acceptOrder(int player, bool accept)
 	}
 }
 
+void GameWorld::answerOrder(int player, bool yes)
+{
+	const Player* p = findPlayer(player);
+	if (!p || !p->squadLeader) {
+		return;
+	}
+	const auto it = m_orders.find({p->team, p->squad});
+	if (it == m_orders.end()) {
+		return;
+	}
+	if (yes) {
+		issueSquadLeaderOrder(player, it->second.type, it->second.position.x, it->second.position.z, it->second.object);
+	}
+	m_orders.erase(it);
+}
+
 const GameWorld::SquadOrder* GameWorld::squadOrder(int team, int squad) const
 {
 	const auto it = m_orders.find({team, squad});
@@ -1191,7 +1327,7 @@ const GameWorld::SquadOrder* GameWorld::squadOrder(int team, int squad) const
 // HUD sends it accepted (its +0x2b0 set before the send, 0x007d6ab0); the
 // members hear HUD_HUD_SQUAD_RECIEVED_NEW_ORDER_SQUADLEADER (0x17), the
 // leader HUD_HUD_SQUAD_ORDER_SENT_MEMBERS (0x1c). None drops it.
-bool GameWorld::issueSquadLeaderOrder(int player, OrderType type, float x, float z)
+bool GameWorld::issueSquadLeaderOrder(int player, OrderType type, float x, float z, uint32_t object)
 {
 	const Player* p = findPlayer(player);
 	if (!p || !p->squadLeader || p->squad == 0 || (p->team != 1 && p->team != 2)) {
@@ -1205,6 +1341,10 @@ bool GameWorld::issueSquadLeaderOrder(int player, OrderType type, float x, float
 	SquadOrder order;
 	order.type = type;
 	order.position = {x, m_ground.height ? m_ground.height(x, z) : 0.0f, z};
+	if (const world::Object* target = object ? m_objects.find(object) : nullptr) {
+		order.object = object;
+		order.position = {target->position().x, target->position().y, target->position().z};
+	}
 	order.fromCommander = false;
 	order.accepted = true;
 	m_leaderOrders[key] = order;

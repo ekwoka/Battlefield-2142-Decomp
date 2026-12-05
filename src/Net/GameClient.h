@@ -102,6 +102,7 @@ public:
 	State state() const { return m_state; }
 	const ConnectResult& connectResult() const { return m_connection.result(); }
 	uint32_t disconnectReason() const { return m_connection.disconnectReason(); }
+	void setSilenceLimit(std::chrono::milliseconds limit) { m_connection.silenceLimit = limit; }
 
 	// Receives, answers and sends what is due. Returns false once the
 	// connection is over (refused, failed or disconnected).
@@ -182,6 +183,7 @@ public:
 	// squad is made by naming one without a leader (createSquad).
 	void joinSquad(int squad);                                    // JoinSquad (0x10; sent by 0x004c9bf0): team, player, squad
 	void leaveSquad(int squad, int player = -1, bool flag = false); // LeaveSquad (0x11; 0x004c9c50); another player: the leader kicks
+	void setSquadLeader(int squad);                               // SetSquadLeader (0x1c; slot 0x3c, 0x004c97f0): team, player, squad
 	void invite(int player, int squad, bool fromLeader = true);   // Invite (0x19; server 0x0050e700)
 	// A private squad's leader's answer to a player asking to join (the
 	// HUD's question kind 0, message 2/0x11): PostRemote 2/0x13 or 2/0x12
@@ -211,7 +213,7 @@ public:
 	// (slot 0x4c); kind the order kind (0..3 the issue-order menu's, 4..7
 	// placed on the map), at a point. The server takes it from the squad's
 	// leader or the team's commander (0x0050e3a0).
-	void issueOrder(int store, int squad, int kind, const Vec3f& point);
+	void issueOrder(int store, int squad, int kind, const Vec3f& point, uint16_t ghost = 0); // a ghost target goes in place of the point
 	// The squad leader's answer to the commander's order (SetAcceptOrder,
 	// store 1, the bit set for an accept; Commander.commRoseAccept).
 	void answerOrder(int squad, int kind, bool accept);
@@ -271,6 +273,11 @@ public:
 	// Each move as it goes up (once, with its index): the client's
 	// prediction steps it (src/Main/Prediction.h).
 	std::function<void(const PlayerMove&)> onMoveSent;
+	// A new move's input before it is packed, its look the movement since the
+	// last move: what the player's own tick does to it first (the gun sway,
+	// 0x00590c00 -> 0x005945b0, before 0x00583b50 packs it). What it adds to
+	// the look goes up with the move.
+	std::function<void(PlayerInput&)> beforeMove;
 	// The index the next move goes up with (0x005836b0's count).
 	int32_t nextMove() const { return m_moveIndex; }
 	// The look's mouse movement (PIMouseLookX / PIMouseLookY units) given to

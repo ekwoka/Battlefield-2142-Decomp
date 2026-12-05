@@ -104,6 +104,15 @@ void HudChat::addKill(const std::string& killer, const std::string& victim, cons
 	push({"\xa7" "1" + line + "\xa7" "0", colorOf(color), 1, false});
 }
 
+bool HudChat::addUnresolvedKill(uint8_t rawAttacker, const std::string& victim)
+{
+	if (rawAttacker != 0xfd && rawAttacker != 0xfe) {
+		return false;
+	}
+	addKill(" ", victim, "HUD_TEXT_COMMANDER_ARTILLERY", rawAttacker == 0xfe, Speaker::Neutral);
+	return true;
+}
+
 std::string HudChat::killWeapon(const world::ObjectTemplate* vehicle, const world::ObjectTemplate* weapon, bool namedGuns)
 {
 	const auto hudName = [](const world::ObjectTemplate* t, const char* key) {
@@ -676,6 +685,13 @@ void HudQuestions::becameCommander()
 	answerAll(SquadLeader, false, true, true);
 }
 
+void HudQuestions::leftSquad()
+{
+	answerAll(CommanderOrder, false, true, false);
+	answerAll(Invite, false, true, false);
+	answerAll(JoinRequest, false, true, true);
+}
+
 void HudQuestions::answer(bool yes)
 {
 	const Question* q = front();
@@ -721,6 +737,31 @@ void HudQuestions::tick(float seconds)
 		// (0x0079e1e7); shown at once here so the clear doesn't hide it.
 		show();
 	}
+}
+
+bool CommanderOrderPrompt::poll(bool joined, bool leader, int team, int squad, uint32_t serial)
+{
+	const bool same = leader && m_leader && team == m_team && squad == m_squad;
+	bool ask = false;
+	if (!leader) {
+		m_notice = false; // only a squad leader takes the message (0x00756b60 case 0x1a)
+	} else if (joined) {
+		ask = m_notice && serial != 0;
+	} else {
+		ask = same && serial > m_serial;
+	}
+	if (ask) {
+		m_notice = false;
+		m_asked = true;
+		m_askedTeam = team;
+		m_askedSquad = squad;
+		m_askedSerial = serial;
+	}
+	m_leader = leader;
+	m_team = team;
+	m_squad = squad;
+	m_serial = serial;
+	return ask;
 }
 
 void CommanderMessages::line(const char* key, int team) const

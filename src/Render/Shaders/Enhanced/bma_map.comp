@@ -1,0 +1,56 @@
+#version 450
+// BMA's mapping (enhanced.rtaoBma; not retail): per tile, the deepest node
+// of its own sampling path that at least `threshold` of the 3 x 3 tiles
+// about it pass at the same depth; the root if none (rt::bmaMapping).
+#extension GL_GOOGLE_include_directive : require
+#include "rt_layout.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+RT_BUFFER(0, 0, 1) readonly buffer Paths { uvec2 paths[]; };
+RT_BUFFER(1, 0, 2) writeonly buffer Mapping { uvec2 mapping[]; };
+layout(std140, set = 2, binding = 0) uniform RtAo {
+	vec4 right;
+	vec4 up;
+	vec4 forward; // w: the threshold
+	vec4 eye;
+	vec4 projection;
+	uvec4 size;
+	uvec4 bma;
+	vec4 terrain;
+	vec4 terrainSize;
+};
+
+void main()
+{
+	int tilesX = int(bma.z), tilesY = int((size.y + bma.y - 1u) / bma.y);
+	ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
+	if (tile.x >= tilesX || tile.y >= tilesY) {
+		return;
+	}
+	const uint stride = uint(RT_MAX_PATH + 1);
+	uint own = uint(tile.y * tilesX + tile.x) * stride;
+	int length = int(paths[own + uint(RT_MAX_PATH)].x);
+	uvec2 chosen = uvec2(RT_TLAS, 0u);
+	for (int d = length - 1; d >= 1; --d) {
+		uvec2 node = paths[own + uint(d)];
+		int agree = 0, total = 0;
+		for (int y = tile.y - 1; y <= tile.y + 1; ++y) {
+			for (int x = tile.x - 1; x <= tile.x + 1; ++x) {
+				if (x < 0 || y < 0 || x >= tilesX || y >= tilesY) {
+					continue;
+				}
+				++total;
+				uint other = uint(y * tilesX + x) * stride;
+				if (int(paths[other + uint(RT_MAX_PATH)].x) > d && paths[other + uint(d)] == node) {
+					++agree;
+				}
+			}
+		}
+		if (total > 0 && float(agree) >= forward.w * float(total)) {
+			chosen = node;
+			break;
+		}
+	}
+	mapping[uint(tile.y * tilesX + tile.x)] = chosen;
+}

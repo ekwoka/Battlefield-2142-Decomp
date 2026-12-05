@@ -428,10 +428,18 @@ void Emitter::simulate(Particle& p, float step, int steps, const EmitContext& co
 		p.age += step;
 		// collisionEnable: off the ground, the speed across it reversed
 		// and kept by collisionSpeedAlongNormal, along it by ...AlongPlane.
-		// (The mesh system keeps the system's plane +0x200 every 1/3 s in a
-		// ring of 10, 0x10144cf0, and a particle meets the one of its
-		// birth, 0x10144110; the rewrite takes the terrain under it.)
-		if (t.collision && !t.localSystem && context.groundHeight) {
+		// Against the system's plane (0x10144110 mesh, 0x1013f0c0 sprite):
+		// moving into it and behind it, put back on it, the speed into it
+		// reversed. Without one, the terrain under it.
+		if (t.collision && !t.localSystem && hasSurface) {
+			const float into = physics::dot(p.velocity, surfaceNormal);
+			const float behind = physics::dot(p.position, surfaceNormal) + surfaceDistance;
+			if (into < 0 && behind < 0) {
+				p.position = p.position - surfaceNormal * behind;
+				p.velocity = (p.velocity - surfaceNormal * into) * t.collisionAlongPlane
+					- surfaceNormal * (into * t.collisionAlongNormal);
+			}
+		} else if (t.collision && !t.localSystem && context.groundHeight) {
 			const float ground = context.groundHeight(p.position.x, p.position.z);
 			if (p.position.y < ground) {
 				p.position.y = ground;
@@ -505,6 +513,7 @@ void Emitter::emit(game::Random& random, const Vec3& at, float age, const EmitCo
 	p.life = std::max(0.01f, t.timeToLive + unitRandom(random) * t.randomTimeToLive);
 	p.age = age + startAge; // the bundle's start age (+0xd8 / +0xe0)
 	p.alpha = alphaIntensity;
+	p.intensity = m_intensity;
 	// Size and speed share one random (0x1013fdc0's local_8).
 	const float shared = signedRandom(random);
 	p.sizeOffset = shared * t.randomSize;
@@ -775,6 +784,10 @@ void Emitter::update(float seconds, game::Random& random, const EmitContext& con
 {
 	const ParticleTemplate& t = *m_template;
 	if (!m_started) {
+		if (!t.mesh && !t.trail && !t.heatShimmer) {
+			game::Random& roll = context.intensityRandom ? *context.intensityRandom : random;
+			m_intensity = static_cast<float>(roll.next() % 3600) / 3600.0f;
+		}
 		start(context);
 	}
 	// The distance LOD (0x101393e0, RendDX9's frame 0x10098bf0): 1 with the
@@ -901,7 +914,10 @@ void EffectManager::spawnTemplate(const world::ObjectTemplate& t, const Vec3& po
 		return;
 	}
 	if (type == "Sound") {
-		if (depth > 0) {
+		const std::string* files = setting(t, "soundFilename");
+		// Generated start sounds can have an empty file list. In particular,
+		// tracking those with loopCount 0 would keep a silent record per start.
+		if (depth > 0 && (!files || files->find_first_not_of(" ,\"") != std::string::npos)) {
 			m_startedSounds.push_back({t.name(), position});
 		}
 		return;
@@ -1364,7 +1380,8 @@ LightSourceLook lightSourceOf(const world::ObjectTemplate& t)
 	return look;
 }
 
-bool EffectManager::spawn(const std::string& name, const Vec3& position, const Mat3& rotation, View view)
+bool EffectManager::spawn(const std::string& name, const Vec3& position, const Mat3& rotation, View view,
+	const Vec3* surface)
 {
 	const world::ObjectTemplate* t = m_templates.find(name);
 	if (!t) {
@@ -1383,8 +1400,16 @@ bool EffectManager::spawn(const std::string& name, const Vec3& position, const M
 		if (life < 0) {
 			life = 0.5f;
 		}
+		// The struck surface's plane (0x00586fd0), for a bundle only
+		// (0x005a31f0, 0x006b8c40 check the instance's class).
+		const float length = surface ? std::sqrt(physics::lengthSquared(*surface)) : 0.0f;
 		for (Emitter* emitter : started) {
 			emitter->bundleLife = life;
+			if (length > 1e-6f) {
+				emitter->hasSurface = true;
+				emitter->surfaceNormal = *surface * (1.0f / length);
+				emitter->surfaceDistance = -physics::dot(emitter->surfaceNormal, position);
+			}
 		}
 	}
 	return true;
@@ -1724,6 +1749,7 @@ void EffectManager::stepEmitters(float seconds)
 		}
 	}
 	context.poolUsed = &m_poolUsed;
+	context.intensityRandom = &m_intensityRandom;
 	for (const auto& emitter : m_emitters) {
 		emitter->update(seconds, m_random, context);
 	}
@@ -2494,7 +2520,7 @@ void EffectManager::collectTrail(const Emitter& emitter, const Vec3& eye, std::v
 			along += std::sqrt(physics::lengthSquared(at - placed.back().position));
 		}
 		placed.push_back({at, std::max(0.0f, std::min(t.sizeGraph.at(f), 1.0f) * t.particleMaxSize),
-			{color.x, color.y, color.z, alpha}, along, p.age});
+			{color.x, color.y, color.z, alpha * p.alpha}, along, p.age});
 	}
 	if (along <= 1e-3f) {
 		return;
@@ -2504,8 +2530,15 @@ void EffectManager::collectTrail(const Emitter& emitter, const Vec3& eye, std::v
 	for (size_t i = 0; i + 1 < placed.size(); ++i) {
 		const Point& a = placed[i];
 		const Point& b = placed[i + 1];
-		const Vec3 tangent = normalized(b.position - a.position);
-		const Vec3 base = perpendicular(tangent);
+		const Vec3 segment = b.position - a.position;
+		if (physics::lengthSquared(segment) <= 1e-12f) {
+			continue;
+		}
+		const Vec3 tangent = normalized(segment);
+		// RendDX9 builds the plane vectors from the emitter frame at birth
+		// (0x1013b120). Keep the first plane across a water trail level
+		// with its surface, using the direction of the strip here.
+		const Vec3 base = t.forceToWaterSurface ? normalized(physics::cross({0, 1, 0}, tangent)) : perpendicular(tangent);
 		for (int plane = 0; plane < t.planes; ++plane) {
 			const float angle = 3.14159265f * static_cast<float>(plane) / static_cast<float>(t.planes);
 			const Vec3 side = base * std::cos(angle) + physics::cross(tangent, base) * std::sin(angle);
@@ -3213,7 +3246,9 @@ void ObjectEffects::updateGround(const ObjectState& object, const Vec3& velocity
 	}
 	if (wheel && m_probe && m_materialEffect && !idle) {
 		if (wheel->contact && m_probe(wheel->point + Vec3 {0, 0.5f, 0}, wheel->point - Vec3 {0, 0.5f, 0}, object.id, hit, material)) {
-			hit = wheel->point;
+			if (material != 1) { // Water_deep: keep the probe's surface point for the spray.
+				hit = wheel->point;
+			}
 			effect = m_materialEffect(g.material, material);
 		}
 	} else if (m_probe && m_materialEffect && !idle) {

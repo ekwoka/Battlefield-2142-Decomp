@@ -523,12 +523,17 @@ struct SpawnGroupInfo {
 	int id = 0, team = 0;
 	bool unused14 = false, pointFlag = false, hasPoints = false;
 	int mapX = 0, mapZ = 0;
-	uint16_t ghost = 0;  // the group's networkable (SpawnGroupState)
-	int value4c = -1;    // the group's +0x4c, from its networkable (0x20) only
+	uint16_t netId = 0; // the group's own networkable id, not a carrying object's ghost
+	Vec3f position;     // reconstructed from mapX/mapZ and current level bounds
+	int squad = -1;     // T3 state field, -1 when no squad is associated
+	bool active = true; // native mapping from pointFlag; retail client usability is player-specific
 };
+// Retail's spawn group networkables occupy 0x202..0x281: CP compact IDs
+// 1..0x3f map to 0x202+id; mobile IDs 0xc0..0xff map to 0x202+id-0x80.
+uint16_t spawnGroupNetId(int id);
 bool parseSpawnGroup(const GameEvent& e, SpawnGroupInfo& out);
 GameEvent makeCreateSpawnGroup(const SpawnGroupInfo& info);
-GameEvent makeRemoveSpawnGroup(int id, uint16_t ghost);
+GameEvent makeRemoveSpawnGroup(int id, uint16_t netId);
 // The spawn group's own networkable (the group's +4, vtable 0x00982688;
 // written 0x00632ca0, read 0x00633270, changes found by 0x00632b20): the
 // ghost id CreateSpawnGroup names (the group's +8, which 0x00634490
@@ -563,6 +568,15 @@ struct PostRemoteInfo {
 bool parsePostRemote(const GameEvent& e, PostRemoteInfo& out);
 GameEvent makePostRemote(uint32_t category, uint32_t id, const std::string& payload = {}, float delay = 0);
 std::string int32Payload(int32_t value);
+// Retail strike status is private to the commander (HUD 2/0x2b or
+// 2/0x2c). The accepted byte follows the three target coordinates.
+struct CommanderStrikeStatus {
+	CommanderToolUse::Tool tool;
+	bool accepted;
+	Vec3f target;
+};
+GameEvent makeCommanderStrikeStatus(const CommanderStrikeStatus& status);
+bool parseCommanderStrikeStatus(const PostRemoteInfo& info, CommanderStrikeStatus& status);
 // Category 2/id 0x56 from the squad object. Its x86 payload aligns the double at +4.
 GameEvent makeSquadOrderPoints(bool progress, double value);
 bool parseSquadOrderPoints(const PostRemoteInfo& info, bool& progress, double& value);

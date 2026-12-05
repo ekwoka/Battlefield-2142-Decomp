@@ -9,6 +9,8 @@
 #include "Game/Bots.h"
 #include "Hud/Hud.h"
 #include "Main/HudMenus.h"
+#include "Main/DeploymentLifecycle.h"
+#include "Main/SpawnGroupMarkers.h"
 #include "Main/HudMenusVehicles.h"
 #include "Main/PlayerCamera.h"
 #include "Main/Nametags.h"
@@ -592,7 +594,7 @@ TEST(Titan_SilosWearTheShieldThenTheHull)
 	const uint32_t wreck = eu->object;
 	const float height = level.titan(2)->position.y;
 	float exploded = -1, gone = -1;
-	int lowest = 0, groups = 0, last = 0;
+	int lowest = 0, groups = 0, last = game::GameWorld::kNoArmorEffect;
 	for (second = 0; second < 110 && gone < 0; second += 0.5f) {
 		level.run(0.5f);
 		const auto t = level.titan(2);
@@ -803,6 +805,48 @@ TEST(Titan_SuezDeploymentSelectsInteriorOnly)
 		}
 	}
 	CHECK(nearestInterior < 2.0f);
+	// The plain CP choice still carries this Titan's CP id in the native
+	// object metadata, but must keep its ground deployment points separate.
+	for (int i = 0; i < 6; ++i) {
+		const int ground = level.world->addPlayer("Ground CP deploy " + std::to_string(i), ownTeam, false);
+		level.world->setSpawnChoice(ground, titanControlPoint);
+		CHECK(level.world->spawnSoldier(ground));
+		game::GameWorld::PlayerInfo groundInfo;
+		CHECK(level.world->playerInfo(ground, groundInfo) && groundInfo.alive);
+		float nearestGroundPick = std::numeric_limits<float>::max();
+		for (uint32_t id : interiors) {
+			const world::Object* point = level.objects.find(id);
+			if (point) {
+				const physics::Vec3 at {point->position().x, point->position().y, point->position().z};
+				nearestGroundPick = std::min(nearestGroundPick,
+					std::sqrt(physics::lengthSquared(groundInfo.position - at)));
+			}
+		}
+		CHECK(nearestGroundPick > 2.0f);
+	}
+	const auto mobileGroups = level.world->spawnableGroups(ownTeam);
+	const auto titanGroup = std::find_if(mobileGroups.begin(), mobileGroups.end(), [ownTitan](const auto& group) {
+		return group.mobileObject == ownTitan;
+	});
+	CHECK(titanGroup != mobileGroups.end());
+	if (titanGroup != mobileGroups.end()) {
+		CHECK(titanGroup->id >= 0xc0 && titanGroup->id <= 0xff);
+		CHECK(titanGroup->points.size() == interiors.size());
+		const int grouped = level.world->addPlayer("Titan group deploy", ownTeam, true);
+		level.world->setSpawnGroupChoice(grouped, titanGroup->id);
+		level.world->requireSpawnConfirmation(grouped);
+		CHECK(level.world->requestSpawn(grouped));
+		CHECK(level.world->spawnSoldier(grouped));
+		game::GameWorld::PlayerInfo info;
+		CHECK(level.world->playerInfo(grouped, info) && info.alive);
+		float nearest = std::numeric_limits<float>::max();
+		for (uint32_t id : interiors) {
+			const world::Object* point = level.objects.find(id);
+			if (point) nearest = std::min(nearest,
+				std::sqrt(physics::lengthSquared(info.position - physics::Vec3 {point->position().x, point->position().y, point->position().z})));
+		}
+		CHECK(nearest < 2.0f);
+	}
 
 	const int invalid = level.world->addPlayer("Invalid Titan deploy", ownTeam, true);
 	level.world->setSpawnTitan(invalid, 0xffffffffu);
@@ -818,6 +862,221 @@ TEST(Titan_SuezDeploymentSelectsInteriorOnly)
 	const int conquest = level.world->addPlayer("Conquest Titan deploy", ownTeam, true);
 	level.world->setSpawnTitan(conquest, ownTitan);
 	CHECK(!level.world->spawnSoldier(conquest)); // Conquest does not gain Titan deployment
+}
+
+TEST(GameWorld_SpawnGroupsSuez902SplitAverageSelectionAndRoundReset)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Suez_Canal", 48, true, "mods/Project_Remaster_v17_Final");
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	int team = 0;
+	for (const auto& point : level.world->controlPointList()) {
+		if (point.id == 902) team = point.team;
+	}
+	CHECK(team == 1 || team == 2);
+	const auto groups = level.world->spawnableGroups(team);
+	std::vector<game::GameWorld::SpawnGroupInfo> cpGroups;
+	for (const auto& group : groups) {
+		if (group.controlPoint == 902) cpGroups.push_back(group);
+	}
+	std::sort(cpGroups.begin(), cpGroups.end(), [](const auto& a, const auto& b) { return a.templateGroup < b.templateGroup; });
+	CHECK(cpGroups.size() == 2);
+	if (cpGroups.size() != 2) return;
+	CHECK(cpGroups[0].templateGroup == 0 && cpGroups[0].points.size() >= 5);
+	CHECK(cpGroups[1].templateGroup == 5 && cpGroups[1].points.size() == 2);
+	for (int suffix = 1; suffix <= 5; ++suffix) {
+		const std::string expectedName = "CPNAME_SC_Ti_InnerBridgeLock_" + std::to_string(suffix) + "_0";
+		CHECK(std::any_of(cpGroups[0].points.begin(), cpGroups[0].points.end(), [&](uint32_t id) {
+			const world::Object* point = level.objects.find(id);
+			return point && point->objectTemplate() && point->objectTemplate()->name() == expectedName;
+		}));
+	}
+	for (const char* suffix : {"_7", "_8"}) {
+		CHECK(std::any_of(cpGroups[1].points.begin(), cpGroups[1].points.end(), [&](uint32_t id) {
+			const world::Object* point = level.objects.find(id);
+			if (!point || !point->objectTemplate()) return false;
+			const std::string& name = point->objectTemplate()->name();
+			const size_t length = std::char_traits<char>::length(suffix);
+			return name.size() >= length && name.compare(name.size() - length, length, suffix) == 0;
+		}));
+	}
+	for (const auto& group : cpGroups) {
+		physics::Vec3 mean;
+		for (uint32_t id : group.points) {
+			const world::Object* point = level.objects.find(id);
+			CHECK(point != nullptr);
+			if (point) mean += {point->position().x, point->position().y, point->position().z};
+		}
+		const float n = static_cast<float>(group.points.size());
+		mean = {mean.x / n, mean.y / n, mean.z / n};
+		CHECK(std::fabs(group.position.x - mean.x) < 0.01f);
+		CHECK(std::fabs(group.position.y - mean.y) < 0.01f);
+		CHECK(std::fabs(group.position.z - mean.z) < 0.01f);
+	}
+	CHECK(cpGroups[0].id == 1);
+	std::vector<game::GameWorld::SpawnGroupInfo> localCpGroups;
+	for (const auto& group : level.world->spawnGroups(team)) {
+		if (group.controlPoint == 902) localCpGroups.push_back(group);
+	}
+	std::sort(localCpGroups.begin(), localCpGroups.end(), [](const auto& a, const auto& b) { return a.templateGroup < b.templateGroup; });
+	CHECK(localCpGroups.size() == 2);
+	const auto markers = main::spawnGroupMarkers(localCpGroups, cpGroups[1].id);
+	CHECK(markers.size() == 2); // one local map marker for each available group on CP 902
+	CHECK(markers[0].id == cpGroups[0].id && !markers[0].selected);
+	CHECK(markers[1].id == cpGroups[1].id && markers[1].selected);
+	CHECK(markers[0].active && markers[1].active);
+	CHECK(std::fabs(markers[0].x - cpGroups[0].position.x) < 0.01f);
+	CHECK(std::fabs(markers[1].z - cpGroups[1].position.z) < 0.01f);
+	const auto controlPointNames = level.world->controlPointList();
+	const auto titanInfos = level.world->titans();
+	const std::string baseLabel = main::spawnGroupLabel(localCpGroups[0], controlPointNames, titanInfos, level.objects, {});
+	const std::string splitLabel = main::spawnGroupLabel(localCpGroups[1], controlPointNames, titanInfos, level.objects, {});
+	CHECK(!baseLabel.empty());
+	CHECK(baseLabel == splitLabel); // group suffixes do not change the localized CP marker label
+	const int player = level.world->addPlayer("Spawn group 5", team, false);
+	level.world->setSpawnGroupChoice(player, cpGroups[1].id);
+	level.world->requireSpawnConfirmation(player);
+	CHECK(level.world->spawnGroupAvailable(cpGroups[1].id, player));
+	CHECK(std::string(dice::main::deploymentSpawnInfo(level.world->spawnGroupChoice(player) >= 0,
+		false, 0, level.world->spawnGroupAvailable(level.world->spawnGroupChoice(player), player)))
+		== "HUD_CENTERINFOBOX_presstospawn");
+	CHECK(level.world->spawnGroupChoice(player) == cpGroups[1].id);
+	CHECK(level.world->requestSpawn(player));
+	CHECK(level.world->spawnSoldier(player));
+	game::GameWorld::PlayerInfo spawned;
+	CHECK(level.world->playerInfo(player, spawned) && spawned.alive);
+	float nearestGroupFive = std::numeric_limits<float>::max();
+	for (uint32_t id : cpGroups[1].points) {
+		const world::Object* point = level.objects.find(id);
+		if (point) nearestGroupFive = std::min(nearestGroupFive,
+			std::sqrt(physics::lengthSquared(spawned.position - physics::Vec3 {point->position().x, point->position().y, point->position().z})));
+	}
+	CHECK(nearestGroupFive < 2.0f);
+	float nearestBase = std::numeric_limits<float>::max();
+	for (uint32_t id : cpGroups[0].points) {
+		const world::Object* point = level.objects.find(id);
+		if (point) nearestBase = std::min(nearestBase,
+			std::sqrt(physics::lengthSquared(spawned.position - physics::Vec3 {point->position().x, point->position().y, point->position().z})));
+	}
+	CHECK(nearestBase > 2.0f);
+	const int second = level.world->addPlayer("Second spawn group 5", team, false);
+	level.world->setSpawnGroupChoice(second, cpGroups[1].id);
+	level.world->requireSpawnConfirmation(second);
+	CHECK(level.world->spawnGroupAvailable(cpGroups[1].id, second));
+	CHECK(level.world->requestSpawn(second));
+	CHECK(level.world->spawnSoldier(second));
+	const int third = level.world->addPlayer("Occupied spawn group 5", team, false);
+	level.world->setSpawnGroupChoice(third, cpGroups[1].id);
+	level.world->requireSpawnConfirmation(third);
+	CHECK(level.world->spawnGroupAvailable(cpGroups[1].id, third));
+	CHECK(level.world->requestSpawn(third));
+	CHECK(level.world->spawnSoldier(third)); // the explicit path retries from the group when both points are occupied
+	level.world->resetRound();
+	const auto resetGroups = level.world->spawnableGroups(team);
+	const auto base = std::find_if(resetGroups.begin(), resetGroups.end(), [](const auto& group) {
+		return group.controlPoint == 902 && group.templateGroup == 0;
+	});
+	const auto split = std::find_if(resetGroups.begin(), resetGroups.end(), [](const auto& group) {
+		return group.controlPoint == 902 && group.templateGroup == 5;
+	});
+	CHECK(base != resetGroups.end() && base->id == cpGroups[0].id);
+	CHECK(split != resetGroups.end() && split->id == cpGroups[1].id);
+}
+
+TEST(GameWorld_SuezSP16HidesAiOnlyHumanMarkers)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Suez_Canal", 16, true, "mods/Project_Remaster_v17_Final", false, nullptr, "gpm_sp");
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	level.world->setControlPointTeam(601, 2);
+	const int human = level.world->addPlayer("Human spawn map", 2, false);
+	const int bot = level.world->addPlayer("AI spawn map", 2, true);
+	const auto allHumanViewGroups = level.world->spawnGroups(2, human);
+	const auto humanGroups = level.world->humanSpawnGroups(2, human);
+	const auto botGroups = level.world->humanSpawnGroups(2, bot);
+	const auto isRefugeeGroupOne = [](const auto& group) { return group.controlPoint == 601 && group.templateGroup == 1; };
+	const auto isRefugeeGroupZero = [](const auto& group) { return group.controlPoint == 601 && group.templateGroup == 0; };
+	CHECK(std::any_of(allHumanViewGroups.begin(), allHumanViewGroups.end(), isRefugeeGroupOne));
+	CHECK(std::none_of(humanGroups.begin(), humanGroups.end(), isRefugeeGroupOne));
+	CHECK(std::any_of(humanGroups.begin(), humanGroups.end(), isRefugeeGroupZero));
+	CHECK(std::any_of(botGroups.begin(), botGroups.end(), isRefugeeGroupOne));
+	const auto aiGroup = std::find_if(botGroups.begin(), botGroups.end(), isRefugeeGroupOne);
+	CHECK(aiGroup != botGroups.end() && aiGroup->available);
+	const auto humanBase = std::find_if(humanGroups.begin(), humanGroups.end(), isRefugeeGroupZero);
+	CHECK(humanBase != humanGroups.end());
+	if (humanBase == humanGroups.end()) return;
+	for (uint32_t id : humanBase->points) {
+		world::Object* point = level.objects.find(id);
+		CHECK(point && point->objectTemplate());
+		if (!point || !point->objectTemplate()) continue;
+		world::ObjectTemplate* pointTemplate = level.templates.find(point->objectTemplate()->name());
+		CHECK(pointTemplate != nullptr);
+		if (pointTemplate) pointTemplate->settings()["setEnterOnSpawn"] = "1";
+		point->setPosition({100000, 50, 100000}); // no vehicle seat can serve these human-eligible points
+	}
+	const auto blockedGroups = level.world->humanSpawnGroups(2, human);
+	const auto blockedBase = std::find_if(blockedGroups.begin(), blockedGroups.end(), isRefugeeGroupZero);
+	CHECK(blockedBase != blockedGroups.end());
+	if (blockedBase != blockedGroups.end()) {
+		CHECK(!blockedBase->available);
+		const auto markers = main::spawnGroupMarkers({*blockedBase}, blockedBase->id);
+		CHECK(markers.size() == 1);
+		if (markers.size() == 1) CHECK(!markers.front().active); // human-eligible, temporarily unavailable groups stay visible
+	}
+}
+
+TEST(GameWorld_RemasterShuhiaSinglePlayerTitanSpawnGroup)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Shuhia_Taiba", 48, true, "mods/Project_Remaster_v17_Final", false, nullptr, "gpm_sp");
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	const auto titans = level.world->titans();
+	for (int team : {1, 2}) {
+		const auto ownTitan = std::find_if(titans.begin(), titans.end(), [team](const auto& titan) { return titan.team == team; });
+		CHECK(ownTitan != titans.end());
+		if (ownTitan == titans.end()) continue;
+		const int player = level.world->addPlayer("Human Titan group deploy", team, false);
+		const auto groups = level.world->spawnGroups(team, player);
+		const auto group = std::find_if(groups.begin(), groups.end(), [ownTitan](const auto& candidate) {
+			return candidate.mobileObject == ownTitan->object && candidate.id >= 0xc0 && candidate.id <= 0xff;
+		});
+		CHECK(group != groups.end());
+		if (group == groups.end()) continue;
+		CHECK(group->available);
+		CHECK(level.world->spawnGroupAvailable(group->id, player));
+		CHECK(group->points.size() == 7);
+		const int bot = level.world->addPlayer("Titan bot deploy", team, true);
+		CHECK(!level.world->spawnGroupAvailable(group->id, bot));
+		level.world->setSpawnGroupChoice(player, group->id);
+		level.world->requireSpawnConfirmation(player);
+		CHECK(level.world->requestSpawn(player));
+		CHECK(level.world->spawnSoldier(player));
+		game::GameWorld::PlayerInfo info;
+		CHECK(level.world->playerInfo(player, info) && info.alive);
+		float nearest = std::numeric_limits<float>::max();
+		for (uint32_t id : group->points) {
+			const world::Object* point = level.objects.find(id);
+			if (point) nearest = std::min(nearest,
+				std::sqrt(physics::lengthSquared(info.position - physics::Vec3 {point->position().x, point->position().y, point->position().z})));
+		}
+		CHECK(nearest < 2.0f);
+		if (team == 1) {
+			const int legacy = level.world->addPlayer("Human legacy Titan deploy", team, false);
+			level.world->setSpawnTitan(legacy, ownTitan->object);
+			CHECK(level.world->spawnSoldier(legacy));
+			game::GameWorld::PlayerInfo legacyInfo;
+			CHECK(level.world->playerInfo(legacy, legacyInfo) && legacyInfo.alive);
+			const int botLegacy = level.world->addPlayer("Titan bot legacy deploy", team, true);
+			level.world->setSpawnTitan(botLegacy, ownTitan->object);
+			CHECK(!level.world->spawnSoldier(botLegacy));
+		}
+	}
 }
 
 // Minsk_Titan16 (gpm_ti 16): its own archives' Titans and silos
@@ -1301,46 +1560,53 @@ TEST(Titan_WalkerLegsRespectOuterShieldTeam)
 // takes it (the guns' AI templates are of equipment type Fixed, which the
 // seat logic covers; the walk is the rewrite's, AIDLL has no Titan
 // strategy); the rest make for the pod arrays.
+// No AIDLL strategy sends a bot into a Titan: in retail mode the bots
+// aboard crew none of its guns and go on to the pods; with
+// enhanced.botTitan they man up to half of them (BotManager::update).
 TEST(Titan_BotsManHalfTheGuns)
 {
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");
 	if (!gameDir) {
 		return;
 	}
-	TitanLevel level(gameDir, "Minsk", 48);
-	if (!level.loaded) {
-		return;
+	for (const bool enhanced : {false, true}) {
+		TitanLevel level(gameDir, "Minsk", 48);
+		if (!level.loaded) {
+			return;
+		}
+		game::BotSettings settings;
+		settings.enhanced = &enhanced;
+		settings.botTitan = &enhanced;
+		game::BotManager bots(*level.world, settings);
+		level.afterTick = [&] { bots.update(1 / 30.0f); };
+		const auto pac = *level.titan(1);
+		const world::Object* titan = level.objects.find(pac.object);
+		const physics::Mat3 turn = physics::Mat3::fromYawPitchRoll({titan->rotation().x, titan->rotation().y, titan->rotation().z});
+		std::vector<int> crew;
+		for (int i = 0; i < 6; ++i) {
+			const int id = level.world->addPlayer("Crew" + std::to_string(i), 1, true);
+			CHECK(level.world->spawnSoldier(id));
+			game::GameWorld::PlayerInfo info;
+			level.world->playerInfo(id, info);
+			// Over the Titan's spawn room deck (10.6 m up at 40 m aft, in its
+			// frame): they come down on it, falling too little for their
+			// parachutes (BotManager::handleWeapon's input 22).
+			CHECK(level.world->setSoldierPosition(info.soldier, pac.position + turn.transform({static_cast<float>(i) - 3, 11.5f, -40})));
+			crew.push_back(id);
+		}
+		level.run(40);
+		int gunners = 0, aboard = 0;
+		for (const int id : crew) {
+			game::GameWorld::PlayerInfo info;
+			level.world->playerInfo(id, info);
+			gunners += info.vehicle == pac.object ? 1 : 0;
+			physics::Vec3 entry;
+			float radius = 0;
+			aboard += info.alive && !info.vehicle && level.world->titanPodEntry(id, entry, radius) ? 1 : 0;
+		}
+		std::fprintf(stderr, "  enhanced %d, of 6 bots aboard: %d at the guns, %d on foot aboard\n", enhanced, gunners, aboard);
+		CHECK(enhanced ? gunners >= 1 && gunners <= 3 : gunners == 0);
 	}
-	game::BotSettings settings;
-	game::BotManager bots(*level.world, settings);
-	level.afterTick = [&] { bots.update(1 / 30.0f); };
-	const auto pac = *level.titan(1);
-	const world::Object* titan = level.objects.find(pac.object);
-	const physics::Mat3 turn = physics::Mat3::fromYawPitchRoll({titan->rotation().x, titan->rotation().y, titan->rotation().z});
-	std::vector<int> crew;
-	for (int i = 0; i < 6; ++i) {
-		const int id = level.world->addPlayer("Crew" + std::to_string(i), 1, true);
-		CHECK(level.world->spawnSoldier(id));
-		game::GameWorld::PlayerInfo info;
-		level.world->playerInfo(id, info);
-		// Over the Titan's spawn room deck (10.6 m up at 40 m aft, in its
-		// frame): they come down on it, falling too little for their
-		// parachutes (BotManager::handleWeapon's input 22).
-		CHECK(level.world->setSoldierPosition(info.soldier, pac.position + turn.transform({static_cast<float>(i) - 3, 11.5f, -40})));
-		crew.push_back(id);
-	}
-	level.run(40);
-	int gunners = 0, aboard = 0;
-	for (const int id : crew) {
-		game::GameWorld::PlayerInfo info;
-		level.world->playerInfo(id, info);
-		gunners += info.vehicle == pac.object ? 1 : 0;
-		physics::Vec3 entry;
-		float radius = 0;
-		aboard += info.alive && !info.vehicle && level.world->titanPodEntry(id, entry, radius) ? 1 : 0;
-	}
-	std::fprintf(stderr, "  of 6 bots aboard: %d at the guns, %d on foot aboard\n", gunners, aboard);
-	CHECK(gunners >= 1 && gunners <= 3);
 }
 
 // On Suez gpm_ti the generic SAI fallback also contains the two
@@ -1722,15 +1988,33 @@ TEST(Titan_ApcPodLandsAndDisappearsOnDeck)
 		const uint32_t pod = level.world->pods().back().object;
 		CHECK(level.world->setBodyVelocity(pod, {0, -15, 0}));
 		int ticks = 0;
-		while (ticks < 180 && level.world->ridingPod(player)) { level.run(1 / 30.0f); ++ticks; }
+		physics::Vec3 landed;
+		while (ticks < 180 && level.world->ridingPod(player)) {
+			for (const auto& p : level.world->pods()) if (p.object == pod) landed = p.position;
+			level.run(1 / 30.0f);
+			++ticks;
+		}
 		// Put out (0x005cff20): hidden and out of the collision for its last 0.1 s.
 		CHECK(level.objects.find(pod) && level.objects.find(pod)->hidden() && !level.world->setBodyVelocity(pod, {}));
 		game::GameWorld::PlayerInfo info; level.world->playerInfo(player, info);
-		std::fprintf(stderr, "  %s: rider left after %.2f s at y %.1f (Titan %.1f)\n", mod, ticks / 30.0f, info.position.y, titan.position.y);
+		std::fprintf(stderr, "  %s: rider left after %.2f s at y %.1f (pod %.1f, Titan %.1f)\n", mod, ticks / 30.0f, info.position.y,
+			landed.y, titan.position.y);
 		CHECK(!level.world->ridingPod(player) && info.alive && info.vehicle == 0);
 		CHECK(info.position.y > titan.position.y + 3 && info.position.y < titan.position.y + 18);
+		// Out where he sat (0x005cfd70 keeps his own place): his feet a metre
+		// under the pod's origin, not half a metre over that.
+		CHECK(std::fabs(info.position.y - (landed.y - 1)) < 0.5f);
+		const size_t debrisBefore = level.world->effects().debris().size();
 		level.run(0.3f);
 		CHECK(level.objects.find(pod) == nullptr);
+		// Deleted in a running round, its armour bursts into its wreck
+		// (0x00655720: p_wreck_eu_pod's petals, top and base) where it was.
+		int near = 0;
+		for (const auto& piece : level.world->effects().debris()) {
+			near += physics::lengthSquared(piece.position - landed) < 64 ? 1 : 0;
+		}
+		std::fprintf(stderr, "  %s: %d wreck pieces near the pod (%zu before)\n", mod, near, debrisBefore);
+		CHECK(near >= 6);
 	}
 }
 
@@ -4291,6 +4575,87 @@ TEST(Titan_BoardingObjectiveNametags)
 	}
 }
 
+// The mines' Nametag (Unl_Mine_EMP_Projectile: 3dMapIcon 9, showDistance,
+// teamSpecific, maxDistance 40): a friendly mine lying in view gets its
+// icon and "[5m]"; an enemy's none. The local round keeps its rounds out
+// of the object list the tag pass walked, so no mine had one.
+TEST(Nametags_MineIconAndDistance)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	TitanLevel level(gameDir, "Suez_Canal", 48, true, nullptr);
+	level.files.setMountingAllowed(true);
+	CHECK(level.files.mountArchive("Fonts_client.zip", "Fonts"));
+	level.files.setMountingAllowed(false);
+	CHECK(level.loaded);
+	CHECK(level.world->spawnPlayer(1));
+	const int me = level.world->localPlayer();
+	nametags::IconRegistry icons;
+	icons.bind(level.console);
+	std::string out;
+	CHECK(level.console.run("Menu/Nametag/nametags.con", {}, out));
+	const nametags::IconRegistry::Icon* mineIcon = icons.find(0x50 + 9);
+	CHECK(mineIcon != nullptr);
+	if (!mineIcon) {
+		return;
+	}
+	nametags::Nametags tags(level.files);
+	tags.setIcons(&icons);
+	game::GameWorld::PlayerInfo info;
+	CHECK(level.world->playerInfo(me, info));
+	const world::Object* soldier = level.objects.find(info.soldier);
+	CHECK(soldier != nullptr);
+	if (!soldier) {
+		return;
+	}
+	// The tag's distance is measured on the plane from the soldier, the
+	// shader's fade from the camera: both 5.5 m here.
+	const physics::Vec3 eye {soldier->position().x, soldier->position().y + 1.7f, soldier->position().z};
+	const nametags::Nametags::View view {{eye.x, eye.y, eye.z}};
+	const auto mineQuads = [&] {
+		const auto quads = tags.frame(*level.world, level.objects, view, 0.0f);
+		return std::count_if(quads.begin(), quads.end(), [&](const hud::HudQuad& q) {
+			return q.texture == mineIcon->texture && q.u0 == mineIcon->u0 && q.v0 == mineIcon->v0;
+		});
+	};
+	const size_t before = level.world->projectiles().size();
+	CHECK(mineQuads() == 0);
+	// Hanging in the air 5.5 m ahead (gravity applies only once the round steps).
+	CHECK(level.world->launchProjectile("Unl_Mine_EMP_Projectile", eye + physics::Vec3 {0, 0, 5.5f}, {0, 0, 0}, me));
+	CHECK(level.world->projectiles().size() == before + 1);
+	CHECK(mineQuads() == 1);
+	const auto quads = tags.frame(*level.world, level.objects, view, 0.0f);
+	// Its alpha: 1 - 5/40 (the truncated distance over maxDistance) times
+	// the object pass's 1 - 5.5/1200.
+	for (const auto& q : quads) {
+		if (q.texture == mineIcon->texture && q.u0 == mineIcon->u0 && q.v0 == mineIcon->v0) {
+			CHECK(std::fabs(q.color[3] - (1 - 5.0f / 40) * (1 - 5.5f / 1200)) < 1e-4f);
+		}
+	}
+	CHECK(quads.size() > 1); // the icon and the "[5 m]" glyphs
+	// Nobody's (team 0, not ours): teamSpecific hides it.
+	CHECK(level.world->launchProjectile("Unl_Mine_EMP_Projectile", eye + physics::Vec3 {1, 0, 5}, {0, 0, 0}, -1));
+	CHECK(mineQuads() == 1);
+	// Aimed at (the crosshair ray, cast every 0.5 s, meets the mine; 0x100f0d30):
+	// its range is 9999 m.
+	const auto mineAlpha = [&](const nametags::Nametags::View& v) {
+		float alpha = -1;
+		for (const auto& q : tags.frame(*level.world, level.objects, v, 0.5f)) {
+			if (q.texture == mineIcon->texture && q.u0 == mineIcon->u0 && q.v0 == mineIcon->v0) {
+				alpha = q.color[3];
+			}
+		}
+		return alpha;
+	};
+	CHECK(std::fabs(mineAlpha(view) - (1 - 5.0f / 9999) * (1 - 5.5f / 1200)) < 1e-4f);
+	// Looking 0.3 rad up, the ray passes 1.6 m over it: back to maxDistance.
+	nametags::Nametags::View up = view;
+	up.pitch = 0.3f;
+	CHECK(std::fabs(mineAlpha(up) - (1 - 5.0f / 40) * (1 - 5.5f / 1200)) < 1e-4f);
+}
+
 // OptimizeEnclosingObjectsNetworking (a var, 0 by default): a client whose
 // soldier stands in a Titan's hull (the soldier's node +0x120, slot 0xa8
 // of its +0x18c, 0x00585cb0) doesn't get the soldiers enclosed otherwise
@@ -5178,6 +5543,44 @@ TEST(Titan_ShieldUpRocketsFromBelowHurtTheGunHubAndMark)
  }
 }
 
+TEST(Titan_PointProjectileRespectsShieldFaceDirection)
+{
+	const char* dir = std::getenv("BF2142_GAME_DIR");
+	if (!dir) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		TitanLevel level(dir, "Suez_Canal", 48, true, mod);
+		CHECK(level.loaded);
+		if (!level.loaded) continue;
+		level.run(2);
+		const int shooter = level.world->joinPlayer(2);
+		int tested = 0;
+		for (const auto& gun : level.world->titanParts(1)) {
+			if (gun.kind != game::GameWorld::TitanPartInfo::Gun ||
+				gun.name.find("as_aacannon") == std::string::npos) continue;
+			++tested;
+			// At both mounts, 1.45 m above the gun origin is between the
+			// inward-facing inner shell and outward-facing outer shell.
+			auto fire = [&](float height, float speed) {
+				const auto at = gun.position + physics::Vec3 {0, height, 0};
+				const bool launched = level.world->launchProjectile("US_AG_PilotWeapon_Projectile", at, {0, speed, 0}, shooter);
+				CHECK(launched);
+				if (!launched) return false;
+				const auto serial = level.world->projectiles().back().serial;
+				level.run(0.1f);
+				return std::any_of(level.world->projectiles().begin(), level.world->projectiles().end(),
+					[serial](const auto& projectile) { return projectile.serial == serial; });
+			};
+			CHECK(fire(1.45f, 200)); // the outer shell's back face lets this through
+			const auto impactCount = level.world->impacts().size();
+			CHECK(!fire(6, -200)); // the same shell's front face stops this
+			const auto& impacts = level.world->impacts();
+			CHECK(impacts.size() > impactCount && impacts[impactCount].material == 4118);
+		}
+		CHECK(tested == 2);
+	}
+}
+
 // A soldier standing on his own Titan's deck dies there (the reported
 // Cerbere_Landing session, Remaster, the EU Titan): the body lies on the
 // deck, not through the Titan on the ground below (the ragdoll's world,
@@ -5739,6 +6142,122 @@ TEST(Weapons_AirborneSoldierTakesStandModifier)
 	CHECK(std::fabs(air - stand) < 0.01f);
 }
 
+// Seen in first person the soldier steps by the cycle the view hands over
+// (0x005ef7f0 with view 0: the weapon's first-person system), not by his
+// third-person one: a 1 s cycle gives two steps a second; one with no
+// cycle (length -1) gives none. Unfed, the third-person cycle steps.
+TEST(GameWorld_FirstPersonCycleDrivesTheFootsteps)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Camp_Gibraltar", 32, false, nullptr, true, nullptr, "gpm_cq");
+	if (!level.loaded) return;
+	anim::AnimationSystems systems {[&](const std::string& path, std::vector<uint8_t>& data) { return level.files.readFile(path, data); }};
+	anim::registerAnimationConsoleMethods(level.console, systems);
+	bool holders = false;
+	level.world->setAnimationSystems(&systems, [&](const std::string& path) {
+		std::string out;
+		if (!holders) {
+			holders = true;
+			level.console.run("Objects/Soldiers/Common/Animations/ValueHolders.inc", {}, out);
+		}
+		return systems.get(path, [&] { level.console.run(path, {}, out); });
+	});
+	level.world->startRound();
+	const int id = level.world->joinPlayer(1);
+	CHECK(level.world->spawnSoldier(id));
+	level.run(2);
+	const auto walk = [&](int feed) { // 0 unfed, 1 a 1 s cycle, 2 none
+		game::SoldierInput input;
+		input.throttle = 1;
+		for (int i = 0; i < 30; ++i) {
+			level.world->setInput(id, input);
+			level.world->tick(1 / 30.0f);
+		}
+		(void)level.world->takeSounds();
+		int steps = 0;
+		for (int i = 0; i < 90; ++i) {
+			if (feed) level.world->setFirstPersonWalkCycle(id, feed == 1 ? 1.0f : -1.0f, feed == 1 ? std::fmod(i / 30.0f, 1.0f) : -1.0f);
+			level.world->setInput(id, input);
+			level.world->tick(1 / 30.0f);
+			for (const auto& s : level.world->takeSounds()) steps += s.sound.rfind("S_Walk", 0) == 0 || s.sound.rfind("S_Sprint", 0) == 0;
+		}
+		level.world->setInput(id, {});
+		level.run(1);
+		return steps;
+	};
+	const int unfed = walk(0), fed = walk(1), none = walk(2);
+	std::fprintf(stderr, "  steps in 3 s: third person %d, a 1 s first-person cycle %d, none %d\n", unfed, fed, none);
+	CHECK(unfed >= 7 && fed >= 5 && fed <= 7 && none <= 1);
+}
+
+// Retail 0x005ef56a scales horizontal speed in first person (+0x2f0 == 0) by
+// 1.7 crouched and 3.0 prone (because 1p has only 1p_move, normal 4.2), while
+// third person (+0x2f0 == 1) takes raw speed into 3p_crouch_move / 3p_prone_move.
+TEST(PlayerCamera_FirstPersonCrouchAndProneScaleFootstepCadence)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Camp_Gibraltar", 32, false, nullptr, true, nullptr, "gpm_cq");
+	if (!level.loaded) return;
+	anim::AnimationSystems systems {[&](const std::string& path, std::vector<uint8_t>& data) { return level.files.readFile(path, data); }};
+	anim::registerAnimationConsoleMethods(level.console, systems);
+	bool holders = false;
+	const auto load = [&](const std::string& path) {
+		std::string out;
+		if (!holders) {
+			holders = true;
+			level.console.run("Objects/Soldiers/Common/Animations/ValueHolders.inc", {}, out);
+		}
+		return systems.get(path, [&] { level.console.run(path, {}, out); });
+	};
+	level.world->setAnimationSystems(&systems, load);
+	level.world->startRound();
+	const int id = level.world->joinPlayer(1);
+	CHECK(level.world->spawnSoldier(id));
+	PlayerCamera camera(*level.world, systems, load);
+	const auto measure = [&](game::SoldierPose pose, bool firstPerson) {
+		game::SoldierInput input;
+		input.pose = pose;
+		input.throttle = 1;
+		for (int i = 0; i < 45; ++i) {
+			level.world->setInput(id, input);
+			level.world->tick(1 / 30.0f);
+			if (firstPerson) camera.tick(1 / 30.0f);
+		}
+		(void)level.world->takeSounds();
+		int steps = 0;
+		for (int i = 0; i < 120; ++i) {
+			level.world->setInput(id, input);
+			level.world->tick(1 / 30.0f);
+			if (firstPerson) camera.tick(1 / 30.0f);
+			for (const auto& s : level.world->takeSounds()) {
+				steps += s.sound.rfind("S_Walk", 0) == 0 || s.sound.rfind("S_Sprint", 0) == 0
+					|| s.sound.rfind("S_Prone", 0) == 0;
+			}
+		}
+		level.world->setInput(id, {});
+		for (int i = 0; i < 30; ++i) {
+			level.world->tick(1 / 30.0f);
+			if (firstPerson) camera.tick(1 / 30.0f);
+		}
+		return steps;
+	};
+	const int crouch1p = measure(game::SoldierPose::Crouch, true);
+	const int prone1p = measure(game::SoldierPose::Prone, true);
+	const int crouch3p = measure(game::SoldierPose::Crouch, false);
+	const int prone3p = measure(game::SoldierPose::Prone, false);
+	std::fprintf(stderr, "  4 s steps: crouch 1P=%d 3P=%d, prone 1P=%d 3P=%d\n",
+		crouch1p, crouch3p, prone1p, prone3p);
+	// 1P crouched (~3.4/4.2 -> ~2.5 steps/s -> ~10 in 4 s; unscaled would be ~5-6)
+	// 1P prone (~2.4/4.2 -> ~1.7 steps/s -> ~7 in 4 s; unscaled would be ~2)
+	// 3P crouched (~2.0/1.7 -> ~10 in 4 s; wrongly x1.7 scaled would be ~16+)
+	// 3P prone (~0.8/0.7 -> ~8 in 4 s; wrongly x3.0 scaled would be ~20+)
+	CHECK(crouch1p >= 8 && crouch1p <= 13);
+	CHECK(prone1p >= 5 && prone1p <= 9);
+	CHECK(crouch3p >= 6 && crouch3p <= 13);
+	CHECK(prone3p >= 5 && prone3p <= 12);
+}
 // Riders on a moving Titan: standing, crouched and prone on its deck, or
 // walking, sprinting and jumping about it, for 30 s. The Titan's node
 // sleeps (isSleeping 1) and nothing wakes it: its node's tick skips the
@@ -6082,4 +6601,107 @@ TEST(Titan_VehicleBayShieldOutlastsTheTitansShield)
 		CHECK(!e.alive && fastest < 6);
 		CHECK(o.alive && level.world->hitPoints(o.soldier) == 100);
 	}
+}
+
+// A console's and the core doors' explosions are their armour's level-0
+// groups (e_titan_consol; e_vexp_eu_titanCoreDoor at each door), left in
+// the world as the part falls to its wreck. Retail marks "none started"
+// with a null group (+0x184, 0x006549a0), so a level-0 group still starts
+// from none; the console is worn down hit by hit, as in play.
+TEST(Titan_ConsoleAndDoorsExplodeOnWreck)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	TitanLevel level(gameDir, "Minsk", 48);
+	if (!level.loaded) {
+		return;
+	}
+	const int attacker = level.world->addPlayer("Eu", 2, true);
+	std::vector<uint32_t> consoles;
+	uint32_t doors = 0;
+	for (const auto& part : level.world->titanParts(1)) {
+		if (part.kind == game::GameWorld::TitanPartInfo::Console) {
+			consoles.push_back(part.id);
+		} else if (part.kind == game::GameWorld::TitanPartInfo::CoreDoors) {
+			doors = part.id;
+		}
+	}
+	CHECK(consoles.size() == 4 && doors);
+	if (consoles.size() != 4 || !doors) {
+		return;
+	}
+	CHECK(level.world->effects().emitters() == 0);
+	for (int i = 0; i < 69; ++i) {
+		level.world->applyDamage(consoles[0], 100, attacker);
+	}
+	CHECK(level.world->effects().emitters() == 0); // 1 %: no group yet
+	level.world->applyDamage(consoles[0], 100, attacker);
+	CHECK(level.world->hitPoints(consoles[0]) <= 0);
+	const size_t console = level.world->effects().emitters();
+	std::fprintf(stderr, "  console wrecked: %zu emitters\n", console);
+	CHECK(console > 0);
+	for (size_t i = 1; i < consoles.size(); ++i) {
+		level.world->applyDamage(consoles[i], 1e6f, attacker);
+	}
+	// The doors wreck on their own a couple of seconds on (criticalDamage).
+	size_t before = 0, after = 0;
+	for (int tick = 0; tick < 30 * 4 && level.world->hitPoints(doors) > 0; ++tick) {
+		before = level.world->effects().emitters();
+		level.run(1 / 30.0f);
+		after = level.world->effects().emitters();
+	}
+	CHECK(level.world->hitPoints(doors) <= 0);
+	std::fprintf(stderr, "  doors wrecked: %zu -> %zu emitters\n", before, after);
+	CHECK(after > before);
+}
+
+// A Titan pod array's exit (setSoldierExitLocation 0/0/-1.2 through the seat,
+// 0.5 m up, 0x005c71a0) is the soldier's physics origin (0x005cea00), a
+// metre over his feet. With the feet put on the exit place instead, the
+// soldier stood on the array's housing 1.56 m over the corridor floor with
+// his head in the sloped hull above it (Camp Gibraltar's and Suez's second
+// Titan) and could only get free by crouching.
+TEST(Titan_PodArrayExitLandsOnTheCorridorFloor)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	geom::GeometryTemplateManager geometries;
+	TitanLevel level(gameDir, "Camp_Gibraltar", 48, true, "mods/Project_Remaster_v17_Final", true, &geometries);
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	CHECK(level.world->spawnPlayer(2) != nullptr);
+	const int me = level.world->localPlayer();
+	game::GameWorld::PlayerInfo info;
+	physics::Vec3 entry;
+	float radius = 0;
+	for (int tries = 0; tries < 30 && !level.world->titanPodEntry(me, entry, radius); ++tries) {
+		for (const auto& t : level.world->titans()) if (t.team == 2) level.world->setSpawnTitan(me, t.object);
+		if (level.world->playerInfo(me, info) && info.alive) { level.world->setHitPoints(info.soldier, 0); level.run(16); }
+		else level.world->spawnSoldier(me);
+		level.run(0.1f);
+	}
+	CHECK(level.world->titanPodEntry(me, entry, radius));
+	level.world->playerInfo(me, info);
+	CHECK(level.world->setSoldierPosition(info.soldier, entry));
+	level.run(1);
+	const auto feetY = [&] {
+		game::GameWorld::PlayerInfo p;
+		level.world->playerInfo(me, p);
+		const world::Object* s = level.objects.find(p.soldier);
+		return s ? s->position().y : 0.0f;
+	};
+	const float floor = feetY();
+	game::SoldierInput in;
+	in.use = true; level.world->setInput(me, in); level.run(0.1f);
+	in.use = false; level.world->setInput(me, in); level.run(0.5f);
+	level.world->playerInfo(me, info);
+	CHECK(info.vehicle != 0);
+	in.use = true; level.world->setInput(me, in); level.run(0.05f);
+	in.use = false; level.world->setInput(me, in);
+	level.world->playerInfo(me, info);
+	CHECK(info.vehicle == 0);
+	level.run(1);
+	CHECK(std::fabs(feetY() - floor) < 0.1f); // standing on the corridor floor, not held up in the hull
 }

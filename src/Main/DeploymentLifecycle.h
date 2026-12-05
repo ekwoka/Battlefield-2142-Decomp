@@ -47,6 +47,15 @@ namespace dice::main {
 		return doneButton || (enterPressed && screenShown && !squadTab);
 	}
 
+	// A visible joined marker is an explicit pick. Submit it only while its
+	// compact ID is still in the groups received from the host. If it vanished,
+	// keep deployment open instead of sending -1 (the server's random-team
+	// request). No marker remains the legacy default.
+	constexpr bool joinedSpawnPickCanSubmit(bool hasExplicitPick, int group, bool receivedForTeam)
+	{
+		return !hasExplicitPick || (group >= 0 && receivedForTeam);
+	}
+
 	// Enter toggles the spawn screen (menu state 1, 0x00754d74 -> 0x0074fd90) alive or dead; the respawn
 	// timer is the server's (0x004bfe40) and never looks at the screen. Dead, it starts shown.
 	constexpr bool deploymentScreenShown(bool alive, bool open, bool hiddenWhileDead)

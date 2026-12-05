@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace dice::hfe::render {
 
@@ -76,10 +78,27 @@ std::unique_ptr<GpuContext> GpuContext::create(SDL_Window* window, std::string& 
 		}
 		context->m_window = window;
 		context->m_colorFormat = SDL_GetGPUSwapchainTextureFormat(context->m_device, window);
-		// Which backend a slow machine runs (with BF2142_FRAME_STATS): nothing sets the
-		// swapchain's parameters, so SDL's defaults.
-		if (FrameStats::get().enabled()) {
-			std::printf("gpu: driver %s, present mode vsync (default), mailbox %s\n", SDL_GetGPUDeviceDriver(context->m_device),
+		// Which backend a slow machine runs (with BF2142_FRAME_STATS): the swapchain keeps
+		// SDL's defaults, vsync, unless BF2142_NO_VSYNC is set (not empty or 0), for measuring a frame's
+		// cost under the refresh interval: immediate, else mailbox, else vsync after all.
+		const char* presentMode = "vsync (default)";
+		const char* noVsync = std::getenv("BF2142_NO_VSYNC");
+		const bool askedNoVsync = noVsync && *noVsync && std::strcmp(noVsync, "0") != 0;
+		if (askedNoVsync) {
+			presentMode = "vsync (BF2142_NO_VSYNC: neither immediate nor mailbox supported)";
+			for (const auto& [mode, name] : {std::pair {SDL_GPU_PRESENTMODE_IMMEDIATE, "immediate (BF2142_NO_VSYNC)"},
+					 std::pair {SDL_GPU_PRESENTMODE_MAILBOX, "mailbox (BF2142_NO_VSYNC)"}}) {
+				if (SDL_WindowSupportsGPUPresentMode(context->m_device, window, mode)
+					&& SDL_SetGPUSwapchainParameters(context->m_device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode)) {
+					presentMode = name;
+					context->m_presentMode = mode == SDL_GPU_PRESENTMODE_IMMEDIATE ? "immediate" : "mailbox";
+					context->m_colorFormat = SDL_GetGPUSwapchainTextureFormat(context->m_device, window);
+					break;
+				}
+			}
+		}
+		if (askedNoVsync || FrameStats::get().enabled()) {
+			std::printf("gpu: driver %s, present mode %s, mailbox %s\n", SDL_GetGPUDeviceDriver(context->m_device), presentMode,
 				SDL_WindowSupportsGPUPresentMode(context->m_device, window, SDL_GPU_PRESENTMODE_MAILBOX) ? "supported" : "unsupported");
 		}
 	}
@@ -171,7 +190,7 @@ GpuContext::~GpuContext()
 	SDL_ReleaseGPUSampler(m_device, m_menuClampSampler);
 	SDL_ReleaseGPUSampler(m_device, m_menuRepeatSampler);
 	for (SDL_GPUGraphicsPipeline* pipeline : {m_enhanced.mesh, m_enhanced.meshCulled, m_enhanced.fadedMesh,
-			 m_enhanced.additiveMesh, m_enhanced.glowMesh, m_enhanced.terrain, m_enhanced.undergrowth, m_enhanced.road, m_enhanced.roadMesh, m_enhanced.particle,
+			 m_enhanced.additiveMesh, m_enhanced.glowMesh, m_enhanced.terrain, m_enhanced.undergrowth, m_enhanced.road, m_enhanced.roadMesh, m_enhanced.particle, m_enhanced.particleVertexShadows,
 			 m_enhanced.depth, m_enhanced.depthCulled, m_enhanced.terrainDepth, m_enhanced.terrainCaster,
 			 m_enhanced.shadowDepthCopy, m_enhanced.gbuffer,
 			 m_enhanced.motion, m_enhanced.motionCulled, m_enhanced.motionOverlay, m_enhanced.gtao, m_enhanced.aoBlur, m_enhanced.taa}) {
@@ -180,6 +199,9 @@ GpuContext::~GpuContext()
 		}
 	}
 	SDL_ReleaseGPUTexture(m_device, m_emptyShadowMap);
+	if (m_quadIndices) {
+		SDL_ReleaseGPUBuffer(m_device, m_quadIndices);
+	}
 	releaseWorldPipelines(m_singleSampled);
 	releaseWorldPipelines(m_multisampled);
 	SDL_ReleaseGPUGraphicsPipeline(m_device, m_shadowCasterPipeline);
@@ -446,7 +468,7 @@ bool GpuContext::createPipelines(std::string& error, uint32_t samples, WorldPipe
 	}
 	info.depth_stencil_state.enable_depth_test = true;
 	world.water = build(k_water_vert_spv, k_water_vert_spv_size, k_water_vert_msl, k_water_vert_msl_size,
-		k_water_frag_spv, k_water_frag_spv_size, k_water_frag_msl, k_water_frag_msl_size, 4, 2, "water");
+		k_water_frag_spv, k_water_frag_spv_size, k_water_frag_msl, k_water_frag_msl_size, 5, 2, "water");
 	// Roads: blended like water, pulled towards the camera over the terrain.
 	info.rasterizer_state.enable_depth_bias = true;
 	info.rasterizer_state.depth_bias_constant_factor = -1.0f;
@@ -459,7 +481,8 @@ bool GpuContext::createPipelines(std::string& error, uint32_t samples, WorldPipe
 	world.roadMesh = build(k_roadmesh_vert_spv, k_roadmesh_vert_spv_size, k_roadmesh_vert_msl,
 		k_roadmesh_vert_msl_size, k_road_frag_spv, k_road_frag_spv_size, k_road_frag_msl, k_road_frag_msl_size, 5, 3,
 		"road mesh");
-	info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+	// Decals.fx CullMode CW: one-sided, so a hull's scorch isn't seen from inside
+	// it. Our decal triangles wind clockwise seen from the side they face.
 	world.decal = build(k_decal_vert_spv, k_decal_vert_spv_size, k_decal_vert_msl, k_decal_vert_msl_size,
 		k_decal_frag_spv, k_decal_frag_spv_size, k_decal_frag_msl, k_decal_frag_msl_size, 2, 1, "decal");
 	const bool worldMade = world.mesh && world.culledMesh && world.culledFadedMesh && world.surrounding && world.fadedMesh && world.additiveMesh && world.glowMesh && world.terrain && world.sky && world.water && world.road && world.roadMesh && world.decal &&
@@ -548,6 +571,12 @@ bool GpuContext::createPipelines(std::string& error, uint32_t samples, WorldPipe
 	m_enhanced.particle = enhanced(k_enh_particle_vert_spv, k_enh_particle_vert_spv_size, k_enh_particle_vert_msl,
 		k_enh_particle_vert_msl_size, k_enh_particle_frag_spv, k_enh_particle_frag_spv_size, k_enh_particle_frag_msl,
 		k_enh_particle_frag_msl_size, 3, 2, "enhanced particle");
+	// enhanced.particleVertexShadows: the cascades read by the vertex shader
+	// (its maps in the vertex samplers, the Shadows block in its second slot).
+	m_enhanced.particleVertexShadows = enhanced(k_enh_particle_vs_vert_spv, k_enh_particle_vs_vert_spv_size,
+		k_enh_particle_vs_vert_msl, k_enh_particle_vs_vert_msl_size, k_enh_particle_vs_frag_spv,
+		k_enh_particle_vs_frag_spv_size, k_enh_particle_vs_frag_msl, k_enh_particle_vs_frag_msl_size, 1, 1,
+		"enhanced particle (vertex shadows)", 2, 2);
 	// Depth only into the shadow maps' (sampleable) format: the prepass,
 	// and the cascades' terrain casters with the casters' slope bias.
 	state(false, false, true, SDL_GPU_CULLMODE_NONE, 0);
@@ -868,6 +897,39 @@ SDL_GPUBuffer* GpuContext::createBuffer(SDL_GPUBufferUsageFlags usage, const voi
 	SDL_UploadToGPUBuffer(copyPass(), &source, &destination, false);
 	m_pendingTransfers.push_back(transfer);
 	return buffer;
+}
+
+SDL_GPUBuffer* GpuContext::quadIndices(uint32_t quads)
+{
+	if (quads <= m_quadIndexQuads) {
+		return m_quadIndices;
+	}
+	uint32_t capacity = std::max<uint32_t>(m_quadIndexQuads, 1024);
+	while (capacity < quads) {
+		capacity *= 2;
+	}
+	std::vector<uint32_t> indices(static_cast<size_t>(capacity) * 6);
+	for (uint32_t q = 0; q < capacity; ++q) {
+		const uint32_t v = q * 4;
+		uint32_t* out = &indices[static_cast<size_t>(q) * 6];
+		out[0] = v;
+		out[1] = v + 1;
+		out[2] = v + 2;
+		out[3] = v;
+		out[4] = v + 2;
+		out[5] = v + 3;
+	}
+	SDL_GPUBuffer* buffer = createBuffer(SDL_GPU_BUFFERUSAGE_INDEX, indices.data(),
+		static_cast<uint32_t>(indices.size() * sizeof(uint32_t)));
+	if (!buffer) {
+		return m_quadIndices;
+	}
+	if (m_quadIndices) {
+		SDL_ReleaseGPUBuffer(m_device, m_quadIndices); // SDL keeps it while a submitted pass still reads it
+	}
+	m_quadIndices = buffer;
+	m_quadIndexQuads = capacity;
+	return m_quadIndices;
 }
 
 void GpuContext::uploadDynamic(SDL_GPUBuffer*& buffer, SDL_GPUBufferUsageFlags usage, const void* data, uint32_t size)

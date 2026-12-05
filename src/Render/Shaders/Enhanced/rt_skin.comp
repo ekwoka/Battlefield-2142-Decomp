@@ -1,0 +1,185 @@
+#version 450
+// The deformable BLASes (enhanced.rtaoSkinned; not retail): one workgroup
+// per skinned instance writes its BLAS into the scene's deformable room,
+// as rt::deformBlas does on the CPU (the reference the tests hold this to).
+// The tree is its model's (rt::DeformTopology, built once over the bind
+// pose); only the boxes and triangles are this instance's.
+//
+// First every node: a leaf skins its triangles' corners (two bones, as
+// mesh.vert), writes them and its box; an interior node its children's
+// place. Then the interior boxes, a level at a time from the deepest
+// (a node's children are one level deeper), a barrier between levels.
+// No atomics and nothing read back: the TLAS takes the instance's box from
+// the CPU (rt::posedBounds).
+//
+// With enhanced.rtaoCull (counts.y, the step between the texels the trace
+// reads) the workgroup first looks for a visible surface its AO rays could
+// reach (rt::surfaceReach's texels and depths, in the job's fourth uvec4):
+// with none, nothing is skinned and the BLAS's root box is put far off, so
+// every ray leaves it at the root. As rt::surfaceInReach.
+#extension GL_GOOGLE_include_directive : require
+#include "rt_layout.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// The model's topology, as RtGpu::topology packs it: its nodes (a leaf's
+// first: its slot; an interior node's: its first child, both relative),
+// its leaves' triangles' corners per slot, its vertices (xyz, the first
+// bone's weight; the two bones), its levels (levelCount + 1 starts, then
+// the interior nodes).
+RT_BIND(0, 0, 0) uniform sampler2D normalDepth; // the trace's G-buffer (enhanced.rtaoCull)
+RT_BUFFER(0, 1, 1) readonly buffer TopologyNodes { RtNode topologyNodes[]; };
+RT_BUFFER(0, 2, 2) readonly buffer Corners { uvec4 corners[]; };
+struct SkinVertex {
+	vec4 position; // w: the first bone's weight
+	uvec4 bones;
+};
+RT_BUFFER(0, 3, 3) readonly buffer Vertices { SkinVertex vertices[]; };
+RT_BUFFER(0, 4, 4) readonly buffer Levels { uint levels[]; };
+// Three columns per bone: a posed coordinate j is dot(vec4(p, 1), column j).
+RT_BUFFER(0, 5, 5) readonly buffer Palette { vec4 palette[]; };
+// Per instance: x the room's first node, y its first triangle, z the
+// tree's nodes, w the topology's first node; then its first slot (corners),
+// first vertex, first palette column, palette entries; then its levels'
+// start and count; then its reach (enhanced.rtaoCull): x its first texel
+// (x | y << 16, ~0u: kept untested), y its end, z and w the nearest and
+// farthest depth (a float's bits).
+RT_BUFFER(0, 6, 6) readonly buffer Jobs { uvec4 jobs[]; };
+RT_BUFFER(1, 0, 7) buffer Nodes { RtNode nodes[]; };
+RT_BUFFER(1, 1, 8) buffer Triangles { RtTriangle triangles[]; };
+layout(std140, set = 2, binding = 0) uniform RtSkin {
+	// x: the jobs; y: enhanced.rtaoCull's step between texels (0: off); z: the
+	// stages, 1 the leaves (skinning), 2 the interior boxes (refit), 3 both,
+	// as the game always runs. One alone is rtbench's profile: the other's
+	// results are left from the last full run.
+	uvec4 counts;
+};
+
+shared bool reached;
+
+// Whether a texel the trace reads holds a surface within the job's reach
+// (rt::surfaceInReach). Called by the whole workgroup; the same answer in
+// every lane.
+bool surfaceInReach(uvec4 reach, uint step, uint lane)
+{
+	if (reach.x == 0xffffffffu) {
+		return true;
+	}
+	uvec2 a = (uvec2(reach.x & 0xffffu, reach.x >> 16u) + step - 1u) / step;
+	uvec2 b = (uvec2(reach.y & 0xffffu, reach.y >> 16u) + step - 1u) / step;
+	if (a.x >= b.x || a.y >= b.y) {
+		return false; // off the screen
+	}
+	uint across = b.x - a.x, total = across * (b.y - a.y);
+	if (total > 16384u) {
+		return true; // rt::kReachTexels: kept untested
+	}
+	float nearDepth = uintBitsToFloat(reach.z), farDepth = uintBitsToFloat(reach.w);
+	if (lane == 0u) {
+		reached = false;
+	}
+	memoryBarrierShared();
+	barrier();
+	for (uint base = 0u; base < total; base += 1024u) {
+		for (uint k = 0u; k < 16u; ++k) {
+			uint i = base + k * 64u + lane;
+			if (i < total) {
+				float depth = texelFetch(normalDepth, ivec2((a + uvec2(i % across, i / across)) * step), 0).w;
+				if (depth >= nearDepth && depth <= farDepth) {
+					reached = true;
+				}
+			}
+		}
+		memoryBarrierShared();
+		barrier();
+		bool found = reached;
+		barrier(); // read by all before any lane writes again
+		if (found) {
+			return true;
+		}
+	}
+	return false;
+}
+
+vec3 place(uint bone, uint paletteBase, uint paletteCount, vec3 p)
+{
+	if (bone >= paletteCount) {
+		return p;
+	}
+	uint c = paletteBase + bone * 3u;
+	// As placePoint: p.x m00 + p.y m10 + p.z m20 + m30, per axis.
+	vec4 x = palette[c], y = palette[c + 1u], z = palette[c + 2u];
+	return vec3(p.x * x.x + p.y * x.y + p.z * x.z + x.w, p.x * y.x + p.y * y.y + p.z * y.z + y.w,
+		p.x * z.x + p.y * z.y + p.z * z.z + z.w);
+}
+
+vec3 skin(uint vertex, uint paletteBase, uint paletteCount)
+{
+	SkinVertex v = vertices[vertex];
+	vec3 a = place(v.bones.x, paletteBase, paletteCount, v.position.xyz);
+	vec3 b = place(v.bones.y, paletteBase, paletteCount, v.position.xyz);
+	return a * v.position.w + b * (1.0 - v.position.w);
+}
+
+void main()
+{
+	uint job = gl_WorkGroupID.x;
+	if (job >= counts.x) {
+		return; // the whole workgroup: no barrier is left waiting
+	}
+	uvec4 room = jobs[job * 4u], skinning = jobs[job * 4u + 1u], levelRange = jobs[job * 4u + 2u];
+	uint nodeBase = room.x, triangleBase = room.y, nodeCount = room.z, topologyBase = room.w;
+	uint slotBase = skinning.x, vertexBase = skinning.y, paletteBase = skinning.z, paletteCount = skinning.w;
+	uint levelBase = levelRange.x, levelCount = levelRange.y;
+	uint lane = gl_LocalInvocationID.x;
+
+	bool skinLeaves = (counts.z & 1u) != 0u, refitting = (counts.z & 2u) != 0u;
+	if (skinLeaves && counts.y != 0u && !surfaceInReach(jobs[job * 4u + 3u], counts.y, lane)) {
+		if (lane == 0u) {
+			// Out of every ray's reach (an AO ray is at most a few metres).
+			nodes[nodeBase].lo = vec3(3.0e37);
+			nodes[nodeBase].hi = vec3(3.0e37);
+		}
+		return;
+	}
+
+	for (uint n = skinLeaves ? lane : nodeCount; n < nodeCount; n += 64u) {
+		RtNode node = topologyNodes[topologyBase + n];
+		if (node.count == 0u) {
+			node.first += nodeBase; // its box comes with its level
+		} else {
+			vec3 lo = vec3(3.0e38), hi = vec3(-3.0e38);
+			for (uint s = node.first; s < node.first + node.count; ++s) {
+				uvec4 c = corners[slotBase + s];
+				vec3 p0 = skin(vertexBase + c.x, paletteBase, paletteCount);
+				vec3 p1 = skin(vertexBase + c.y, paletteBase, paletteCount);
+				vec3 p2 = skin(vertexBase + c.z, paletteBase, paletteCount);
+				RtTriangle t;
+				t.v0 = vec4(p0, 0.0);
+				t.e1 = vec4(p1 - p0, 0.0);
+				t.e2 = vec4(p2 - p0, 0.0);
+				triangles[triangleBase + s] = t;
+				lo = min(lo, min(p0, min(p1, p2)));
+				hi = max(hi, max(p0, max(p1, p2)));
+			}
+			node.lo = lo;
+			node.hi = hi;
+			node.first += triangleBase;
+		}
+		nodes[nodeBase + n] = node;
+	}
+	memoryBarrierBuffer();
+	barrier();
+	for (uint level = 0u; refitting && level < levelCount; ++level) {
+		uint begin = levels[levelBase + level], end = levels[levelBase + level + 1u];
+		for (uint i = begin + lane; i < end; i += 64u) {
+			uint n = nodeBase + levels[levelBase + levelCount + 1u + i];
+			uint child = nodes[n].first;
+			RtNode a = nodes[child], b = nodes[child + 1u];
+			nodes[n].lo = min(a.lo, b.lo);
+			nodes[n].hi = max(a.hi, b.hi);
+		}
+		memoryBarrierBuffer();
+		barrier();
+	}
+}

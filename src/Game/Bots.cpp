@@ -33,6 +33,19 @@ constexpr float kEyeHeight = 1.6f;    // above the feet (the soldier fires from 
 // 0x54 for every ray) and the memory item keeps the point (+4, 0x100ed2c0),
 // which the aim (0x100d9a60) takes through the soldier's matrix again.
 constexpr float kChestHeight = 1.0f;
+} // namespace
+
+// A bot's eye: on foot where its rounds leave (GameWorld's fire: the camera,
+// easing to its pose's height, over the body a metre up). The sight ray starts at the
+// eye too (AIDLL 0x100ed700: AI player vt+0x88 0x008a4f00, the camera's
+// matrix, y - 0.1), so a crouched bot doesn't see over cover its rounds hit.
+physics::Vec3 botEye(const GameWorld::PlayerInfo& self)
+{
+	return self.position + physics::Vec3 {0, self.vehicle ? kEyeHeight : kChestHeight + self.eyeAboveBody, 0};
+}
+
+namespace {
+
 // A soldier's AI radius (see soldierAiRadius: the built-in soldier
 // collision mesh's, sqrt(1.32) m).
 constexpr float kSoldierRadius = 1.1489125f;
@@ -159,7 +172,8 @@ int fireMode(const world::ObjectTemplate* t)
 }
 
 // CombatStrengthType names (weaponTemplate.setStrength; the original's
-// parser 0x10059be0, which also takes a bare "Infantery").
+// parser 0x10059be0, which also takes "CSTInfantery" and a bare
+// "Infantery", as the Titans' Titan_GR_Cannon gives it).
 int strengthIndex(const std::string& name)
 {
 	static const char* names[] = {"infantry", "lightarmour", "heavyarmour", "navalarmour", "helicopter", "airplane", "titan",
@@ -170,7 +184,7 @@ int strengthIndex(const std::string& name)
 			return i;
 		}
 	}
-	return n == "cstinfantery" ? 0 : -1;
+	return n == "cstinfantery" || n == "infantery" ? 0 : -1;
 }
 
 // AIBehaviours.ai's sets, for when the scripts were not run.
@@ -924,6 +938,43 @@ BotManager::BotManager(GameWorld& world, BotSettings settings) : m_world(world),
 	if (m_settings.viewDistance <= 0) {
 		m_settings.viewDistance = gameViewDistance(m_settings.levelFog, m_settings.levelViewDistance);
 	}
+	// The seats' auto controllers (GameWorld::stepSeatControllers) are AIDLL
+	// bots: their templates and their weapons' strengths are the AI's.
+	m_world.autoControllerTemplate = [this](const std::string& name, GameWorld::AutoControl& out) {
+		const BotSettings::AutoControllerTemplate* t = m_settings.autoController(name);
+		if (!t) {
+			return false;
+		}
+		out.viewDistance = t->viewDistance;
+		out.discoverCloaked = t->discoverCloakedEnemiesDistance;
+		out.fov = t->fov;
+		out.scanningSpeed = t->scanningSpeed;
+		out.targetLostTimeout = t->targetLostTimeout;
+		out.reactionTime = t->reactionTime;
+		out.onlyAttackNetworkBattlefieldObjects = t->onlyAttackNetworkBattlefieldObjects;
+		out.neverAttackDeployer = t->neverAttackDeployer;
+		out.checkLineOfFire = t->checkLineOfFire;
+		out.flipOutAtHealth = t->flipOutAtHealth;
+		out.useSiren = t->useSiren;
+		out.reportEnemiesToTeam = t->reportEnemiesToTeam;
+		out.maxTrackingInput = t->maxTrackingInput;
+		out.scanningInputScale = t->scanningInputScale;
+		out.operatesAlone = t->operatesAlone;
+		return true;
+	};
+	m_world.autoControllerStrength = [this](const std::string& weapon, int player, float& maxRange) {
+		GameWorld::PlayerInfo info;
+		if (!m_world.playerInfo(player, info)) {
+			return 0.0f;
+		}
+		const WeaponAi w = weaponAi(weapon);
+		maxRange = w.maxRange;
+		return w.strength[static_cast<size_t>(strengthTypeOf(info))];
+	};
+	m_world.autoControllerRound = [this](const std::string& weapon, bool& indirect, float& explosionRadius) {
+		explosionRadius = weaponAi(weapon).explosionRadius;
+		return roundModel(weapon, &indirect);
+	};
 }
 
 namespace {
@@ -987,6 +1038,9 @@ void BotManager::setNavMesh(const ai::NavMesh* mesh)
 
 BotManager::~BotManager()
 {
+	m_world.autoControllerTemplate = {};
+	m_world.autoControllerStrength = {};
+	m_world.autoControllerRound = {};
 	if (m_navMesh) {
 		m_world.setAiSpawnTest({});
 	}
@@ -2079,6 +2133,11 @@ void BotManager::update(float seconds)
 		// drops in a pod, riding it down without steering.
 		physics::Vec3 podEntry;
 		float podRadius = 0;
+		// A pod ride over: the next drop chooses its place afresh (not one chosen for this one within podLanding's 20 s).
+		if (bot.podRide && !m_world.ridingPod(self->id)) {
+			bot.podRide = 0;
+			bot.podLandingAt = -1e9f;
+		}
 		if (driveToMesh(bot, *self, input) || titanPod(bot, *self, input, elapsed)) {
 			bot.lastInput = input;
 			m_world.setInput(self->id, input);
@@ -2086,10 +2145,14 @@ void BotManager::update(float seconds)
 			continue;
 		}
 		if (m_world.ridingPod(self->id)) {
-			// Only a drop from its own Titan's array, where the place was chosen (titanPod steers the boarding pods).
-			physics::Vec3 spot;
-			if (m_time - bot.podLandingAt < 20 && podLanding(bot, *self, spot)) {
-				steerPod(*self, spot, input);
+			// Only a drop from its own Titan's array, where the place was chosen (titanPod steers the boarding pods),
+			// kept for the whole ride: a ride starting near the choice's 20 s once lost it half way down.
+			if (bot.podRide != self->vehicle) {
+				bot.podRide = self->vehicle;
+				bot.podRideSteered = m_time - bot.podLandingAt < 20;
+			}
+			if (bot.podRideSteered) {
+				steerPod(*self, bot.podLanding, input);
 			}
 			bot.podAimOff = 1e9f;
 			bot.lastInput = input;
@@ -2135,39 +2198,60 @@ void BotManager::update(float seconds)
 			m_behaviourSeconds[bot.behaviour] += elapsed;
 			continue;
 		}
-		// Its Titan's guns (the gun hubs are seats of equipment type Fixed in
+		// Its Titan's guns. The gun hubs are seats of equipment type Fixed in
 		// their AI templates, which AIDLL's seat choice covers, but no
-		// strategy of its sends a bot into a Titan): while fewer than half
-		// its Titan's guns are manned or claimed, a bot aboard claims the
-		// nearest free working gun no other bot claimed, walks straight to
-		// its console and takes it; the Titan isn't among the bots' vehicles,
-		// so it stays and runs the Fixed behaviours there. The rest drop in
-		// pods.
+		// strategy of its sends a bot into a Titan: in retail mode bots crew
+		// no Titan gun. A hub naming an auto controller (Project Remaster's
+		// SentryGunAA, Co_Auto, SentryGunCannon) is left to it in either
+		// mode, as a seated bot would suspend it (allowTakeOver,
+		// GameWorld::stepSeatControllers). enhanced.botTitan: while fewer
+		// than half its Titan's other guns are manned or claimed, a bot
+		// aboard claims the nearest free working one no other bot claimed,
+		// walks straight to its console and takes it; the Titan isn't among
+		// the bots' vehicles, so it stays and runs the Fixed behaviours
+		// there. The rest drop in pods.
 		int gunSeat = bot.titanGun;
 		bool toGun = false;
 		if (!self->vehicle && m_world.titanOf(self->team)) {
-			std::vector<int> claimed;
+			const auto titanSeats = m_world.vehicleSeats(m_world.titanOf(self->team));
+			const auto crewed = [&](int seat) {
+				if (!m_settings.titanPlay() || seat < 0 || static_cast<size_t>(seat) >= titanSeats.size()
+					|| titanSeats[static_cast<size_t>(seat)].podLauncher) {
+					return false;
+				}
+				const world::ObjectTemplate* hub = m_world.templates().find(titanSeats[static_cast<size_t>(seat)].name);
+				const auto controller = hub ? hub->settings().find("autoControllerTemplateName") : decltype(hub->settings().end()) {};
+				return !hub || controller == hub->settings().end() || controller->second.empty();
+			};
+			std::vector<int> skip; // claimed by other bots, or not the bots' to crew
 			for (const auto& [id, other] : m_bots) {
 				const GameWorld::PlayerInfo* mate = nullptr;
 				for (const GameWorld::PlayerInfo& p : m_players) {
 					mate = p.id == id ? &p : mate;
 				}
-				if (id != self->id && other.titanGun >= 0 && mate && mate->team == self->team && mate->alive && !mate->vehicle) {
-					claimed.push_back(other.titanGun);
+				if (id != self->id && other.titanGun >= 0 && crewed(other.titanGun) && mate && mate->team == self->team && mate->alive
+					&& !mate->vehicle) {
+					skip.push_back(other.titanGun);
 				}
 			}
+			const long claimed = static_cast<long>(skip.size());
 			const std::vector<int> gunners = m_world.vehicleOccupants(m_world.titanOf(self->team));
-			const auto titanSeats = m_world.vehicleSeats(m_world.titanOf(self->team));
 			long manned = 0, guns = 0;
 			for (size_t i = 0; i < titanSeats.size(); ++i) {
-				if (titanSeats[i].podLauncher) continue;
+				if (!crewed(static_cast<int>(i))) {
+					skip.push_back(static_cast<int>(i));
+					continue;
+				}
 				++guns;
 				if (i < gunners.size() && gunners[i] >= 0) ++manned;
 			}
+			if (!crewed(gunSeat)) {
+				gunSeat = -1; // a stale claim
+			}
 			if (gunSeat >= 0) {
-				toGun = m_world.titanGunEntry(self->id, podEntry, podRadius, gunSeat, claimed);
-			} else if ((manned + static_cast<long>(claimed.size())) * 2 < guns) {
-				toGun = m_world.titanGunEntry(self->id, podEntry, podRadius, gunSeat, claimed);
+				toGun = m_world.titanGunEntry(self->id, podEntry, podRadius, gunSeat, skip);
+			} else if ((manned + claimed) * 2 < guns) {
+				toGun = m_world.titanGunEntry(self->id, podEntry, podRadius, gunSeat, skip);
 			}
 		}
 		bot.titanGun = toGun ? gunSeat : -1;
@@ -2572,7 +2656,7 @@ void BotManager::sense(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 		faceSectors(bot, lookYaw); // 0x100d6d60 (bot vt+0x308, from this pass)
 	}
 	const float lookPitch = gunning ? gunPitch : bot.pitch;
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight - 0.1f, 0};
+	const physics::Vec3 eye = botEye(self) - physics::Vec3 {0, 0.1f, 0};
 	const float halfFov = m_settings.fieldOfView * 0.5f;
 	float reach = m_settings.viewDistance * std::cos(halfFov * kRadians);
 	if (gunning && !self.driving && m_settings.titanPlay()) {
@@ -2783,6 +2867,7 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 			if (!bot.hasGoal || bot.goalOrder != -1 || horizontal2(bot.goal - at) > 0.01f) {
 				bot.goalAt = m_time;
 				bot.goalReached = false;
+				bot.orderChanged = true; // a new order object's +4 (0x1008b471 / 0x1008b012 / 0x1008aeb2)
 			}
 			bot.goal = bot.orderPosition = at;
 			bot.vehicleApproach = false;
@@ -2804,6 +2889,7 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 			if (!bot.hasGoal || bot.goalOrder != -1 || horizontal2(bot.goal - at) > 0.01f) {
 				bot.goalAt = m_time;
 				bot.goalReached = false;
+				bot.orderChanged = true; // a new order object's +4 (0x1008b471 / 0x1008b012 / 0x1008aeb2)
 			}
 			bot.goal = bot.orderPosition = at;
 			bot.vehicleApproach = false;
@@ -3077,6 +3163,7 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 	bot.goalAt = m_time;
 	bot.goalReached = false;
 	bot.hasGoal = true;
+	bot.orderChanged = true; // the order object's +4
 	if (!point) {
 		bot.goal = orderAt; // an order off the areas: its point (and radius)
 		return;
@@ -3181,6 +3268,114 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 	}
 }
 
+// A behaviour's re-pick flag as its urgency (BB vtable slot 9) writes it,
+// the BB's per-bot +0x18 byte. The urgencies that write one:
+//   - a choice that changed (compared with the per-bot store +8, setne) or
+//     was dropped (the pattern still held one, its slot 8): BBChange
+//     (0x1006d45e, 0x1006c797), BBChangeLandingCraft (0x1006fa3f,
+//     0x1006f4a0, 0x1006fb54, 0x1006fbdb), BBAmmoAssist (0x10072304,
+//     0x10072215), BBRevive (0x10082d50, 0x10082c37), BBAvoid (0x10065173,
+//     0x100650aa);
+//   - BBMoveTo: with an urgency the order's changed mark (0x10066c88), else
+//     whether it held a goal (0x10066c42);
+//   - BBFire / BBFire3d: no kept target (bot.forcePick);
+//   - the rest only on an early exit from a non-zero urgency (MedicAssist
+//     0x100702fb, RepairVehicle 0x10073414, BridgeRepair 0x100846ce, Flee
+//     0x10085c7b, DefuseMines 0x10086900), which the urgency's drop to 0
+//     already picks anew on (urgencyChanged).
+// BBMedicAssist writes no flag for a new target (only BBAmmoAssist does).
+bool BotManager::repickFlag(Bot& bot, const ai::BehaviourSetup& behaviour, float urgencyNow, size_t index)
+{
+	const std::string& p = behaviour.pattern;
+	int64_t& stored = bot.arbitration.choice[index];
+	const auto keyed = [&](int64_t key) {
+		const int64_t now = urgencyNow > 0 ? key : ai::Arbitration::kNoChoice;
+		const bool changed = now != stored;
+		stored = now;
+		return changed;
+	};
+	if (p.rfind("BBPFire", 0) == 0 || p == "BBPHeliFire3d") {
+		return bot.forcePick;
+	}
+	if (p == "BBPChange" || p == "BBPChangeLandingCraft") {
+		return keyed((static_cast<int64_t>(bot.vehicleTarget) << 8) | static_cast<int64_t>(bot.seatTarget + 2));
+	}
+	if (p == "BBPAmmoAssist") {
+		return keyed(bot.assistTarget);
+	}
+	if (p == "BBPRevive") {
+		return keyed(bot.target);
+	}
+	if (p.rfind("BBPAvoidCollision", 0) == 0) {
+		return keyed(bot.avoidObject);
+	}
+	if (p.rfind("BBPGotoWaypoint", 0) == 0) {
+		if (urgencyNow > 0) {
+			stored = 1;
+			return bot.orderChanged;
+		}
+		const bool held = stored != ai::Arbitration::kNoChoice;
+		stored = ai::Arbitration::kNoChoice;
+		return held;
+	}
+	return false;
+}
+
+// After a pick, the winner's plan (0x100cd090 -> its pattern's maker): a
+// maker keeps the running plan when it is its own (+0x10), unfinished and
+// for the same choice (+0x20), else builds a new one. What a new plan
+// starts afresh here:
+//   - BBPAvoidCollision* (0x10065360, 0x10065dd0, 0x10066440) build anew
+//     on every pick: a new spot to step to;
+//   - BBPChange / BBPChangeLandingCraft: the get-in plan's req_pickup is a
+//     radio statement of each new plan (0x1006ef2b: type 2, channel 6);
+//   - BBPRevive: a new crouch-then-fire (0x100dda20, its press not made);
+//   - BBPGotoWaypoint*: a new plan looks at the goal (the Turn,
+//     0x100d0fc0); its own running plan, on the order's changed mark
+//     (cleared, 0x10066e40), is kept while the new goal lies within 4 x
+//     the squad member's speed (its +0x30, 0x100bf500; 0x10116448 = 4) of
+//     the plan's (0x10066f1e..0x10066f5a), else built anew with a Turn
+//     (0x10067063). A new plan of its own leaves the mark set (the fresh
+//     plan's path, 0x1006720f, doesn't clear it): the next think picks
+//     again and keeps it.
+void BotManager::newPlan(Bot& bot, const GameWorld::PlayerInfo& self, const std::string& lastPattern, bool planDone, int64_t choice)
+{
+	const std::string& p = bot.pattern;
+	const bool own = p == lastPattern && !planDone;
+	if (p.rfind("BBPAvoidCollision", 0) == 0) {
+		bot.avoidUntil = -1e9f;
+	} else if (p == "BBPChange" || p == "BBPChangeLandingCraft") {
+		if (!own || choice != bot.changePlanKey) {
+			bot.pickupAsked = false;
+		}
+		bot.changePlanKey = choice;
+	} else if (p == "BBPRevive") {
+		// Its own choice (bot.target is Fire's too, written in the same think).
+		if (!own || choice != bot.revivePlanBody) {
+			bot.reviveShock = false;
+		}
+		bot.revivePlanBody = choice;
+	} else if (p.rfind("BBPGotoWaypoint", 0) == 0) {
+		if (!own) {
+			bot.look.pattern.clear();
+			bot.turnGoal = bot.goal;
+		} else if (bot.orderChanged) {
+			bot.orderChanged = false;
+			float speed = 0;
+			if (auto squad = m_squads.find({self.team, self.squad}); squad != m_squads.end()) {
+				if (const SquadMember* member = memberOf(squad->second, self.id)) {
+					speed = member->speed;
+				}
+			}
+			const float keep = 4 * speed;
+			if (horizontal2(bot.goal - bot.turnGoal) > keep * keep) {
+				bot.look.pattern.clear();
+				bot.turnGoal = bot.goal;
+			}
+		}
+	}
+}
+
 // Bot::think (0x10099280): the weights, the urgencies of the behaviours
 // weighted above 0 (in the order of their priority levels; a behaviour
 // not evaluated keeps its last urgency, as the BBs store them per bot),
@@ -3207,6 +3402,8 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 	const std::vector<float> weights = ai::behaviourWeights(setup.behaviours, bot.arbitration, sinceLast,
 		personality != m_settings.modifiers.end() ? personality->second : standard, m_settings.modifiers, m_settings.curves);
 	bot.arbitration.urgency.resize(setup.behaviours.size(), 0.0f);
+	bot.arbitration.force.resize(setup.behaviours.size(), 0);
+	bot.arbitration.choice.resize(setup.behaviours.size(), ai::Arbitration::kNoChoice);
 	// Lower priority values first (bot+0x68: a list per level).
 	std::vector<size_t> order(setup.behaviours.size());
 	for (size_t i = 0; i < order.size(); ++i) {
@@ -3220,9 +3417,13 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 			defaultIndex = static_cast<int>(i);
 		}
 		if (weights[i] > 0) {
+			bot.forcePick = false;
 			bot.arbitration.urgency[i] = urgency(bot, setup.behaviours[i], weights[i], self, players);
+			bot.arbitration.force[i] = repickFlag(bot, setup.behaviours[i], bot.arbitration.urgency[i], i);
 		}
 	}
+	const std::string lastPattern = bot.pattern;
+	const bool planDone = bot.arbitration.replan;
 	const int running = ai::arbitrate(bot.arbitration, defaultIndex);
 	bot.behaviour = running >= 0 ? setup.behaviours[static_cast<size_t>(running)].name : setup.defaultBehaviour;
 	const bool wasIdle = bot.pattern.rfind("BBPIdle", 0) == 0;
@@ -3230,6 +3431,9 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 	if (const bool idle = bot.pattern.rfind("BBPIdle", 0) == 0; idle != wasIdle) {
 		// The Idle statement made (0x100d2830) or freed (0x100d28a0).
 		++(idle ? bot.idleStarts : bot.idleEnds);
+	}
+	if (bot.arbitration.picked && running >= 0) {
+		newPlan(bot, self, lastPattern, planDone, bot.arbitration.choice[static_cast<size_t>(running)]);
 	}
 	if (bot.pattern.rfind("BBPFire", 0) != 0) {
 		// The fire plan's end (AIDLL 0x100d4e20: vt+0x20c(0), vt+0x254(0)).
@@ -3385,7 +3589,7 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 					way = way * (1 / length);
 				}
 				const float throttle = input.throttle, strafe = input.strafe, turn = input.turn;
-				aim(bot, self, self.position + physics::Vec3 {0, kEyeHeight, 0} + way * 20.0f, {}, false, {}, input, seconds);
+				aim(bot, self, botEye(self) + way * 20.0f, {}, false, {}, input, seconds);
 				input.throttle = throttle;
 				input.strafe = strafe;
 				if (!drivesGun(self)) {
@@ -3643,6 +3847,7 @@ physics::Vec3 flatUnit(const physics::Vec3& v)
 // (strafe), PIRoll (the mouse's x, 5 degrees a unit) and PIPitch.
 bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& input, float seconds)
 {
+	TP("fly");
 	const std::string& pattern = bot.pattern;
 	const int titanMode = bot.titanFlyMode; // BotsTitan.cpp's order for this tick
 	bot.titanFlyMode = 0;
@@ -3698,6 +3903,17 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 		rootAi = aiTemplateOf(object->objectTemplate()->name());
 	}
 	const bool armed = m_settings.plugin(rootAi, "Armament") != nullptr;
+	// The enhanced flight (not retail): S to sink, only where the vehicle's
+	// regulateVerticalPos holds it at PIThrottle 0 (the transports: 120 m to
+	// 30 m in 14 s, never without; the gunships sink at 0, 18 s, and with S
+	// held 120 m: VehicleModelsTest), and out of other aircraft's way
+	// (BotsPilot.cpp avoidAircraft), not while held or parked on a deck.
+	if (m_settings.pilotsHunt() || m_settings.titanPlay()) {
+		const world::Object* object = m_world.objects().find(vehicle->object);
+		const world::ObjectTemplate* t = object ? object->objectTemplate() : nullptr;
+		const bool flying = titanMode == 0 || titanMode == 2 || titanMode == 4; // not held or parked on a deck
+		sense.climb = flying && self.seat == 0 && bot.heli.airborne && hag > 10 ? avoidAircraft(bot, *vehicle) : 0.0f;
+	}
 	if (m_stats) {
 		m_pilotStats[rootAi].patterns[titanMode ? "titan " + std::to_string(titanMode) : pattern] += seconds;
 		if (bot.heliSeating != bot.seatedAt) {
@@ -3718,10 +3934,14 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 	// Titan's sortie has it or it sits out the take-off wait.
 	const bool waiting = pattern.rfind("BBPGotoWaypoint", 0) == 0 && m_time < bot.heliWaitUntil;
 	// It evades a lock or a heavy hit and flies off to be mended first (BotsPilot.cpp evade).
-	const bool own = !titanMode && armed && self.seat == 0 && !waiting && m_settings.pilotsHunt();
+	const bool breaking = sense.climb != 0 && m_time < bot.airBreakUntil; // avoidAircraft's break-off
+	const bool own = !titanMode && armed && self.seat == 0 && !waiting && !breaking && m_settings.pilotsHunt();
 	const bool evading = own && (bot.heli.airborne || hag > 5) && evade(bot, self, *vehicle, pilot);
 	const bool hunting = evading || (own && hunt(bot, self, *vehicle, pilot, rootAi, dt, seconds, input));
-	if (hunting) {
+	if (breaking) {
+		bot.flyState = "break off";
+		pilot.flyTo(toAi(at + bot.airBreak * 150.0f + physics::Vec3 {0, sense.climb, 0}), 25);
+	} else if (hunting) {
 		bot.heliPlanned = false; // the plans start afresh after the hunt
 	} else if (titanMode == 2 || titanMode == 4) {
 		bot.flyState = "titan sortie";
@@ -4222,7 +4442,7 @@ float BotManager::urgency(Bot& bot, const ai::BehaviourSetup& behaviour, float w
 float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const std::vector<GameWorld::PlayerInfo>& players)
 {
 	TP("fireUrgency");
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	const physics::Vec3 eye = botEye(self);
 	float gunYaw = 0, gunPitch = 0;
 	const bool gunning = self.vehicle && (!self.driving || drivesGun(self)) && m_world.gunAim(self.vehicle, self.seat, gunYaw, gunPitch);
 	if (self.vehicle && !gunning && !self.driving) {
@@ -4234,6 +4454,7 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 	}
 	const float forward = gunning ? self.yaw + gunYaw : self.yaw;
 	float bestScore = 0, currentScore = 0;
+	bool seen = false;
 	int bestTarget = -1, bestSlot = 0;
 	for (const Known& known : bot.known) {
 		if (!known.everSeen) {
@@ -4325,6 +4546,7 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 		const float score = std::max(0.0f, 1 - distance / (1.2f * maxRange)) * best * freshness * 5 * threat(known.player);
 		if (known.player == bot.target) {
 			currentScore = score;
+			seen = true; // 0x1007719c / 0x100771e7: the current target among the candidates
 		}
 		if (score > bestScore) {
 			bestScore = score;
@@ -4332,12 +4554,16 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 			bestSlot = slot;
 		}
 	}
+	// The re-pick flag: no target kept (0x100773bf, 0x100773f5).
+	bot.forcePick = true;
 	if (bestScore <= 0) {
+		bot.forcePick = !seen;
 		bot.target = -1;
 		bot.planTarget = -1;
 		return 0;
 	}
 	if (bot.target >= 0 && currentScore > 0 && bestScore <= currentScore * 1.2f) {
+		bot.forcePick = false;
 		// Keep the current target, with the weapon that scores best on it
 		// (a sentry detonator scores nothing once its drone is out).
 		if (bestTarget == bot.target) {
@@ -4475,7 +4701,7 @@ void BotManager::planFire(Bot& bot, const GameWorld::PlayerInfo& self, bool gunn
 		return;
 	}
 	const std::string gun = gunning ? seatWeaponName(self, bot.seatWeapon) : weaponName(self, bot.weaponSlot);
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	const physics::Vec3 eye = botEye(self);
 	const float dh = known->position.y + kChestHeight - eye.y;
 	// The explosive plan's flag (local_60 of 0x100795a0, as in fire): the
 	// weapon choice's bonus, an explosive at a soldier known only from
@@ -5715,6 +5941,7 @@ float BotManager::fire3dUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 		return threat(other->id) * (m_settings.aiTemplates.empty() ? score : score * fire3dUnitScale(units[static_cast<size_t>(ownType)]));
 	};
 	float best = 0, currentScore = 0;
+	bool seen = false;
 	int bestTarget = -1;
 	bool currentInMemory = false;
 	for (const Known& known : bot.known) {
@@ -5761,6 +5988,7 @@ float BotManager::fire3dUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 			const float score = scoreOf(&other, at, 1.0f, alertAt);
 			if (other.id == bot.target) {
 				currentScore = score;
+				seen = true;
 			}
 			if (score > best) {
 				best = score;
@@ -5779,10 +6007,13 @@ float BotManager::fire3dUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 			bot.known.push_back(k);
 		}
 	}
+	// The re-pick flag: no target kept (0x1007ea09, 0x1007ea70).
 	if (best <= 0) {
+		bot.forcePick = !seen;
 		bot.target = -1;
 		return 0;
 	}
+	bot.forcePick = !(bot.target >= 0 && currentScore > 0 && best <= currentScore * 1.2f);
 	if (!(bot.target >= 0 && currentScore > 0 && best <= currentScore * 1.2f)) {
 		if (bestTarget != bot.target) {
 			bot.targetAcquired = m_time;
@@ -6539,6 +6770,7 @@ float BotManager::avoidUrgency(Bot& bot, const GameWorld::PlayerInfo& self, floa
 				if (100 > best) {
 					best = 100;
 					bot.avoidStatic = true;
+					bot.avoidObject = v.object;
 					bot.avoidFrom = v.position;
 					bot.avoidFor = std::max(1.0f, (reach - distance) * 0.2f + 0.5f);
 				}
@@ -6572,6 +6804,7 @@ float BotManager::avoidUrgency(Bot& bot, const GameWorld::PlayerInfo& self, floa
 		if (score > best) {
 			best = score;
 			bot.avoidStatic = false;
+			bot.avoidObject = v.object;
 			bot.avoidFrom = v.position;
 			bot.avoidVelocity = horizontal2(v.velocity) > 0 ? v.velocity : v.forward;
 			bot.avoidFor = hit;
@@ -6588,6 +6821,7 @@ float BotManager::avoidUrgency(Bot& bot, const GameWorld::PlayerInfo& self, floa
 	if (left > 0) {
 		bot.avoidGrenade = true;
 		bot.avoidStatic = true;
+		bot.avoidObject = -1; // the avoided object -1
 		bot.avoidFrom = bot.grenadeAt;
 		bot.avoidFor = left;
 		return 1000;
@@ -6628,7 +6862,7 @@ void BotManager::assist(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInpu
 		}
 	}
 	if (!itself && d <= radii) {
-		const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+		const physics::Vec3 eye = botEye(self);
 		aim(bot, self, target.position + physics::Vec3 {0, kChestHeight, 0}, {}, false, {}, input, seconds);
 		(void)eye;
 	}
@@ -6874,7 +7108,7 @@ void BotManager::aim(Bot& bot, const GameWorld::PlayerInfo& self, const physics:
 	// A seat's gun aims from its round's start (the weapon's position,
 	// AIDLL 0x1008e940: FUN_100a4090) along its own forward, which turns with the
 	// hull: the angles are the hull's frame's, as the gun's yaw and pitch.
-	physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	physics::Vec3 eye = botEye(self);
 	physics::Mat3 hull;
 	if (gunning) {
 		m_world.gunFrame(self.vehicle, self.seat, eye, hull);
@@ -7377,7 +7611,7 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	}
 	const physics::Vec3 targetAt = (inSight ? target.position : known->position)
 		+ physics::Vec3 {0, target.vehicle ? 1.0f : kChestHeight, 0};
-	physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	physics::Vec3 eye = botEye(self);
 	float gunYaw = 0, gunPitch = 0;
 	const bool gunning = self.vehicle && (self.seat > 0 || drivesGun(self)) && m_world.gunAim(self.vehicle, self.seat, gunYaw, gunPitch);
 	physics::Mat3 hull;
@@ -7638,16 +7872,16 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 		cur = hull.transform(cur);
 	}
 	const physics::Vec3 wantDir = (bot.lastAimPoint - eye) * (1 / std::max(std::sqrt(physics::lengthSquared(bot.lastAimPoint - eye)), 0.001f));
-	const float r = weapon.allowedDeviation;
-	const float across = (cur.x - wantDir.x) * (cur.x - wantDir.x) * distance * distance
-		+ (cur.z - wantDir.z) * (cur.z - wantDir.z) * distance * distance;
-	const float dy = (cur.y - wantDir.y) * distance;
-	const float upDown = weapon.type == WeaponAi::Sniper ? 0.02f : 0.2f;
-	bool onTarget = across < std::max(0.01f, r * r) && dy * dy < upDown * r * r && lobReach;
-	if (weapon.type != WeaponAi::CloseCombat) {
-		const float angle = std::acos(std::clamp(physics::dot(cur, wantDir), -1.0f, 1.0f));
-		onTarget = onTarget && angle < std::atan(0.02f * std::max(r, 0.1f));
-	}
+	// 0x100777a0's reach: the weapon's allowedDeviation, 1 m for a vehicle's
+	// explosive weapon at a soldier (the test: ai::aimOnTarget).
+	ai::AimGate gate;
+	gate.reach = vehicleOnSoldier ? 1.0f : weapon.allowedDeviation;
+	gate.sniper = weapon.type == WeaponAi::Sniper;
+	gate.closeCombat = weapon.type == WeaponAi::CloseCombat;
+	gate.selfSoldier = soldierBot;
+	gate.targetSoldier = targetSoldier;
+	gate.explosiveBonus = bot.explosive;
+	const bool onTarget = lobReach && ai::aimOnTarget(gate, toAi(cur), toAi(wantDir), toAi(targetAt - self.position));
 	// Teammates in the line of fire.
 	bool blocked = false;
 	for (const GameWorld::PlayerInfo& mate : m_players) {
@@ -8183,7 +8417,7 @@ bool BotManager::steer(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 	// zoom out on every step (0x100e5f70): the weapon's zoom key pressed
 	// while it is zoomed and the key was let go, else let go.
 	bot.zoomPress = bot.zoom.level() > 0 && !bot.zoomKey;
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	const physics::Vec3 eye = botEye(self);
 	bot.look.quiet = true; // the walk's own look (a plan's aim holds the agent)
 	// The walk's steering statement (0x100cd3b0, a plan's own, 0x10079489)
 	// runs the controller (0x100cd4f3) with its own last errors (+0x18 /
@@ -9545,6 +9779,15 @@ void BotManager::updateStrategy(float seconds)
 				}
 			}
 		}
+		// The order a squad is given for an area: defend an owned area that
+		// is not contested, attack otherwise.
+		const auto orderFor = [&](int area) {
+			const AreaView& v = views[static_cast<size_t>(area)];
+			GameWorld::SquadOrder order;
+			order.type = v.point->team == team ? GameWorld::OrderType::Defend : GameWorld::OrderType::Attack;
+			order.position = {v.order.x, m_world.terrainHeight(v.order.x, v.order.z), v.order.z};
+			return order;
+		};
 		// Each chosen area short of its required strength takes the nearest
 		// squads with no order (0x10062b80 -> 0x10089730, which skips a squad of
 		// strength 0) until it holds more than it requires.
@@ -9567,24 +9810,44 @@ void BotManager::updateStrategy(float seconds)
 				side.squadArea[id] = area;
 				assigned[area] += 2 * strengths[static_cast<size_t>(k)];
 				// Each pick posts the order to the squad (0x10062b80 -> 0x100ccc70 /
-				// 0x100cccb0), the same spot again included.
-				if (const auto own = m_squads.find({team, id}); own != m_squads.end()) {
+				// 0x100cccb0), the same spot again included, except when the
+				// squad already has this area (+0x50's +0xf0, 0x100c0f40) and its
+				// leader member has no bot (+0x14, 0x100bf510): a human leader
+				// is not asked for the same area twice.
+				const auto own = m_squads.find({team, id});
+				const int leader = squads[id].leader;
+				GameWorld::PlayerInfo leaderInfo;
+				const bool humanLeader = leader >= 0 && m_world.playerInfo(leader, leaderInfo) && !leaderInfo.ai;
+				if (own != m_squads.end() && own->second.area == area && humanLeader) {
+					continue;
+				}
+				if (own != m_squads.end()) {
 					own->second.seenType = GameWorld::OrderType::None;
+				}
+				// The retail post goes to the game's commander order for any
+				// squad, bot-led too (IBFCommander slot 0xc 0x008971c0 / 0x14
+				// 0x00897200 -> 0x00897120 -> squad manager slot 0x4c,
+				// 0x004c5530: stored on the squad, 2/0x1a to every member, 2/0x1b
+				// to the commander). No bot commander exists while a human
+				// commands (as 0x10089fa0 checks for the request answer), so
+				// nothing is posted then. The bot leaders still answer in the AI
+				// (the side's orders, squadOrder).
+				if (!humanCommands(team)) {
+					// Slot 0xc is the map attack (type 5), 0x14 the map defend (6).
+					const GameWorld::SquadOrder order = orderFor(area);
+					m_world.issueOrder(team, id,
+						order.type == GameWorld::OrderType::Defend ? GameWorld::OrderType::MapDefend : GameWorld::OrderType::MapAttack,
+						order.position.x, order.position.z);
 				}
 			}
 		}
 		// The orders: defend an owned area that is not contested, attack
 		// otherwise. (AIDLL's squad takes a new order, 0x100c1eb0 then
-		// 0x100c21b0 / 0x100c1fe0, its leader accepting it.) They stay the
-		// AI's (Side::orders): the game's commander order, which the
-		// squad's HUD shows, is only ever a human commander's.
+		// 0x100c21b0 / 0x100c1fe0, its leader accepting it.) The squads take
+		// them from the AI's (Side::orders); the game's commander order
+		// posted above is what the squad's HUD shows.
 		for (const auto& [id, area] : side.squadArea) {
-			const AreaView& v = views[static_cast<size_t>(area)];
-			const bool defend = v.point->team == team;
-			GameWorld::SquadOrder order;
-			order.type = defend ? GameWorld::OrderType::Defend : GameWorld::OrderType::Attack;
-			order.position = {v.order.x, m_world.terrainHeight(v.order.x, v.order.z), v.order.z};
-			side.orders[id] = order;
+			side.orders[id] = orderFor(area);
 			// The squad takes it at its next update (0x100c1eb0) and its bot
 			// leader answers (0x100c21b0, BotsSquad.cpp).
 		}
@@ -9662,8 +9925,12 @@ void BotManager::command(float seconds)
 			}
 		}
 		m_humanCommander[team] = human;
+		m_virtualCommander[team] = virtualCommands(team);
+		m_world.setVirtualCommander(team, m_virtualCommander[team]);
 	}
 	answerRequests();
+	answerVirtualRequests();
+	answerOrderRequests();
 	const std::vector<GameWorld::ControlPointInfo> points = m_world.controlPointList();
 	for (int team = 1; team <= 2; ++team) {
 		const bool bots = std::any_of(players.begin(), players.end(), [&](const GameWorld::PlayerInfo& p) {
@@ -9758,8 +10025,8 @@ void BotManager::answerRequests()
 				continue;
 			}
 			seen = r.storedAt;
-			if (m_humanCommander[team]) {
-				continue; // 0x1009e020..0x1009e500 return with +0x241 set
+			if (m_humanCommander[team] || m_virtualCommander[team]) {
+				continue; // 0x1009e020..0x1009e500 return with +0x241 set; the virtual commander answers (BotsTitan.cpp)
 			}
 			const auto turnDown = [&](int type) {
 				// The time: (float)word x 2.3283064e-10 x 3 + now + 2.
@@ -9814,7 +10081,7 @@ void BotManager::answerRequests()
 	}
 	// 0x1009ce20: the turn-downs due.
 	for (auto it = m_turnDowns.begin(); it != m_turnDowns.end();) {
-		if (m_humanCommander[it->team]) {
+		if (m_humanCommander[it->team] || m_virtualCommander[it->team]) {
 			it = m_turnDowns.erase(it);
 			continue;
 		}
@@ -9838,7 +10105,6 @@ void registerBotConsoleMethods(Console& console, BotSettings& settings)
 {
 	const uint32_t access = ConsoleAccess::Anyone;
 	BotSettings* s = &settings;
-	bindMethod(console, "aiSettings.setBotSkill", access, [s](float skill) { s->skill = std::clamp(skill, 0.0f, 1.0f); });
 	bindMethod(console, "aiSettings.setMaxNBots", access, [s](int count) { s->maxBots = count; });
 	bindMethod(console, "aiSettings.setDiscoverCloakedEnemiesDistance", access,
 		[s](float distance) { s->discoverCloakedDistance = distance; });

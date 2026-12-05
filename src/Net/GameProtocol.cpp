@@ -1224,12 +1224,23 @@ bool parseCommanderToolUse(const GameEvent& e, CommanderToolUse& out)
 	}
 }
 
+uint16_t spawnGroupNetId(int id)
+{
+	if (id >= 1 && id <= 0x3f) {
+		return static_cast<uint16_t>(0x202 + id);
+	}
+	if (id >= 0xc0 && id <= 0xff) {
+		return static_cast<uint16_t>(0x202 + id - 0x80);
+	}
+	return 0;
+}
+
 bool parseSpawnGroup(const GameEvent& e, SpawnGroupInfo& out)
 {
 	out = {};
 	if (e.type == kEvRemoveSpawnGroup && e.values.size() >= 2) {
 		out.id = e.i(0);
-		out.ghost = static_cast<uint16_t>(e.u(1));
+		out.netId = static_cast<uint16_t>(e.u(1));
 		return true;
 	}
 	if (e.type != kEvCreateSpawnGroup || e.values.size() < 8) {
@@ -1242,7 +1253,8 @@ bool parseSpawnGroup(const GameEvent& e, SpawnGroupInfo& out)
 	out.hasPoints = e.u(4) != 0;
 	out.mapX = e.i(5);
 	out.mapZ = e.i(6);
-	out.ghost = static_cast<uint16_t>(e.u(7));
+	out.netId = static_cast<uint16_t>(e.u(7));
+	out.active = out.hasPoints && !out.pointFlag;
 	return true;
 }
 
@@ -1252,15 +1264,15 @@ GameEvent makeCreateSpawnGroup(const SpawnGroupInfo& info)
 	e.type = kEvCreateSpawnGroup;
 	e.values = {static_cast<uint32_t>(info.id) & 0xff, static_cast<uint32_t>(info.team) & 0xf, info.unused14 ? 1u : 0u,
 		info.pointFlag ? 1u : 0u, info.hasPoints ? 1u : 0u, static_cast<uint32_t>(info.mapX) & 0xff,
-		static_cast<uint32_t>(info.mapZ) & 0xff, info.ghost};
+		static_cast<uint32_t>(info.mapZ) & 0xff, info.netId};
 	return e;
 }
 
-GameEvent makeRemoveSpawnGroup(int id, uint16_t ghost)
+GameEvent makeRemoveSpawnGroup(int id, uint16_t netId)
 {
 	GameEvent e;
 	e.type = kEvRemoveSpawnGroup;
-	e.values = {static_cast<uint32_t>(id) & 0xff, ghost};
+	e.values = {static_cast<uint32_t>(id) & 0xff, netId};
 	return e;
 }
 
@@ -1334,8 +1346,9 @@ void applySpawnGroupState(const SpawnGroupState& state, SpawnGroupInfo& group)
 		group.mapZ = state.mapZ;
 	}
 	if (state.mask & 0x20) {
-		group.value4c = state.value4c;
+		group.squad = state.value4c;
 	}
+	group.active = group.hasPoints && !group.pointFlag;
 }
 
 GameEvent makeSquadOrderPoints(bool progress, double value)
@@ -1397,6 +1410,29 @@ GameEvent makePostRemote(uint32_t category, uint32_t id, const std::string& payl
 	e.values = {category, id, floatRaw(delay)};
 	e.bytes = {payload.substr(0, 52)};
 	return e;
+}
+
+GameEvent makeCommanderStrikeStatus(const CommanderStrikeStatus& status)
+{
+	std::string payload(16, '\0');
+	std::memcpy(payload.data(), &status.target.x, 4);
+	std::memcpy(payload.data() + 4, &status.target.y, 4);
+	std::memcpy(payload.data() + 8, &status.target.z, 4);
+	payload[12] = status.accepted ? 1 : 0;
+	return makePostRemote(2, status.tool == CommanderToolUse::OrbitalStrike ? 0x2c : 0x2b, payload);
+}
+
+bool parseCommanderStrikeStatus(const PostRemoteInfo& info, CommanderStrikeStatus& status)
+{
+	if (info.category != 2 || (info.id != 0x2b && info.id != 0x2c) || info.payload.size() != 16) {
+		return false;
+	}
+	status.tool = info.id == 0x2c ? CommanderToolUse::OrbitalStrike : CommanderToolUse::Artillery;
+	status.accepted = info.payload[12] != 0;
+	std::memcpy(&status.target.x, info.payload.data(), 4);
+	std::memcpy(&status.target.y, info.payload.data() + 4, 4);
+	std::memcpy(&status.target.z, info.payload.data() + 8, 4);
+	return true;
 }
 
 std::string int32Payload(int32_t value)

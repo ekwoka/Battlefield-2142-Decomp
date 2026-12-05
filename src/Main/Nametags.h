@@ -143,8 +143,9 @@ Colour markerSecondColour(Colour own, int callIcon, bool flash);
 // with networkableHudShowVehicle (+0x11) the vehicle's icon (the
 // manager's slot 0x74, vehicleIconId) aboard; -1 for none.
 int networkSquadIcon(bool showKit, bool showVehicle, bool aboard, int kitType, int vehicleIcon);
-// The rounded distance shown (0x100f0be0 / 0x100ef120): kept until it
-// changes by more than 0 / 2 / 5 / 9 m below 25 / 250 / 400 m / beyond.
+// The distance shown (0x100f0be0 / 0x100ef120): truncated to whole metres,
+// kept until it changes by more than 0 / 2 / 5 / 9 m below 25 / 250 / 400
+// m / beyond.
 int shownDistance(int shown, float distance);
 
 // The player's own icon (tag +0x60, 0x100f0310): a squad leader's
@@ -237,6 +238,12 @@ struct ObjectBarInput {
 };
 float objectTagBar(const ObjectBarInput& in);
 constexpr float kOrderDistance = 1200; // DAT_101f67b4
+// The object tags' pass (type 3) fades in its shader from 0 m to this
+// (its FadeOut pair 0x101f67c0: near 0, far 1200), times each tag's own alpha.
+constexpr float kObjectFadeFar = 1200;
+// An object tag's range while its object is the crosshair's, or below 0
+// (0x100f0d30 / 0x100f1330: DAT_101d6c58).
+constexpr float kAimedTagRange = 9999;
 
 // What a kit lets its carrier answer (the HUD manager's slot 0xac -> +0x74
 // slot 0x38: [0] heal and revive, [1] repair, [2] ammunition); by the
@@ -418,6 +425,15 @@ public:
 	// The tag the crosshair selects now (0x100f16c0: the selectable tag
 	// nearest the screen's centre within 0.08), its object; 0 none.
 	uint32_t selected() const { return m_selectedObject; }
+	// The selected tag when it is an object's (retail tag type 3: control points, Titans, silos, hubs...; not a player's or
+	// a request's), with the team (the tag's +0x74) and the position (slot 0) the tactical rose orders against
+	// (0x00753b40); object 0 for none.
+	struct SelectedTarget {
+		uint32_t object = 0;
+		int team = 0;
+		std::array<float, 3> position {};
+	};
+	const SelectedTarget& selectedTarget() const { return m_selectedTarget; }
 	// The request tag the crosshair selects (the commander's), its id
 	// squad x 4 + kind; -1 none.
 	int selectedRequest() const { return m_selectedRequest; }
@@ -486,6 +502,7 @@ private:
 	std::vector<PendingCall> m_pendingCalls;
 	std::vector<int> m_pendingFlashes; // radioFlash's senders
 	uint32_t m_selectedObject = 0;
+	SelectedTarget m_selectedTarget;
 	int m_selectedRequest = -1;
 	bool m_shown = true;
 	static constexpr uint32_t kRequestObject = 0x80000000u; // a request's selection (the manager's id - 0x80000000)
@@ -507,6 +524,11 @@ private:
 	std::map<int, Tag> m_players; // by player id
 	float m_crosshairCheck = 0;   // the crosshair ray every 0.5 s (0x100ef5b0)
 	uint32_t m_crosshairTarget = 0;
+	uint64_t m_crosshairObject = 0; // what the ray meets (manager +0x51c): an object's id, a round's kRoundTagKey | serial
+	// The object tags' shown distances (+0x38) by tag: an object's id, a
+	// round's kRoundTagKey | serial.
+	std::map<uint64_t, int> m_tagDistances;
+	static constexpr uint64_t kRoundTagKey = uint64_t {1} << 32;
 };
 
 } // namespace dice::hfe::nametags

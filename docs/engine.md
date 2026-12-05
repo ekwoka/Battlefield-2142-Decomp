@@ -5466,10 +5466,42 @@ at `0x1002df12`..`0x1002e6d0`). The order:
    INTERFERENCE 0 then 8 for levels 1-5, DISTORTIONROLL 0 then 0.02, no
    warp) and a second grade (`0x1004a280`: the view's colour at saturation
    0 when the view is tinted, else neutral); a soldier's level + 3 (5 for
-   3) with the saturation swinging ±3 by 0.01 a frame. `psDx9_EMP20`: the
-   random texture's row shifts the image across by DISTORTIONROLL, the
-   static takes from it and adds a little red, the contrast polynomial
-   again. `renderer.emp*` (`0x10050250`..`0x10050730`) override the table.
+   3) with the saturation swinging ±3 by 0.01 a frame (`DAT_101f506c`,
+   from 1 with direction +1, stepped only when the pass runs and never
+   reset, so a later EMP reaches negative saturation: red to cyan, blue
+   to olive). `psDx9_EMP20`: the random texture's row shifts the image
+   across by DISTORTIONROLL, the static takes from it and adds a little
+   red, the contrast polynomial again. The shift does not move: the row
+   has no time term, and with the table's DISTORTIONFREQ 0 the random
+   test in `0x10049d70` never moves FRACTIME256, which DISTORTIONSCALE 0
+   multiplies anyway. The static samples `random.dds` texel (0,0), whose
+   red (0.33, DXT5, the same in both mods) makes it 0. What moves is the
+   flicker: `0x10025be0`, called every frame at `0x1002e25d`, steps a
+   flip-flop (`DAT_101fa950`, zero at start) that turns on or off with a
+   chance of 1 in 11 a frame each way (`0x100254e0` uniform in (0, 1.1]
+   against 1 or 0.1). While the player is EMPed it returns true only when
+   on; true skips the grade and CameraEffect (`0x1002e26c`) and lets the
+   vehicle and soldier EMP passes run (`0x1002e3c8`, `0x1002e563`). So the
+   frame alternates at random, in runs of about 11 frames, between the
+   graded view and the EMP pass's (no level tint or saturation, the
+   contrast kept). The rewrite does the same (`PostProductionState`,
+   normalised to 30 frames a second like its clocks; retail steps per
+   drawn frame), the flip-flop and swing shared for the process like the
+   DLL's globals (`EmpScreenState`, `LevelRenderer::empScreen`: the
+   renderer is rebuilt per level). The 3D name tags are drawn (NametagManager slot 0x18,
+   `0x1002e35d`) after the grade and before the EMP passes copy the
+   backbuffer, so they take the EMP's colours; the rewrite gives the tag
+   quads (`HudQuad::underPost`) the pass's grade and contrast on those
+   frames (`render::empTagColor`; their tint only, no row shift). The
+   second flip-flop in the soldier branch (`DAT_101fa9a4`, `0x1002e5e8`)
+   is read by nothing else. The 2D HUD's order against the pass
+   (HudManager slot 0x1c, `0x0074e610`, called at `0x1002e530` below
+   level 3 and at `0x1002e6d3`) was not traced to its draw; the rewrite
+   draws the HUD after the pass. `renderer.emp*` (`0x10050250`..`0x10050730`)
+   override the table; no shipped file sets them. The root vehicle's
+   authored `EMPShutdown` sound loops for
+   its local first-person pilot above EMP level 1 and stops when the level
+   falls, the view changes, or the pilot leaves the seat (`0x005c92ef`).
 6. *Titan explosion* (event 0x14, `0x10049360`, run by `0x1004a120`): the
    grade's tint 1 + 20 t with the contrast's constant t / 2 for two
    seconds, then white (tint 40, saturation 0, + 1) until 12 s. The
@@ -5502,12 +5534,37 @@ nowhere in RendDX9 (no technique string selects them): not drawn; fog
 stays in the shaders, the camouflage is FSQuadDrawer's passes above.
 The game state: the soldier's own EMP level is its armour's on foot
 (the player's `0x005921b0` walks from its control object to the first
-armour, slot `0x14c`), which an EMP raises like a vehicle's when the
-soldier template has `armor.takesEmpDamage` (no shipped soldier sets it);
-`PlayerInfo::empLevel`. The tinnitus event's sender is the blast shake
+armour, slot `0x14c`), which an EMP raises even when the soldier template
+does not set `armor.takesEmpDamage`. That flag gates control filtering,
+not EMP accumulation; shipped soldiers have armour but do not set it.
+The native on-foot path exposes the level as `PlayerInfo::empLevel`.
+The tinnitus event's sender is the blast shake
 (no `sound-tinnitus-range` setting exists in BF2142.exe): `0x005a6e70` posts
 event 0xd for a local soldier on foot within 0.6 × a blast's radius (see
-**Blast shake**; `GameWorld::takeTinnitus`, the setup's 1 + 2 + 4 s). The view's
+**Blast shake**; `GameWorld::takeTinnitus`, the setup's 1 + 2 + 4 s). Just
+before posting it, the blast shake starts the ringing sound itself
+(`0x005a718c`: SoundManager `DAT_00b43878` slot `0x7c`, `0x007f9720`, calls
+the audio engine's slot `0x68`, BF2142Audio `0x10004830`, with the setup's
++0x64..+0x70 and sample 0, and sets +0x60 to 1; slot `0x78`, `0x0059afa0`,
+hands +0x60 over as the event's data). Without sound the manager is the stub
+vtable `0x009bd2c8`, whose slot `0x7c` returns at once. The engine keeps the
+level (envelope × 0.82) at +0x180, and each sample's update reads it
+(`0x10013f76`: × the template's occlusion factor, slot `0xbc`): without EAX
+its gain is 1 − 0.9 × that (`0x10013fd2`), with EAX it is the occlusion
+muffle (`0x10013280`). `GameWorld::takeTinnitusSound` → `stepSounds` →
+`SoundManager::startTinnitus` (each template's factor starts at 1, BF2142Audio
+`0x1001838e`; the ringing voice's is 0, `0x100047c0`). A joined client
+runs it too: the detonation `0x005e9300` hands every round to the game
+logic's slot `0xe8` (`0x005e950d`, `DAT_00a1c170`), the client's
+(`0x004cc4c0`, vtable `0x0092a530`) straight to the blast shake; the port's
+visual rounds do it in `GameWorld::explodeEffects`, for the client's player
+as the server's records give it (`setJoinedLocal`). A client has no vehicle
+bodies, so a blast in its vehicle's box isn't its own there, and a remote
+round counts as instigated (its shooter isn't sent). Two other retail senders of event 0xd are
+not ported: the active camouflage (`0x005d8ec0`, also a start through slot
+`0x7c`) and the soldier's interface `+0x18c` slot 31 (`0x00585ee0`: slot
+`0x80`, `0x007f9770`, stops the ringing at once, state 2; its trigger isn't
+traced). The view's
 tint is the player's camera's (ICamera slots 0x84 / 0x7c / 0x80,
 `0x006105a0` / `0x00610580` / `0x00610590`): the Camera template's
 useColorTransform (`+0x444`), colorTransform (`+0x434`) and saturation
@@ -12869,10 +12926,13 @@ template's `sprintDissipationTime`, `sprintRecoverTime`, `sprintLimit` and
 the player's ability modifiers; `0x006457f0` each tick from `0x0058d350`):
 sprinting drains it by the time over the dissipation time and ends when it
 is out, not asked for, crouching, prone or seated; otherwise it recovers by
-the time over the recovery time (none while `+0x408` runs) and a sprint
-asked for (`0x00645760`: the key's press; holding only keeps one going)
-starts at the limit or more. Rewritten in `game::SprintStamina`; the
-ability modifiers are 1.
+the time over the recovery time (none while `+0x408` runs). The player
+input gate (`0x004ce000`) requires positive forward throttle and either
+sprint trigger over 0.5. The transition into eligible input sends event
+0x2a to request a sprint at or above the limit, and continuing eligible
+input sends event 0x29 to maintain it (`0x00645760`). Losing eligibility
+stops the sprint after the current tick's drain. See `game::SoldierControl`
+and `game::SprintStamina`.
 
 **Water** (`0x006c28c0`): the feet's depth under the water level is the
 node's `+0x5c`. Deeper than 0.3 m (`0x00975eb8`) the water lifts by gravity
@@ -13695,8 +13755,38 @@ answers the offer of command that follows the 15 s apply period. Caps Lock
 opens the commander's screen (the full map and `CommanderShow`;
 `--commander-screen` takes command and opens it); the tools'
 `CommanderNo*Show`, `*Armor`, `*Reloading`, `*TimeUntilReloaded` and
-`*ShowFullStatus` come from `abilityState`, and the minimap shows the UAV,
-strikes on their way, supply crates and the squad's order.
+`*ShowFullStatus` come from `commanderInterfaceState`, and the minimap shows
+the UAV, strikes on their way, supply crates and the squad's order.
+The human commander's EMP and artillery reload times are 120 s and 90 s
+(`0x008f5d30`, `0x008f5d10`, read into the HUD by `0x007ad150`).
+The retail arming and placement handlers read the same reload flags as
+the HUD. Local play starts the timer when the round accepts the strike.
+In a joined game, the authority replies privately using PostRemote HUD
+`2/0x2b` (artillery) or `2/0x2c` (EMP), with a success byte at `+0xc`
+(`0x005a0980`). The joined commander starts the timer on success, like
+`0x0075857e` → `0x007a9420` for EMP. The authoritative strike scheduler
+and the AI still use the asset's authored interval through `abilityState`.
+A strike's press (0x005a0e50, action 7 with no player: input 0x40) also
+matches the fire component's default alt-fire input 0x40 (0x005f2b2a), so
+0x005c50e0 makes two fire attempts. The EMP launches one round at once and
+its waiting launch 46 ticks later (launch delay 45 + 1, 0x005d3ab0). The
+orbital strike fires one extra salvo on the tick of its first. The joined
+client's `RemoteStrikes` follows the same schedule.
+The supply drop has a HUD timer too: 60 s (`0x008f5d50`), started by the
+2/0x53 reply. When our player is made commander (HUD 2/0x21,
+`0x00756eb7`..`0x00756ed1`), the HUD starts the EMP, artillery and supply
+timers at once. A new commander therefore begins with those three
+reloading, while the UAV and the satellite scan are ready.
+The game status Playing (HUD 0/1 = 1, `0x0075b7ee` → `0x00753500`) starts
+the same three timers on every player's HUD at round start. Native calls
+`startCommanderRound` where the status becomes Playing, and a joined client
+does so when the server's status turns to 1. The server refuses the tools
+from round start too, because `gameLogic::reset` (`0x004ce910`) restarts the
+tick. A strike controller (`0x005a15c0`) starts with its last fire at
+tick 0 and 60 launch ticks, so `0x005a1270` refuses a strike until its
+interval less 2 s has passed (113 s for the vanilla EMP). The supply
+manager's last drops start at 0.0 (`0x0043d4c0`), so the first drop waits
+59.9 s. A bot commander goes by these.
 
 The map tab's mini-map (`dice::meme::Bf2MiniMenuMapNode`: factory
 `0x007e8fb0`, constructor `0x007e8a90`, vtable `0x009bb688`; the HUD
@@ -16052,6 +16142,22 @@ slot (23). The weapon, kit and AI templates (`weaponTemplate.*`,
   UAVDrone and CP_CANNON values, which `BotSettings::autoController`
   holds. AutoControllers.ai's `scanningSpeedWhenFlippingOut` is no
   command.
+- **Seat auto controllers** (Project Remaster's Titan gun hubs:
+  SentryGunAA, SentryGunAApac, SentryGunCannon, Co_Auto): the spawn hands
+  each seat PlayerControlObject that names a template to the manager
+  (BF2142.exe `0x004a98c0` → slot 8 `0x1004dba0` → `0x1004d8e0`), which
+  enters a bot of its own; a person entering takes the seat over
+  (allowTakeOver read by the seat search `0x005a98e0` through slot `0x40`;
+  slots `0x38` / `0x3c` stop and restart the bot). The bot senses enemies
+  within viewDistance in its fov frustum, scores them by the seat
+  weapon's strength x max(0, 1 − d / (1.2 maxRange)), aims yaw and pitch
+  (maxTrackingInput tracking, scanningInputScale scanning, `0x100e5820`)
+  and fires after reactionTime. `accuracy` (+8) has no reader in either
+  of the template's two paths (bot slot `0x288`, the manager's entries).
+  The values come from the scripts (`BotManager` sets
+  `GameWorld::autoControllerTemplate` / `autoControllerStrength`); the
+  seat is stepped as a gunner's (`GameWorld::stepSeatControllers`,
+  `Titan_RemasterAAAutoControllerFiresAtTransport`).
 - **Not commands:** the shipped AIDefault.ai's `aiSettings.setAutoSpawnBots`
   (AIDLL's is `aiSettings.autoSpawnBots`), so autoSpawn stays off.
 - **Scripted bots** (`ai.*`): `botMoveTo <radius> <x/y/z> <bot>`

@@ -71,6 +71,9 @@ struct ViewerOptions {
 		int seat = 0;           // F1..F8 held: that vehicle seat (1-based)
 		int item = 0;            // 1..9 held: the weapon in that kit slot
 		bool sayAll = false, sayTeam = false, saySquad = false; // c_GISayAll (K), c_GISayTeam (L), c_GISaySquad
+		// The console window's: c_GIToggleConsole (~), and while it is open c_GIUp / c_GIDown (its history)
+		// and c_GIPageUp / c_GIPageDown (its pages), the game inputs 0x00670610 reads.
+		bool toggleConsole = false, up = false, down = false, pageUp = false, pageDown = false;
 		bool radioComm = false, tacticalComm = false; // held: c_GIRadioComm (Q), c_GITacticalComm (T)
 		// held: c_GIMapSize (M), c_GIMapZoom (N), c_GI3dMap (left Alt)
 		bool mapSize = false, mapZoom = false, map3d = false;
@@ -78,6 +81,7 @@ struct ViewerOptions {
 		bool yes = false, no = false; // c_GIYes / c_GINo: the HUD's questions (0x00754290 → 0x0079e320)
 		bool directorHud = false; // held: H, --director's HUD toggle (the raw key)
 		bool followHud = false;   // held: J, the followed player's HUD in a first-person follow (enhanced.followFirstPerson)
+		bool autoAccept = false;      // c_GIAutoAccept (input 0x31): the commander's order question's latch
 	};
 	struct PlayerView {
 		float x = 0, y = 0, z = 0; // the soldier's feet
@@ -137,6 +141,11 @@ struct ViewerOptions {
 	// A place the pointer was put (HUD 800 x 600) the system cursor must
 	// follow once it shows; true takes it.
 	std::function<bool(float& x, float& y)> takePointerWarp;
+	// While true the pointer keeps the mouse captured (no system cursor) and
+	// its raw moves go to onPointerDelta (window motion units, as the look
+	// takes them): the comm roses' pointer moves by mouse counts (0x00753e70).
+	std::function<bool()> relativePointer;
+	std::function<void(float dx, float dy)> onPointerDelta;
 
 	// A Flash menu: all input goes to it (positions as fractions of the
 	// window), Esc included; it asks to quit through wantsQuit.

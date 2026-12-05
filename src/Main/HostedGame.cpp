@@ -1,4 +1,6 @@
 #include "HostedGame.h"
+
+#include "Game/Bots.h"
 #include "HudMenusVehicles.h"
 #include "Game/KitUnlocks.h"
 
@@ -33,6 +35,7 @@ namespace {
 
 constexpr float kDegreesPerMouseLookUnit = 5.0f; // 0x0058a6d0's turn per PIMouseLook unit
 constexpr float kTickSeconds = 1.0f / 30;
+constexpr size_t kMovesKept = 3; // a joined player's moves waiting before the oldest is folded (100 ms)
 // The ghost block's header (0x00582cd0 reserves 0x2a bits: present, the
 // tick, the count, the record bit).
 constexpr size_t kGhostHeaderBits = 42;
@@ -171,6 +174,7 @@ HostedGame::HostedGame(game::GameWorld& round, game::GameLogic& logic, world::Ob
 			// the last to the player's move list (player slot 0xa8,
 			// 0x00583770), which has no limit.
 			it->second.moves.push_back(move);
+			it->second.mostWaiting = std::max(it->second.mostWaiting, it->second.moves.size());
 		}
 	};
 }
@@ -181,7 +185,9 @@ HostedGame::~HostedGame()
 	stopDemo();
 	for (const auto& [id, client] : m_clients) {
 		if (onLog) {
-			onLog("client " + std::to_string(id) + "'s moves: " + std::to_string(client.ticksStarved) + " ticks without one");
+			onLog("client " + std::to_string(id) + "'s moves: " + std::to_string(client.ticksStarved) + " ticks without one, at most "
+				+ std::to_string(client.mostWaiting) + " waiting, " + std::to_string(client.moves.size()) + " at the end, "
+				+ std::to_string(client.movesFolded) + " folded");
 		}
 	}
 	m_server.stop();
@@ -388,6 +394,7 @@ void HostedGame::changeLevel(game::GameWorld& round, game::GameLogic& logic, wor
 	m_spawnGroups.clear();
 	m_squadSpawnGroups.clear();
 	m_vehicleSpawnGroups.clear();
+	m_titanSpawnGroups.clear();
 	m_requestsSent.clear();
 	m_ordersSent.clear();
 	m_offerSent = {-1, -1, -1};
@@ -1111,7 +1118,9 @@ void HostedGame::left(int id)
 	const int player = it->second.player;
 	sendVoteReplies(m_votes.playerLeft(player));
 	if (onLog) {
-		onLog("client " + std::to_string(id) + "'s moves: " + std::to_string(it->second.ticksStarved) + " ticks without one");
+		onLog("client " + std::to_string(id) + "'s moves: " + std::to_string(it->second.ticksStarved) + " ticks without one, at most "
+			+ std::to_string(it->second.mostWaiting) + " waiting, " + std::to_string(it->second.moves.size()) + " at the end, "
+			+ std::to_string(it->second.movesFolded) + " folded");
 	}
 	m_clients.erase(it);
 	// The game server's destroyPlayer (0x004acfb0): the round lets the
@@ -1375,10 +1384,23 @@ void HostedGame::event(int id, const net::GameEvent& e)
 					taken = true;
 				}
 			}
+			for (const auto& [titan, id] : m_titanSpawnGroups) {
+				if (id == group) {
+					m_round->setSpawnTitan(player, titan);
+					taken = true;
+				}
+			}
 			if (!taken) {
-				m_round->setSpawnChoice(player, group);
+				// Control-point 6/6 ids are the spawn manager's compact group
+				// ids (0x00634e00), not the control point's authored id.
+				m_round->setSpawnGroupChoice(player, group);
 			}
 			client.spawnRequested = true;
+			if (onLog) {
+				onLog("player " + std::to_string(player) + " asks to spawn at group " + std::to_string(group)
+					+ (taken ? " (squad or vehicle)" : "") + ", alive " + std::to_string(me.alive) + ", wait "
+					+ std::to_string(me.respawnIn) + " s, round state " + std::to_string(m_logic->roundState()));
+			}
 			break;
 		}
 		case net::kNeSelectTeam: { // 0x004c1dc0's request; 0x004b0690 case 7 -> the game logic's slot 0x60
@@ -1493,6 +1515,15 @@ void HostedGame::event(int id, const net::GameEvent& e)
 			m_round->requestJoinSquad(player, e.i(2));
 		}
 		return;
+	case net::kEvSetSquadLeader: { // team, player, squad: the sender takes the lead (0x0050d0a0)
+		// Only of a squad with no leader or himself the leader (slot 0x40),
+		// whatever the event's player says: a bot's squad refuses it.
+		const int leader = m_round->squadLeader(e.i(0), e.i(2));
+		if (leader < 0 || leader == player) {
+			m_round->setSquadLeader(e.i(0), e.i(2), player);
+		}
+		return;
+	}
 	case net::kEvLeaveSquad: { // team, player, squad, bit (0x004c9c50)
 		if (e.i(1) == player) {
 			m_round->joinSquad(player, 0);
@@ -1503,7 +1534,7 @@ void HostedGame::event(int id, const net::GameEvent& e)
 		game::GameWorld::PlayerInfo me, other;
 		if (m_round->playerInfo(player, me) && me.squadLeader && me.squad == e.i(2) && m_round->playerInfo(e.i(1), other)
 			&& other.team == me.team && other.squad == me.squad) {
-			m_round->joinSquad(other.id, 0);
+			m_round->joinSquad(other.id, 0, true);
 		}
 		return;
 	}
@@ -1562,19 +1593,21 @@ void HostedGame::event(int id, const net::GameEvent& e)
 			// An order: the leader's to his own squad (slot 0x48), the
 			// commander's to a squad (0x4c); on an object, at the object.
 			net::Vec3f at = order.point();
+			uint32_t target = 0;
 			if (order.object) {
 				size_t part = 0;
 				if (const Ghost* g = ghostOf(order.object, part)) {
 					if (const world::Object* o = m_round->objects().find(g->object)) {
 						at = {o->position().x, o->position().y, o->position().z};
+						target = o->id();
 					}
 				}
 			}
 			const auto type = game::GameWorld::orderTypeFromKind(order.kind);
 			if (order.store == 0 && me.squadLeader && me.squad == order.squad) {
-				m_round->issueSquadLeaderOrder(player, type, at.x, at.z);
+				m_round->issueSquadLeaderOrder(player, type, at.x, at.z, target);
 			} else if (order.store == 1 && m_round->commander(me.team) == player) {
-				m_round->issueOrder(me.team, order.squad, type, at.x, at.z, player);
+				m_round->issueOrder(me.team, order.squad, type, at.x, at.z, player, target);
 			}
 			return; // trackOrders sends it on
 		}
@@ -1591,12 +1624,8 @@ void HostedGame::event(int id, const net::GameEvent& e)
 		}
 		const net::Vec3f at = order.point();
 		if (m_round->storeSquadRequest(order.team, order.squad, order.kind, {at.x, at.y, at.z})) {
-			// The leader's radio to the commander (0x007c7690, TCPlayer).
-			static const char* const kVoices[] = {"req_artillery", "PLAYER_REQUEST_TM_requestforcestrike",
-				"PLAYER_REQUEST_requestuav", "PLAYER_REQUEST_requestsupplies"};
-			if (const int commander = m_round->commander(me.team); commander >= 0) {
-				m_round->radioMessage(player, 14, kVoices[order.kind], commander);
-			}
+			// The leader's radio to the commander comes from his own client on
+			// our 2/0x1e (0x007c7690), as a retail client's does.
 			if (onLog) {
 				onLog("player " + std::to_string(player) + " requests " + std::to_string(order.kind) + " for squad "
 					+ std::to_string(order.squad));
@@ -1604,6 +1633,20 @@ void HostedGame::event(int id, const net::GameEvent& e)
 		}
 		return;
 	}
+	case net::kEvRequest: // 0x00512100: squad, team, type; the squad's leader or the team's commander
+		if (m_round->requestNewOrder(player, e.i(1), e.i(0), static_cast<int>(e.u(2)))) {
+			// 0x00512100: relayed to the team's commander as 2/0x19 (squad, -, state).
+			const int commander = m_round->commander(e.i(1));
+			for (const auto& [id, c] : m_clients) {
+				if (c.player >= 0 && c.player == commander) {
+					sendTo(id, net::makePostRemote(2, 0x19, net::int32Payload(e.i(0)) + net::int32Payload(0) + net::int32Payload(static_cast<int>(e.u(2)))));
+				}
+			}
+			if (onLog) {
+				onLog("player " + std::to_string(player) + " asks squad " + std::to_string(e.i(0)) + " for request " + std::to_string(e.u(2)));
+			}
+		}
+		return;
 	case net::kEvSetAcceptOrder: { // 0x0050df60 with the sender's player
 		net::AcceptOrderInfo answer;
 		game::GameWorld::PlayerInfo me;
@@ -1718,7 +1761,7 @@ void HostedGame::event(int id, const net::GameEvent& e)
 	case net::kEvTitan: {
 		net::CommanderToolUse use;
 		if (net::parseCommanderToolUse(e, use)) {
-			commanderTool(player, use);
+			commanderTool(id, player, use);
 		}
 		return;
 	}
@@ -1839,7 +1882,7 @@ int HostedGame::playerOfGhost(uint32_t id) const
 // The commander's tools from a client: only the team's commander's
 // (0x0050ee10 / 0x0050eb90 / 0x00511220 / 0x0050f1f0 check the sender's
 // player slot 0x128), for his own team.
-void HostedGame::commanderTool(int player, const net::CommanderToolUse& use)
+void HostedGame::commanderTool(int client, int player, const net::CommanderToolUse& use)
 {
 	game::GameWorld::PlayerInfo me;
 	if (!m_round->playerInfo(player, me) || me.team != use.team || m_round->commander(me.team) != player) {
@@ -1874,6 +1917,10 @@ void HostedGame::commanderTool(int player, const net::CommanderToolUse& use)
 		break;
 	}
 	}
+	// A refusal to the commander; a strike taken goes to the whole team (sendStrikeNotices).
+	if (!done && (use.tool == net::CommanderToolUse::Artillery || use.tool == net::CommanderToolUse::OrbitalStrike)) {
+		sendTo(client, net::makeCommanderStrikeStatus({use.tool, false, {}}));
+	}
 	if (onLog) {
 		onLog("player " + std::to_string(player) + " uses commander tool " + std::to_string(static_cast<int>(use.tool))
 			+ (done ? "" : " (refused)"));
@@ -1888,6 +1935,28 @@ void HostedGame::commanderTool(int player, const net::CommanderToolUse& use)
 // none: the game's own automatic messages), the sender's team, the
 // channel, source 3 from a player, 0 from the game. A voice the table
 // doesn't have can't go.
+// A strike the server took, by a player or the AI commander: its status
+// (HUD 2/0x2b artillery, 2/0x2c EMP) to every player of the striking team
+// (0x005a0980), whose HUD answers it.
+void HostedGame::sendStrikeNotices()
+{
+	using Ability = game::GameWorld::CommanderAbility;
+	for (const auto& notice : m_round->takeStrikeNotices()) {
+		const auto tool = notice.ability == Ability::OrbitalStrike ? net::CommanderToolUse::OrbitalStrike : net::CommanderToolUse::Artillery;
+		const net::Vec3f at {notice.target.x, notice.target.y, notice.target.z};
+		const bool point = notice.ability == Ability::Uav || notice.ability == Ability::Supplies; // 0x29 / 0x53: the point alone
+		const net::GameEvent event = point
+			? net::makePostRemote(2, notice.ability == Ability::Uav ? 0x29 : 0x53, std::string(reinterpret_cast<const char*>(&at), 12))
+			: net::makeCommanderStrikeStatus({tool, true, at});
+		for (const auto& [id, client] : m_clients) {
+			game::GameWorld::PlayerInfo info;
+			if (client.stage == Client::Stage::Playing && m_round->playerInfo(client.player, info) && info.team == notice.team) {
+				sendTo(id, event);
+			}
+		}
+	}
+}
+
 void HostedGame::sendRadio()
 {
 	const auto heard = m_round->takeRadioHeard([this](int receiver) { return receiver >= 0 && clientHas(receiver); });
@@ -2041,7 +2110,7 @@ void HostedGame::trackOrders()
 			for (int store = 0; store < 2; ++store) {
 				const game::GameWorld::SquadOrder* o = orders[store];
 				if (o && o->type != game::GameWorld::OrderType::None) {
-					now[{team, squad, store}] = {static_cast<int>(o->type), o->position, o->accepted};
+					now[{team, squad, store}] = {static_cast<int>(o->type), o->position, o->accepted, o->serial, o->object};
 				}
 			}
 		}
@@ -2050,7 +2119,8 @@ void HostedGame::trackOrders()
 		const auto [team, squad, store] = key;
 		const auto was = m_ordersSent.find(key);
 		const bool moved = was == m_ordersSent.end() || was->second.kind != order.kind
-			|| physics::lengthSquared(was->second.at - order.at) > 1e-4f;
+			|| physics::lengthSquared(was->second.at - order.at) > 1e-4f || was->second.serial != order.serial
+			|| was->second.object != order.object;
 		if (moved) {
 			net::SquadOrderInfo info;
 			info.team = team;
@@ -2060,7 +2130,36 @@ void HostedGame::trackOrders()
 			info.floats[0] = order.at.x;
 			info.floats[1] = order.at.y;
 			info.floats[2] = order.at.z;
+			info.object = order.object ? ghostOfObject(order.object) : 0; // 0x0050dfe0: the ghost in place of the point
 			sendToPlaying(net::makeSquadOrder(info));
+			if (store == 1) {
+				// 0x004c5530's member loop: 2/0x1a, the squad, to each of the
+				// squad's members (only its leader's HUD takes it).
+				for (const auto& [id, c] : m_clients) {
+					game::GameWorld::PlayerInfo member;
+					if (c.player >= 0 && m_round->playerInfo(c.player, member) && member.team == team && member.squad == squad) {
+						sendTo(id, net::makePostRemote(2, 0x1a, net::int32Payload(squad)));
+					}
+				}
+			}
+		}
+		if (moved && store == 1) {
+			// 0x004c5530: 2/0x1b, the squad, to the commander (slot 0x78) who sent it.
+			const int commander = m_round->commander(team);
+			for (const auto& [id, c] : m_clients) {
+				if (c.player >= 0 && c.player == commander) {
+					sendTo(id, net::makePostRemote(2, 0x1b, net::int32Payload(squad)));
+				}
+			}
+		}
+		if (moved && store == 0) {
+			// 0x004c5360: each human member of the squad hears the leader's order, the leader 2/0x1c, the others 2/0x17 (the squad).
+			for (const auto& [id, c] : m_clients) {
+				game::GameWorld::PlayerInfo who;
+				if (c.player >= 0 && m_round->playerInfo(c.player, who) && who.team == team && who.squad == squad) {
+					sendTo(id, net::makePostRemote(2, who.squadLeader ? 0x1c : 0x17, net::int32Payload(squad)));
+				}
+			}
 		}
 		if (store == 1 && order.accepted && (moved || !was->second.accepted)) {
 			sendToPlaying(net::makeAcceptOrder({squad, team, true, store, order.kind}));
@@ -2115,6 +2214,17 @@ void HostedGame::applyMoves()
 		game::GameWorld::PlayerInfo seat;
 		client.moveState.seated = m_round->playerInfo(client.player, seat) && seat.vehicle != 0;
 		client.moveState.stance.prone = seat.pose == game::SoldierPose::Prone; // the pose the last tick gave
+		// Not the original's (one move a tick, the list unbounded): past
+		// kMovesKept waiting, the oldest is folded into the next (its look
+		// added, its keys held one tick more), so a backlog drains a move a
+		// tick. Otherwise every tick the host can't step (a frame over 10
+		// ticks drops the rest, TickTimer) delays the player's input for good.
+		if (client.moves.size() > kMovesKept) {
+			const net::PlayerMove oldest = client.moves.front();
+			client.moves.pop_front();
+			net::foldMove(oldest, client.moves.front());
+			++client.movesFolded;
+		}
 		if (!client.moves.empty()) {
 			const net::PlayerMove move = client.moves.front();
 			client.moves.pop_front();
@@ -2131,6 +2241,7 @@ void HostedGame::applyMoves()
 				input = net::soldierInputFromMove(net::PlayerMove {}, client.moveState);
 			}
 		}
+		stepZoom(client, seat, input.altFire);
 		m_round->setInput(client.player, input);
 		game::GameWorld::PlayerInfo me;
 		// A spawn asked for comes once the player's spawn time has (the
@@ -2146,8 +2257,14 @@ void HostedGame::applyMoves()
 				const bool asked = m_round->requestSpawn(client.player);
 				if (m_round->spawnSoldier(client.player)) {
 					client.spawnRequested = false;
+					if (onLog) {
+						onLog("player " + std::to_string(client.player) + " spawned");
+					}
 				} else if (asked && !m_round->spawnRequested(client.player)) {
 					client.spawnRequested = false;
+					if (onLog) {
+						onLog("player " + std::to_string(client.player) + "'s spawn refused: the group can't be spawned at");
+					}
 					sendTo(id, net::makePostRemote(net::kMsgNetworkCategory, net::kNeSelectSpawnGroup));
 				} else {
 					m_round->cancelSpawnRequest(client.player);
@@ -2340,9 +2457,9 @@ void HostedGame::moveOverheadCamera(int team, float x, float z)
 	// at the point and 2 m off along both axes (or the sea's level when
 	// higher), plus the template's height (+0x2a4, 260); looking straight
 	// down, north up.
-	if (m_terrainExtent > 160) {
-		x = std::clamp(x, m_terrainOrigin[0] + 80, m_terrainOrigin[0] + m_terrainExtent - 80);
-		z = std::clamp(z, m_terrainOrigin[1] + 80, m_terrainOrigin[1] + m_terrainExtent - 80);
+	if (m_terrainExtent[0] > 160 && m_terrainExtent[1] > 160) {
+		x = std::clamp(x, m_terrainOrigin[0] + 80, m_terrainOrigin[0] + m_terrainExtent[0] - 80);
+		z = std::clamp(z, m_terrainOrigin[1] + 80, m_terrainOrigin[1] + m_terrainExtent[1] - 80);
 	}
 	const physics::Ground& ground = m_round->ground();
 	float y = 0;
@@ -2504,6 +2621,12 @@ void HostedGame::trackPlayers()
 		}
 		sendToPlaying(eventOf(net::kEvKilledBy, {static_cast<uint32_t>(attacker ? killer : 0), static_cast<uint32_t>(victim),
 			attacker ? 1u : 0u, 0, weapon ? weapon->id() : 0, vehicle ? vehicle->id() : 0, 0, 0, 0, 0, 0, 0}));
+		// 0x005b8424..0x005b8437 -> ServerGameLogic::killPlayer(victim, 1, attacker == NULL)
+		// -> 0x004cd390 sends kNePlayerDead (6, 10) with {int32 victimId, uint8 showMyself, 0, 0, 0}.
+		std::string deadPayload = net::int32Payload(victim);
+		deadPayload.resize(8, '\0');
+		deadPayload[4] = attacker ? '\0' : '\1';
+		sendToPlaying(net::makePostRemote(net::kMsgNetworkCategory, net::kNePlayerDead, deadPayload));
 	}
 	for (const auto& p : m_round->playerList()) {
 		auto seen = m_players.find(p.id);
@@ -2564,6 +2687,45 @@ void HostedGame::trackPlayers()
 		s.vehicle = vehicle;
 		s.seat = p.seat;
 	}
+}
+
+// A joined player's zoom on the server: every player's firearm polls
+// PIAltFire (0x005c58a0), its press zooms (0x005c50e0 -> 0x005da670 ->
+// 0x005da3f0), and the zoom level sets the deviation's devModZoom
+// (0x005de350) and the zoomed speed, as for the bots (BotManager::stepZoom).
+// The client's moves already carry the zoom-scaled look.
+void HostedGame::stepZoom(Client& client, const game::GameWorld::PlayerInfo& self, bool altFire)
+{
+	constexpr float kBaseFieldOfView = 1.1f;
+	std::string weapon;
+	if (self.alive && !self.vehicle && !self.manDown) {
+		for (const auto& [slot, name] : self.carried) {
+			weapon = slot == self.inHandSlot ? name : weapon;
+		}
+	}
+	if (weapon != client.zoomWeapon) {
+		client.zoomWeapon = weapon;
+		client.zoomSettings = game::zoomSettingsOf(m_round->templates().find(weapon));
+		client.zoom.reset();
+		client.fov.set(kBaseFieldOfView, 0);
+	}
+	const anim::ZoomSettings& settings = client.zoomSettings;
+	if (settings.present()) {
+		if (altFire && !client.altFireWas && !self.reloading) {
+			const float factor = client.zoom.cycle(settings);
+			client.fov.set(factor > 0 ? factor : kBaseFieldOfView, settings.delay);
+		} else if (self.reloading && !client.zoomReloadWas && client.zoom.level() > 0 && settings.zoomOutOnReload) {
+			client.zoom.reset();
+			client.fov.set(kBaseFieldOfView, settings.delay);
+		}
+	}
+	client.altFireWas = altFire;
+	client.zoomReloadWas = self.reloading;
+	client.zoom.tick();
+	client.fov.update(kTickSeconds);
+	const bool zoomed = client.zoom.level() > 0;
+	m_round->setZoomed(client.player, zoomed, zoomed ? client.fov.current / kBaseFieldOfView * settings.mouseSpeedMod : 1.0f,
+		client.zoom.level());
 }
 
 net::NetworkableState HostedGame::soldierState(uint32_t soldier, const world::ObjectTemplate& t,
@@ -2662,6 +2824,16 @@ net::NetworkableState HostedGame::soldierState(uint32_t soldier, const world::Ob
 		s.mask |= 0x20000;
 		s.ladder = std::min(info.ladder, 255);
 		s.ladderPosition = info.ladderPosition;
+	}
+	// A body down or dead (0x005fb8c0: with its ragdoll +0x28c awake, the
+	// mask is the health and the ragdoll's networked particles, 0x10040),
+	// which a client's body follows (driveRemoteRagDoll); unsent, it stood
+	// there unposed. Asleep it sends nothing new: the client keeps the last.
+	if (const anim::RagDoll* ragDoll = m_round->ragDoll(soldier); ragDoll && !ragDoll->sleeping()) {
+		s.mask = 0x10040;
+		for (const anim::Vec& p : ragDoll->networkedPositions()) {
+			s.ragdollParticles.push_back({p[0], p[1], p[2]});
+		}
 	}
 	return s;
 }
@@ -2905,6 +3077,19 @@ std::vector<uint8_t> HostedGame::encodeGhost(const GhostNow& now, const net::Gho
 		net::NetworkableHints hints;
 		hints.kind = net::NetworkableKind::Player;
 		net::encodeNetworkable(out, hints, nullptr, s);
+	} else if (now.spawnGroup) {
+		const net::SpawnGroupInfo& group = now.spawnGroupState;
+		net::SpawnGroupState state;
+		state.mask = masks[0] & 0x3f;
+		state.hasPoints = group.hasPoints;
+		state.team = group.team;
+		state.unused14 = group.unused14;
+		state.pointFlag = group.pointFlag;
+		state.mapX = group.mapX;
+		state.mapZ = group.mapZ;
+		state.value4c = group.squad;
+		written[0] = state.mask;
+		net::writeSpawnGroupState(out, state);
 	} else if (now.layout) {
 		std::vector<net::NetworkableState> states = now.states;
 		for (size_t g = 0; g < states.size() && g < net::kGhostMaskGroups; ++g) {
@@ -2942,7 +3127,13 @@ const HostedGame::GhostNow* HostedGame::ghostNow(uint16_t ghost)
 			size_t part = 0;
 			const Ghost* g = ghostOf(ghost, part);
 			if (!g) {
-				return nullptr;
+			const auto group = std::find_if(m_spawnGroups.begin(), m_spawnGroups.end(), [ghost](const auto& entry) {
+					return entry.second.netId == ghost;
+				});
+				if (group == m_spawnGroups.end()) return nullptr;
+				now.spawnGroup = true;
+				now.spawnGroupState = group->second;
+				return &(m_stateCache[ghost] = std::move(now));
 			}
 			now.layout = &(*g->layout)[part];
 			now.states = statesOf(*g, part, 2);
@@ -3030,6 +3221,31 @@ void HostedGame::snapshotGhosts()
 			}
 		}
 	}
+	// Spawn groups are their own always-in-scope networkables (retail base
+	// priority 1, T3). Their IDs are in the reserved 0x202..0x281 range.
+	for (const auto& [id, group] : m_spawnGroups) {
+		(void)id;
+		const uint16_t netId = group.netId;
+		ghosts.push_back(netId);
+		const auto before = m_snapshot.find(netId);
+		GhostSeen& seen = snapshot[netId];
+		seen.spawnGroup = group;
+		seen.hasSpawnGroup = true;
+		const bool had = before != m_snapshot.end() && before->second.hasSpawnGroup;
+		net::GhostMasks changed {};
+		if (!had || before->second.spawnGroup.mapX != group.mapX || before->second.spawnGroup.mapZ != group.mapZ) changed[0] |= 0x01;
+		if (!had || before->second.spawnGroup.squad != group.squad) changed[0] |= 0x20;
+		if (!had || before->second.spawnGroup.team != group.team) changed[0] |= 0x02;
+		if (!had || before->second.spawnGroup.unused14 != group.unused14) changed[0] |= 0x04;
+		if (!had || before->second.spawnGroup.pointFlag != group.pointFlag) changed[0] |= 0x08;
+		if (!had || before->second.spawnGroup.hasPoints != group.hasPoints) changed[0] |= 0x10;
+		if (changed[0]) {
+			for (auto& [clientId, client] : m_clients) {
+				(void)clientId;
+				client.ghosts.markDirty(netId, changed);
+			}
+		}
+	}
 	m_snapshot = std::move(snapshot);
 }
 
@@ -3080,6 +3296,12 @@ net::PlayerOwnState HostedGame::ownState(int player, net::PlayerOwnStateHints* h
 			net::PlayerOwnState::Weapon& w = s.weapons[0];
 			w.active = true;
 			w.index = static_cast<int>(i);
+			// The firearm's slot 0x14 (0x005c1b20 -> the fire component's
+			// slot 0xdc, 0x004b2900: its mode +0x28, 0 single, 1 burst, 2
+			// automatic) and slot 300 (the zoom level); a joined client's
+			// own weapon fires in that mode.
+			w.value1fc = info.fireMode;
+			w.value208 = info.zoomLevel;
 			if (const world::ObjectTemplate* gun = hints ? m_round->templates().find(info.carried[i].second) : nullptr) {
 				hints->weaponHeat[0] = net::firearmSendsHeat(*gun);
 			}
@@ -3160,34 +3382,54 @@ net::TeamNetState HostedGame::teamStateOf() const
 	return state;
 }
 
+int HostedGame::mapByte(float coordinate, int axis) const
+{
+	if (axis < 0 || axis > 1 || m_terrainExtent[axis] <= 0) {
+		return 0;
+	}
+	return std::clamp(static_cast<int>((coordinate - m_terrainOrigin[axis]) / m_terrainExtent[axis] * 255), 0, 255);
+}
+
 std::vector<net::SpawnGroupInfo> HostedGame::spawnGroupsNow() const
 {
-	// The control points a team may spawn at (the spawn manager's groups
-	// the team's spawn screen offers, 0x0078e830): a group each, its id the
-	// point's (what the client's 6/6 picks, setSpawnChoice), at the point's
-	// ghost, with spawn points (hasPoints). The map bytes stay 0: the
-	// rewrite's clients place a group by its ghost's object, and its points'
-	// slot 0x4c flag (pointFlag) isn't kept.
+	// Control-point groups use the compact ids allocated by GameWorld in
+	// SpawnPoint registration order (0x00634e00). Their CreateSpawnGroup
+	// field is the group's own networkable ID.
 	std::vector<net::SpawnGroupInfo> out;
-	std::map<int, uint16_t> ghosts;
-	for (const game::ControlPoint& cp : m_round->controlPoints()) {
-		if (cp.object) {
-			ghosts[cp.id] = ghostOfObject(cp.object->id());
+	const auto players = m_round->playerList();
+	std::map<int, std::pair<int, game::GameWorld::SpawnGroupInfo>> cpGroups;
+	for (int team = 1; team <= 2; ++team) {
+		for (const game::GameWorld::SpawnGroupInfo& group : m_round->spawnGroups(team)) {
+			if (group.id > 0 && group.id <= 0x3f) {
+				cpGroups.emplace(group.id, std::make_pair(team, group));
+			}
 		}
 	}
-	for (int team = 1; team <= 2; ++team) {
-		for (const int id : m_round->spawnablePoints(team)) {
-			const auto ghost = ghosts.find(id);
-			if (ghost == ghosts.end() || ghost->second == 0 || id < 0 || id > 0xff) {
-				continue;
+	for (const auto& [id, teamAndGroup] : cpGroups) {
+		const int team = teamAndGroup.first;
+		const game::GameWorld::SpawnGroupInfo& group = teamAndGroup.second;
+		net::SpawnGroupInfo info;
+		info.id = id;
+		info.team = team;
+		info.netId = net::spawnGroupNetId(id);
+		info.hasPoints = true;
+		bool hasTeamPlayer = false;
+		bool active = false;
+		for (const game::GameWorld::PlayerInfo& player : players) {
+			if (player.team == team && !player.spectator) {
+				hasTeamPlayer = true;
+				active = active || m_round->spawnGroupAvailable(id, player.id);
 			}
-			net::SpawnGroupInfo info;
-			info.id = id;
-			info.team = team;
-			info.ghost = ghost->second;
-			info.hasPoints = true;
-			out.push_back(info);
 		}
+		info.active = hasTeamPlayer ? active : group.available;
+		// Native mapping: the stock group slot 0x28 treats +0x8e == 1 as
+		// inactive for human selection (T6). Use that bit to expose the
+		// native availability result; this is not proven retail provenance.
+		info.pointFlag = !info.active;
+		info.position = {group.position.x, group.position.y, group.position.z};
+		info.mapX = mapByte(group.position.x, 0);
+		info.mapZ = mapByte(group.position.z, 1);
+		out.push_back(info);
 	}
 	return out;
 }
@@ -3215,29 +3457,58 @@ void HostedGame::trackSpawnGroups()
 	for (const auto& [id, info] : now) {
 		taken.insert(id);
 	}
-	std::map<std::pair<int, int>, uint16_t> squads;
-	for (const game::GameWorld::PlayerInfo& p : m_round->playerList()) {
+	struct SquadCarrier {
+		uint32_t object = 0;
+		bool active = false;
+	};
+	std::map<std::pair<int, int>, SquadCarrier> squads;
+	const auto players = m_round->playerList();
+	for (const game::GameWorld::PlayerInfo& p : players) {
 		if (p.squad == 0 || !p.squadLeader) {
 			continue;
 		}
-		// Placed at the leader while he is up on foot (where the spawn
-		// screen shows him), else at his beacon; a member who picks it
+		// Placed at the living leader's soldier (on foot or seated), else at
+		// his beacon; a member who picks it
 		// spawns at the beacon when there is one (0x004c7f10 moves the
 		// squad's spawn point onto it).
-		uint16_t ghost = 0;
-		if (p.alive && !p.manDown && !p.vehicle && p.soldier) {
-			ghost = ghostOfObject(p.soldier);
+		uint32_t carrier = 0;
+		bool active = false;
+		if (p.alive && !p.manDown && p.soldier) {
+			carrier = p.soldier;
+			active = std::any_of(players.begin(), players.end(), [&](const auto& member) {
+				return member.team == p.team && member.squad == p.squad && !member.squadLeader
+					&& m_round->squadLeaderSpawnActive(member.id);
+			});
 		} else if (const uint32_t beacon = m_round->squadBeacon(p.team, p.squad)) {
-			ghost = ghostOfObject(beacon);
+			carrier = beacon;
+			active = true;
 		}
-		squads[{p.team, p.squad}] = ghost;
+		squads[{p.team, p.squad}] = {carrier, active};
 	}
-	std::map<uint32_t, int> vehicles;
+	struct MobileGroup {
+		int team = 0;
+		game::GameWorld::SpawnGroupInfo info;
+	};
+	std::map<uint32_t, MobileGroup> vehicles, titans;
 	for (int team = 1; team <= 2; ++team) {
-		for (const uint32_t vehicle : m_round->spawnVehicles(team)) {
-			vehicles[vehicle] = team;
+		for (const game::GameWorld::SpawnGroupInfo& group : m_round->spawnGroups(team)) {
+			if (!group.mobileObject) continue;
+			MobileGroup entry {team, group};
+			if (m_round->isTitan(group.mobileObject)) titans[group.mobileObject] = entry;
+			else vehicles[group.mobileObject] = entry;
 		}
 	}
+	const auto nativeGroupActive = [&](int team, const game::GameWorld::SpawnGroupInfo& group) {
+		bool hasTeamPlayer = false;
+		bool active = false;
+		for (const game::GameWorld::PlayerInfo& player : players) {
+			if (player.team == team && !player.spectator) {
+				hasTeamPlayer = true;
+				active = active || m_round->spawnGroupAvailable(group.id, player.id);
+			}
+		}
+		return hasTeamPlayer ? active : group.available;
+	};
 	for (auto it = m_squadSpawnGroups.begin(); it != m_squadSpawnGroups.end();) {
 		if (!squads.count(it->first)) {
 			it = m_squadSpawnGroups.erase(it); // the squad is gone (or has no leader)
@@ -3254,17 +3525,39 @@ void HostedGame::trackSpawnGroups()
 		taken.insert(it->second);
 		++it;
 	}
-	const auto add = [&](int id, int team, uint16_t ghost) {
-		if (id >= 0 && ghost != 0) {
+	for (auto it = m_titanSpawnGroups.begin(); it != m_titanSpawnGroups.end();) {
+		if (!titans.count(it->first)) {
+			it = m_titanSpawnGroups.erase(it);
+		} else {
+			taken.insert(it->second);
+			++it;
+		}
+	}
+	const auto add = [&](int id, int team, uint32_t carrier, int squad = -1,
+		const physics::Vec3* averagedPosition = nullptr, bool active = true) {
+		if (id >= 0 && carrier != 0) {
 			net::SpawnGroupInfo info;
 			info.id = id;
 			info.team = team;
-			info.ghost = ghost;
+			info.netId = net::spawnGroupNetId(id);
 			info.hasPoints = true;
+			info.squad = squad;
+			info.active = active;
+			// Native adaptation for the stock active/inactive texture check:
+			// +0x8e == 1 blocks the human path (T6). This does not establish
+			// that retail's pointFlag itself means availability.
+			info.pointFlag = !active;
+			if (averagedPosition) {
+				info.position = {averagedPosition->x, averagedPosition->y, averagedPosition->z};
+			} else if (const world::Object* object = m_round->objects().find(carrier)) {
+				info.position = {object->position().x, object->position().y, object->position().z};
+			}
+			info.mapX = mapByte(info.position.x, 0);
+			info.mapZ = mapByte(info.position.z, 1);
 			now.emplace(id, info);
 		}
 	};
-	for (const auto& [squad, ghost] : squads) {
+	for (const auto& [squad, carrierInfo] : squads) {
 		auto it = m_squadSpawnGroups.find(squad);
 		if (it == m_squadSpawnGroups.end()) {
 			const int id = freeSpawnGroupId(taken);
@@ -3274,9 +3567,18 @@ void HostedGame::trackSpawnGroups()
 			taken.insert(id);
 			it = m_squadSpawnGroups.emplace(squad, id).first;
 		}
-		add(it->second, squad.first, ghost);
+		if (carrierInfo.object) {
+			add(it->second, squad.first, carrierInfo.object, squad.second, nullptr, carrierInfo.active);
+		} else if (const auto previous = m_spawnGroups.find(it->second); previous != m_spawnGroups.end()) {
+			// Keep an inactive squad marker at its last known position while
+			// the leader is down and no beacon exists.
+			net::SpawnGroupInfo info = previous->second;
+			info.active = false;
+			info.pointFlag = true;
+			now.emplace(it->second, info);
+		}
 	}
-	for (const auto& [vehicle, team] : vehicles) {
+	for (const auto& [vehicle, mobile] : vehicles) {
 		auto it = m_vehicleSpawnGroups.find(vehicle);
 		if (it == m_vehicleSpawnGroups.end()) {
 			const int id = freeSpawnGroupId(taken);
@@ -3286,18 +3588,40 @@ void HostedGame::trackSpawnGroups()
 			taken.insert(id);
 			it = m_vehicleSpawnGroups.emplace(vehicle, id).first;
 		}
-		add(it->second, team, ghostOfObject(vehicle));
+		add(it->second, mobile.team, vehicle, -1, &mobile.info.position, nativeGroupActive(mobile.team, mobile.info));
+	}
+	for (const auto& [titan, mobile] : titans) {
+		auto it = m_titanSpawnGroups.find(titan);
+		if (it == m_titanSpawnGroups.end()) {
+			const int id = freeSpawnGroupId(taken);
+			if (id < 0) continue;
+			taken.insert(id);
+			it = m_titanSpawnGroups.emplace(titan, id).first;
+		}
+		add(it->second, mobile.team, titan, -1, &mobile.info.position, nativeGroupActive(mobile.team, mobile.info));
 	}
 	for (const auto& [id, info] : m_spawnGroups) {
 		if (!now.count(id)) {
-			sendToPlaying(net::makeRemoveSpawnGroup(id, info.ghost));
+			sendToPlaying(net::makeRemoveSpawnGroup(id, info.netId));
+			for (auto& [clientId, client] : m_clients) {
+				(void)clientId;
+				client.ghosts.forget(info.netId);
+			}
+			m_snapshot.erase(info.netId);
+			m_stateCache.erase(info.netId);
 		}
 	}
 	for (const auto& [id, info] : now) {
 		const auto was = m_spawnGroups.find(id);
-		if (was == m_spawnGroups.end() || was->second.team != info.team || was->second.ghost != info.ghost) {
+		if (was == m_spawnGroups.end() || was->second.team != info.team || was->second.netId != info.netId) {
 			if (was != m_spawnGroups.end()) {
-				sendToPlaying(net::makeRemoveSpawnGroup(id, was->second.ghost));
+				sendToPlaying(net::makeRemoveSpawnGroup(id, was->second.netId));
+				for (auto& [clientId, client] : m_clients) {
+					(void)clientId;
+					client.ghosts.forget(was->second.netId);
+				}
+				m_snapshot.erase(was->second.netId);
+				m_stateCache.erase(was->second.netId);
 			}
 			sendToPlaying(net::makeCreateSpawnGroup(info));
 		}
@@ -3663,6 +3987,10 @@ void HostedGame::rescore(Client& client)
 		}
 	};
 	always(net::kTeamStateGhost);
+	for (const auto& [id, group] : m_spawnGroups) {
+		(void)id;
+		always(group.netId);
+	}
 	for (const auto& [player, seen] : m_players) {
 		always(seen.ghost);
 	}
@@ -3974,6 +4302,7 @@ void HostedGame::tick()
 	trackRequests();
 	trackCommanderOffers();
 	trackOrders();
+	sendStrikeNotices();
 	sendRadio();
 	sendCloseTo();
 	sendTeamDamage();

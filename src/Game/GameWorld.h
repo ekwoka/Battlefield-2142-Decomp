@@ -23,6 +23,7 @@
 // to use the spawner) is set by no shipped level.
 #pragma once
 
+#include "AI/Ballistics.h"
 #include "Animation/AnimationSystem.h"
 #include "Animation/FirstPerson.h"
 #include "Animation/Ik.h"
@@ -326,6 +327,11 @@ public:
 		int fireMode = -1;       // 0 single, 1 burst, 2 automatic (-1 the template's first)
 		int player = -1;         // whose (the sounds' first person for the local player)
 		bool muzzleEffects = true; // off for our own soldier seen from inside
+		// A joined client's own soldier: its shots kick our pitch and turn (takeOwnKickPitch, takeOwnKickTurn),
+		// zoomed by the weapon's recoil.zoomModifier; its magazine counts
+		// down ahead of the server's.
+		bool own = false;
+		bool zoomed = false;
 		// On a ladder (the soldier networkable's 0x20000): the ladder's id
 		// (1 and up, 0 none) and the place on it (0..1). The client's
 		// reader (0x005fcdb0) seats the soldier in a LadderContainer of its
@@ -445,6 +451,16 @@ public:
 	// The ghost gone, dead or in a vehicle: its animation and weapon go.
 	void removeRemoteSoldier(uint32_t object);
 	bool isRemoteSoldier(uint32_t object) const { return m_remoteSoldiers.count(object) != 0; }
+	uint32_t remoteSoldierShots(uint32_t object) const
+	{
+		const auto it = m_remoteSoldiers.find(object);
+		return it == m_remoteSoldiers.end() ? 0 : it->second.shots;
+	}
+	bool remoteSoldierReloading(uint32_t object) const
+	{
+		const auto it = m_remoteSoldiers.find(object);
+		return it != m_remoteSoldiers.end() && it->second.reloadLeft > 0;
+	}
 	uint32_t remoteSoldierWeapon(uint32_t object) const
 	{
 		const auto it = m_remoteSoldiers.find(object);
@@ -465,6 +481,9 @@ public:
 	struct SoundEvent {
 		std::string sound;
 		physics::Vec3 position;
+		// Non-zero: played on this object (a soldier's footstep set,
+		// 0x007fd840), not as a one-shot at `position`.
+		uint32_t object = 0;
 	};
 	std::vector<SoundEvent> takeSounds() { return std::exchange(m_sounds, {}); }
 	// The close-to indications (the player's 0.2 s scan on the server,
@@ -506,7 +525,7 @@ public:
 	// a weapon taken in hand. `object` is the soldier, or the vehicle a
 	// seat's gun is on; at most the last 256 are kept.
 	struct WeaponSoundEvent {
-		enum Kind { Fire, Reload, Deploy, SwitchFireRate, TriggerClick } kind = Fire;
+		enum Kind { Fire, Reload, Deploy, SwitchFireRate, TriggerClick, Zoom } kind = Fire;
 		int player = -1;
 		uint32_t object = 0;
 		std::string weapon; // the weapon's template
@@ -649,6 +668,7 @@ public:
 		// spawn point's +0x18a): the soldier starts lying down.
 		bool spawnedProne = false;
 		SoldierPose pose = SoldierPose::Stand; // on foot (the input's)
+		float eyeAboveBody = soldierEyeAboveBody(SoldierPose::Stand); // Player::eyeAboveBody
 		// Seated, the soldier's own look (0x0058a6d0): the body's turn from
 		// the seat (+0x25c) and the head's twist on it (+0x278), degrees.
 		float seatBodyYaw = 0, seatTwist = 0;
@@ -698,12 +718,19 @@ public:
 		int roundsInMag = -1;
 		int fireMode = 0;
 		bool reloading = false;
+		bool detonatorDrawn = false;
 		// The weapon's zoom level (setZoomed; 0 not zoomed): the soldier
 		// networkable's (0x005fc1a0), a followed player's first person.
 		int zoomLevel = 0;
 	};
 	std::vector<PlayerInfo> playerList() const;
 	bool playerInfo(int player, PlayerInfo& info) const;
+	// PlayerInfo's handles alone, without its copies (the renderer asks per object).
+	struct PlayerHandles {
+		bool alive = false;
+		uint32_t soldier = 0, vehicle = 0, weapon = 0, kit = 0; // 0 while dead
+	};
+	bool playerHandles(int player, PlayerHandles& handles) const;
 	// Radio messages (Radio.cpp). A target channel's value by its name
 	// (TCTeam 1 ... TCSquadAndLocalEnemies 0x12, 0x0042d4a0), -1 for none.
 	static int targetChannel(const std::string& name);
@@ -761,6 +788,8 @@ public:
 	std::vector<TakeableChange> takeTakeableChanges() { return std::exchange(m_takeable, {}); }
 	// The player whose soldier (or vehicle) an object is, -1 for none.
 	int playerOf(uint32_t object) const;
+	// True when the object is a cloaked soldier or their held weapon / worn kit.
+	bool isCloakedObject(uint32_t object) const;
 	// An effect event N (0..9) of a player's held weapon's animation, as
 	// its animation system fires it (see startEffectsOn).
 	void weaponEffectEvent(int player, int effect);
@@ -848,6 +877,11 @@ public:
 	// soldier's own angles (0x0058a6d0), so a viewer sending absolute pitches
 	// takes it into its own; until taken it is added to the input's pitch.
 	float takeAimKick(int player);
+	// A joined client's own recoil (RemoteSoldierState::own) not yet taken
+	// into a move of its prediction (SoldierPrediction::step): on its pitch,
+	// up positive, and on its turn (degrees, as stepWeaponRecoil's).
+	float takeOwnKickPitch() { return std::exchange(m_ownKickPitch, 0.0f); }
+	float takeOwnKickTurn() { return std::exchange(m_ownKickTurn, 0.0f); }
 	// The aim's pitch with the kick not yet taken (degrees, up positive).
 	float aimPitchOf(int player) const;
 	// Moves a soldier (its feet) at once, as the scripts' setPosition does;
@@ -860,8 +894,11 @@ public:
 	// sight lines take: the AI's (0x00897df0), the sound's (0x007fa100,
 	// 0x007fa350), the exits' (0x006f2530), the nametags' (RendDX9
 	// 0x100ef5b0), the wire's (0x005e27a0), the parachute's (0x005e4330).
-	// `ignore`: an object (a body) that doesn't count, such as the looker's own.
-	bool lineOfSight(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore = 0) const;
+	// `ignore`: an object (a body) that doesn't count, such as the looker's own;
+	// `alsoIgnore` another body (the halo ray's local player vehicle, RendDX9
+	// filter 0x100c6ad0). Every face counts, see-through ones too (that
+	// filter's material slot 0x10129a90 accepts all; only the AI's skips glass).
+	bool lineOfSight(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore = 0, uint32_t alsoIgnore = 0) const;
 	// A firearm's ObjectTemplate.setCheckObstruction (start, end, radius;
 	// the pod launchers' -1.5 2 1): five rays along the gun (0x005c2310),
 	// from start to end metres along its forward axis through `at`, then the
@@ -878,6 +915,13 @@ public:
 	// `seenThrough` tells whether one lay on the way (the out flag: the
 	// nearest such face before the ray's end).
 	bool lineOfSight(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore, bool& seenThrough, uint32_t alsoIgnore = 0) const;
+	// A static tree (a treeCollisionDiameter, or a trunk LOD) standing within
+	// `radius` of `at` across the ground: a pod comes down on its crown, which
+	// no sight ray meets (BotsTitan.cpp's podLanding).
+	bool treeNear(const physics::Vec3& at, float radius) const;
+	// A static object's vehicle LOD over `at` (a ray from 300 m above down to 0.5 m over it): what a pod comes
+	// down on, which the sight rays' projectile LOD can leave out (a frame by a Molokai silo; BotsTitan.cpp's podLanding).
+	bool staticOver(const physics::Vec3& at) const;
 	// Whether a team's soldier could pass from one point to the other through
 	// the moving objects' soldier meshes (a Titan's: with the other team's
 	// forcefields, not its own).
@@ -922,6 +966,11 @@ public:
 		// (top) and its change per second (takeOverChangePerSecond).
 		float flagHeight = 0;
 		float flagRate = 0;
+		// Assault Lines' map flags (0x0078ce50): allowCaptureByTeam (the
+		// point's slot 0x30) and whether the template lists supplyGroupNeeded
+		// groups for a team (slot 0xc4).
+		bool allowCapture[3] = {true, true, true};
+		bool needsSupply[3] = {};
 	};
 	std::vector<ControlPointInfo> controlPointList() const;
 	// The control points of a supply group (host.sgl_getControlPointsInGroup,
@@ -944,6 +993,9 @@ public:
 	// the team's): the spawn menu's choice. Held points the team owns
 	// with spawn points; anywhere else falls back to any.
 	void setSpawnChoice(int player, int controlPoint);
+	// Local deployment's explicit SpawnGroup choice. Unlike the CP choice
+	// retained by bots and scripts, this resolves only the group's points.
+	void setSpawnGroupChoice(int player, int group);
 	// Interactive deployment keeps a highlighted point separate from DONE's
 	// confirmed request (retail player +0xe8, HUD 0x0074e680).
 	void requireSpawnConfirmation(int player);
@@ -1022,6 +1074,15 @@ public:
 		m_softLanding = soft;
 	}
 	bool softLanding() const { return m_enhancedLanding && *m_enhancedLanding && m_softLanding && *m_softLanding; }
+	// enhanced.enabled and enhanced.sprintStrafe, read live: a sprinting
+	// soldier keeps his strafe (SoldierControl::sprintStrafe). Not retail:
+	// 0x00588420 drops it while sprinting. Null or false: retail.
+	void setSprintStrafe(const bool* enhanced, const bool* strafe)
+	{
+		m_enhancedSprint = enhanced;
+		m_sprintStrafe = strafe;
+	}
+	bool sprintStrafe() const { return m_enhancedSprint && *m_enhancedSprint && m_sprintStrafe && *m_sprintStrafe; }
 	// enhanced.enabled and enhanced.titanKitFloors, read live: surfaceBelow
 	// (a dropped kit, a placed beacon or shield) also stops on a Titan's
 	// soldier-LOD floors, where the projectile LOD has none (the cargo bay's
@@ -1055,20 +1116,6 @@ public:
 	{
 		return m_enhancedDeckMines && *m_enhancedDeckMines && m_titanDeckMines && *m_titanDeckMines;
 	}
-	// enhanced.enabled and enhanced.podExitAtRest, read live: the rider of a
-	// landed pod leaves it at rest on what it landed on (a Titan's deck,
-	// the ground, a slow vehicle), not at the pod's velocity. Retail's
-	// occupant exit (0x005cfd70) gives the soldier's node (slot 0x5c,
-	// 0x006c5a90) the pod node's velocity (slot 0x58) as it is when the
-	// landing timer runs out (0x005d01c0), so a pod still sliding over a
-	// deck throws its rider along it, off the deck's edge. It changes the
-	// simulation. Null or false: retail.
-	void setPodExitAtRest(const bool* enhanced, const bool* on)
-	{
-		m_enhancedPodExit = enhanced;
-		m_podExitAtRest = on;
-	}
-	bool podExitAtRest() const { return m_enhancedPodExit && *m_enhancedPodExit && m_podExitAtRest && *m_podExitAtRest; }
 	// The squads' order points (the squad's +0x184): the add (0x004c4c90)
 	// and the set-max (0x004c4ea0) do nothing without it. The server's squad
 	// constructor (0x004c87a0) sets it from 0x00430a00, a ranked game: gpm_cq,
@@ -1095,7 +1142,18 @@ public:
 	void setAiSpawnTest(std::function<bool(const physics::Vec3&)> test) { m_aiSpawnTest = std::move(test); }
 	// Joins a squad of the player's team (0 leaves), false when full;
 	// a new squad's first member leads it.
-	bool joinSquad(int player, int squad);
+	// `kicked`: the squad's leader removed him (2/0x14, not 2/0x15).
+	bool joinSquad(int player, int squad, bool kicked = false);
+	// The squad's leader (squad manager slot 0x40, 0x004c43a0; -1 none) and
+	// slot 0x3c (0x004c7510): the player leads it, the leader before not.
+	// A leader leaving passes the lead to the lowest id left with no
+	// question; a player that joins a squad of two or more that a bot
+	// leads, in the single-player and co-op modes, is asked (2/0x24). Each
+	// change of leader (not a new squad's first) tells the squad's players
+	// 2/0x18 with the new leader. The squad's players hear each join (2/0x16)
+	// and leaving (2/0x15, a kick's 2/0x14) with the player; so does he.
+	int squadLeader(int team, int squad) const;
+	bool setSquadLeader(int team, int squad, int player);
 	// The squad manager's join (slot 0x34, 0x004c8460 -> 0x004c7290), as
 	// the squad menu's JOIN (0x007a5410), an invite's yes and a client's
 	// JoinSquad ask for it: a squad of six takes nobody (the player hears
@@ -1136,11 +1194,17 @@ public:
 	int joinAiSquad(int id);
 	// The squad's beacon object (0 for none).
 	uint32_t squadBeacon(int team, int squad) const;
+	// Whether this player has a living squad leader to spawn on; seated
+	// leaders require a free same-team seat within the spawn-point radius.
+	bool squadLeaderSpawnActive(int player) const;
 	// Unlocks: a kit's ItemContainer children (one per branch and level,
 	// unlockLevel) add their items once unlocked; a slot holds the first
 	// unlocked item for it (the customise screen's choice is not in yet).
 	// Without a stats server nothing is unlocked; `all` unlocks everything.
 	void setUnlocks(int player, std::vector<std::string> containers, bool all = false);
+	// Applies the customise screen's chosen containers without clearing
+	// `allUnlocked` (keeps passive abilities and replaceWithoutEquip items).
+	void setChosenUnlocks(int player, std::vector<std::string> containers);
 	// The unlocks the player owns besides those chosen (player slot 0x2a8):
 	// replaceWithoutEquip containers apply by them (the kit build 0x00570ab0).
 	void setOwnedUnlocks(int player, std::vector<std::string> containers);
@@ -1172,6 +1236,17 @@ public:
 	// `level` is the zoom's level (the DefaultZoomComp's +0xc, 0..3: what the
 	// soldier networkable sends, 0x005fc1a0); -1: 1 zoomed, else 0. Not simulated.
 	void setZoomed(int player, bool zoomed, float lookScale = 1, int level = -1);
+	// The footsteps' walk cycle in a first-person view (0x005ef7f0 with the
+	// soldier's view +0x2f0 == 0): the held weapon's first-person system's,
+	// else the soldier's own (anim::FirstPersonRig::walkCycle). Taken by the
+	// player's next step update in place of the third-person cycle (length
+	// < 0: none, so no steps), then dropped.
+	void setFirstPersonWalkCycle(int player, float length, float time);
+	// The alternate fire's press changed the zoom level of `weapon` (the
+	// template with the DefaultZoomComp): its S_<weapon>_Zoom, in or out
+	// (0x005c0da0 compares the level around the zoom component's step ->
+	// sound component slot 0x8c, 0x005dc250, first person only).
+	void zoomSound(int player, const std::string& weapon);
 	// The distance counter (fire.useDistanceCounter, the rocket launchers'
 	// airburst): the range set (0: off), and the wheel's steps
 	// (PINextItem +1, PIPrevItem -1) while it is on.
@@ -1289,9 +1364,30 @@ public:
 	// The kit (and its soldier template) for the player's next spawn.
 	void setKit(int player, const std::string& kit, const std::string& soldier);
 	int spawnChoice(int player) const;
+	int spawnGroupChoice(int player) const;
 	uint32_t spawnTitan(int player) const;
 	// The control points a team may spawn at (held, with spawn points).
 	std::vector<int> spawnablePoints(int team) const;
+	struct SpawnGroupInfo {
+		int id = 0;
+		int controlPoint = -1;
+		uint32_t templateGroup = 0;
+		uint32_t mobileObject = 0;
+		bool available = false;
+		physics::Vec3 position;
+		std::vector<uint32_t> points;
+		std::vector<const world::ObjectTemplate*> mobilePoints;
+		std::vector<physics::Vec3> mobilePointOffsets;
+	};
+	// Every registered group, including inactive groups, for local marker rendering.
+	std::vector<SpawnGroupInfo> spawnGroups(int team, int player = -1) const;
+	// Human deployment-map groups: keeps human-eligible inactive groups visible,
+	// but omits groups whose points are all restricted to AI.
+	std::vector<SpawnGroupInfo> humanSpawnGroups(int team, int player) const;
+	// The local deployment map's available groups, in registration order.
+	std::vector<SpawnGroupInfo> spawnableGroups(int team, int player = -1) const;
+	// Whether the explicit selection path can deploy this player at the group.
+	bool spawnGroupAvailable(int group, int player) const;
 	// A control point's spawn group can take the player now (SpawnGroup slot
 	// 0x28, 0x00633060): one of its points passes spawnPointUsable.
 	bool spawnGroupActive(int controlPoint, int player) const;
@@ -1396,6 +1492,9 @@ public:
 	// boards a vehicle's first free seat. Its id, or -1.
 	int seatNearestBot(uint32_t vehicle);
 	// Whether a player's soldier is on a ladder (its LadderContainer).
+	// Commander assets (placed objects carrying a RemoteControlledObject).
+	bool isCommanderAsset(uint32_t object) const;
+	// The player's soldier on foot: whether he is on a ladder right now.
 	bool onLadder(int player) const;
 	// The weapon in hand put away after a throw (FireArm::hidden): not drawn.
 	bool weaponHidden(int player) const;
@@ -1549,6 +1648,12 @@ public:
 	// object with a collision mesh (+0x4c slot 0x74) and BundledMesh
 	// geometry (its template's slot 0xe4, 0x100a7da0, adds 0).
 	float objectRadius(uint32_t object) const;
+	// The radius (slot 0x8c, 0x006f7ec0) of an object made from `t` on its
+	// own, as the object manager's distance fade sizes a Titan's child
+	// objects: its collision mesh's, or a child's offset plus that child's
+	// radius when farther; a child naming its own collision mesh measures
+	// that one. 0 for a template without collision anywhere below it.
+	float templateRadius(const world::ObjectTemplate& t) const;
 	// A body's collision box in its own space (Body::boxMin / boxMax); false
 	// for an object without one.
 	bool objectBox(uint32_t object, physics::Vec3& low, physics::Vec3& high) const;
@@ -1575,11 +1680,15 @@ public:
 	// An armour's effect levels as its percent falls (0x00654730, the
 	// percent ceil(hit points / maxHitPoints x 100), of wreckHitPoints
 	// below 0): `levels` highest first, `before` and `now` the percents,
-	// `current` the group running (0: none). Stop: the hit points are above
-	// every level (the group running stops, none starts); Start `group`:
-	// a level was passed on the way down and the lowest at or above `now`
-	// differs from `current`.
+	// `current` the group running (kNoArmorEffect: none). Stop: the hit
+	// points are above every level (the group running stops, none starts);
+	// Start `group`: a level was passed on the way down and the lowest at
+	// or above `now` differs from `current`.
 	enum class ArmorEffectStep { Keep, Stop, Start };
+	// No group started. Retail keeps the group's pointer (+0x184, null for
+	// none; 0x006549a0), so a level-0 group (a wreck's explosion) is never
+	// taken for none.
+	static constexpr int kNoArmorEffect = std::numeric_limits<int>::min();
 	static ArmorEffectStep armorEffectStep(const std::vector<int>& levels, int before, int now, int current, int& group);
 	static int armorPercent(float hitPoints, float maxHitPoints, float wreckHitPoints);
 	// Whether a hit is "spectacular" (0x006525f0, called by the armour's
@@ -1647,6 +1756,10 @@ public:
 	// an offset and yaw/pitch/roll in degrees before the part's own
 	// placement; false for parts the game does not move.
 	bool partPose(uint32_t object, const std::string& part, world::Vec3& offset, world::Vec3& rotation, int preferredSeat = -1) const;
+	// Whether partBone / partPose can place any of the object's parts other
+	// than a LookAtObject or a silo's base and barrel (those answer for any
+	// object): a boned body, a vehicle, a Titan or a pod.
+	bool posesParts(uint32_t object) const;
 	// A vehicle's seats and entry points, from its template tree: each
 	// PlayerControlObject with seatInformation is a seat (the root first:
 	// the driver), with its exit (setSoldierExitLocation), and the gun its
@@ -1698,7 +1811,12 @@ public:
 		// (+0x5c) in that frame. Positions in the vehicle's frame at rest.
 		bool fireInCameraDof = false;
 		bool fireInCameraDofLocked = false; // +0x45: the gun's frame x the camera's pose at setup
-		std::vector<physics::Vec3> barrels;
+		struct Barrel {
+			physics::Vec3 restAt;
+			size_t childIndex;
+		};
+		std::vector<size_t> weaponPath;
+		std::vector<Barrel> barrels;
 		bool hasStartPosition = false;
 		physics::Vec3 startPosition;
 	};
@@ -2243,10 +2361,17 @@ public:
 	void bundleCameraShake(const std::string& bundle, const physics::Vec3& at);
 	// The tinnitus the local player's ears got this tick (the game
 	// logic's event 0xd, ECGameLogicGLTinnitus, which RendDX9's post
-	// production and the sound engine take; see cameraShake). Its seconds
-	// (the Sound.tinnitusSetup fades summed, 1 + 2 + 4), 0 for none;
-	// taken once.
+	// production takes; see cameraShake). Its seconds (the
+	// Sound.tinnitusSetup fades summed, 1 + 2 + 4), 0 for none; taken once.
 	float takeTinnitus() { return std::exchange(m_tinnitus, 0.0f); }
+	// The same blast's ringing sound: 0x005a6e70 itself starts it through
+	// the SoundManager (DAT_00b43878 slot 0x7c, 0x007f9720) just before it
+	// posts event 0xd. Taken once, by the sound side.
+	bool takeTinnitusSound() { return std::exchange(m_tinnitusSound, false); }
+	// A joined client's own player as the server's records give it (the
+	// round has no Player of ours there), for the blasts' shake and
+	// tinnitus here; null when unknown.
+	void setJoinedLocal(const PlayerInfo* me) { m_joinedLocal = me ? std::optional<PlayerInfo>(*me) : std::nullopt; }
 	// What a vehicle's driver inputs are scaled by (0x005ca2e0): EMP and
 	// critical damage; see GameWorld.cpp.
 	static float driverInputScale(float empLevel, float hitPoints, const world::ObjectTemplate& vehicle);
@@ -2378,6 +2503,38 @@ public:
 	};
 	CommanderAbilityState abilityState(int team, CommanderAbility ability) const;
 	bool abilityReady(int team, CommanderAbility ability) const { return abilityState(team, ability).ready; }
+	// The human commander's EMP, artillery and supply controls have their
+	// own reload times (the HUD's).
+	CommanderAbilityState commanderInterfaceState(int team, CommanderAbility ability) const;
+	bool useCommanderAbility(int team, CommanderAbility ability, float x, float z);
+	void noteCommanderStrikeAccepted(int team, CommanderAbility ability);
+	// A strike the server took (0x005a1270 -> 0x005a0980): its status (HUD
+	// 2/0x2b artillery, 2/0x2c EMP, accepted) goes to every player of the
+	// striking team, the local one posted at once; so do a UAV launched
+	// (2/0x29, 0x005a2570) and a supply drop (2/0x53 with the crate's
+	// starting point, 0x0043cf80), by a player or the AI commander. The
+	// host's hosted clients take these to send.
+	struct StrikeNotice {
+		int team = 0;
+		CommanderAbility ability = CommanderAbility::Artillery;
+		physics::Vec3 target;
+	};
+	std::vector<StrikeNotice> takeStrikeNotices() { return std::exchange(m_strikeNotices, {}); }
+	// What a player's HUD says to an accepted status (0x007581b3 artillery,
+	// 0x007583e4 EMP): the commander the launch ("artillery_fire",
+	// "orbbomblaunch"); a human within 100 m (HUD +0x2e8 / +0x2ec, 3D
+	// distance from its control object's root, 0x007e5150) the warning
+	// ("COMMSL_COMRADIO_artilleryheadsup"; the EMP's
+	// "COMMSL_FSTRIKE_orbbombcondred" names no message, so it stays silent);
+	// a bot or anyone further nothing (""). A UAV (0x007585ee): "uav_online"
+	// to every human. A supply drop (0x0075834b): the commander
+	// "supplies_dropinitiated", a human within 100 m "supplies_incoming".
+	static std::string strikeStatusVoice(CommanderAbility ability, bool commander, bool bot, float distance);
+	// Our player made the team's commander: those three start reloading.
+	void noteCommanderAssigned(int team);
+	// The round starts playing: those three start reloading for both
+	// teams, and the server's strike and supply refusals count from now.
+	void startCommanderRound();
 	// Uses a tool at a point of the map (x, z; the ground's height is
 	// found); false when it isn't ready. The orbital strike and the
 	// artillery fire their asset's weapon from orbitalBombardmentHeight
@@ -2390,21 +2547,18 @@ public:
 	// counts from now in this (the client's) round, as the exe's client
 	// keeps its tools' reload times itself (0x007d81d0: the tool's +0x5c
 	// and +0x60 = now + its reload time). abilityState then has it.
-	void noteCommanderUse(int team, CommanderAbility ability);
+	void noteCommanderUse(int team, CommanderAbility ability, float x, float z);
 	// The team's UAV while it is up: where, and how far it reveals.
 	bool uavArea(int team, physics::Vec3& at, float& radius) const;
 	bool satelliteScanActive(int team) const;
-	// The enemies a running satellite scan shows: to the team's commander
-	// only (0x0057dc90), empty for anyone else. (revealedPlayers holds the
-	// UAV's and the drones' for the whole team.)
-	std::vector<int> scannedPlayers(int viewer) const;
 	// Strikes on their way, for the HUD and the map.
 	struct Strike {
 		CommanderAbility ability;
 		int team;
 		physics::Vec3 target;
 		float fireIn;      // seconds until the asset fires (its launch delay)
-		int salvosLeft;    // rounds of the burst still to fire
+		int salvosLeft;    // rounds still to fire: the burst and the extra one
+		float launchGap;   // from the extra round to the burst's first (-1 once past)
 	};
 	const std::vector<Strike>& strikes() const { return m_strikes; }
 	// Supply crates dropped by the commanders (their objects).
@@ -2474,18 +2628,30 @@ public:
 		float radius = 80;
 		bool fromCommander = true;
 		bool accepted = false; // the squad leader's answer (Commander.commRoseAccept 1)
+		// Counts the commander's orders issued (0x004c5530 sends each one, an
+		// identical re-issue included, with its 2/0x1a): what a leader's
+		// question is for.
+		uint32_t serial = 0;
+		// The order's target object (the record's +4, 0x005b8b20: with one the order has no ground marker and its
+		// name tag is the object's), 0 for a point. The point is the object's position when the order was issued
+		// (0x0050e220 resolves it so as it is read).
+		uint32_t object = 0;
 	};
 	// The commander's order: false for a squad that doesn't exist or an
 	// order from someone else than the team's commander (-1 for none: the
 	// game itself).
-	bool issueOrder(int team, int squad, OrderType type, float x, float z, int from = -1);
+	bool issueOrder(int team, int squad, OrderType type, float x, float z, int from = -1, uint32_t object = 0);
 	void acceptOrder(int player, bool accept);
+	// The leader's answer to the question for the commander's order
+	// (0x0079d6e0 case 2): yes passes it on as his own order to the squad
+	// (slot 0x48), and both answers clear the commander's (SetAcceptOrder 0).
+	void answerOrder(int player, bool yes);
 	const SquadOrder* squadOrder(int team, int squad) const;
 	// A squad leader's order to his own squad (SquadLeader.sendOrder):
 	// false when the player leads no squad. The scripts' orderPosition,
 	// orderRadius and ifAccepted* read this one (squad slot 0x10,
 	// 0x004c2ee0), not the commander's.
-	bool issueSquadLeaderOrder(int player, OrderType type, float x, float z);
+	bool issueSquadLeaderOrder(int player, OrderType type, float x, float z, uint32_t object = 0);
 	const SquadOrder* squadLeaderOrder(int team, int squad) const;
 	// The squad leaders' requests to the commander (SquadRequests.cpp; the
 	// squad manager's slot 0x50, 0x004c5720, into the squad's record
@@ -2504,6 +2670,25 @@ public:
 	void removeSquadRequest(int team, int squad, int kind);
 	const SquadRequest* squadRequest(int team, int squad, int kind) const;
 	std::vector<SquadRequest> squadRequests(int team) const;
+	// The Request event (0x32, handler 0x00512100) of `type` for (team, squad) from `player`: taken from the squad's
+	// leader or the team's commander only. Type 1, a leader asking for a new order (SquadLeader.sendRequestForOrder,
+	// 0x007c7d50), where the AI answers (aiAnswersOrderRequests) posts AI event 3/0x10 (0x004c3d60) for the BotManager
+	// (takeNewOrderRequests: team, squad). True when accepted.
+	bool requestNewOrder(int player, int team, int squad, int type);
+	// The squad's state on the local commander's map (the minimap node's case 0x19,
+	// 0x007918d0, from the Request event's relay 2/0x19): 1 asking for orders, 2 /
+	// 3 the leader's answer to the commander's order, 0 none.
+	int squadOrderState(int team, int squad) const;
+	std::vector<std::pair<int, int>> takeNewOrderRequests() { return std::exchange(m_newOrderRequests, {}); }
+	// enhanced.botCommander (not retail; BotManager sets it each look): the team's commander is the virtual one (gpm_ti,
+	// bots, no human commander), which answers the leaders' asset requests and requests for orders.
+	void setVirtualCommander(int team, bool on)
+	{
+		if (team >= 1 && team <= 2) {
+			m_virtualCommander[team] = on;
+		}
+	}
+	bool virtualCommander(int team) const { return team >= 1 && team <= 2 && m_virtualCommander[team]; }
 	// A request's tool.
 	static CommanderAbility requestAbility(int kind)
 	{
@@ -2579,7 +2764,7 @@ public:
 		// The wreck's end (0x00652380): the armour drains below 0 towards
 		// -wreckHitPoints; the explosions at their levels (addArmorEffect);
 		// ECGameLogicGLTitanCoreExplosion (event 0x14) at -38 %.
-		int effectLevel = 0;      // the armour effect group last started (0: none)
+		int effectLevel = kNoArmorEffect; // the armour effect group last started
 		bool coreExplosion = false;
 		// Its name tag's data (the Nametag component, object +0x8c):
 		// nametag.healthActivationLevel (template +0x24, 100 by default,
@@ -2694,7 +2879,10 @@ public:
 	// +7 = (it is sp1 or gpm_sp) (0x004af290 -> 0x10001740), so the x 3 is
 	// the single-player and co-op modes' alone: a Titan (gpm_ti) wreck or a
 	// conquest one drains at 1x with bots.
-	bool wreckDrainsFast() const
+	bool wreckDrainsFast() const { return aiAnswersOrderRequests(); }
+	// The same two slots, 0x18 true and 0x20 false, are what the Request event's server handler (0x00512100) tests
+	// before it posts the AI event 3/0x10.
+	bool aiAnswersOrderRequests() const
 	{
 		return m_aiRunning && (m_gameMode == "sp1" || m_gameMode == "gpm_sp" || m_gameMode == "gpm_coop");
 	}
@@ -2746,6 +2934,12 @@ public:
 		uint32_t object = 0;
 		return firstHit(from, to, object, ignore) ? object : 0;
 	}
+	// The armoured round the segment meets before any object or the
+	// terrain, passing through `ignore`'s body; nullptr for none. Rounds are
+	// objects to the original's scene ray (C4, mines: their collision
+	// meshes); the rewrite's are roundOnSegment's spheres. A joined client's
+	// copies of the server's rounds (ghostObject) count, its own visual ones not.
+	const Projectile* firstRoundHit(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore) const;
 	uint32_t titanOf(int team) const;     // 0 without one
 	// The commander's move order (Commander.moveTitan, the order event's
 	// server side 0x0050f1f0 -> 0x005abba0): the point must leave the Titan
@@ -2855,6 +3049,30 @@ public:
 	// For a player in a Titan pod array's seat: where its pod would leave and
 	// the way it would fly (the launcher's posed transform, as launchPod fires).
 	bool podArrayAim(int player, physics::Vec3& from, physics::Vec3& direction) const;
+	// enhanced.botTitan's landing planner: how far, horizontally, a pod from
+	// the player's pod array (his seat's, else his Titan's nearest) carries
+	// before it falls to `groundY`, steered at full throttle along its way or
+	// left to fall, measured from the array's pivot (`from`); 0 without an
+	// array. Not retail.
+	float podArrayReach(int player, float groundY, bool steered, physics::Vec3* from = nullptr) const;
+	// enhanced.botTitan's landing planner: how much further from `spot` a pod from that array
+	// (podArrayReach's) comes down for its yaw bundle's minRotation..maxRotation than one fired straight
+	// at it, both steered there as a bot steers (podFlight). A bot turns the array the shortest way round
+	// from where it points now and fires where it stops turning (Molokai's PAC array, 62 degrees short
+	// of an inland silo, put a pod 63 m off). 0 when it turns that far; infinite without an array. Not
+	// retail.
+	float podArrayMiss(int player, const physics::Vec3& spot) const;
+	// That array's launcher heading now (degrees, atan2(x, z)) and the headings off it (signed degrees,
+	// the shortest way round) it turns to before its yaw bundle's limits; false without an array or
+	// limits. Not retail.
+	bool podArrayArc(int player, float& now, float& lo, float& hi) const;
+	// A pod's flight without contacts (podArrayReach's): its gravity x
+	// gravityModifier, drag (applyDrag, upright, its collision box), the
+	// PIThrottle ForceObject's push along its way when steered and the
+	// tick's damping, at 30 Hz; the horizontal distance when it is down to
+	// `groundY` (0 without a collision mesh).
+	float podFlightReach(const world::ObjectTemplate& pod, physics::Vec3 from, physics::Vec3 velocity, float groundY,
+		bool steered) const;
 	// For the help manager's tick (0x00646cb0), on foot: a ladder (class
 	// 0x9c40) whose object lies within `radius` of the soldier (0x00646880;
 	// case 0x43 asks 3 m), and a vehicle with a free seat whose entry point
@@ -2911,6 +3129,9 @@ public:
 	// did). False when that is not known: everything may have changed.
 	bool titanMeshChange(uint32_t titan, uint32_t since, physics::Vec3& low, physics::Vec3& high, bool& changed) const;
 	bool ridingPod(int player) const;
+	// enhanced.botTitan: how far ahead (seconds) a bot riding a pod down to `spot` counts its drift
+	// (BotManager::steerPod): podSteerLead's for that pod; 1.5 without one. Not retail.
+	float podLead(int player, const physics::Vec3& spot) const;
 	// Hanging under a soldier's parachute (Parachutes.cpp).
 	bool ridingParachute(int player) const;
 	// The soldier's falling flag (+0x328, read through interface 0xc4d7's
@@ -3150,6 +3371,7 @@ private:
 			float yawRate = 0, pitchRate = 0; // the bundles' speeds (0x00563bd0's +0x194), degrees a second, bundle sign
 			float aiDeviation = 0;     // the component's +0x28 (setAiDeviation)
 			bool manned = false;        // someone in its seat last tick (stepUnmannedGuns)
+			bool autoControlled = false; // its auto controller drove it this tick (stepSeatControllers)
 			float hullYaw = NAN;        // the hull's yaw at the last tick (ignoreParentRotation)
 			// The pitch bundle's ignoreParentRotation: the hull's rotation at
 			// the last tick and the pitch taken back so far, kept on top of
@@ -3191,7 +3413,7 @@ private:
 			// cell's id): e_healing_node at 99, e_titan_consol at 0 and
 			// e_bluespark_loop at -1.
 			float effectHitPoints = 0;
-			int effectLevel = 0;
+			int effectLevel = kNoArmorEffect;
 			bool effectsAttached = false, effectsSeen = false;
 			bool synced = false; // a joined client's: its hit points from the host (setRemoteRepairCells)
 		};
@@ -3222,7 +3444,7 @@ private:
 		// points last seen (+0x254), the level started (+0x184), the last
 		// damage's spectacular flag (+0x250) and whether some follow it.
 		float effectHitPoints = 0;
-		int effectLevel = 0;
+		int effectLevel = kNoArmorEffect;
 		bool spectacular = false;
 		bool effectsAttached = false;
 		bool effectsSeen = false; // effectHitPoints set (its first look: the template's armor.hitPoints)
@@ -3371,6 +3593,13 @@ private:
 	// on a face it may stick to, set down upright on it and stopped.
 	void stickBody(uint32_t self, uint32_t other, const physics::Vec3& normal, const physics::Vec3& point,
 		uint32_t otherMaterial);
+	// A contact's friction and elasticity (0x006ba4c0): the materials' pair
+	// friction (MaterialManager slot 0x88) and their elasticities' mean
+	// (slot 0x80); without materials, ContactMaterial's defaults.
+	physics::ContactMaterial contactMaterial(uint32_t first, uint32_t second) const;
+	// A body's ground pass's contacts (0x006b9260 -> 0x006ba4c0): each
+	// point's material against the terrain's under it.
+	physics::GroundMaterial groundMaterial(const std::vector<uint32_t>& pointMaterials) const;
 	uint32_t materialImpactIndex(uint32_t first, uint32_t second, const physics::Vec3& velocity,
 		const physics::Vec3& normal) const;
 	bool materialImpactInView(const physics::Vec3& point) const;
@@ -3466,6 +3695,14 @@ private:
 	std::vector<ArmorMesh> m_armorMeshes;
 	void stopArmorEffects(uint32_t anchor);
 	static constexpr uint32_t kArmorEffectTag = 0x7d000000u;
+	struct StaticArmorState {
+		float hitPoints = 0;
+		int level = kNoArmorEffect;
+		bool attached = false;
+		bool seen = false;
+	};
+	std::unordered_map<uint32_t, StaticArmorState> m_staticArmorEffects;
+	void staticArmorEffectsAfterDamage(uint32_t object, float hitPoints);
 	std::vector<uint32_t> m_armorAnchors; // the bodies and cells whose armour effects follow them
 	void followArmorEffects();
 	// The tracer rounds' tracers this tick, handed to the effects to draw.
@@ -3565,6 +3802,9 @@ private:
 	} m_lockTone;
 	void stepLockTone();
 	std::map<std::pair<int, int>, std::array<std::optional<SquadRequest>, 4>> m_squadRequests; // (team, squad)
+	bool m_virtualCommander[3] = {};
+	std::vector<std::pair<int, int>> m_newOrderRequests; // (team, squad) not yet seen by the AI
+	std::map<std::pair<int, int>, int> m_orderStates;
 	// The combat areas' rules each tick (0x004bbf60, 0x004bed00).
 	void stepCombatAreas(float seconds);
 	// Titan mode: the soldier of a player inside the enemy Titan's hull
@@ -3590,6 +3830,9 @@ private:
 	bool disabled(const Body& body) const { return body.empLevel > 0 || body.wreckTime >= 0; }
 
 	void seatPlayer(Player& player, Body& body, int seat);
+	// The seat's firearms made on its first entry, and every group back at
+	// its first weapon (each entry's).
+	void enterSeatWeapons(Body& body, int seat, const SeatLayout& place);
 	// `groups`: which weapon groups fire (bit 0 PIFire, 1 PIAltFire, 2
 	// PIFlareFire); `aims`: the look turns the seat's bundles (not a
 	// pilot's, whose mouse flies the vehicle).
@@ -3646,12 +3889,20 @@ private:
 	// tree as PlayerCamera::findSeatCamera poses it. A camera that turns by
 	// bundles of its own (the Shepherd gunners') is not under the gun's.
 	bool seatCameraFrame(const Body& body, int seat, int cameraId, physics::Vec3& at, physics::Mat3& turn);
+	std::optional<SeatMount> seatCameraFrame(const world::Object& vehicle, const VehicleLayout& layout, int seat,
+		int cameraId, const SeatMount& hull, bool remote) const;
+	SeatMount posedSeatChild(uint32_t object, int seat, const SeatMount& parent, const world::ChildTemplate& child, bool remote) const;
+	std::optional<SeatMount> seatWeaponFrame(const world::Object& vehicle, int seat, const SeatMount& hull,
+		const SeatWeapon& weapon, int& barrel, bool remote) const;
+	std::optional<SeatMount> seatFirearmFrame(const world::Object& vehicle, int seat, const SeatMount& hull,
+		const SeatWeapon& weapon, bool remote) const;
 	static physics::Vec3 seatGunOrigin(const SeatLayout& seat, const SeatWeapon& weapon, Body::Gun& gun, int& barrel);
 	static physics::Vec3 seatGunOrigin(const SeatLayout& seat, const SeatWeapon& weapon, float gunYaw, float gunPitch, int& barrel);
 	Body* findBody(uint32_t object);
 	const Body* findBody(uint32_t object) const { return const_cast<GameWorld*>(this)->findBody(object); }
 	int firstEngineType(const world::ObjectTemplate& root) const;
 	mutable std::map<const world::ObjectTemplate*, int> m_engineTypes; // firstEngineType's answers, by root
+	mutable std::map<const world::ObjectTemplate*, float> m_templateRadii; // templateRadius's answers
 	void addBodies();
 	bool buildBody(const world::ObjectTemplate& t, uint32_t id, const physics::Vec3& position,
 		const physics::Mat3& rotation, Body& body);
@@ -3682,6 +3933,9 @@ private:
 	bool raycastBody(const Body& body, const physics::Vec3& localFrom, const physics::Vec3& localTo,
 		physics::CollisionWorld::Hit& hit, int* part = nullptr, bool frontOnly = false) const;
 	bool stepBody(Body& body, float seconds);
+	// Each seat's PlayerControlObject takes its player's fire and alternate
+	// fire this tick (Vehicle::setTriggers); an empty seat's are off.
+	void setSeatTriggers(Body& b);
 	void stepPhysics(float seconds);        // stepPhysicsMove, then stepPhysicsCollide
 	void stepPhysicsMove(float seconds);    // the nodes' move (0x006daa70)
 	void stepPhysicsCollide(float seconds); // the mesh group's turns and the responses (0x006dd1b0)
@@ -3690,6 +3944,7 @@ private:
 	std::map<uint32_t, uint32_t> m_objectEffectEvents;
 	std::map<uint32_t, std::vector<WeaponFire>> m_objectWeaponFires;
 	std::vector<RadioHeard> m_radioHeard;
+	std::vector<StrikeNotice> m_strikeNotices;
 	std::vector<TakeableChange> m_takeable;
 	const io::FileManager* m_files = nullptr;
 	physics::CollisionTemplateManager* m_collisionTemplates = nullptr;
@@ -3920,9 +4175,14 @@ private:
 		bool radioFailArmed = true, radioUseArmed = true, triggerWas = false;
 		uint32_t firePresses = 0; // +0x250: the fire's presses (0x0059b260)
 		SoldierInput input;
+		// The soldier camera's height over the body, easing to the pose's
+		// each tick (easeSoldierEye; seated is crouching): its rounds and
+		// look leave from it.
+		float eyeAboveBody = soldierEyeAboveBody(SoldierPose::Stand);
 		std::vector<HitBone> hitBones;
 		bool spawnConfirmationRequired = false, spawnRequested = false;
 		int spawnChoice = -1;
+		int spawnGroupChoice = -1;
 		uint32_t spawnVehicle = 0; // spawnChoice kSpawnInVehicle: the vehicle
 		uint32_t spawnTitan = 0; // spawnChoice kSpawnOnTitan: the Titan object
 		int squad = 0;
@@ -4095,6 +4355,8 @@ private:
 		anim::SoldierJumpAnimation jumpAnimation;
 		// The movement sound's kept half of the walk cycle (0x007fda00).
 		SoldierFootsteps footsteps;
+		bool firstPersonCycleSet = false;     // setFirstPersonWalkCycle since the last step update
+		float firstPersonCycle[2] = {-1, -1}; // its length and time
 		// Dead: the body as a ragdoll, and the push of the explosion that
 		// killed it (the soldier's 0x2b0, kept by 0x005ee4d0).
 		std::unique_ptr<anim::RagDoll> ragDoll;
@@ -4193,6 +4455,7 @@ private:
 	bool startRagDoll(Player& victim, bool thrown = false);
 	void stepRagDoll(Player& player, float seconds);
 	anim::RagDollWorld ragDollWorld(const anim::Vec& middle) const;
+	physics::Mat3 placeSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat);
 	void poseSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat, float seconds);
 	void stepControlPoints(float seconds);
 	void createFlagObjects(ControlPoint& point);
@@ -4211,6 +4474,8 @@ private:
 	};
 	std::map<std::pair<int, int>, SquadOrderScore> m_squadOrderScores;
 	float m_tinnitus = 0;
+	bool m_tinnitusSound = false;
+	std::optional<PlayerInfo> m_joinedLocal; // setJoinedLocal
 	float m_cameraShake = 0;
 	uint32_t m_blastSelf = 0; // the object whose own blast explode() runs (its rays pass it)
 	void raise(const std::string& event, const ScriptArgs& args)
@@ -4378,17 +4643,29 @@ private:
 	bool seekTargetPoint(const Projectile& projectile, physics::Vec3& at) const;
 	// A round's hovering ForceObject (ProjectileSettings::Hover, 0x0062c920
 	// -> 0x0062b750): its vertical regulation over what lies under it.
-	void hoverProjectile(Projectile& projectile, float seconds);
+	void hoverProjectile(Projectile& projectile, float seconds, float startVelocityY);
 	void damage(uint32_t object, float amount, uint32_t projectileMaterial, uint32_t surfaceMaterial,
 		int attacker = -1, bool splash = false, // the attacking player; an explosion's splash
 		const physics::Vec3* source = nullptr); // where the hit came from (the hit direction)
 	std::string m_damageWeapon; // the weapon template of the round being stepped
 	std::vector<std::unique_ptr<Player>> m_players; // by id
+	std::map<int, SpawnGroupInfo> m_spawnGroups;
+	std::map<std::pair<int, uint32_t>, int> m_spawnGroupIds;
+	std::map<uint32_t, int> m_mobileSpawnGroupIds;
+	int m_nextSpawnGroupId = 1;
+	bool m_spawnGroupLimitLogged = false;
 	Player* m_player = nullptr; // the local player
 	bool m_addingLocal = false; // spawnPlayer is adding it (addPlayer sets m_player before PlayerConnect)
 	SoldierInput m_playerInput;
 	float m_spawnTime = 15;
 	Player* findPlayer(int id) const;
+	int registerControlSpawnPoint(world::Object& point);
+	int registerMobileSpawnGroup(uint32_t owner, const std::vector<const world::ObjectTemplate*>& mobilePoints,
+		const std::vector<physics::Vec3>& offsets = {}, const std::vector<uint32_t>& points = {});
+	void registerMobileSpawnGroupsForObject(uint32_t owner);
+	void retireMissingMobileSpawnGroups();
+	void updateSpawnGroups();
+	bool spawnGroupAvailable(const SpawnGroupInfo& group, int team, const Player* player) const;
 	bool carriesHealing(const Player& player) const; // TCLocalTeamMedic's receivers (Radio.cpp)
 	Player* soldierPlayer(uint32_t object) const;
 	world::Object* spawnSoldier(Player& player);
@@ -4423,7 +4700,9 @@ private:
 	std::map<std::pair<int, int>, std::string> m_beaconPods;
 	std::vector<int> squadMembers(int team, int squad) const;
 	// `pod`: the vehicle a beacon spawn drops in (empty for none).
-	bool spawnAtSquad(Player& player, world::Object*& at, physics::Vec3& position, float& yaw, std::string& pod);
+	bool spawnAtSquad(Player& player, world::Object*& at, physics::Vec3& position, float& yaw, std::string& pod,
+		uint32_t& enterVehicle, int& enterSeat);
+	bool squadLeaderSpawnAvailable(const Player& player, const Player& leader, const Body*& enterBody, int& enterSeat) const;
 	bool scatterOnLeader(const Player& leader, physics::Vec3& feet, float& yaw, bool* prone = nullptr, bool ai = false);
 	// `pod`: the spawn point's spawnInPod (+0x2b): the tries 150 m up
 	// (0x005b2200 / 0x005b1e70; see spawnAtSquad).
@@ -4446,12 +4725,12 @@ private:
 	const bool* m_guidedCameraEase = nullptr;
 	const bool* m_enhancedLanding = nullptr;         // setSoftLanding
 	const bool* m_softLanding = nullptr;
+	const bool* m_enhancedSprint = nullptr; // setSprintStrafe
+	const bool* m_sprintStrafe = nullptr;
 	const bool* m_enhancedKitFloors = nullptr;       // setTitanKitFloors
 	const bool* m_titanKitFloors = nullptr;
 	const bool* m_enhancedDeckMines = nullptr;
 	const bool* m_titanDeckMines = nullptr;
-	const bool* m_enhancedPodExit = nullptr;         // setPodExitAtRest
-	const bool* m_podExitAtRest = nullptr;
 	bool m_squadOrderRanked = false;                // setSquadOrderGate
 	const bool* m_enhancedSquadOrder = nullptr;      // setSquadOrderPointsOffline
 	const bool* m_squadOrderOffline = nullptr;
@@ -4487,11 +4766,18 @@ private:
 	// The first TargetObject template of a tree (the root's own or a
 	// child's) whose targetType is type (TTNone 0 .. TTPod 7; -1 any),
 	// nullptr if none.
-	const world::ObjectTemplate* targetObjectOf(const world::ObjectTemplate& t, int type = -1, int depth = 0) const;
+	const world::ObjectTemplate* targetObjectOf(const world::ObjectTemplate& t, int type = -1) const;
+	struct TargetAttachment {
+		const world::ObjectTemplate* object = nullptr;
+		physics::Vec3 offset;
+	};
+	const TargetAttachment& targetAttachment(const world::ObjectTemplate& t, int type) const;
+	TargetAttachment findTargetAttachment(const world::ObjectTemplate& t, int type, int depth) const;
+	physics::Vec3 targetPosition(const world::Object& root, int type) const;
 	// Whether a target root's TargetObject of that type is enabled
 	// (0x0058eba0): disableWhenWreck and disableWhenEmptyVehicle(Delay).
 	bool targetEnabled(const world::Object& root, int type = -1);
-	mutable std::map<std::pair<const world::ObjectTemplate*, int>, const world::ObjectTemplate*> m_targetObjects;
+	mutable std::map<std::pair<const world::ObjectTemplate*, int>, TargetAttachment> m_targetObjects;
 	FireArmSettings withExtraAmmo(const Player& player, const world::ObjectTemplate& item) const;
 	// Takes the carried weapon of a slot in hand.
 	void equip(Player& player, int slot);
@@ -4534,7 +4820,19 @@ public:
 		float flipOutAtHealth = 0;                        // +0x30
 		bool useSiren = false;                            // +0x14
 		bool reportEnemiesToTeam = false;                 // +0x21
+		float maxTrackingInput = 4;                       // +0x24
+		float scanningInputScale = 1;                     // +0x34
+		bool operatesAlone = false;                       // +1
 	};
+	// The AI's side of the seats' auto controllers, set by the BotManager:
+	// a template of AI/AutoControllers.ai by name, and a weapon's strength
+	// (its weaponTemplate's, by the player's combat strength type) against
+	// a player, with the weapon's maxRange.
+	std::function<bool(const std::string& name, AutoControl& out)> autoControllerTemplate;
+	std::function<float(const std::string& weapon, int player, float& maxRange)> autoControllerStrength;
+	// The round a weapon fires as the AI models it (BotManager::roundModel),
+	// with weaponTemplate.indirect (the high arc) and its explosion radius.
+	std::function<ai::RoundModel(const std::string& weapon, bool& indirect, float& explosionRadius)> autoControllerRound;
 
 private:
 	struct Drone {
@@ -4550,6 +4848,22 @@ private:
 		// target and when it was last seen; the trigger waits until
 		// fireFrom (the reaction time from the target's taking).
 		float gunYaw = 0;
+		// The RotationalBundle that yaw turns (partPose): the outermost
+		// bundle above the gun with a yaw speed (unl_drone_sentry_cam), and
+		// the one its pitch tilts: the innermost with a pitch speed
+		// (unl_drone_sentry_guns), its limits (down positive, degrees) and
+		// speed (degrees a second). gunPitch is the tilt it holds.
+		std::string yawBundle, pitchBundle;
+		float pitchMin = -90, pitchMax = 90, pitchSpeed = 0, gunPitch = 0;
+		// The bundles that turn on startAutoRotateOnEnter (the rotor): the
+		// auto controller is what enters the drone or sentry, so they run
+		// from the start (RotationalBundle message 2, 0x00565600).
+		struct Spin {
+			std::string bundle;
+			RotationAxis axes[3];
+			float angle[3] {}, rate[3] {};
+		};
+		std::vector<Spin> spins;
 		int target = -1;
 		float targetSeenAt = 0;
 		float fireFrom = 0;
@@ -4570,7 +4884,8 @@ private:
 		bool animated = false, loopingFire = false;
 		bool fireHeld = false, firePulse = false;
 		ForceSettings force;
-		float hoverHeight = 0; // the target's physics origin over its feet (see stepDrones)
+		// Where its target sits against the owner's feet, in the owner's frame (see stepDrones).
+		physics::Vec3 targetOffset {0, 1, 0};
 		physics::Vec3 position, velocity;
 		float yaw = 0;
 		float height = 0;      // the height it holds (0x1a8), kept while the owner is near
@@ -4595,6 +4910,25 @@ private:
 	// The deployed sentry guns (a deployable with the SentryGun auto
 	// controller), by their deployed object.
 	std::vector<Drone> m_sentryGuns;
+	// A vehicle seat whose PlayerControlObject names an auto controller (the
+	// spawn's 0x004a98c0 hands the root's seats to the manager, AIDLL
+	// 0x1004dba0): an AIDLL bot with its own AI player sits in it
+	// (0x1004d8e0) and drives the seat's inputs; `player` stands in for
+	// that player, in no seat list, so a person can still take the seat.
+	struct SeatController {
+		uint32_t vehicle = 0;
+		int seat = -1;
+		AutoControl control;
+		std::unique_ptr<Player> player;
+		bool driving = false;   // its inputs went to the seat last tick
+		int target = -1;
+		physics::Vec3 seenAt, seenVelocity; // the target where it was last in sight
+		float targetSeenAt = 0, fireFrom = 0, sensedAt = -1e9f;
+		float scanTurn = 1;     // the scan's way round (+1 or -1)
+		bool tapped = false;    // the trigger pressed last tick (a single-fire gun's tap)
+		ai::LeadSolver lead;    // the aim's ballistic lead (its launch angle persists)
+	};
+	std::vector<SeatController> m_seatControllers;
 	// The deployables' own animation systems (spawn_beacon, the hubs, the
 	// portable shield, the sentry gun): objects that aren't bodies here but
 	// get the skeleton helper as every object does (the object base's
@@ -4626,11 +4960,14 @@ private:
 		std::vector<Body::BonePart>& parts);
 	// Soldiers killed in a seat that has a die bundle: the body stays,
 	// slumped by the seat's animation system (0x005cea00, 0x005ed890),
-	// counted down by its armour as any body (0x00652380).
+	// counted down by its armour as any body (0x00652380). A pod's hidden
+	// rider (flag 1: 0x005cea00 skips its died exit) stays too, unposed
+	// (no animation), until the pod's timer event 0x21 (throwSeatCorpse).
 	struct SeatCorpse {
 		uint32_t object = 0;
 		uint32_t vehicle = 0;
 		int seat = -1;
+		int player = -1;
 		double diedAt = 0;        // the armour's wreck time (+0x60)
 		float stayAsWreck = 20;   // armor.timeToStayAsWreck (+0x158)
 		float afterDestroyed = 0; // armor.timeToStayAfterDestroyed (+0x15c)
@@ -4682,6 +5019,8 @@ private:
 	void layKit(DroppedKit dropped, int player, uint32_t body);
 	// A kit a soldier or a dead one's body still wears (no collision of its own).
 	bool wornKit(uint32_t object) const;
+	// A weapon a soldier currently holds (animated on the soldier, no independent body).
+	bool heldWeapon(uint32_t object) const;
 	bool surfaceBelow(const physics::Vec3& from, uint32_t ignore, float& surface, uint32_t& object) const;
 	// A thrown gadget's resting height at (x, z): what is under the soldier's reach (a deck, a roof), the terrain else.
 	float restHeight(const Player& player, float x, float z) const;
@@ -4696,6 +5035,11 @@ private:
 	WeaponSoundEvent* weaponSound(WeaponSoundEvent::Kind kind, const Player& player, uint32_t object,
 		const std::string& weapon, const physics::Vec3& position, int fireMode = -1);
 	void stepSeatCorpses(float seconds);
+	// The timer event 0x21 (0x005cff90) of a parachute or pod whose occupant
+	// died in it: the body leaves the seat as a thrown ragdoll.
+	void throwSeatCorpse(uint32_t vehicle, const physics::Vec3& velocity);
+	// finishDeath's corpse: the body with its ragdoll, counted down by stepCorpses.
+	void keepCorpse(Player& victim);
 	// Bodies after PlayerDeath, with their ragdolls (the soldier's armour
 	// stays a wreck until its countdown, 0x00652380, removes the object).
 	struct Corpse {
@@ -4761,8 +5105,18 @@ private:
 		bool onLadder = false;
 		bool hiddenBySeat = false;
 		SoldierPose posture = SoldierPose::Stand; // the last state's (the emotes' prone test)
+		// Our own soldier's recoil (own), as a Player's.
+		anim::RecoilSettings recoil;
+		std::vector<float> recoilGraph;
+		RandomDistribution recoilUp, recoilLeftRight;
+		float recoilForceUp = 0, recoilForceLeftRight = 0;
+		int ticksSinceShot = 1000;
+		// Another's rounds stray by this (0x005c3ecf: the firing loop runs
+		// the deviation's update itself, no movement, turn or misc).
+		SoldierDeviation deviation;
 	};
 	std::map<uint32_t, RemoteSoldier> m_remoteSoldiers;
+	float m_ownKickPitch = 0, m_ownKickTurn = 0;
 	std::map<uint32_t, uint32_t> m_wornKits; // setRemoteKits
 	std::set<uint32_t> m_remoteDroppedKits; // setRemoteKits
 	RemoteSoldier* startRemoteSoldier(uint32_t object);
@@ -4774,8 +5128,11 @@ private:
 	void fireRemoteRound(RemoteSoldier& remote, uint32_t object, const physics::Vec3& muzzle, const physics::Mat3& turn,
 		const physics::Vec3& velocity, float deviation = 0);
 	// A visual projectile's detonation: its end effect and the ambient
-	// triggers' event, nothing hurt.
-	void explodeEffects(const physics::Vec3& at, const ProjectileSettings& settings, const physics::Vec3* up = nullptr);
+	// triggers' event, nothing hurt; and, as the client's game logic slot
+	// 0xe8 (0x004cc4c0) runs it, the blast's shake and tinnitus for our
+	// own player (cameraShake).
+	void explodeEffects(const physics::Vec3& at, const ProjectileSettings& settings, const physics::Vec3* up = nullptr,
+		uint32_t hitObject = 0);
 	// A hit round's detonation (0x005e9300): the depth test
 	// (maxDepthForExplosion) and the end effect's up (useCollisionNormal);
 	// false when it doesn't go off.
@@ -4844,7 +5201,14 @@ private:
 	uint32_t gunMessages(uint32_t object, uint32_t& pulses) const;
 	void addSentryGun(const Player& player, const world::Object& placed);
 	const world::ObjectTemplate* autoControlledGun(const world::ObjectTemplate& t, float* height) const;
+	void setUpDroneParts(const world::ObjectTemplate& t, Drone& drone) const;
+	static void stepDroneParts(Drone& drone, float seconds);
+	physics::Vec3 carrierTargetOffset(const world::ObjectTemplate& carrier) const;
 	void stepSentryGuns(float seconds);
+	void registerSeatControllers(const world::Object& vehicle);
+	void stepSeatControllers(float seconds);
+	bool teammateInLineOfFire(const physics::Vec3& from, const physics::Vec3& to, int team, float discoverCloaked,
+		int targetPlayer) const;
 	// An auto controller's report of its target (IAIGame slot 0x68,
 	// 0x00895ab0, from its player) and the siren's press.
 	void autoControllerReport(Drone& drone, const Player& target);
@@ -4882,22 +5246,25 @@ private:
 		double pickAt = -1;   // when the best applicant is offered command (event 7), -1: not due
 		double lastUse[kCommanderAbilities] = {-1e9, -1e9, -1e9, -1e9, -1e9}; // when each tool was used
 		float minTime[kCommanderAbilities] = {};  // its recharge then (minTimeBetweenActivation...)
+		std::array<double, 3> interfaceReadyAt {}; // the HUD timers: EMP, artillery, supply drop
 		physics::Vec3 uavAt;
 		// The UAV's drone (the UAV manager DAT_00a6a090, slots +4/+8): its
 		// object and the circle it flies.
 		uint32_t uavDrone = 0;
 		physics::Vec3 uavCentre;
 		float uavCircle = 0, uavTurnRate = 0, uavAngle = 0;
-		// The drone's yaw rate as the exe keeps it (+0x188, signed:
-		// negative) and uavVehicleSpeed, which 0x005a1f70 sets on its
-		// physics node each tick.
-		float uavYawRate = 0, uavSpeed = 0;
 	};
 	void launchUavDrone(int team, const physics::Vec3& at);
 	void flyUavDrones(float seconds);
 	void removeUavDrone(int team);
+	bool isCommanderUav(uint32_t object) const
+	{
+		return object != 0 && (m_commanders[1].uavDrone == object || m_commanders[2].uavDrone == object);
+	}
 	CommanderTeam m_commanders[3];
+	double m_commanderRoundStart = -1e9; // startCommanderRound's time
 	std::map<std::pair<int, int>, SquadOrder> m_orders;       // (team, squad): the commander's
+	uint32_t m_orderSerial = 0;
 	std::map<std::pair<int, int>, SquadOrder> m_leaderOrders; // (team, squad): the leader's
 	// An asset: a placed object whose template holds a RemoteControlledObject.
 	struct CommanderAsset {
@@ -4971,7 +5338,6 @@ private:
 	void offerCommand(int team);
 	void fireStrike(Strike& strike, StrikeFire& fire);
 	void stepCrates(float seconds);
-	bool isCommanderAsset(uint32_t object) const;
 
 	// Titan mode (Titans.cpp).
 	std::string m_gameMode;
@@ -5017,7 +5383,7 @@ private:
 		};
 		std::vector<ArmorEffect> effects;
 		float effectHitPoints = 0;
-		int effectLevel = 0;
+		int effectLevel = kNoArmorEffect;
 	};
 	// A Titan mesh's collision LOD as a candidate of its own (Titan::
 	// vehicleParts).
@@ -5208,6 +5574,18 @@ private:
 	static int titanMeshState(const Titan& titan, const TitanMesh& m);
 	Titan* titanByObject(uint32_t object);
 	const Titan* titanByObject(uint32_t object) const;
+	// podArrayReach's array: the player's seat's, else (on foot) his Titan's nearest; its
+	// Titan's body, seat and yaw pivot.
+	const Titan::PodArray* podArrayOf(const Player& player, const Body*& body, int& seat, physics::Vec3& pivot) const;
+	// A bot's pod steering lead: 1.5 s of drift, no more than the time left to fall `above` metres at
+	// `vy` under `gravity` (kGravity x the pod's gravityModifier), drag left out. A 1.5 s lead over the
+	// last 2 s of a drop eased off early: Molokai transport riders came down 10 m short, on a frame.
+	static float podSteerLead(float above, float vy, float gravity);
+	// podFlightReach's flight, steered at full throttle along its way or, with `steerTo`, as a bot steers
+	// to it (BotManager::steerPod: the PIThrottle and PIYaw ForceObjects' pushes ahead and across the
+	// way it left); where it comes down to `groundY`. False without a collision mesh.
+	bool podFlight(const world::ObjectTemplate& pod, physics::Vec3 from, physics::Vec3 velocity, float groundY, bool steered,
+		const physics::Vec3* steerTo, physics::Vec3& landing) const;
 	bool titanPart(uint32_t id, Titan*& titan, int& part);
 	bool titanPart(uint32_t id, const Titan*& titan, int& part) const;
 	float titanPercent(const TitanPart& part) const;
@@ -5296,6 +5674,7 @@ private:
 		int player = -1;       // the rider, -1 once he is out
 		float landing = -1;    // the landing timer (+0x45c; 0x005cf750 sets it, 0x005d01c0 runs it)
 		float removeIn = -1;   // to the timer event 0x21 (0x005cff20: 0.1 s), which takes it away
+		physics::Vec3 velocity; // the canopy's when the landing timer ended, for event 0x21
 		int state = 0;         // 0x005cfbb0's message (+0x460): 1 high, 2 near the ground, 4 landing
 		float stateTimer = 1.0f / 3.0f; // to the next timer event 0x20 (0x005cf6d0 / 0x005d0220: 1/3 s)
 		// The canopy: its AnimatedBundle child (animatedparachute; object
@@ -5337,7 +5716,9 @@ private:
 	// The Parachute's collision handler (0x005cf750) before the
 	// PlayerControlObject's: the landing.
 	void parachuteCollision(uint32_t self, uint32_t other, const physics::Vec3& normal, uint32_t otherMaterial);
-	void leaveParachute(Player& player, Parachute& chute);
+	// landed: the landing timer's exit (0x005cff20), which leaves the rider
+	// at rest; otherwise he keeps the parachute's velocity.
+	void leaveParachute(Player& player, Parachute& chute, bool landed = false);
 	// The put-out's updateFlags(0, 0x102) (0x005cff20 -> 0x006f68f0):
 	// the object is no longer drawn and, clearing 0x100, leaves the
 	// ResponsePhysicsManager (0x00a82518 slot 0x18) for the 0.1 s it has left.
@@ -5367,8 +5748,6 @@ private:
 		bool controlsOff = false;
 		float age = 0;
 		float landing = -1, removeIn = -1; // Parachute landing and removal timers
-		physics::Vec3 landingNormal {0, 1, 0}, landingSurfaceVelocity;
-		bool landingOnTitan = false; // what it landed on is a Titan, which carries the rider (his velocity relative to it)
 		// Its keepUp ForceObject (eu_pod_ForceObject: regulatePosX / Z
 		// -0.5/1 at 0/1.5/0; 0x0062b750 with the linear regulator
 		// 0x00667710): the couple Vehicle::updateForce gives a vehicle's.

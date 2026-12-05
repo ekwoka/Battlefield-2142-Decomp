@@ -37,6 +37,7 @@
 #include "DemoCamera.h"
 #include "LogFile.h"
 #include "Console/Console.h"
+#include "Console/ConsoleWindow.h"
 #include "Console/ConsoleBinding.h"
 #include "Game/CombatAreas.h"
 #include "Game/TickProf.h"
@@ -91,8 +92,10 @@
 #include "HudMenusKits.h"
 #include "HudMenusVehicles.h"
 #include "MapCommanderMarkers.h"
+#include "MapControlPointIcon.h"
 #include "MapPlayerMarker.h"
 #include "MapOrderMarker.h"
+#include "SpawnGroupMarkers.h"
 #include "MenuBindings.h"
 #include "MenuGameState.h"
 #include "MenuSignIn.h"
@@ -182,7 +185,8 @@ struct Options {
 	bool viewAsked = false; // --view given: keep the window even with --simulate
 	std::string screenshot;
 	std::string camera;
-	bool sound = false;          // create the audio engine (on with --view)
+	bool sound = false;          // create the audio engine (on with a window)
+	bool noSound = false;        // --nosound: no audio engine, even with a window
 	std::string playSound;       // play a named sound after start-up
 	std::vector<std::string> spawns; // "<template>@x/y/z[/yaw]" objects to add for viewing
 	std::string animation;       // .baf played by skinned objects in the viewer
@@ -314,7 +318,7 @@ bool parseOptions(int argc, char** argv, Options& options)
 			options.viewAsked = true;
 			options.sound = true;
 		} else if (arg == "--nosound") {
-			options.sound = false;
+			options.noSound = true;
 		} else if (arg == "--sound") {
 			options.sound = true; // the audio engine without a window (with --simulate or --screenshot)
 		} else if (arg == "--play-sound" && hasValue) {
@@ -578,6 +582,14 @@ bool parseOptions(int argc, char** argv, Options& options)
 		// opens a window with it.
 		options.view = false;
 	}
+	// Every window has sound, not only --view's: --menu, --play, --connect and
+	// --demo open one too (run-windows.cmd passes no --view).
+	if (options.view) {
+		options.sound = true;
+	}
+	if (options.noSound) {
+		options.sound = false;
+	}
 	if (options.gameDir.empty() && options.rcon.empty()) {
 		std::fprintf(stderr, "usage: bf2142 --game <BF2142 install dir> [--api symbols/BF2142.exe.console.csv]\n");
 		return false;
@@ -742,6 +754,8 @@ void updateTeams(hud::HudManager& hud, const host::HudWorld& world, const game::
 // A player's voice box on the scoreboard (column 6: the voice client's
 // mute and talk state; "" none), set while a joined game has voice.
 std::function<std::string(int player)> g_scoreboardVoice;
+// A joined game's voice: the player talks now and isn't muted (player slots 0x2f4 / 0x2f0); unset without voice.
+std::function<bool(int player)> g_mapVoiceTalking;
 
 void updateScoreboard(hud::HudManager& hud, const host::HudWorld& world, const world::ObjectManager& objects)
 {
@@ -868,15 +882,6 @@ void updateScoreboard(hud::HudManager& hud, const host::HudWorld& world, const w
 // Map markers that pick squad spawns (control points use their ids).
 constexpr int kMarkerLeader = 100000;
 constexpr int kMarkerBeacon = 100001;
-// Mobile spawn points (GameWorld::spawnVehicles): kMarkerVehicle + their
-// index in g_spawnVehicles, the list the map shows now; g_spawnVehicle the
-// one picked.
-constexpr int kMarkerVehicle = 200000;
-std::vector<uint32_t> g_spawnVehicles;
-uint32_t g_spawnVehicle = 0;
-// A Titan marker selects that Titan's moving interior SpawnPoint children.
-constexpr int kMarkerTitan = 300000;
-std::vector<uint32_t> g_spawnTitans;
 
 // The map: the minimap while playing, the big map with the spawn choices
 // while dead (the spawn screen). Markers: control points by owner (with
@@ -926,6 +931,9 @@ int g_footItemKey = 0;
 // gets it; updateHud keeps what it needs.
 dice::hfe::menu::ItemListInput g_itemList;
 bool g_weaponZoomed = false;
+// The wheel's steps (PINextItem +1, PIPrevItem -1) since the HUD last took
+// them: a joined game's airburst range (updateHud).
+int g_burstWheel = 0;
 // The seat camera's view mode (game::camera::Mode; 1 Inside on foot): the
 // runtime VehicleHud's camera test (0x00657660).
 int g_cameraMode = 1;
@@ -938,6 +946,7 @@ void itemListInput(ViewerOptions::PlayerInput& in)
 {
 	const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 	const std::string sound = g_itemList.apply(g_itemSelection, in.fire, in.item, in.itemStep, now);
+	g_burstWheel += in.itemStep;
 	if (!sound.empty() && g_hudSound) {
 		g_hudSound(sound);
 	}
@@ -989,6 +998,8 @@ dice::hfe::menu::MapCalls g_mapCalls;
 dice::hfe::menu::MapPointSpots g_mapPointSpots;
 std::vector<std::pair<int, int>> g_mapCallsHeard;
 float g_mapCallsTime = -1;
+// The radio lines' map flashes (menu::radioFlashOn): the speaker, the seconds left.
+std::map<int, float> g_mapRadioFlashes;
 // A radio call heard (0x33..0x37): the caller's name tag (0x100f19c0) and
 // the map's marker (0x007918d0); `local` the local player's own.
 void heardCall(int caller, int code, bool local)
@@ -1091,33 +1102,6 @@ bool joinedSpawnScreenShown()
 	return (!me.alive || me.manDown) && dice::main::deploymentScreenShown(me.alive, g_deploymentOpen, g_spawnScreenHidden);
 }
 
-// A joined game's spawn group for a spawn screen marker: a control
-// point's id is its group's; the squad leader's and a vehicle's markers
-// ask for the server's group placed at the leader's soldier (or beacon)
-// and at the vehicle (RemoteHudWorld::spawnGroupAt), -1 (any) without one.
-int joinedSpawnGroup(int marker)
-{
-	if (!g_remoteHud || marker < kMarkerLeader) {
-		return marker;
-	}
-	if (marker >= kMarkerVehicle) {
-		const size_t i = static_cast<size_t>(marker - kMarkerVehicle);
-		g_spawnVehicle = i < g_spawnVehicles.size() ? g_spawnVehicles[i] : 0;
-		return g_remoteHud->spawnGroupAt(g_spawnVehicle);
-	}
-	game::GameWorld::PlayerInfo me;
-	if (!g_remoteHud->playerInfo(g_remoteHud->localPlayer(), me) || me.squad == 0) {
-		return -1;
-	}
-	for (const game::GameWorld::PlayerInfo& p : g_remoteHud->playerList()) {
-		if (p.squadLeader && p.team == me.team && p.squad == me.squad && p.id != me.id) {
-			const int group = g_remoteHud->spawnGroupAt(p.soldier);
-			return group >= 0 ? group : -1;
-		}
-	}
-	return -1;
-}
-
 void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorld& round, const game::GameLogic& logic,
 	bool commanderScreen, std::optional<float> viewHeading, uint32_t insideTitan)
 {
@@ -1135,111 +1119,122 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	hud.set("SquadLeaderMenuShow", g_mapMenu == 0x15 ? 1 : 0);
 	hud.set("SpawnShow", spawning ? 1 : 0);
 	hud.set("SuicideButtonShow", known && me.alive && g_deploymentOpen ? 1 : 0);
+	std::vector<hud::HudManager::MapMarker> markers;
 	if (!known) {
+		hud.appendSatelliteContacts(markers, 0, round.roundTime(), {});
 		return;
 	}
 	const auto folder = [&logic](int team) { return team == 0 ? std::string("Neutral") : logic.team(team).name; };
-	std::vector<hud::HudManager::MapMarker> markers;
-	const std::vector<int> spawnable = world.spawnablePoints(me.team);
-	const int chosen = world.spawnChoice(me.id);
+	std::vector<hud::HudManager::SatelliteTarget> satelliteTargets;
+	const bool scanMap = me.commander && commanderScreen;
+	const int enemyTeam = me.team == 1 ? 2 : 1;
+	const auto scanEligible = [](const world::Object* object) {
+		if (!object || object->destroyed()) {
+			return false;
+		}
+		const world::ObjectTemplate* t = object->objectTemplate();
+		return dice::hfe::menu::hudNumber(t, "vehicleHud.alwaysShowOnMinimap", 0) == 0
+			&& dice::hfe::menu::hudNumber(t, "vehicleHud.canBeSpotted", 1) != 0;
+	};
+	const int legacyChosen = world.spawnChoice(me.id);
+	const int localGroupChoice = round.spawnGroupChoice(me.id);
+	const int chosen = world.joined() ? legacyChosen : localGroupChoice;
+	const int localChosen = legacyChosen;
+	const auto controlPoints = world.controlPointList();
 	// The spawn icons are drawn over the vehicles, silos and teammates (0x00796379
 	// after 0x00796143 and 0x0079629f), so they are collected and added below.
 	std::vector<hud::HudManager::MapMarker> spawnMarkers;
-	for (const auto& point : world.controlPointList()) {
+	const bool assaultLines = round.gameMode().find("sl") != std::string::npos; // 0x00796148
+	for (const auto& point : controlPoints) {
 		// The flags only of the points with showOnMinimap (slot 0x44 in 0x0078bd00): the
 		// Titan maps' silo and Titan points have none. Their spawn icons stay.
 		if (point.showOnMinimap) {
-			hud::HudManager::MapMarker flag {"Ingame/Flags/Icons/Minimap/" + folder(point.team) + // 0x0077dbf0: a point that can't change hands is a base
-					(point.capturable ? "/miniMap_CP.tga" : "/miniMap_CPBase.tga"),
+			hud::HudManager::MapMarker flag {dice::hfe::main::mapControlPointIcon(point, folder(point.team), assaultLines),
 				// 0x0077dc72 / 0x0077dd04 construct 32x32 on both maps.
 				point.position.x, point.position.z, 32};
 			flag.upright = true; // 0x0077c610 nets the map's turn out; the flag never sets an angle (+0x28)
+			flag.label = point.name;
 			markers.push_back(flag);
 		}
-		if (spawning && std::find(spawnable.begin(), spawnable.end(), point.id) != spawnable.end()) {
-			// 0x0078e9b0: the group's slot 0x28 picks the active texture (+0x9f4,
-			// +0xa04) or the Inactive one (+0x9f0, +0xa00).
-			hud::HudManager::MapMarker spawn {std::string("Ingame/Minimap/Icons/") +
-					(point.id == chosen ? "spawn_Selected" : "spawn_UnSelected") +
-					(world.spawnGroupActive(point.id, me.id) ? ".dds" : "Inactive.dds"),
-				point.position.x, point.position.z, hud::HudManager::kSpawnMarkerSize};
-			spawn.id = point.id;
-			spawn.label = point.name.empty() ? "CP " + std::to_string(point.id) : point.name;
-			spawnMarkers.push_back(spawn);
+	}
+	// A local SpawnGroup is keyed by (control point, setGroup), and its marker
+	// sits at the mean of its points. Mobile APC and Titan groups use the same
+	// map path and their live group position.
+	if (spawning && !world.joined()) {
+		const auto groups = round.humanSpawnGroups(me.team, me.id);
+		for (const main::SpawnGroupMarker& mapped : main::spawnGroupMarkers(groups, chosen)) {
+			hud::HudManager::MapMarker spawn {std::string("Ingame/Minimap/Icons/")
+					+ (mapped.selected ? "spawn_Selected" : "spawn_UnSelected")
+					+ (mapped.active ? ".dds" : "Inactive.dds"),
+				mapped.x, mapped.z, hud::HudManager::kSpawnMarkerSize};
+			spawn.id = mapped.id;
+			spawnMarkers.push_back(std::move(spawn));
 		}
 	}
-	// Mobile spawn points: the team's vehicles that carry a SpawnPoint
-	// (APCs, the AT and IFV spawn vehicles). The original's spawn map
-	// (0x0078e830) draws every group the spawn manager offers the team
-	// with the same spawn icons (+0x9f0/+0x9f4 unselected, +0xa00/+0xa04
-	// selected, Inactive/active by the group's slot 0x28; the selected
-	// group at +0xa48), 16 HUD units, at the group's position; a vehicle's group
-	// moves with it.
-	g_spawnVehicles.clear();
-	if (spawning) {
-		g_spawnVehicles = world.spawnVehicles(me.team);
-		for (size_t i = 0; i < g_spawnVehicles.size(); ++i) {
-			const world::Object* vehicle = round.objects().find(g_spawnVehicles[i]);
-			if (!vehicle) {
-				continue;
-			}
-			const bool selected = chosen == game::GameWorld::kSpawnInVehicle && g_spawnVehicle == g_spawnVehicles[i];
-			hud::HudManager::MapMarker spawn {std::string("Ingame/Minimap/Icons/") +
-					(selected ? "spawn_Selected.dds" : "spawn_UnSelected.dds"),
-				vehicle->position().x, vehicle->position().z, hud::HudManager::kSpawnMarkerSize};
-			spawn.id = kMarkerVehicle + static_cast<int>(i);
-			if (vehicle->objectTemplate()) {
-				const auto& settings = vehicle->objectTemplate()->settings();
-				const auto label = settings.find("vehicleHud.hudName");
-				spawn.label = label == settings.end() ? vehicle->objectTemplate()->name() : label->second;
-				if (spawn.label.size() >= 2 && spawn.label.front() == '"' && spawn.label.back() == '"') {
-					spawn.label = spawn.label.substr(1, spawn.label.size() - 2);
-				}
-			}
-			spawnMarkers.push_back(spawn);
-		}
-	}
-	// Titan interior points belong to their spawner's CP group. The local
-	// Titan selector narrows that mixed group to this Titan's own points.
-	g_spawnTitans.clear();
-	if (spawning && !world.joined() && round.gameMode() == "gpm_ti") {
-		const std::vector<int> available = world.spawnablePoints(me.team);
-		const std::vector<uint32_t> titanSpawns = round.titanSpawnPoints(me.team);
-		for (const game::GameWorld::TitanInfo& titan : round.titans()) {
-			if (titan.team != me.team || titan.wreck || titan.controlPoint < 0
-				|| std::find(available.begin(), available.end(), titan.controlPoint) == available.end()
-				|| titanSpawns.empty()) {
-				continue;
-			}
-			// The vehicle pass draws the authored miniMapIcon (mini_titan),
-			// including its size, offset and heading. The Titan status-panel
-			// artwork is not a map icon. Add only the normal spawn selector here.
-			const bool selected = chosen == game::GameWorld::kSpawnOnTitan && round.spawnTitan(me.id) == titan.object;
-			hud::HudManager::MapMarker spawn {std::string("Ingame/Minimap/Icons/") +
-					(selected ? "spawn_Selected.dds" : "spawn_UnSelected.dds"),
-				titan.position.x, titan.position.z, hud::HudManager::kSpawnMarkerSize};
-			spawn.label = titan.team == 1 ? "PAC Titan" : "EU Titan";
-			for (const auto& point : world.controlPointList()) {
-				if (point.id == titan.controlPoint) {
-					spawn.label = hud::titanSpawnLabel(spawn.label, g_localize ? g_localize(point.name) : point.name);
-				}
-			}
-			spawn.id = kMarkerTitan + static_cast<int>(g_spawnTitans.size());
-			g_spawnTitans.push_back(titan.object);
-			spawnMarkers.push_back(spawn);
+	// A joined client receives every team's groups independently of the ghosts
+	// for their carrying objects. Draw the networked position and submit the
+	// compact group id directly, as the original spawn screen does.
+	if (spawning && world.joined()) {
+		const auto groups = world.spawnGroups();
+		for (const main::SpawnGroupMarker& mapped : main::joinedSpawnGroupMarkers(groups, me.team, me.squad, chosen)) {
+			hud::HudManager::MapMarker spawn {main::joinedSpawnGroupTexture(mapped),
+				mapped.x, mapped.z, hud::HudManager::kSpawnMarkerSize};
+			spawn.id = mapped.id;
+			spawnMarkers.push_back(std::move(spawn));
 		}
 	}
 	// The squad leader's beacon (the leader, to spawn on, is drawn with the team below).
-	if (spawning && me.squad != 0) {
+	if (spawning && !world.joined() && me.squad != 0) {
 		if (const world::Object* beacon = round.objects().find(round.squadBeacon(me.team, me.squad))) {
-			hud::HudManager::MapMarker spawn {std::string("Ingame/Minimap/Icons/") +
-					(chosen == game::GameWorld::kSpawnOnBeacon ? "spawn_SquadSelected.dds" : "spawn_SquadUnSelected.dds"),
+			const menu::SquadSpawnMarkerStyle style =
+				menu::squadSpawnMarkerStyle(localChosen == game::GameWorld::kSpawnOnBeacon, true);
+			hud::HudManager::MapMarker spawn {style.texture,
 				beacon->position().x, beacon->position().z, hud::HudManager::kSpawnMarkerSize};
 			spawn.id = kMarkerBeacon;
-			spawn.label = "HUD_TEXT_MENU_SPAWN_PLAYER_SL";
 			spawnMarkers.push_back(spawn);
 		}
 	}
+	// The local squad's leader is its own spawn group, separate from any APC
+	// marker at the same position. Joined games keep their network group path.
+	if (spawning && !world.joined() && me.squad != 0) {
+		for (const auto& player : world.playerList()) {
+			if (!player.alive || player.team != me.team || player.squad != me.squad || !player.squadLeader || player.id == me.id) {
+				continue;
+			}
+			const bool selected = localChosen == game::GameWorld::kSpawnOnLeader;
+			const bool active = round.squadLeaderSpawnActive(me.id);
+			const menu::SquadSpawnMarkerStyle style = menu::squadSpawnMarkerStyle(selected, active);
+			hud::HudManager::MapMarker spawn {style.texture, player.position.x,
+				player.position.z, hud::HudManager::kSpawnMarkerSize};
+			spawn.id = kMarkerLeader;
+			spawnMarkers.push_back(spawn);
+			break;
+		}
+	}
+	// A player as a teammate on the map (menu::mateMarker), for the soldiers and the vehicles' riders.
+	const auto mateInput = [&me](const game::GameWorld::PlayerInfo& player) {
+		dice::hfe::menu::MateInput in;
+		in.commander = player.commander;
+		in.squadLeader = player.squadLeader;
+		in.squad = player.squad;
+		in.localSquad = me.squad;
+		in.sharesVehicle = me.alive && me.vehicle != 0 && player.vehicle == me.vehicle;
+		in.onFoot = player.vehicle == 0 || player.ladder != 0;
+		in.yaw = player.yaw;
+		return in;
+	};
+	// A teammate talking on the voice gets the same 12 s marker as a radio line, not restarted while
+	// it lasts (0x00793364 / 0x00794a60: not the local player, not muted; 0x00790d60).
+	const auto radioFlash = [&hud, &me](int player) {
+		if (g_mapVoiceTalking && player != me.id && g_mapVoiceTalking(player)) {
+			g_mapRadioFlashes.emplace(player, 12.0f);
+		}
+		const auto flash = g_mapRadioFlashes.find(player);
+		return flash != g_mapRadioFlashes.end() && dice::hfe::menu::radioFlashOn(flash->second, hud.clock());
+	};
+	constexpr float kRadioFlashColor[4] = {1, 1, 0, 1}; // 0x00a0bf80
+	// The local player's icons go over his view cone (see below).
+	std::vector<hud::HudManager::MapMarker> localPlayerMarkers;
 	// The vehicles (Bf2MenuMapNode 0x00793b60; see HudMenusVehicles.h): by
 	// their relation to the player, filtered by Minimap.setPaintVehicle's
 	// vehicleType bits, tinted by the table 0x00b3be30 (no team
@@ -1260,25 +1255,86 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 				commanderScreen && hud.commanderMapZoom() == 2)) {
 			continue;
 		}
-		int occupantTeam = 0;
+		// 0x00781680's player: of the players in the seats of the vehicle's own PlayerControlObject
+		// (0x0042b2f0, its slot 0x64 list), the local player, else one of them. A seat of a
+		// PlayerControlObject under it (a Titan's gun hubs, a tank's cupola) has its own list, so
+		// its gunner is no rider: the Titan stays the team's blue, squad or not.
+		const auto seats = round.vehicleSeats(vehicle.object);
+		const auto rootSeat = [&](const game::GameWorld::PlayerInfo& who) {
+			if (who.seat < 0 || static_cast<size_t>(who.seat) >= seats.size()) {
+				return true; // the seat unknown (a joined game's): as before
+			}
+			const std::string& a = seats[static_cast<size_t>(who.seat)].name;
+			const std::string& b = t.name();
+			return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+				return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+			});
+		};
+		game::GameWorld::PlayerInfo rider;
 		bool occupied = false;
 		for (const int occupant : world.vehicleOccupants(vehicle.object)) {
 			game::GameWorld::PlayerInfo who;
-			if (occupant >= 0 && world.playerInfo(occupant, who)) {
+			if (occupant >= 0 && world.playerInfo(occupant, who) && rootSeat(who)) {
+				if (!occupied || who.id == me.id) {
+					rider = who;
+				}
 				occupied = true;
-				occupantTeam = who.team;
-				break;
 			}
 		}
-		const bool mine = me.alive && me.vehicle == vehicle.object;
+		const bool mine = me.alive && me.vehicle == vehicle.object && rootSeat(me);
+		if (mine) {
+			rider = me;
+		}
+		// The rider's radio or voice marker (0x007841e0 by his soldier); never the local
+		// player's own vehicle (0x00794a29, relation 0x25).
+		const bool flashing = occupied && !mine && radioFlash(rider.id);
+		const int occupantTeam = rider.team;
 		const auto relation = dice::hfe::menu::vehicleRelation(occupied, mine, occupantTeam, object->team(), me.team);
+		if (scanMap && (occupied ? occupantTeam : object->team()) == enemyTeam && scanEligible(object)) {
+			satelliteTargets.push_back({vehicle.object, vehicle.position.x, vehicle.position.z});
+		}
 		dice::hfe::menu::VehicleMarker look;
 		// miniMapIconInside (0x0077dd70: slot 0x50 with Renderer slot 0x30,
 		// the camera inside a Titan): every vehicle that has one while the
 		// camera is inside any Titan, on any map; whose vehicle it is plays
 		// no part.
 		const bool inside = insideTitan != 0;
-		if (!dice::hfe::menu::vehicleMarker(t, relation, inside, false, look) || (look.asPlayer && occupied)) {
+		if (!dice::hfe::menu::vehicleMarker(t, relation, inside, false, look)) {
+			continue;
+		}
+		dice::hfe::menu::MateInput riderIn = mateInput(rider);
+		auto color = dice::hfe::menu::vehicleMapColor(relation, occupied || mine ? &riderIn : nullptr);
+		if (flashing) {
+			std::copy(kRadioFlashColor, kRadioFlashColor + 4, color.begin());
+		}
+		// vehicleHud.usePlayerIcon (the stationary AA; 0x00794e53 -> 0x00794f9e): its rider's own
+		// icon (slot 0x138, 0x0077d9f0) at his soldier, and his heading arrow when he has one,
+		// turned by his camera (player slot 0x1b4(0)); the vehicle's icon not at all.
+		if (look.asPlayer && (occupied || mine)) {
+			const bool local = rider.id == me.id;
+			float seatTurn = 0;
+			if (local) {
+				riderIn.yaw = viewHeading.value_or(me.yaw);
+			} else if (round.seatYaw(vehicle.object, rider.seat, seatTurn)) {
+				// His camera (player slot 0x1b4(0)) turns with his seat's yaw bundle.
+				riderIn.yaw = vehicle.yaw + seatTurn;
+			}
+			const dice::hfe::menu::MateMarker seated = dice::hfe::menu::mateMarker(riderIn);
+			auto& list = local ? localPlayerMarkers : markers;
+			if (seated.arrow) {
+				hud::HudManager::MapMarker arrow {seated.arrowTexture, rider.position.x, rider.position.z, seated.arrowSize,
+					seated.arrowYaw};
+				arrow.color[0] = arrow.color[1] = arrow.color[2] = 0;
+				arrow.clamp = true;
+				arrow.iconAlpha = seated.iconAlpha;
+				list.push_back(arrow);
+			}
+			hud::HudManager::MapMarker icon {seated.texture, rider.position.x, rider.position.z, seated.size, seated.yaw};
+			std::copy(color.begin(), color.end(), icon.color);
+			icon.clamp = true;
+			icon.iconAlpha = seated.iconAlpha;
+			icon.upright = seated.arrow;
+			list.push_back(icon);
 			continue;
 		}
 		// vehicleHud.useVehicleCameraRotation (0x00794f03): turned by its
@@ -1288,7 +1344,6 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			&& !std::isnan(vehicle.cameraYaw)) {
 			iconYaw = vehicle.cameraYaw; // a sentry drone's gun (GameWorld::mapObjects)
 		} else if (!bundle.empty()) {
-			const auto seats = round.vehicleSeats(vehicle.object);
 			for (size_t i = 0; i < seats.size(); ++i) {
 				float turn = 0;
 				if (seats[i].yawBundle == bundle && round.seatYaw(vehicle.object, static_cast<int>(i), turn)) {
@@ -1302,7 +1357,6 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		icon.offsetX = look.offsetX;
 		icon.offsetY = look.offsetY;
 		icon.zoomWithMap = icons.zoomOnMinimap;
-		const auto color = dice::hfe::menu::mapRelationColor(relation);
 		std::copy(color.begin(), color.end(), icon.color);
 		markers.push_back(icon);
 	}
@@ -1351,6 +1405,10 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		const float now = round.roundTime();
 		g_mapPointSpots.tick(g_mapCallsTime < 0 || now < g_mapCallsTime ? 0.0f : now - g_mapCallsTime);
 		g_mapCalls.tick(g_mapCallsTime < 0 || now < g_mapCallsTime ? 0.0f : now - g_mapCallsTime);
+		for (auto flash = g_mapRadioFlashes.begin(); flash != g_mapRadioFlashes.end();) {
+			flash->second -= g_mapCallsTime < 0 || now < g_mapCallsTime ? 0.0f : now - g_mapCallsTime;
+			flash = flash->second > 0 ? std::next(flash) : g_mapRadioFlashes.erase(flash);
+		}
 		g_mapCallsTime = now;
 		const dice::hfe::menu::MapCalls::Kit myKit = mapCallKit(round, me.kit);
 		for (const auto& [caller, code] : g_mapCallsHeard) {
@@ -1363,7 +1421,9 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	}
 	std::vector<dice::hfe::menu::MapCalls::Mate> drawnMates;
 	std::vector<hud::HudManager::MapMarker> callMarkers;
-	for (const auto& player : world.playerList()) {
+	// One list for the frame: the order lines point into it (from), so it outlives their loop.
+	const std::vector<game::GameWorld::PlayerInfo> players = world.playerList();
+	for (const auto& player : players) {
 		if (!player.alive || player.team != me.team || player.id == me.id) {
 			continue;
 		}
@@ -1374,20 +1434,12 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	// arrow and the icon, kept on the map; one with a call's marker over
 	// the rest (0x007841e0, 0x007829c0).
 	const dice::hfe::menu::MapCalls::Kit localKit = mapCallKit(round, me.kit);
-	std::vector<hud::HudManager::MapMarker> localPlayerMarkers;
-	for (const auto& player : world.playerList()) {
+	for (const auto& player : players) {
 		if (!player.alive || player.team != me.team) {
 			continue;
 		}
 		const bool local = player.id == me.id;
-		dice::hfe::menu::MateInput in;
-		in.commander = player.commander;
-		in.squadLeader = player.squadLeader;
-		in.squad = player.squad;
-		in.localSquad = me.squad;
-		in.sharesVehicle = me.alive && me.vehicle != 0 && player.vehicle == me.vehicle;
-		in.onFoot = player.vehicle == 0 || player.ladder != 0;
-		in.yaw = player.yaw;
+		dice::hfe::menu::MateInput in = mateInput(player);
 		if (!local) {
 			in.call = g_mapCalls.icon(player.id);
 		}
@@ -1406,6 +1458,19 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 				player.soldier ? world.objectHealth(player.soldier) : -1, magazines, nrOfMags, magSize);
 		}
 		const dice::hfe::menu::MateMarker look = dice::hfe::menu::mateMarker(in);
+		// 0x0078c250 (from 0x00791380, a teammate's soldier or vehicle but not our own): a 30 x 30
+		// mini_Squad_request in the state's colour (1: DAT_00a0c060, amber) under a squad leader whose
+		// squad asks for orders (the map node's state 1, 2/0x19), blinking half a second in each
+		// (+0xac0 0.5, +0xac4 1.0; 0x0078f680).
+		if (!local && player.squadLeader && player.squad > 0 && std::fmod(hud.clock(), 1.0f) <= 0.5f
+			&& world.squadOrderState(me.team, player.squad) == 1) {
+			hud::HudManager::MapMarker request {"Ingame/Player/Icons/Minimap/mini_Squad_request.tga", player.position.x,
+				player.position.z, 30};
+			request.color[0] = 1;
+			request.color[1] = 0.792157f;
+			request.color[2] = 0.043137f;
+			markers.push_back(request);
+		}
 		if (!look.drawn) {
 			continue; // seated: the vehicle's icon stands for him
 		}
@@ -1427,12 +1492,12 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		}
 		hud::HudManager::MapMarker mate {look.texture, player.position.x, player.position.z, look.size, look.yaw};
 		std::copy(look.color, look.color + 4, mate.color);
+		if (in.call.empty() && radioFlash(player.id)) {
+			std::copy(kRadioFlashColor, kRadioFlashColor + 4, mate.color);
+		}
 		mate.clamp = true;
 		mate.iconAlpha = look.iconAlpha;
 		mate.upright = look.arrow || !in.call.empty(); // the heading is on the arrow, or there is none
-		if (!local && spawning && player.squadLeader && me.squad != 0 && player.squad == me.squad && !player.vehicle) {
-			mate.id = kMarkerLeader; // the spawn screen's selectable leader marker
-		}
 		list.push_back(mate);
 	}
 	// The commander screen's mini-map tab (HudManager::drawMiniMap): the
@@ -1440,7 +1505,12 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	// squad (0.4, 1, 0), its leader white, the team (0.254, 0.552, 0.89)),
 	// the local player's mark the commander map's zoom square.
 	std::vector<hud::HudManager::MiniMapDot> dots;
-	for (const auto& player : world.playerList()) {
+	for (const auto& player : players) {
+		// The player pass (0x00792980) scans enemy infantry on foot.
+		if (scanMap && player.alive && !player.manDown && !player.vehicle && player.team == enemyTeam
+			&& scanEligible(round.objects().find(player.soldier))) {
+			satelliteTargets.push_back({player.soldier, player.position.x, player.position.z});
+		}
 		if (!player.alive || player.team != me.team || player.id == me.id) {
 			continue;
 		}
@@ -1468,24 +1538,48 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	} else if (me.squad) {
 		orderSquads.push_back(me.squad);
 	}
+	std::vector<hud::HudManager::MapMarker> orderLines;
 	for (const int squad : orderSquads) {
+		// The line's start (0x00779cc0): a commander's selected squad's leader, else our own soldier, or his squad's leader
+		// while we have none; no soldier, no line.
+		const game::GameWorld::PlayerInfo* from = nullptr;
+		const bool asCommander = known && commander == me.id;
+		if (!asCommander && me.alive) {
+			from = &me;
+		} else {
+			for (const auto& player : players) {
+				if (player.alive && player.team == me.team && player.squad == squad && player.squadLeader) {
+					from = &player;
+				}
+			}
+		}
 		for (const bool fromCommander : {false, true}) {
 			game::GameWorld::SquadOrder order;
 			if (world.squadOrder(me.team, squad, fromCommander, order)) {
 				if (auto marker = dice::hfe::main::mapOrderMarker(static_cast<int>(order.type), fromCommander, order.position.x, order.position.z)) {
 					markers.push_back(*marker);
+					if (from) {
+						if (auto line = dice::hfe::main::mapOrderLine(static_cast<int>(order.type), order.accepted, from->position.x, from->position.z,
+								order.position.x, order.position.z)) {
+							orderLines.push_back(*line);
+						}
+					}
 				}
 			}
 		}
 	}
-	// Enemies a recon drone's pulse revealed to the team, in red.
-	// The satellite scan's enemies, shown to the commander only (0x0057cfb0).
-	std::vector<int> revealed = world.revealedPlayers(me.team);
-	for (const int id : round.scannedPlayers(me.id)) {
-		if (std::find(revealed.begin(), revealed.end(), id) == revealed.end()) {
-			revealed.push_back(id);
+	// The line goes on layer 8, under the pins and icons (0x00791090 -> 0x0078a110).
+	markers.insert(markers.begin(), orderLines.begin(), orderLines.end());
+	// Sat Track is a private map contact, separate from the team's spot list.
+	if (hud.appendSatelliteContacts(markers, me.commander ? me.team : 0, round.roundTime(), satelliteTargets)) {
+		if (g_hudSound) {
+			g_hudSound("HUD_Satellite_target");
+		}
+		if (g_inputTrace) {
+			std::printf("hud-satellite contact t=%.2f\n", round.roundTime());
 		}
 	}
+	std::vector<int> revealed = world.revealedPlayers(me.team);
 	// The radar rings of the team's sonars, radar grenades and recon
 	// drones (GameWorld::radarSources; 0x0078f060: icon_uav_circle, a full
 	// ring turned by the sweep with radialRadar, else one growing to the
@@ -1583,7 +1677,7 @@ void updateCommander(hud::HudManager& hud, const host::HudWorld& world, const ga
 	for (const Tool& tool : {Tool {Ability::OrbitalStrike, "OrbitalStrike", "OrbitalStrike"},
 			 Tool {Ability::Artillery, "Artillery", "Artillery"}, Tool {Ability::Uav, "UAV", "MinimapUAV"},
 			 Tool {Ability::Satellite, "Satellite", "MinimapSatellite"}, Tool {Ability::Supplies, "Supply", "Supply"}}) {
-		const auto state = round.abilityState(me.team, tool.ability);
+		const auto state = round.commanderInterfaceState(me.team, tool.ability);
 		if (tool.ability == Ability::Satellite) {
 			hud.setSatelliteSweep(state.satelliteSweep);
 		}
@@ -1655,7 +1749,9 @@ void updateSecondaryWeapon(hud::HudManager& hud, const host::HudWorld& world, co
 	in.mags = second.mags >= 0 ? second.mags : 0;
 	in.magsKnown = second.gun || second.mags >= 0;
 	if (const game::FireArm* arm = second.gun) {
-		in.reload = arm->reloading() && gun.reloadTime > 0 ? 1 - arm->reloadLeft() / gun.reloadTime : 0;
+		if (const float left = arm->reloadShareLeft(); left > 0) {
+			in.reload = 1 - left; // 0x007c296f: 1 - the firearm's slot 0x9c
+		}
 		in.heat = gun.heatAddWhenFire > 0 ? arm->heat() : 0;
 		in.overheated = arm->overheated();
 	}
@@ -1705,8 +1801,8 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	bool scoreboard, bool commanderScreen, std::optional<float> viewHeading, uint32_t insideTitan,
 	const nametags::Nametags::View* rangeView)
 {
-	updateMap(hud, world, round, logic, commanderScreen, viewHeading, insideTitan);
 	updateCommander(hud, world, round, commanderScreen);
+	updateMap(hud, world, round, logic, commanderScreen, viewHeading, insideTitan);
 	updateTeams(hud, world, logic);
 	dice::hfe::menu::showScoreboard(hud, scoreboard);
 	if (scoreboard) {
@@ -1944,6 +2040,9 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		const float yaw = known && me.alive ? seen - 360.0f * std::floor(seen / 360.0f + 0.5f) : 0.0f;
 		hud.setMapHeading(yaw * 3.14159265f / 180.0f);
 		hud.tickMapTurn(dt, known && me.alive && !me.manDown);
+		if (dice::hfe::main::appendCommanderUavContacts(hud, world, round, known ? me.team : 0) && g_hudSound) {
+			g_hudSound("HUD_Uav_target");
+		}
 		hud.set("MinimapDelayedMapAngle", heading(hud.mapDelayedAngle() * 57.29578f));
 	}
 	hud.set("PlayerHealthShow", alive ? 1 : 0);
@@ -2020,7 +2119,9 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		if (heldGun) {
 			in.rounds = heldGun->roundsInMag();
 			in.mags = heldGun->magsLeft() + 1;
-			in.reload = heldGun->reloading() && gun.reloadTime > 0 ? 1 - heldGun->reloadLeft() / gun.reloadTime : 0;
+			if (const float left = heldGun->reloadShareLeft(); left > 0) {
+				in.reload = 1 - left; // 0x007c296f: 1 - the firearm's slot 0x9c
+			}
 			in.heat = gun.heatAddWhenFire > 0 ? heldGun->heat() : 0;
 			in.overheated = heldGun->overheated();
 			in.fireRate = heldGun->fireMode(); // the fire component's mode (FireArm::fireMode)
@@ -2031,7 +2132,7 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			in.mags = held.mags >= 0 ? held.mags : 0;
 			in.magsKnown = held.mags >= 0; // (a followed player's: not sent)
 		}
-		// The range finder's ray and the distance counter's projectile
+		// The range finder's ray and the distance counter's airburst range
 		// (0x007c1470), only for the weapons with them (read once per
 		// template); the ray (999 m from the eye along the look, bisected
 		// against GameWorld::lineOfSight to a metre) at most ten times a
@@ -2046,31 +2147,39 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		}
 		game::GameWorld::PlayerInfo me;
 		// A joined game's the same: our soldier's look (the prediction's) and
-		// the level's sight lines; the distance counter's projectiles are
-		// the server's (a client's round has none).
+		// the level's sight lines; the distance counter's range is the
+		// server's (a client's round has no player, so 0).
 		if ((rangeFinder || distanceCounter) && world.playerInfo(world.localPlayer(), me) && me.alive) {
 			static float rangeAt = -1;
 			static bool rangeHit = false;
 			static float rangeDistance = 0;
 			static std::array<float, 3> rangePoint {};
+			const bool useView = rangeView && !me.vehicle;
+			const float yaw = useView ? rangeView->yaw : me.yaw * 3.14159265f / 180;
+			const float pitch = useView ? rangeView->pitch : me.aimPitch * 3.14159265f / 180;
+			const physics::Vec3 eye = useView
+				? physics::Vec3 {rangeView->position[0], rangeView->position[1], rangeView->position[2]}
+				: me.position + physics::Vec3 {0, 1.6f, 0};
+			const physics::Vec3 dir {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
+			const auto at = [&](float d) { return physics::Vec3 {eye.x + dir.x * d, eye.y + dir.y * d, eye.z + dir.z * d}; };
+			const uint32_t self = me.vehicle ? me.vehicle : me.soldier;
+			// The view ray's first hit, 999 m out, bisected to a metre (999 a miss).
+			const auto viewRay = [&]() -> float {
+				if (round.lineOfSight(eye, at(999), self)) {
+					return 999;
+				}
+				float lo = 0, hi = 999;
+				for (int i = 0; i < 10; ++i) {
+					const float mid = (lo + hi) / 2;
+					(round.lineOfSight(eye, at(mid), self) ? lo : hi) = mid;
+				}
+				return hi;
+			};
 			if (rangeFinder && (rangeWeaponChanged || now - rangeAt > 0.1f || now < rangeAt)) {
 				rangeAt = now;
-				const bool useView = rangeView && !me.vehicle;
-				const float yaw = useView ? rangeView->yaw : me.yaw * 3.14159265f / 180;
-				const float pitch = useView ? rangeView->pitch : me.aimPitch * 3.14159265f / 180;
-				const physics::Vec3 eye = useView
-					? physics::Vec3 {rangeView->position[0], rangeView->position[1], rangeView->position[2]}
-					: me.position + physics::Vec3 {0, 1.6f, 0};
-				const physics::Vec3 dir {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
-				const auto at = [&](float d) { return physics::Vec3 {eye.x + dir.x * d, eye.y + dir.y * d, eye.z + dir.z * d}; };
-				const uint32_t self = me.vehicle ? me.vehicle : me.soldier;
-				rangeHit = !round.lineOfSight(eye, at(999), self);
+				const float hi = viewRay();
+				rangeHit = hi < 999;
 				if (rangeHit) {
-					float lo = 0, hi = 999;
-					for (int i = 0; i < 10; ++i) {
-						const float mid = (lo + hi) / 2;
-						(round.lineOfSight(eye, at(mid), self) ? lo : hi) = mid;
-					}
 					const physics::Vec3 hit = at(hi);
 					rangePoint = {hit.x, hit.y, hit.z};
 					const float dx = hit.x - me.position.x, dy = hit.y - me.position.y - 1, dz = hit.z - me.position.z;
@@ -2080,17 +2189,30 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			in.rangeHit = rangeHit;
 			in.targetDistance = rangeDistance;
 			in.target = rangePoint;
-			if (distanceCounter) {
-				float newest = 1e9f;
-				for (const game::Projectile& p : round.projectiles()) {
-					if (p.alive && p.player == world.localPlayer() && p.shooter == (me.vehicle ? me.vehicle : me.soldier) && p.age < newest) {
-						newest = p.age;
-						const float dx = p.position.x - p.origin.x, dy = p.position.y - p.origin.y, dz = p.position.z - p.origin.z;
-						in.travelled = static_cast<int>(std::lround(std::sqrt(dx * dx + dy * dy + dz * dz)));
-					}
+			if (distanceCounter && !g_remoteHud) {
+				in.burstDistance = round.burstDistance(world.localPlayer());
+			} else if (distanceCounter) {
+				// A joined game's: the server keeps its own, so ours as the
+				// client's firearm's input handler (0x005d5440): zooming in
+				// takes the view ray's distance, the wheel steps it by
+				// distanceStep while zoomed, never below minimumDistance;
+				// zooming out turns it off (GameWorld::stepBurstRange).
+				static int burst = 0;
+				static bool zoomWas = false;
+				const int minimum = static_cast<int>(dice::hfe::menu::hudNumber(heldGunTemplate, "fire.minimumDistance", 0));
+				if (g_weaponZoomed && !zoomWas) {
+					burst = std::max(static_cast<int>(std::lround(viewRay())), minimum);
+				} else if (!g_weaponZoomed) {
+					burst = 0;
+				} else if (g_burstWheel != 0) {
+					const int step = static_cast<int>(dice::hfe::menu::hudNumber(heldGunTemplate, "fire.distanceStep", 0));
+					burst = std::max(burst + (g_burstWheel > 0 ? step : -step), minimum);
 				}
+				zoomWas = g_weaponZoomed;
+				in.burstDistance = burst;
 			}
 		}
+		g_burstWheel = 0; // taken (or not wanted) this frame
 		const std::string sound = g_weaponHud.update(hud, in);
 		if (g_inputTrace) {
 			static int lastRounds = -999, lastMags = -999;
@@ -2356,10 +2478,15 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			};
 			if (seconds >= 0) hud.setString("SpawnInfoString", withTime("HUD_CENTERINFOBOX_timeuntildamage", seconds));
 			else if (respawnSeconds >= 0) {
+				const int localGroupChoice = round.spawnGroupChoice(world.localPlayer());
 				const int selected = world.spawnChoice(world.localPlayer());
-				const auto available = world.spawnablePoints(respawnInfo.team);
-				const bool valid = selected < 0 || std::find(available.begin(), available.end(), selected) != available.end();
-				hud.setString("SpawnInfoString", withTime(dice::main::deploymentSpawnInfo(selected != -1,
+				const std::vector<int> availablePoints = world.spawnablePoints(respawnInfo.team);
+				const bool valid = world.joined()
+					? selected < 0 || std::find(availablePoints.begin(), availablePoints.end(), selected) != availablePoints.end()
+					: localGroupChoice >= 0 ? round.spawnGroupAvailable(localGroupChoice, world.localPlayer())
+						: selected < 0 || std::find(availablePoints.begin(), availablePoints.end(), selected) != availablePoints.end();
+				const bool hasSelection = selected != -1 || localGroupChoice >= 0;
+				hud.setString("SpawnInfoString", withTime(dice::main::deploymentSpawnInfo(hasSelection,
 					world.spawnRequested(world.localPlayer()), respawnInfo.respawnIn, valid), respawnSeconds));
 			}
 			else hud.setString("SpawnInfoString", std::string());
@@ -2940,6 +3067,7 @@ struct Session {
 	bool nextMap = false; // the round ended: the playlist goes on
 	bool joinSpawn = false; // --play on a server: ask to spawn once in the game
 	bool joinSpectate = false; // --spectate on a server: Logic.readyToPlay(true) once in the game
+	uint32_t joinedGameState = 0; // the server's game status last seen (0/1)
 	bool spectating = false;   // the server said our player spectates (JoinAsSpectator back)
 	int joinTeam = 0;       // --play 1|2 on a server: the team asked for first
 	// --play: when that team was asked for (SelectTeam); the kit and the
@@ -3333,6 +3461,7 @@ int main(int argc, char** argv)
 			}
 			session.client.reset();
 			session.endedClient.reset();
+			session.hosted.reset(); // the host left: its server closes with it
 			session.joinRequested = false;
 			options.connect.clear();
 			if (options.menu.empty()) {
@@ -3721,12 +3850,17 @@ int runGame(Options& options, Session& session)
 	}
 
 	Console console(&files);
+	// The ~ window (MainConsole's print buffer and typed line); its keys are fed in by the game input below.
+	ConsoleWindow consoleWindow;
+	std::string consoleTyped; // the frame's typed characters (the exe's WM_CHAR ring, 0x00401000)
 	std::map<std::string, int> errors;
 	console.setScriptOutput(true, true);
 	console.setPrintHandler([&](const std::string& text) {
 		if (text.compare(0, 7, "Error: ") == 0) {
 			// "Error: <message> (<file>:<line>: <text>)": count by message.
 			++errors[text.substr(7, text.find(" (") - 7)];
+		} else {
+			consoleWindow.print(text); // scripts' errors stay out of the window: retail's are silent
 		}
 		if (options.verbose || text.compare(0, 7, "Error: ") != 0) {
 			std::printf("%s\n", text.c_str());
@@ -4667,6 +4801,10 @@ int runGame(Options& options, Session& session)
 		options.timeLimit = startedGame->timeLimit;
 		options.scoreLimit = startedGame->scoreLimit;
 		options.playTeam = options.playTeam ? options.playTeam : 2;
+		// 0x00477d3e: createServer treats a first map in gpm_sp as the
+		// singleplayer page's game; any other mode is the Multiplay create
+		// page's, a server other machines join.
+		options.host = map.gameMode != "gpm_sp";
 		showMenu = false;
 		gameLogic.mapSize = options.mapSize;
 		std::printf("starting %s (%s, %d) with %d bots\n", options.level.c_str(), options.gameMode.c_str(), options.mapSize,
@@ -4696,6 +4834,8 @@ int runGame(Options& options, Session& session)
 		clientOptions.playerName = options.playerName;
 		clientOptions.contentRoot = options.gameDir; // a pure server's content check (Net/ContentCheck.h)
 		clientOptions.modDirectory = options.modPath;
+		// The password the join sends: the menu's (its prompt or +password, joinCommandlineServer), else +password.
+		clientOptions.password = session.menuBindings && session.joinRequested ? session.menuBindings->joinPassword() : options.joinPassword;
 		if (clientOptions.playerName.empty() && session.menuBindings) {
 			clientOptions.playerName = session.menuBindings->soldierName(); // the soldier the menu plays as
 		}
@@ -5023,6 +5163,12 @@ int runGame(Options& options, Session& session)
 		// unactivated (BotManager's refusal). Retail has no --bots; its menu plays 16.
 		botSettings.maxBots = std::max(botSettings.maxBots, options.bots);
 		std::printf("bots: skill %.2f, Fire weight %.1f\n", botSettings.skill, botSettings.modifier("Fire"));
+	} else if (!session.client) {
+		// A server without bots still runs the AI's multiplayer settings
+		// (BF2142.exe 0x004d3450 takes AIDefaultMultiplayer.ai in place of
+		// AIDefault.ai): no bots, but AutoControllers.ai for the auto
+		// controllers (the Titan gun hubs, GameWorld::stepSeatControllers).
+		run("AI/AIDefaultMultiplayer.ai");
 	}
 	templates.setLoading(true);
 	// The loading screen (endOfRound.dfm while a level loads) when the
@@ -5140,7 +5286,7 @@ int runGame(Options& options, Session& session)
 		// a network-shared id before the Objects/ templates'.
 		world::createSunlight(templates);
 		std::printf("%zu template scripts run from Objects/\n",
-			world::loadObjectTemplates(console, files, "Objects/", options.bots > 0));
+			world::loadObjectTemplates(console, files, "Objects/", options.bots > 0 || !session.client)); // the AI's weapon templates
 		loadingStep(0.5f);
 		run("Common/Material/MaterialManagerSettings.con");
 		run((levelPath + "Init.con").c_str());
@@ -5282,8 +5428,8 @@ int runGame(Options& options, Session& session)
 		round.setGuidedCameraEase(&enhancedSettings.enabled, &enhancedSettings.guidedCameraEase);
 		round.setSoftLanding(&enhancedSettings.enabled, &enhancedSettings.softLanding);
 		round.setTitanKitFloors(&enhancedSettings.enabled, &enhancedSettings.titanKitFloors);
+		round.setSprintStrafe(&enhancedSettings.enabled, &enhancedSettings.sprintStrafe);
 		round.setTitanDeckMines(&enhancedSettings.enabled, &enhancedSettings.titanDeckMines);
-		round.setPodExitAtRest(&enhancedSettings.enabled, &enhancedSettings.podExitAtRest);
 		round.setSquadOrderPointsOffline(&enhancedSettings.enabled, &enhancedSettings.squadOrderPoints);
 		// The players as the HUD has them (HudWorld.h): a joined game's,
 		// the server's (g_remoteHud, set while one runs), else the round's.
@@ -5292,6 +5438,17 @@ int runGame(Options& options, Session& session)
 		};
 		const auto hudLocal = [&round] { return g_remoteHud ? g_remoteHud->localPlayer() : round.localPlayer(); };
 		const auto hudPlayers = [&round] { return g_remoteHud ? g_remoteHud->playerList() : round.playerList(); };
+		// A squad's commander order (store 1), a joined game's or the round's.
+		const auto hudOrder = [&round](int team, int squad, game::GameWorld::SquadOrder& out) {
+			if (g_remoteHud) {
+				return g_remoteHud->squadOrder(team, squad, true, out);
+			}
+			const game::GameWorld::SquadOrder* o = round.squadOrder(team, squad);
+			if (o) {
+				out = *o;
+			}
+			return o != nullptr;
+		};
 		// The server of a joined game (nullptr: a local round, or a host).
 		const auto joinedServer = [&session]() -> net::GameClient* {
 			return g_remoteHud && session.client ? session.client.get() : nullptr;
@@ -5322,11 +5479,14 @@ int runGame(Options& options, Session& session)
 			round.setWaterLevel(heightmaps.seaWaterLevel());
 		}
 		std::vector<std::string> remoteKitSelection;
+		std::vector<std::string> remoteKitSent; // the unlocks the last SelectKit chose (the server's kit build takes them)
 		const auto selectRemoteKit = [&](net::GameClient& server, int team, int kit) {
 			std::array<int32_t, 4> masks {-1, -1, -1, -1};
+			remoteKitSent.clear();
 			game::visitKitUnlocks(templates, gameLogic.team(team), kit, [&](const std::string& name, int branch, int level) {
 				if (std::find(remoteKitSelection.begin(), remoteKitSelection.end(), name) != remoteKitSelection.end()) {
 					masks[branch] = std::max(0, masks[branch]) | (1 << level);
+					remoteKitSent.push_back(name);
 				}
 			});
 			server.selectKit(kit, masks);
@@ -5361,7 +5521,7 @@ int runGame(Options& options, Session& session)
 				server->selectTeam(team);
 				return;
 			}
-			if (dice::main::selectDeploymentTeam(round, gameLogic, team, localKit)) g_spawnVehicle = 0;
+			dice::main::selectDeploymentTeam(round, gameLogic, team, localKit);
 		});
 		// The commander (Commander.con's buttons and rose): applying and
 		// resigning, a tool or an order armed by its button and used where
@@ -5374,6 +5534,8 @@ int runGame(Options& options, Session& session)
 		std::function<bool(float, float)> placeAtWorld; // the same, at a world x/z (the comm rose's point)
 		std::optional<Ability> armedTool;
 		std::optional<game::GameWorld::OrderType> armedOrder;
+		uint32_t armedObject = 0;   // the armed order's target object (the HUD record's +0x288)
+		uint32_t mapMenuObject = 0; // what the right-click menu's point is on (the map node's +0xdc4, 0x00782d90)
 		const auto myTeam = [&] {
 			game::GameWorld::PlayerInfo me;
 			return hudPlayer(hudLocal(), me) && me.team == 1 ? 1 : 2;
@@ -5389,20 +5551,57 @@ int runGame(Options& options, Session& session)
 			default: return net::CommanderToolUse::Artillery;
 			}
 		};
-		// A tool used where the commander says: on the server of a joined
-		// game (its recharge kept here as the exe's client keeps it), else
-		// in the round.
-		const auto useTool = [&](Ability ability, float x, float z) {
+		struct PendingStrike {
+			int team;
+			int squad;
+			uint32_t sentAt;
+			float x, z;
+		};
+		std::map<Ability, PendingStrike> pendingStrikes;
+		const auto isStrike = [](Ability ability) {
+			return ability == Ability::OrbitalStrike || ability == Ability::Artillery;
+		};
+		const auto strikePending = [&](Ability ability) {
+			const auto pending = pendingStrikes.find(ability);
+			// Allow retry if a server never sends a status.
+			return pending != pendingStrikes.end() && pending->second.team == myTeam()
+				&& round.ticks() - pending->second.sentAt < 5 * 30;
+		};
+		const auto tellRequestLeader = [&](net::GameClient& server, int team, int squad, const std::string& voice) {
+			for (const auto& p : g_remoteHud->playerList()) {
+				if (p.team == team && p.squad == squad && p.squadLeader && voices.message(voice) >= 0) {
+					server.radioMessage(14, voices.message(voice), p.id);
+				}
+			}
+		};
+		const auto acceptJoinedRequest = [&](net::GameClient& server, int team, int squad, int kind) {
+			const std::string tool = dice::hfe::menu::SquadRequests::toolName(kind);
+			for (const auto& other : g_remoteHud->squadRequests(team)) {
+				if (other.kind == kind) {
+					server.answerRequest(other.squad, kind);
+					tellRequestLeader(server, team, other.squad, tool + (other.squad == squad ? "_accept" : "_deny"));
+				}
+			}
+			std::printf("request of squad %d (%s) accepted\n", squad, tool.c_str());
+		};
+		const auto useTool = [&](Ability ability, float x, float z, int squad = -1) {
 			if (net::GameClient* server = joinedServer()) {
-				const auto state = round.abilityState(myTeam(), ability);
-				if (!state.available || !state.ready) {
+				const int team = myTeam();
+				if (!round.commanderInterfaceState(team, ability).ready || strikePending(ability)) {
 					return false;
 				}
 				server->commanderTool(toolOf(ability), x, z);
-				round.noteCommanderUse(myTeam(), ability);
+				if (isStrike(ability)) {
+					pendingStrikes.insert_or_assign(ability, PendingStrike {team, squad, round.ticks(), x, z});
+				} else {
+					round.noteCommanderUse(team, ability, x, z);
+					// The supply drop's HUD timer: retail starts it on the
+					// server's 2/0x53 reply, which isn't parsed here yet.
+					round.noteCommanderStrikeAccepted(team, ability);
+				}
 				return true;
 			}
-			return round.commanderAction(myTeam(), ability, x, z);
+			return round.useCommanderAbility(myTeam(), ability, x, z);
 		};
 		bindMethod(console, "Commander.commanderResign", ConsoleAccess::Anyone, [&] {
 			if (net::GameClient* server = joinedServer()) {
@@ -5415,8 +5614,9 @@ int runGame(Options& options, Session& session)
 		// (commanderToolRefusal: 0x007d73a0.. on arming, 0x007d88d0.. on
 		// use); a use that goes ahead plays "mapAction".
 		const auto toolRefused = [&](Ability tool) {
-			const auto state = round.abilityState(myTeam(), tool);
-			const std::string why = dice::hfe::menu::commanderToolRefusal(static_cast<int>(tool), state.available, state.ready);
+			const auto state = round.commanderInterfaceState(myTeam(), tool);
+			const std::string why = dice::hfe::menu::commanderToolRefusal(static_cast<int>(tool), state.available,
+				state.ready && !strikePending(tool));
 			if (!why.empty()) {
 				round.hearRadio(hudLocal(), 2, why);
 			}
@@ -5442,8 +5642,8 @@ int runGame(Options& options, Session& session)
 		}
 		bindMethod(console, "Commander.satellite", ConsoleAccess::Anyone,
 			[&] {
-				if (!toolRefused(Ability::Satellite) && useTool(Ability::Satellite, 0, 0) && g_hudSound) {
-					g_hudSound("mapAction");
+				if (!toolRefused(Ability::Satellite)) {
+					useTool(Ability::Satellite, 0, 0);
 				}
 			});
 		// The Titan's move (Commander.moveTitan / toggleMoveTitanState: the
@@ -5471,6 +5671,7 @@ int runGame(Options& options, Session& session)
 		const auto armOrder = [&](int kind, bool leader) {
 			const game::GameWorld::OrderType type = game::GameWorld::orderTypeFromKind(kind);
 			armedOrder = type == game::GameWorld::OrderType::None ? std::nullopt : std::optional(type);
+			armedObject = mapMenuPoint ? mapMenuObject : 0; // 0x00780820 -> 0x0077f460: the order record's object
 			leaderOrder = leader;
 			armedTool.reset();
 			if (mapMenuPoint && armedOrder && placeAt) {
@@ -5498,6 +5699,7 @@ int runGame(Options& options, Session& session)
 		// order.
 		dice::hfe::menu::SquadRequests squadRequests(round);
 		bool uavWasUp = false;
+		int uavTeam = 0; // the team whose UAV uavWasUp watched
 		struct OrderMarker {
 			int kind = -1;
 			physics::Vec3 at;
@@ -5539,11 +5741,21 @@ int runGame(Options& options, Session& session)
 		squadRequests.noCommanderNeeded = options.gameMode == "sp1" || options.gameMode == "gpm_sp" || options.gameMode == "gpm_coop";
 		// The rose's point (0x00753b40: the view's ray out to 1000 m, HUD
 		// slot 0x18c, into the order record's +0x28c): where the look meets
-		// the ground, else 1000 m along it.
+		// the scene (the heightmap, objects, a soldier: GameWorld::crosshairTarget,
+		// 0x0075bfe0), else the ground along the look, else 1000 m along it.
 		const auto rosePoint = [&round, &hudPlayer, &hudLocal](float& x, float& z) {
 			game::GameWorld::PlayerInfo me;
 			if (!hudPlayer(hudLocal(), me)) {
 				return false;
+			}
+			if (!g_remoteHud) {
+				physics::Vec3 hit {-4000, -4000, -4000};
+				round.crosshairTarget(round.localPlayer(), 1000, &hit);
+				if (hit.x > -3999.0f) {
+					x = hit.x;
+					z = hit.z;
+					return true;
+				}
 			}
 			const float yaw = me.yaw * 3.14159265f / 180, pitch = me.aimPitch * 3.14159265f / 180;
 			const float dx = std::sin(yaw) * std::cos(pitch), dy = std::sin(pitch), dz = std::cos(yaw) * std::cos(pitch);
@@ -5557,6 +5769,17 @@ int runGame(Options& options, Session& session)
 				}
 			}
 			return true;
+		};
+		// The T press (0x00753b40, HUD slot 0x250): the tactical rose's order, taken then from the view and the object tag
+		// under the crosshair; SquadLeader.issueSquadRequest places it (0x007d6820).
+		dice::hfe::menu::RoseOrder roseOrder;
+		const auto prepareRoseOrder = [&] {
+			float x = 0, z = 0;
+			game::GameWorld::PlayerInfo me;
+			const bool point = rosePoint(x, z);
+			const nametags::Nametags::SelectedTarget tag = g_nametags ? g_nametags->selectedTarget() : nametags::Nametags::SelectedTarget {};
+			roseOrder = dice::hfe::menu::prepareRoseOrder(point, x, z, tag.object != 0, tag.team, tag.position[0], tag.position[2],
+				hudPlayer(hudLocal(), me) ? me.team : 0, tag.object);
 		};
 		bindMethod(console, "SquadLeader.sendRequest", ConsoleAccess::Anyone, [&](int kind, int add) {
 			float x = 0, z = 0;
@@ -5581,6 +5804,8 @@ int runGame(Options& options, Session& session)
 				if (!squadRequests.count()) {
 					return;
 				}
+				// 0x007d6d20: refused here, by the client's own commander lookup. The host's virtual commander
+				// (enhanced.botCommander) is not known to a client, so it does not lift this.
 				if (!squadRequests.noCommanderNeeded && g_remoteHud->commander(me.team) < 0) {
 					round.hearRadio(me.id, 2, "no_commander_available");
 					return;
@@ -5670,35 +5895,25 @@ int runGame(Options& options, Session& session)
 					return;
 				}
 				const std::string tool = dice::hfe::menu::SquadRequests::toolName(kind);
-				const auto tell = [&](int toSquad, const std::string& voice) {
-					for (const auto& p : g_remoteHud->playerList()) {
-						if (p.team == me.team && p.squad == toSquad && p.squadLeader && voices.message(voice) >= 0) {
-							server->radioMessage(14, voices.message(voice), p.id); // TCPlayer
-						}
-					}
-				};
 				if (!accept) {
 					server->answerRequest(squad, kind);
-					tell(squad, tool + "_deny");
+					tellRequestLeader(*server, me.team, squad, tool + "_deny");
 					std::printf("request of squad %d (%s) denied\n", squad, tool.c_str());
 					return;
 				}
 				const Ability ability = game::GameWorld::requestAbility(kind);
-				if (!useTool(ability, request->position.x, request->position.z)) {
+				if (!useTool(ability, request->position.x, request->position.z, squad)) {
 					round.hearRadio(me.id, 2, tool + "_unavailable");
 					std::printf("request of squad %d (%s): the tool is unavailable\n", squad, tool.c_str());
 					return;
 				}
+				if (isStrike(ability)) {
+					return; // answer the squad when the server accepts the strike
+				}
 				if (g_hudSound) {
 					g_hudSound("mapAction");
 				}
-				for (const auto& other : standing) {
-					if (other.kind == kind) {
-						server->answerRequest(other.squad, kind);
-						tell(other.squad, tool + (other.squad == squad ? "_accept" : "_deny"));
-					}
-				}
-				std::printf("request of squad %d (%s) accepted\n", squad, tool.c_str());
+				acceptJoinedRequest(*server, me.team, squad, kind);
 				return;
 			}
 			const int request = g_nametags ? g_nametags->selectedRequest() : -1;
@@ -5770,12 +5985,17 @@ int runGame(Options& options, Session& session)
 		};
 		// An order to the squads (a joined game's to the server: the
 		// commander's IssueSquadOrder, store 1).
-		const auto orderSquad = [&](int squad, game::GameWorld::OrderType type, float x, float z) {
+		// The commander's own 2/0x1b (0x00756b60 case 0x1b): set below, after sayRadio.
+		std::function<void(int squad, game::GameWorld::OrderType type)> orderSent;
+		const auto orderSquad = [&](int squad, game::GameWorld::OrderType type, float x, float z, uint32_t object = 0) {
 			if (net::GameClient* server = joinedServer()) {
-				server->issueOrder(1, squad, static_cast<int>(type), {x, round.terrainHeight(x, z), z});
+				server->issueOrder(1, squad, static_cast<int>(type), {x, round.terrainHeight(x, z), z},
+					g_remoteHud && object ? g_remoteHud->ghostOf(object) : 0);
 				return;
 			}
-			round.issueOrder(myTeam(), squad, type, x, z, round.localPlayer());
+			if (round.issueOrder(myTeam(), squad, type, x, z, round.localPlayer(), object) && orderSent) {
+				orderSent(squad, type); // the local round posts it to itself (0xff)
+			}
 		};
 		// The squad whose leader is nearest a point (the HUD's players).
 		const auto nearestSquad = [&](float x, float z) {
@@ -5848,7 +6068,7 @@ int runGame(Options& options, Session& session)
 			if (round.localPlayer() < 0) {
 				return;
 			}
-			round.setUnlocks(round.localPlayer(), containers, false);
+			round.setChosenUnlocks(round.localPlayer(), containers);
 			const game::Team& team = gameLogic.team(round.playerTeam() == 1 ? 1 : 2);
 			if (localKit >= 0 && static_cast<size_t>(localKit) < team.kits.size()) {
 				const game::Kit& kit = team.kits[static_cast<size_t>(localKit)];
@@ -6023,6 +6243,27 @@ int runGame(Options& options, Session& session)
 		// The chat and kill lines, the say boxes, the squad name box, the map
 		// vote and the VOIP list (HudMenusChat.h).
 		dice::hfe::menu::HudChat chat(hudManager);
+		// 0x00756b60 case 0x1b, the commander's: "Order sent to <squad> squad", then
+		// his voice for the order (0x007c7690: TCPlayer to the squad's leader).
+		orderSent = [&, sayRadio](int squad, game::GameWorld::OrderType type) {
+			if (spotRefused()) {
+				return; // player slot 0x340 (the radio's spam block, not counted) ends 0x00756b60 case 0x1b
+			}
+			std::string sent = localization.text("HUD_HUD_SQUAD_ORDER_SENT_SQUAD");
+			if (const size_t at = sent.find("#SQUADNAME#"); at != std::string::npos) {
+				sent.replace(at, 11, dice::hfe::menu::squadName(squad));
+			}
+			chat.addPersonal(sent);
+			game::GameWorld::PlayerInfo me;
+			if (!hudPlayer(hudLocal(), me)) {
+				return;
+			}
+			for (const game::GameWorld::PlayerInfo& p : hudPlayers()) {
+				if (p.team == me.team && p.squad == squad && p.squadLeader) {
+					sayRadio(14, dice::hfe::menu::leaderOrderVoice(static_cast<int>(type), false), p.id);
+				}
+			}
+		};
 		chat.setLocalizer([&localization](const std::string& id) { return localization.text(id); });
 		dice::hfe::menu::SquadNameBox squadNameBox(hudManager);
 		squadMenu.typedName = [&squadNameBox] { return squadNameBox.take(); };
@@ -6180,6 +6421,38 @@ int runGame(Options& options, Session& session)
 		// and the offer of command (2/0x23), answered with Radio.answer and
 		// c_GIYes / c_GINo (0x0079e320); their answers (0x0079d6e0).
 		dice::hfe::menu::HudQuestions questions;
+		dice::hfe::menu::CommanderOrderPrompt orderPrompt;
+		dice::hfe::menu::RequestIconBlink requestIconBlink;
+		// The auto-accepted order (0x00756b60 case 0x1a with +0x261 set; the
+		// c_GIAutoAccept key, 0x00754290): roger_that to the commander and
+		// SetAcceptOrder with flag 1, store 1 (the order stays the commander's,
+		// accepted); the key also passes it on to the squad (slot 0x48).
+		const auto autoAcceptOrder = [&](bool passOn) {
+			game::GameWorld::PlayerInfo me;
+			game::GameWorld::SquadOrder order;
+			if (!hudPlayer(hudLocal(), me) || !me.squadLeader || !hudOrder(me.team, me.squad, order)) {
+				return;
+			}
+			for (const game::GameWorld::PlayerInfo& p : hudPlayers()) {
+				if (p.team == me.team && p.commander) {
+					sayRadio(14, "roger_that", p.id);
+				}
+			}
+			if (net::GameClient* server = joinedServer()) {
+				server->answerOrder(me.squad, static_cast<int>(order.type), true);
+				if (passOn) {
+					server->issueOrder(0, me.squad, static_cast<int>(order.type), {order.position.x, order.position.y, order.position.z});
+				}
+				return;
+			}
+			round.acceptOrder(round.localPlayer(), true);
+			if (passOn && round.issueSquadLeaderOrder(round.localPlayer(), order.type, order.position.x, order.position.z)) {
+				if (!spotRefused()) { // player slot 0x340 (0x00756b60 case 0x1c)
+					chat.addPersonal(localization.text("HUD_HUD_SQUAD_ORDER_SENT_MEMBERS"));
+					sayRadio(3, dice::hfe::menu::leaderOrderVoice(static_cast<int>(order.type), false), 0);
+				}
+			}
+		};
 		// The prompts' '#GIYes#' / '#GINo#' as the bound keys (0x00752b70).
 		questions.localize = localizeWithKeys;
 		questions.onLine = [&chat](const std::string& line) { chat.addPersonal(line); };
@@ -6196,9 +6469,13 @@ int runGame(Options& options, Session& session)
 		// Made commander (2/0x21 for our player, 0x00756e07): the pending
 		// questions answered no as retail does (their refusals sent, their
 		// lines not), an offer of command kept; the scoreboard on its
-		// Squads tab (+0xc8's 0x007ba1a0(1), scoreboard.setToggleShow 1).
-		commanderMessages.onAssigned = [&questions, &hudManager] {
+		// Squads tab (+0xc8's 0x007ba1a0(1), scoreboard.setToggleShow 1);
+		// the EMP, artillery and supply timers start (0x00756eb7..0x00756ed1).
+		commanderMessages.onAssigned = [&] {
 			questions.becameCommander();
+			if (game::GameWorld::PlayerInfo me; hudPlayer(hudLocal(), me)) {
+				round.noteCommanderAssigned(me.team);
+			}
 			const char* tabs[] = {"ToggleScore", "ToggleSquads", "ToggleManage", "ToggleServer"};
 			for (int i = 0; i < 4; ++i) {
 				hudManager.set(tabs[i], i == 1 ? 1.0f : 0.0f);
@@ -6220,9 +6497,34 @@ int runGame(Options& options, Session& session)
 		squadMenu.onJoinRequest = [&questions](int player, const std::string& line) {
 			questions.ask(dice::hfe::menu::HudQuestions::JoinRequest, player, line);
 		};
+		squadMenu.onLeaderOffer = [&questions, &localization] {
+			questions.ask(dice::hfe::menu::HudQuestions::SquadLeader, 1, localization.text("HUD_HUD_SQUADLEADER_ACCEPTED")); // 0x00756d48
+		};
+		squadMenu.onLeftSquad = [&questions] { questions.leftSquad(); };
+		squadMenu.onSound = [&sounds](const std::string& name) { sounds.playSound(name); }; // none shipped: silent, as retail
+		squadMenu.onNewLeaderRadio = [&sayRadio] { sayRadio(3, "new_squadleader", 0); }; // TCSquad, 0x007580e3
+		squadRequests.leaderRadio = [sayRadio](const std::string& voice, int value) { sayRadio(14, voice, value); };
 		questions.onAnswer = [&](const dice::hfe::menu::HudQuestions::Question& q, bool yes, bool quiet) {
 			using Q = dice::hfe::menu::HudQuestions;
 			net::GameClient* server = joinedServer();
+			if (q.kind == Q::SquadLeader) {
+				// Kind 4 (0x0079d6e0): only a yes, and only while a bot leads
+				// our squad and we do not: slot 0x3c (team, squad, us), the
+				// server's own at once, a client's as SetSquadLeader.
+				game::GameWorld::PlayerInfo me;
+				const auto& all = hudPlayers();
+				const bool botLeads = hudPlayer(hudLocal(), me) && std::any_of(all.begin(), all.end(), [&](const auto& p) {
+					return p.team == me.team && p.squad == me.squad && p.squadLeader && p.ai;
+				});
+				if (yes && botLeads && me.squad > 0 && !me.squadLeader) {
+					if (server) {
+						server->setSquadLeader(me.squad);
+					} else {
+						round.setSquadLeader(me.team, me.squad, me.id);
+					}
+				}
+				return;
+			}
 			if (q.kind == Q::JoinRequest) {
 				// Kind 0 (0x0079d6e0): the leader's answer to the player who
 				// asked: 2/0x13 or 2/0x12 with our squad to him (a client's
@@ -6286,6 +6588,50 @@ int runGame(Options& options, Session& session)
 					server->castVote(cast.kind, cast.target, cast.choice);
 				} else if (session.hosted && hudPlayer(hudLocal(), me)) {
 					session.hosted->localVote(me.id, cast.kind, 4, cast.target, cast.choice);
+				}
+			} else if (q.kind == Q::CommanderOrder) {
+				// Kind 2 (0x0079d6e0): yes passes the commander's order on as the
+				// leader's own to his squad (slot 0x48; a client sends the
+				// IssueSquadOrder, store 0), the commander hearing roger_that,
+				// no says negative to him (TCPlayer, slot 0x78's commander; not
+				// for a timed-out one); both then clear the commander's order
+				// (SetAcceptOrder, flag 0, store 1, slot 0x24) and a client sends
+				// the Request event's 2 / 3 (slot 0x318, 0x00511f80). Only for
+				// the order asked about, and while we lead.
+				game::GameWorld::PlayerInfo me;
+				game::GameWorld::SquadOrder order;
+				if (!hudPlayer(hudLocal(), me) || !me.squadLeader || !hudOrder(me.team, me.squad, order)
+					|| !orderPrompt.current(me.team, me.squad, order.serial)) {
+					return;
+				}
+				orderPrompt.clear();
+				int commander = -1;
+				for (const game::GameWorld::PlayerInfo& p : hudPlayers()) {
+					if (p.team == me.team && p.commander) {
+						commander = p.id;
+					}
+				}
+				if (server) {
+					if (yes) {
+						server->issueOrder(0, me.squad, static_cast<int>(order.type), {order.position.x, order.position.y, order.position.z});
+					}
+					if (!quiet && commander >= 0) {
+						sayRadio(14, yes ? "roger_that" : "negative", commander);
+					}
+					server->squadRequest(yes ? 2 : 3);
+					server->answerOrder(me.squad, static_cast<int>(order.type), false);
+				} else {
+					round.answerOrder(round.localPlayer(), yes);
+					if (yes) {
+						// Slot 0x48's 2/0x1c to the leader himself (0x004c5360 -> 0x00756b60 case 0x1c), as a client hears it from the host.
+						if (!spotRefused()) { // player slot 0x340 (0x00756b60 case 0x1c)
+							chat.addPersonal(localization.text("HUD_HUD_SQUAD_ORDER_SENT_MEMBERS"));
+							sayRadio(3, dice::hfe::menu::leaderOrderVoice(static_cast<int>(order.type), false), 0);
+						}
+					}
+					if (!quiet && commander >= 0) {
+						sayRadio(14, yes ? "roger_that" : "negative", commander);
+					}
 				}
 			} else if (q.kind == Q::CommanderOffer) {
 				// Kind 3: squad manager slot 0x68 (take it) or 0x6c (pass it
@@ -6517,42 +6863,42 @@ int runGame(Options& options, Session& session)
 				[&](int kind) {
 					if (net::GameClient* server = joinedServer()) {
 						server->squadRequest(kind);
+						return;
+					}
+					// A server's own player (0x007c7d50 applies the event at once): the same handler as a client's.
+					game::GameWorld::PlayerInfo me;
+					if (hudPlayer(hudLocal(), me)) {
+						round.requestNewOrder(round.localPlayer(), me.team, me.squad, kind);
 					}
 				});
 		});
 		// SquadLeader.issueSquadRequest (0x00770b5f -> slot 0x3b0,
-		// 0x007d6820): the armed order (+0x284) at the rose's point
-		// (+0x28c), through sendOrder's handler.
+		// 0x007d6820): the rose's order (+0x284 at +0x28c, as the T press
+		// prepared it), through sendOrder's handler.
 		bindMethod(console, "SquadLeader.issueSquadRequest", ConsoleAccess::Anyone, [&] {
-			dice::hfe::menu::issueSquadRequest(armedOrder.has_value(), rosePoint, [&](float x, float z) {
+			dice::hfe::menu::issueSquadRequest(roseOrder, [&](int kind, float x, float z, uint32_t object) {
 				if (placeAtWorld) {
+					armedTool.reset();
+					armedObject = object;
+					armedOrder = game::GameWorld::orderTypeFromKind(kind);
 					leaderOrder = true;
 					placeAtWorld(x, z);
 				}
 			});
 		});
-		// The kills seen since the last frame (players' counters), for the
-		// kill messages (0x00759bf0).
-		std::map<int, std::array<int, 3>> killCounts;
+		// Death counters tell us which players died this frame. Read each
+		// victim's recorded killer so simultaneous deaths are credited separately.
+		std::map<int, int> deathCounts;
 		const auto trackKills = [&] {
 			const auto players = round.playerList();
-			std::vector<int> victims, killers;
-			for (const auto& p : players) {
-				auto& seen = killCounts[p.id];
-				if (p.deaths > seen[1]) {
-					victims.push_back(p.id);
-				}
-				if (p.kills > seen[0] || p.teamKills > seen[2]) {
-					killers.push_back(p.id);
-				}
-				seen = {p.kills, p.deaths, p.teamKills};
-			}
 			game::GameWorld::PlayerInfo me;
 			round.playerInfo(round.localPlayer(), me);
-			for (const int victim : victims) {
-				game::GameWorld::PlayerInfo v, k;
-				round.playerInfo(victim, v);
-				const bool byOther = !killers.empty() && round.playerInfo(killers.front(), k) && k.id != victim;
+			for (const auto& v : players) {
+				if (v.deaths <= std::exchange(deathCounts[v.id], v.deaths)) {
+					continue;
+				}
+				game::GameWorld::PlayerInfo k;
+				const bool byOther = v.killer >= 0 && v.killer != v.id && round.playerInfo(v.killer, k);
 				std::string weapon;
 				if (byOther) {
 					const world::ObjectTemplate *vehicle = nullptr, *gun = nullptr;
@@ -6569,8 +6915,10 @@ int runGame(Options& options, Session& session)
 				if (byOther && k.id == round.localPlayer() && k.team != v.team && !k.commander) {
 					chat.addKillScore(v.name);
 				}
-				if (victim == round.localPlayer()) {
-					chat.setKilledBy(byOther ? k.name : v.name);
+				// Retail (0x0075a268) says it only for another player's kill: none with no
+				// killer (a commander's strike, the world) or our own (HUD_HUD_KILLEDBY_MYSELF).
+				if (v.id == round.localPlayer() && byOther) {
+					chat.setKilledBy(k.name);
 				}
 			}
 			if (me.alive) {
@@ -6616,7 +6964,7 @@ int runGame(Options& options, Session& session)
 				// 0x13 place_UAV again (neither has a case in 0x00646cb0, so
 				// neither shows).
 				const bool used = !toolRefused(*armedTool) && useTool(*armedTool, worldX, worldZ);
-				if (used && g_hudSound) {
+				if (used && g_hudSound && !(joinedServer() && isStrike(*armedTool))) {
 					g_hudSound("mapAction");
 				}
 				if (used && *armedTool == Ability::Uav) {
@@ -6630,22 +6978,28 @@ int runGame(Options& options, Session& session)
 					if (net::GameClient* server = joinedServer()) {
 						if (hudPlayer(hudLocal(), me) && me.squadLeader) {
 							server->issueOrder(0, me.squad, static_cast<int>(*armedOrder),
-								{worldX, round.terrainHeight(worldX, worldZ), worldZ});
+								{worldX, round.terrainHeight(worldX, worldZ), worldZ},
+								g_remoteHud && armedObject ? g_remoteHud->ghostOf(armedObject) : 0);
 						}
-					} else {
-						round.issueSquadLeaderOrder(round.localPlayer(), *armedOrder, worldX, worldZ);
+					} else if (round.issueSquadLeaderOrder(round.localPlayer(), *armedOrder, worldX, worldZ, armedObject)) {
+						// 0x00756b60 case 0x1c: the leader's own line and his voice (the squad's members hear it as 0x17).
+						if (!spotRefused()) { // player slot 0x340 (0x00756b60 case 0x1c)
+							chat.addPersonal(localization.text("HUD_HUD_SQUAD_ORDER_SENT_MEMBERS"));
+							sayRadio(3, dice::hfe::menu::leaderOrderVoice(static_cast<int>(*armedOrder), armedObject != 0), 0);
+						}
 					}
 				} else if (!commanderMenu.selected().empty()) {
 					// The squads selected on the commander screen (0x007d6ab0).
 					for (const int squad : commanderMenu.selected()) {
-						orderSquad(squad, *armedOrder, worldX, worldZ);
+						orderSquad(squad, *armedOrder, worldX, worldZ, armedObject);
 					}
 				} else if (const int squad = nearestSquad(worldX, worldZ)) {
-					orderSquad(squad, *armedOrder, worldX, worldZ);
+					orderSquad(squad, *armedOrder, worldX, worldZ, armedObject);
 				}
 			}
 			armedTool.reset();
 			armedOrder.reset();
+			armedObject = 0;
 			return true;
 		};
 		placeAt = commanderClick;
@@ -6676,16 +7030,21 @@ int runGame(Options& options, Session& session)
 				return (px - worldX) * (px - worldX) + (pz - worldZ) * (pz - worldZ) < reach * reach;
 			};
 			int state = 7;
+			mapMenuObject = 0;
 			for (const int side : {me.team, 3 - me.team}) {
 				if (const world::Object* titan = round.objects().find(round.titanOf(side))) {
 					if (state == 7 && near(titan->position().x, titan->position().z)) {
 						state = side == me.team ? 2 : 3;
+						mapMenuObject = titan->id();
 					}
 				}
 			}
 			for (const auto& point : round.controlPointList()) {
 				if (state == 7 && near(point.position.x, point.position.z)) {
 					state = point.team == me.team ? 4 : point.team != 0 ? 5 : 6;
+					for (const auto& cp : round.controlPoints()) {
+						mapMenuObject = cp.id == point.id && cp.object ? cp.object->id() : mapMenuObject; // +0xdc4 (0x00782d90)
+					}
 				}
 			}
 			for (const Ability tool : {Ability::Artillery, Ability::Uav, Ability::Satellite, Ability::OrbitalStrike}) {
@@ -6791,6 +7150,10 @@ int runGame(Options& options, Session& session)
 		// The effect bundles the world's objects carry (engines, exhausts,
 		// trails), following them (effects::ObjectEffects).
 		effects::EffectManager objectEffects(templates, 0x2f6b1d3u);
+		// The round can emit particles before the renderer's first frame,
+		// including all the simulation ticks for a scripted screenshot.
+		objectEffects.setWater(heightmaps.hasSea(), heightmaps.seaWaterLevel());
+		round.effects().setWater(heightmaps.hasSea(), heightmaps.seaWaterLevel());
 		effects::ObjectEffects objectEffectBundles(templates);
 		// Bone parts carry their bundles as the renderer draws them.
 		objectEffectBundles.setPartBone([&round](uint32_t object, const std::string& part, std::array<float, 16>& local) {
@@ -6822,8 +7185,7 @@ int runGame(Options& options, Session& session)
 				return true;
 			},
 			[&materials](uint32_t bundle, uint32_t ground) {
-				const physics::MaterialCell* cell = materials.cell(bundle, ground);
-				return cell && !cell->effectTemplates.empty() ? cell->effectTemplates[0] : std::string();
+				return materials.groundEffectTemplate(bundle, ground);
 			});
 		client::RemoteStrikes remoteStrikes; // a joined client's strikes (RemoteGuns.h)
 		std::map<const world::ObjectTemplate*, bool> projectileEffectTemplates;
@@ -6990,8 +7352,15 @@ int runGame(Options& options, Session& session)
 			hudPlayer(hudLocal(), me);
 			// Another player's message (0x0042bef0 kind 3) flashes his tag
 			// (local message 2/0x41, ECHudHEFireFlashStart).
-			if (g_nametags && sender != me.id) {
-				g_nametags->radioFlash(sender);
+			if (sender != me.id) {
+				if (g_nametags) {
+					g_nametags->radioFlash(sender);
+				}
+				// The map's marker for him (0x007918d0 case 0x41): one at a time, not restarted.
+				g_mapRadioFlashes.emplace(sender, 12.0f);
+				if (g_inputTrace) {
+					std::printf("map-radio-flash player=%d id=%s\n", sender, id.c_str());
+				}
 			}
 			using Speaker = dice::hfe::menu::HudChat::Speaker;
 			const Speaker speaker = from.commander ? Speaker::Commander
@@ -7043,6 +7412,7 @@ int runGame(Options& options, Session& session)
 				manager.setObstructionTest({});
 				manager.setRayTest({});
 				manager.setMuted(4, false);
+				manager.stopSound("HUD_Satellite_scan");
 				sounds.stopAll();
 			}
 		} roundSounds {sounds, gameSounds};
@@ -7052,11 +7422,18 @@ int runGame(Options& options, Session& session)
 			if (options.dedicated) {
 				return;
 			}
+			// A blast's ringing ears (0x005a718c -> 0x007f9720 -> BF2142Audio
+			// 0x10004830); the tinnitus level also muffles the other sounds.
+			if (round.takeTinnitusSound()) {
+				sounds.startTinnitus();
+			}
 			const auto started = std::chrono::steady_clock::now();
 			GameAudio::Camera camera;
 			PlayerCamera::View eye;
 			game::GameWorld::PlayerInfo me;
-			const bool alive = round.playerInfo(round.localPlayer(), me);
+			// A joined game's player is the server's (the remote HUD's).
+			const bool alive = g_remoteHud ? g_remoteHud->playerInfo(g_remoteHud->localPlayer(), me)
+										   : round.playerInfo(round.localPlayer(), me);
 			float yaw = alive ? me.yaw * 3.14159265f / 180.0f : 0, pitch = alive ? me.aimPitch * 3.14159265f / 180.0f : 0;
 			if (alive && playerCamera.firstPerson && playerCamera.view(eye, 4.0f / 3.0f)) {
 				camera.position = {eye.position[0], eye.position[1], eye.position[2]};
@@ -7071,6 +7448,8 @@ int runGame(Options& options, Session& session)
 				// The chase camera behind (as the screenshot frames it).
 				camera.position = {at->position().x - std::sin(yaw) * 5, at->position().y + 2.5f,
 					at->position().z - std::cos(yaw) * 5};
+			} else if (alive) { // a joined game's (no soldier of the local round)
+				camera.position = {me.position.x - std::sin(yaw) * 5, me.position.y + 2.5f, me.position.z - std::cos(yaw) * 5};
 			}
 			camera.forward = {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
 			camera.up = {-std::sin(yaw) * std::sin(pitch), std::cos(pitch), -std::cos(yaw) * std::sin(pitch)};
@@ -7179,6 +7558,11 @@ int runGame(Options& options, Session& session)
 			setup.maxPlayers = options.maxPlayers;
 			setup.gamePort = options.hostPort;
 			setup.queryPort = options.queryPort;
+			setup.loopbackOnly = false; // every interface, as retail's server: clients join from other machines
+			if (startedGame) {
+				setup.serverName = startedGame->serverName.empty() ? setup.serverName : startedGame->serverName;
+				setup.password = startedGame->password;
+			}
 			setup.contentRoot = options.gameDir; // pure with the mod's std_archive.md5 (Net/ContentCheck.h)
 			setup.modDirectory = options.modPath;
 			if (options.requireLogin) {
@@ -7203,8 +7587,7 @@ int runGame(Options& options, Session& session)
 			// The terrain the teams' overhead cameras stay over (0x005f8170).
 			const auto overheadTerrain = [&heightmaps](host::HostedGame& host) {
 				if (const terrain::Heightmap* primary = heightmaps.primary(); primary && primary->loaded()) {
-					host.setTerrainExtent(primary->originX(), primary->originZ(),
-						std::min(primary->worldWidth(), primary->worldDepth()));
+					host.setTerrainBounds(primary->originX(), primary->originZ(), primary->worldWidth(), primary->worldDepth());
 				}
 			};
 			if (session.hosted) {
@@ -7217,10 +7600,10 @@ int runGame(Options& options, Session& session)
 				session.hosted = std::make_unique<host::HostedGame>(round, gameLogic, templates, setup);
 				session.hosted->setStaticObjects(levelObjects);
 				overheadTerrain(*session.hosted);
-				session.hosted->onLog = [](const std::string& line) { std::printf("host: %s\n", line.c_str()); };
+				session.hosted->onLog = [](const std::string& line) { std::printf("host: %s\n", line.c_str()); std::fflush(stdout); };
 				if (session.hosted->start()) {
 					hosted = session.hosted.get();
-					std::printf("hosting %s (%s, %d) on 127.0.0.1:%u, LAN query port %u\n", options.level.c_str(),
+					std::printf("hosting %s (%s, %d) on port %u (all interfaces), LAN query port %u\n", options.level.c_str(),
 						options.gameMode.c_str(), options.mapSize, hosted->gamePort(), options.queryPort);
 				} else {
 					std::fprintf(stderr, "cannot host on port %u\n", options.hostPort);
@@ -7544,6 +7927,7 @@ int runGame(Options& options, Session& session)
 			game::SoldierDeviation deviation;
 			const world::ObjectTemplate* weapon = nullptr;
 			float lastPitch = 0;
+			uint32_t shots = 0; // our weapon's rounds built up so far (GameWorld::RemoteWeapon::shots)
 		} remoteDeviation;
 		// Our soldier's fire and reload as each move takes them up (what the
 		// server steps; a replay's are the recording's): the client's run of
@@ -7557,9 +7941,16 @@ int runGame(Options& options, Session& session)
 		} ownMoves;
 		g_remoteDeviation = -1;
 		if (session.client) {
-			session.client->onMoveSent = [&prediction, &carPrediction, &remoteDeviation, &playerCamera, &ownMoves](const net::PlayerMove& move) {
+			session.client->onMoveSent = [&prediction, &round, &carPrediction, &remoteDeviation, &playerCamera, &ownMoves](
+											 const net::PlayerMove& move) {
 				// The soldier as the move finds him, as the server's stepWeaponFeel reads him before the step.
-				const host::SoldierPrediction::Feel feel = prediction.step(move);
+				// Our recoil since the last move goes on it (GameWorld::animateRemoteSoldier's kick): as
+				// the client's own stepping (0x0058a6d0) adds it to +0x270 and the turn, so the view
+				// (followPredictedLook) climbs and swings at once and the server's record, its own kick
+				// in it, takes its place.
+				const float kickPitch = round.takeOwnKickPitch(), kickTurn = round.takeOwnKickTurn();
+				prediction.setZoomed(playerCamera.zoomLevel() > 0, playerCamera.mouseScale());
+				const host::SoldierPrediction::Feel feel = prediction.step(move, kickPitch, kickTurn);
 				carPrediction.step(move);
 				remoteDeviation.inputs.stance.prone = feel.prone;
 				const game::SoldierInput in = net::soldierInputFromMove(move, remoteDeviation.inputs);
@@ -7596,6 +7987,7 @@ int runGame(Options& options, Session& session)
 			{
 				if (session.client) {
 					session.client->onMoveSent = nullptr;
+					session.client->beforeMove = nullptr;
 					session.client->sendOnTicks = false;
 					session.client->world().setOwnStateHeat(nullptr);
 				}
@@ -7621,6 +8013,49 @@ int runGame(Options& options, Session& session)
 		// The window's pitch (degrees, up positive) the joined input last
 		// sent its movement from (viewer.takeAimKick below).
 		float joinedWindowPitch = 0;
+		// Our gun sway, as the exe's client sways its own player's input each tick
+		// before the move is packed (0x00590c00 -> player slot 0x3c, 0x005945b0: the
+		// held firearm's DefaultGunSwayComp, 0x005e0da0), so the server gets the
+		// swayed look (it sways only its own player). On foot only, as
+		// GameWorld::stepWeaponFeel; the nudge in the look units we send (scaled by
+		// the zoom's mouse scale, as the server's soldier takes them).
+		struct OwnSway {
+			const world::ObjectTemplate* weapon = nullptr;
+			game::GunSway sway;
+			game::Random random;
+		} ownSway;
+		if (session.client) {
+			session.client->beforeMove = [&session, &prediction, &playerCamera, &ownSway, &round, &remoteKitSent](net::PlayerInput& input) {
+				const net::GameClient& client = *session.client;
+				const bool onFoot = prediction.active() && client.world().hasControlObject() && client.world().controlObject().vehicle == 0;
+				const world::ObjectTemplate* weapon = g_remoteHud && onFoot ? g_remoteHud->heldWeapon().weapon : nullptr;
+				if (weapon != ownSway.weapon) {
+					ownSway.weapon = weapon;
+					ownSway.sway = weapon ? game::GunSway::fromTemplate(*weapon) : game::GunSway {};
+				}
+				if (!ownSway.sway.present) {
+					return;
+				}
+				// The scope stabilizer: a chosen unlock with the ability, as the
+				// server's kit build reads our SelectKit (only unl_stabilizer has it).
+				bool stabilizer = false;
+				for (const std::string& name : remoteKitSent) {
+					if (const world::ObjectTemplate* t = round.templates().find(name)) {
+						const auto it = t->settings().find("ability.hasScopeStabilizerAbility");
+						stabilizer |= it != t->settings().end() && std::atoi(it->second.c_str()) != 0;
+					}
+				}
+				const float scale = playerCamera.mouseScale() > 0 ? playerCamera.mouseScale() : 1.0f;
+				float x = input.get(net::kPIMouseLookX) / scale, y = input.get(net::kPIMouseLookY) / scale;
+				const float x0 = x, y0 = y;
+				ownSway.sway.update(1.0f / 30.0f, playerCamera.zoomLevel() > 0, input.get(net::kPISprint) > 0, stabilizer, x, y,
+					[&ownSway] { return std::max(ownSway.random.unit(), 1e-7f); });
+				input.set(net::kPIMouseLookX, input.get(net::kPIMouseLookX) + (x - x0) * scale);
+				input.set(net::kPIMouseLookY, input.get(net::kPIMouseLookY) + (y - y0) * scale);
+				// The view takes the sway, its pitch and turn, through the prediction, which
+				// steps this move as sent (onMoveSent; followPredictedLook).
+			};
+		}
 		// On foot the view's yaw is the predicted soldier's look: its body's
 		// yaw and the look's twist (0x005890a0 turns the soldier's camera by
 		// +0x25c and +0x278; the movement reads its direction back from that
@@ -7635,7 +8070,10 @@ int runGame(Options& options, Session& session)
 		// the camera by, is the server's sum of our PIMouseLookY and its own
 		// kicks (0x0058a6d0 adds the firearm's recoil, 0x005861a0), clamped
 		// at 85 degrees; the window's own pitch knew neither (T6: the
-		// server's look 4.6 degrees over ours after one burst).
+		// server's look 4.6 degrees over ours after one burst). The moves
+		// the server hasn't answered carry our own kick and gun sway
+		// (onMoveSent, beforeMove), so the view climbs and sways at once,
+		// and the records' pitch, the server's kicks in it, replaces them.
 		const auto followPredictedLook = [&session, &prediction, &remoteLook] {
 			if (!session.client || !prediction.active() || !session.client->world().hasControlObject()
 				|| session.client->world().controlObject().vehicle != 0) {
@@ -7653,13 +8091,11 @@ int runGame(Options& options, Session& session)
 		host::LocalHudWorld localHud(round, gameLogic);
 		std::optional<host::RemoteHudWorld> remoteHud;
 		if (session.client) {
-			remoteHud.emplace(session.client->world(), round, ghostObjects);
-			if (const terrain::Heightmap* ground = heightmaps.primary(); ground && ground->loaded()) {
-				remoteHud->mapOrigin[0] = ground->originX();
-				remoteHud->mapOrigin[1] = ground->originZ();
-				remoteHud->mapSize[0] = ground->worldWidth();
-				remoteHud->mapSize[1] = ground->worldDepth();
+			if (const terrain::Heightmap* primary = heightmaps.primary(); primary && primary->loaded()) {
+				session.client->world().setTerrainBounds(primary->originX(), primary->originZ(),
+					primary->worldWidth(), primary->worldDepth());
 			}
+			remoteHud.emplace(session.client->world(), round, ghostObjects);
 			// The vehicles' turrets as their ghosts turn them, for the seated
 			// players' mounts and hands (GameWorld::animateRemoteSeated).
 			round.setRemotePartPose([&session, &ghostObjects](uint32_t object, const std::string& part, world::Vec3& offset,
@@ -7960,6 +8396,10 @@ int runGame(Options& options, Session& session)
 				return;
 			}
 			net::GameClient& client = *session.client;
+			{ // our player, for the blasts' shake and tinnitus here (0x004cc4c0)
+				game::GameWorld::PlayerInfo me;
+				round.setJoinedLocal(g_remoteHud && g_remoteHud->playerInfo(g_remoteHud->localPlayer(), me) ? &me : nullptr);
+			}
 			if (!joinedLevelLoaded) {
 				joinedLevelLoaded = true;
 				client.levelLoaded();
@@ -8024,10 +8464,15 @@ int runGame(Options& options, Session& session)
 							} else if (op == "joinsquad") {
 								client.joinSquad(static_cast<int>(arg));
 							} else if (op == "leader") {
-								// The spawn screen's squad leader marker.
-								selectRemoteKit(client, myTeam(), localKit);
-								const int group = joinedSpawnGroup(kMarkerLeader);
-								client.selectSpawnGroup(group);
+								// The server's received squad group is the joined equivalent
+								// of the leader marker; no carrier ghost lookup is needed.
+								game::GameWorld::PlayerInfo me;
+								const int group = g_remoteHud && g_remoteHud->playerInfo(g_remoteHud->localPlayer(), me)
+									? main::joinedOwnSquadSpawnGroup(g_remoteHud->spawnGroups(), me.team, me.squad) : -1;
+								if (group >= 0) {
+									selectRemoteKit(client, myTeam(), localKit);
+									client.selectSpawnGroup(group);
+								}
 								if (options.verbose) {
 									std::printf("remote action leader: spawn group %d\n", group);
 								}
@@ -8388,6 +8833,14 @@ int runGame(Options& options, Session& session)
 				}
 			}
 			client.simulatedTick(); // this tick's move goes up (and is predicted)
+			// The view looks where the predicted soldier does (body and twist,
+			// as the host's camera, GameWorld::lookYaw), plus the turn not sent
+			// yet: a turn past the twist's limit in one move turns him further
+			// than the mouse did (SoldierControl), and W walks his way.
+			if (prediction.active() && remoteLook.started) {
+				remoteLook.yaw = std::remainder(
+					prediction.lookYaw() + client.world().input().get(net::kPIMouseLookX) * net::kDegreesPerMouseLookUnit, 360.0f);
+			}
 			if (remoteHud) {
 				// The player's update (0x005912c0): 3 a second, 0 under 0.0001.
 				remoteHud->hitIndicator -= 3.0f / 30.0f;
@@ -8701,6 +9154,7 @@ int runGame(Options& options, Session& session)
 				state.firePresses = p.firePresses;
 				state.rounds = p.fire[0].on ? p.fire[0].rounds : -1;
 				state.fireMode = p.fire[0].on ? p.fire[0].fireMode : -1;
+				state.zoomed = body->weaponZoom > 0; // the soldier's weapon zoom (0x005fc1a0)
 				if (p.local && prediction.active()) {
 					// The look as the view has it (followPredictedLook: the
 					// prediction's, with the turn not yet sent), and the eye the
@@ -8750,6 +9204,8 @@ int runGame(Options& options, Session& session)
 						}
 					}
 					state.muzzleEffects = !playerCamera.insideView();
+					state.own = true;
+					state.zoomed = playerCamera.zoomLevel() > 0;
 				}
 				if (g_follow.active && p.id == g_follow.player) {
 					state.muzzleEffects = false; // a followed player in his first person: the follow camera's own
@@ -8775,6 +9231,15 @@ int runGame(Options& options, Session& session)
 				round.animateRemoteSoldier(found->second, state, 1.0f / 30.0f);
 				animated.insert(found->second);
 				if (p.local) {
+					// Each of our rounds builds the deviation up (0x005f5540
+					// adds the fire deviation a round, on whichever machine
+					// fires it); the next move's update takes it in.
+					if (game::GameWorld::RemoteWeapon run; round.remoteWeapon(found->second, run)) {
+						for (uint32_t i = remoteDeviation.shots; i < run.shots && remoteDeviation.deviation.present; ++i) {
+							remoteDeviation.deviation.fire.fired();
+						}
+						remoteDeviation.shots = run.shots;
+					}
 					// Our reload press (c_PIReload, the firearm's action 10 on
 					// the press, as the server's soldier takes it): our weapon
 					// reloads at once, unless reloading or full; the server's
@@ -8800,14 +9265,15 @@ int runGame(Options& options, Session& session)
 					}
 				}
 				// A reload pressed on the server (mask 0x10000): the weapon in
-				// its hands reloads (0x00590e10's message 10).
+				// its hands reloads (0x00590e10's message 10). The local
+				// soldier already handled the press above.
 				if (!p.local) {
 					uint32_t& reloads = reloadsSeen.try_emplace(p.id, p.reloads).first->second;
 					if (p.reloads < reloads) {
 						reloads = p.reloads; // a new level's player
 					} else if (p.reloads != reloads) {
 						reloads = p.reloads;
-						round.reloadRemoteSoldier(found->second, p.fire[0].rounds);
+						round.reloadRemoteSoldier(found->second, p.fire[0].rounds, p.id);
 					}
 				}
 				if (options.verbose && !p.local) {
@@ -8928,6 +9394,14 @@ int runGame(Options& options, Session& session)
 					++it;
 				}
 			}
+			// The game status 0/1 (0x00759bf0 case 1): Playing starts the
+			// commander HUD's EMP, artillery and supply timers (0x00753500).
+			if (client.world().gameState() != session.joinedGameState) {
+				session.joinedGameState = client.world().gameState();
+				if (session.joinedGameState == 1) {
+					round.startCommanderRound();
+				}
+			}
 			if (session.joinSpectate && client.world().gameState() == 1 && client.world().localPlayer() >= 0) {
 				// The menu's SPECTATOR (Logic.readyToPlay(true), 0x0046c780).
 				session.joinSpectate = false;
@@ -9000,17 +9474,26 @@ int runGame(Options& options, Session& session)
 			}
 			for (const net::KillReport& kill : client.world().takeKills()) {
 				const net::RemotePlayer* victim = client.world().player(kill.victim);
+				if (!victim) {
+					continue;
+				}
+				if (kill.selfDeath) {
+					chat.addKill("", victim->name, "", false, speakerOf(victim));
+					continue;
+				}
 				const net::RemotePlayer* killer = client.world().player(kill.attacker);
-				if (victim) {
-					const std::string weapon = killer && killer != victim
-						? dice::hfe::menu::HudChat::killWeapon(templates.findById(kill.vehicleTemplate),
-							  templates.findById(kill.weaponTemplate), enhancedSettings.enabled && enhancedSettings.killWeaponNames)
-						: std::string();
-					chat.addKill(killer && killer != victim ? killer->name : std::string(), victim->name, weapon,
-						killer && killer->team == victim->team, speakerOf(killer));
-					if (killer && self && kill.attacker == client.world().localPlayer() && !killer->commander && killer->team != victim->team) {
-						chat.addKillScore(victim->name); // 0x0075a07a
-					}
+				if (!killer) {
+					chat.addUnresolvedKill(kill.rawAttacker, victim->name);
+					continue;
+				}
+				const std::string weapon = killer != victim
+					? dice::hfe::menu::HudChat::killWeapon(templates.findById(kill.vehicleTemplate),
+						  templates.findById(kill.weaponTemplate), enhancedSettings.enabled && enhancedSettings.killWeaponNames)
+					: std::string();
+				chat.addKill(killer != victim ? killer->name : std::string(), victim->name, weapon,
+					killer->team == victim->team, speakerOf(killer));
+				if (self && kill.attacker == client.world().localPlayer() && !killer->commander && killer->team != victim->team) {
+					chat.addKillScore(victim->name); // 0x0075a07a
 				}
 			}
 			// The squads' requests (0x004c5720's messages): 2/0x1e to the
@@ -9029,7 +9512,59 @@ int runGame(Options& options, Session& session)
 				std::fputs(line.c_str(), stdout);
 			}
 			std::vector<net::PostRemoteInfo> offers;
+			// The HUD's tool answers: distance from our control object's root (0x007e5150).
+			const auto controlDistance = [&client](const net::Vec3f& to) {
+				const net::RemoteWorld& w = client.world();
+				if (!w.hasControlObject()) {
+					return INFINITY;
+				}
+				const net::ControlObjectRecord& control = w.controlObject();
+				const net::RemoteObject* root = w.object(control.vehicle ? control.vehicle : control.ghost);
+				const net::Vec3f at = root && root->hasPosition ? root->position : control.position;
+				const float dx = at.x - to.x, dy = at.y - to.y, dz = at.z - to.z;
+				return std::sqrt(dx * dx + dy * dy + dz * dz);
+			};
 			for (const net::PostRemoteInfo& message : client.world().takeMessages()) {
+				if (message.category == 2 && (message.id == 0x29 || message.id == 0x53) && message.payload.size() == 12) {
+					// A UAV launched (0x007585ee) or a supply drop (0x0075834b) of our team.
+					net::Vec3f at;
+					std::memcpy(&at, message.payload.data(), 12);
+					if (const net::RemotePlayer* me = client.world().player(client.world().localPlayer())) {
+						round.hearRadio(me->id, 2, game::GameWorld::strikeStatusVoice(message.id == 0x29 ? Ability::Uav : Ability::Supplies,
+							me->commander, me->ai, controlDistance(at)));
+					}
+				}
+				if (net::CommanderStrikeStatus status; net::parseCommanderStrikeStatus(message, status)) {
+					const Ability ability = status.tool == net::CommanderToolUse::OrbitalStrike ? Ability::OrbitalStrike : Ability::Artillery;
+					const net::RemotePlayer* me = client.world().player(client.world().localPlayer());
+					const auto pending = pendingStrikes.find(ability);
+					const bool matches = pending != pendingStrikes.end() && me && pending->second.team == me->team
+						&& (!status.accepted || (pending->second.x == status.target.x && pending->second.z == status.target.z));
+					const int squad = matches ? pending->second.squad : -1;
+					if (matches) {
+						pendingStrikes.erase(pending);
+					}
+					// The HUD's answer (0x007581b3 / 0x007583e4): distance from our control object's root.
+					if (me && status.accepted) {
+						round.hearRadio(me->id, 2, game::GameWorld::strikeStatusVoice(ability, me->commander, me->ai, controlDistance(status.target)));
+					}
+					if (me && me->commander) {
+						const int kind = ability == Ability::OrbitalStrike ? 1 : 0;
+						if (status.accepted) {
+							round.noteCommanderStrikeAccepted(me->team, ability);
+							if (matches && g_hudSound) {
+								g_hudSound("mapAction");
+							}
+							if (squad >= 0) {
+								acceptJoinedRequest(client, me->team, squad, kind);
+							}
+						} else if (matches) {
+							const std::string tool = dice::hfe::menu::SquadRequests::toolName(kind);
+							round.hearRadio(me->id, 2, tool + (squad >= 0 ? "_unavailable" : "_in_use"));
+						}
+					}
+					continue;
+				}
 				if (message.category == 2 && message.id == 0x23) {
 					offers.push_back(message);
 				}
@@ -9048,9 +9583,12 @@ int runGame(Options& options, Session& session)
 				// question's kind 1 (HUD_HUD_SQUAD_INVITED_TO, #SQUADNAME#).
 				// The squad manager's join answers (0x004c7290: 2/0xb full,
 				// 2/0xc private; 2/0x11 to a private squad's leader) and a
-				// leader's answer handed on (0x004a5750: 2/0x12, 2/0x13).
+				// leader's answer handed on (0x004a5750: 2/0x12, 2/0x13), our
+				// own leaving (2/0x15), the others' joins, leavings and kicks
+				// (2/0x16, 0x15, 0x14) and a new leader (2/0x18, 0x004c7510).
 				if (message.category == 2
-					&& (message.id == 0xb || message.id == 0xc || message.id == 0x11 || message.id == 0x12 || message.id == 0x13)) {
+					&& (message.id == 0xb || message.id == 0xc || message.id == 0x11 || message.id == 0x12 || message.id == 0x13
+					|| message.id == 0x14 || message.id == 0x15 || message.id == 0x16 || message.id == 0x18 || message.id == 0x24)) {
 					squadMenu.squadMessage(static_cast<int>(message.id), message.payloadInt(0));
 				}
 				// The dog tag (the game category's 0x13, 0x004cbea0): the
@@ -9058,6 +9596,9 @@ int runGame(Options& options, Session& session)
 				if (message.category == net::kMsgGameCategory && message.id == 0x13 && message.payload.size() >= 4) {
 					const net::RemotePlayer* victim = client.world().player(message.payloadInt(0));
 					dogTags.collect(hudManager, message.payloadInt(0), victim ? victim->name : std::string(), false);
+				}
+				if (message.category == 2 && message.id == 0x1a) {
+					orderPrompt.notice(); // the commander's order (0x00756b60 case 0x1a)
 				}
 				if (message.category == 2 && message.id == 0x10) {
 					std::string line = localization.text("HUD_HUD_SQUAD_INVITED_TO");
@@ -9128,8 +9669,41 @@ int runGame(Options& options, Session& session)
 						break;
 					}
 				}
-				if (message.category == 2 && message.id == 0x1e && squadRequests.onPersonal) {
-					squadRequests.onPersonal(localization.text("HUD_HUD_SQUAD_REQUEST_TO_COMMANDER"));
+				// A leader's order heard (0x00756b60 cases 0x17 / 0x1c from the squad manager's 0x004c5360): a member's line, the
+				// leader's line and his voice for it.
+				if (message.category == 2 && message.id == 0x17) {
+					const net::RemotePlayer* me = client.world().player(client.world().localPlayer());
+					if (me && me->squad != 0 && !me->squadLeader) {
+						chat.addPersonal(localization.text("HUD_HUD_SQUAD_RECIEVED_NEW_ORDER_SQUADLEADER"));
+					}
+				} else if (message.category == 2 && message.id == 0x1c) {
+					game::GameWorld::SquadOrder order;
+					const net::RemotePlayer* me = client.world().player(client.world().localPlayer());
+					if (me && g_remoteHud && g_remoteHud->squadOrder(me->team, me->squad, false, order)) {
+						if (!spotRefused()) { // player slot 0x340 (0x00756b60 case 0x1c)
+							chat.addPersonal(localization.text("HUD_HUD_SQUAD_ORDER_SENT_MEMBERS"));
+							sayRadio(3, dice::hfe::menu::leaderOrderVoice(static_cast<int>(order.type), false), 0);
+						}
+					}
+				}
+				if (message.category == 2 && message.id == 0x1b && orderSent) {
+					// Our order went to the squad (0x004c5530's 2/0x1b to the commander).
+					game::GameWorld::SquadOrder order;
+					const net::RemotePlayer* me = client.world().player(client.world().localPlayer());
+					if (me && me->commander && g_remoteHud && g_remoteHud->squadOrder(me->team, message.payloadInt(0), true, order)) {
+						orderSent(message.payloadInt(0), order.type);
+					}
+				}
+				if (message.category == 2 && message.id == 0x1e) {
+					if (squadRequests.onPersonal) {
+						squadRequests.onPersonal(localization.text("HUD_HUD_SQUAD_REQUEST_TO_COMMANDER"));
+					}
+					// 0x007c7690: our radio to the commander (value 0 with none).
+					const net::RemotePlayer* me = client.world().player(client.world().localPlayer());
+					const int commander = me && g_remoteHud ? g_remoteHud->commander(me->team) : -1;
+					if (squadRequests.leaderRadio && message.payload.size() >= 4) {
+						squadRequests.leaderRadio(dice::hfe::menu::SquadRequests::requestVoice(message.payloadInt(0)), commander >= 0 ? commander : 0);
+					}
 				} else if (message.category == 2 && message.id == 0x1d) {
 					// 0x007c8f10 as on the host: the line with the tool usable
 					// (the assets are our round's ghosts, the reloads our own
@@ -9240,6 +9814,12 @@ int runGame(Options& options, Session& session)
 				// (a demo's end drawn by --screenshot read it freed).
 				session.endedClient = std::move(session.client);
 				session.disconnect = true;
+				// The menu's "joining server" box (up since the join) gives way to
+				// the reason, as a refused join's does (MenuBindings::pollJoin).
+				if (session.menuBindings) {
+					const uint32_t reason = session.endedClient->disconnectReason();
+					session.menuBindings->raiseMessage(3, reason == 0x16 ? "banned" : "connection", static_cast<int>(reason));
+				}
 			}
 		};
 		// --director (Game/Director.h): made once the bots are in; each tick,
@@ -9452,6 +10032,7 @@ int runGame(Options& options, Session& session)
 				// come from their VehicleSpawn); the handlers hear the round's
 				// events once it plays (state 3).
 				scripts.setGameStatus(game::GameStatus::Playing);
+				round.startCommanderRound();
 				scripts.setRoundPlaying(false);
 				gameLogic.onPlaying = [&scripts] { scripts.setRoundPlaying(true); };
 				// The countdown's restart (the round's slot 0x24, 0x004be630):
@@ -9473,10 +10054,12 @@ int runGame(Options& options, Session& session)
 					round.resetRound();
 					scripts.raise("Reset", {game::ScriptValue::integer(0)});
 					scripts.setGameStatus(game::GameStatus::Playing);
+					round.startCommanderRound();
 				};
 				std::printf("waiting for %d players, then %d s to the start\n", sv.numPlayersNeededToStart, sv.startDelay);
 			} else {
 				scripts.setGameStatus(game::GameStatus::Playing);
+				round.startCommanderRound();
 			}
 			std::printf("game mode %s started: tickets %d / %d\n", options.gameMode.c_str(),
 				static_cast<int>(gameLogic.team(1).tickets), static_cast<int>(gameLogic.team(2).tickets));
@@ -9564,6 +10147,9 @@ int runGame(Options& options, Session& session)
 			stepSounds();
 		};
 #else
+		if (!session.client) {
+			std::printf("built without Python: no game-mode script (no control point capture, tickets or scoring)\n");
+		}
 		long profTick = 0;
 		const auto step = [&] {
 			tickprof::beginTick();
@@ -9843,6 +10429,12 @@ int runGame(Options& options, Session& session)
 				}
 			}
 			if (enterDeploymentFirst || player) {
+				// Our soldier's name, as a client sends it (--name, else the menu's soldier).
+				const std::string name = !options.playerName.empty() ? options.playerName
+					: session.menuBindings ? session.menuBindings->soldierName() : std::string();
+				if (!name.empty()) {
+					round.setPlayerName(round.localPlayer(), name);
+				}
 				if (enterDeploymentFirst) {
 					const std::vector<int> points = round.spawnablePoints(options.playTeam);
 					round.setSpawnChoice(local, points.empty() ? -1 : points.front());
@@ -9931,8 +10523,10 @@ int runGame(Options& options, Session& session)
 								step();
 							}
 							playerCamera.setAltFire(false);
-						} else if (op == "reload" || op == "firemode" || op == "jump" || op == "item" || op == "use") {
+						} else if (op == "reload" || op == "firemode" || op == "jump" || op == "item" || op == "use" || op == "nextitem"
+							|| op == "previtem") {
 							act.reload = op == "reload";
+							act.itemStep = op == "nextitem" ? 1 : op == "previtem" ? -1 : 0; // the wheel
 							act.toggleFireRate = op == "firemode";
 							act.jump = op == "jump";
 							act.use = op == "use";
@@ -10633,6 +11227,50 @@ int runGame(Options& options, Session& session)
 			"Levels/" + options.level + "/", options.animation};
 		sources.hudXScale = hudXScale;
 		sources.hudfixMarkers = hudfixMarkers;
+		// The console window (RendDX9 0x1002ba20): the last 20 of MainConsole's lines (slot 0x20) in
+		// Fonts/BF1942.font at x 2, a line every height + 1 from y 2, over an OverlayTexture of
+		// Menu/Console/white the screen's width and lines x (height + 1) + 4 high at alpha 0.8 (0x10028a20).
+		// PortedFontShader's Text: colour = glyph x the font's colour, the Font.Ported default 0xff000000
+		// (0x10180c90), alpha = the glyph's brightness: black writing, i.e. the frame x (1 - glyph).
+		// Laid out in the window's pixels as an 800 x 600 screen, the HUD pass's x squeeze undone.
+		sources.console = [&consoleWindow, &files, &sources, font = std::optional<nametags::TagFont>()](
+							  std::vector<hud::HudQuad>& quads) mutable {
+			if (!consoleWindow.open()) {
+				return;
+			}
+			if (!font) {
+				font.emplace();
+				std::vector<uint8_t> data;
+				if (!files.readFile("Fonts/BF1942.font", data) || !font->parse(std::string(data.begin(), data.end()))) {
+					std::fprintf(stderr, "console: Fonts/BF1942.font not loaded\n");
+				}
+			}
+			const std::vector<std::string> lines = consoleWindow.lines(20);
+			const float step = static_cast<float>(font->height + 1);
+			const size_t first = quads.size();
+			hud::HudQuad band {};
+			band.texture = "Menu/Console/white.dds";
+			band.x0 = 0, band.y0 = 0, band.x1 = 800;
+			band.y1 = static_cast<float>(lines.size()) * step + 4;
+			band.u1 = band.v1 = 1;
+			band.color[0] = band.color[1] = band.color[2] = 1;
+			band.color[3] = 0.8f;
+			quads.push_back(band);
+			const float white[4] = {1, 1, 1, 1};
+			for (size_t i = 0; i < lines.size(); ++i) {
+				const size_t from = quads.size();
+				font->write(lines[i], 2, step * static_cast<float>(i) + 2, white, quads);
+				for (size_t q = from; q < quads.size(); ++q) {
+					quads[q].blend[0] = 1; // ZERO
+					quads[q].blend[1] = 4; // INVSRCCOLOR
+				}
+			}
+			const float squeeze = sources.hudXScale; // changes with the window under enhanced.hudWidescreen
+			for (size_t q = first; q < quads.size(); ++q) {
+				quads[q].x0 = 400 + (quads[q].x0 - 400) / squeeze;
+				quads[q].x1 = 400 + (quads[q].x1 - 400) / squeeze;
+			}
+		};
 		sources.animationFor = [&round](uint32_t object) { return round.animationFor(object); };
 		sources.animationDurationFor = [&round](uint32_t object) { return round.animationDurationFor(object); };
 		// The loading screen stays up while the renderer builds the level
@@ -10659,10 +11297,11 @@ int runGame(Options& options, Session& session)
 		sources.renderer = &rendererSettings;
 		sources.post = &postSettings;
 		sources.shadows = &shadowSettings;
+		// RendDX9's halo ray (0x100c4ad6): the scene ray, glass blocking (its
+		// filter 0x101d53e0 passes no see-through face, unlike the AI's).
 		sources.glowVisible = [&round](const render::Vec3f& eye, const render::Vec3f& light, uint32_t owner) {
 			const world::Object* cameraObject = round.playerVehicle() ? round.playerVehicle() : round.player();
-			bool seenThrough = false;
-			return round.lineOfSight({eye.x, eye.y, eye.z}, {light.x, light.y, light.z}, owner, seenThrough,
+			return round.lineOfSight({eye.x, eye.y, eye.z}, {light.x, light.y, light.z}, owner,
 				cameraObject ? cameraObject->id() : 0);
 		};
 		sources.enhanced = &enhancedSettings;
@@ -10733,11 +11372,10 @@ int runGame(Options& options, Session& session)
 			view.height = g_overheadHeight;
 			return true;
 		};
-		// Cloaked soldiers (GameWorld hides them) drawn as active camouflage.
+		// Cloaked soldiers and their held weapon/kit (GameWorld hides them)
+		// drawn as active camouflage.
 		sources.cloaked = [&round](uint32_t object) {
-			game::GameWorld::PlayerInfo info;
-			const int id = round.playerOf(object);
-			return id >= 0 && round.playerInfo(id, info) && info.cloaked && info.soldier == object;
+			return round.isCloakedObject(object);
 		};
 		// What the post-production follows: the vehicle's EMP, a Titan's core
 		// exploding, and a zoomed vehicle weapon's camera effect
@@ -10788,7 +11426,7 @@ int runGame(Options& options, Session& session)
 			const bool fromRound = round.projectileCamera(round.localPlayer(), view);
 			roundVisuals.meshes(round.projectiles(), roundMeshes, fromRound ? view.serial : 0);
 			for (const client::RoundVisuals::Mesh& mesh : roundMeshes) {
-				out.push_back({mesh.objectTemplate, mesh.position, mesh.rotation, mesh.serial});
+				out.push_back({mesh.objectTemplate, mesh.position, mesh.rotation, mesh.serial, mesh.geometryIndex});
 			}
 			armorMeshes.clear();
 			round.armorEffectMeshes(armorMeshes); // the armour effects' own meshes (the IFV cells' glow)
@@ -10828,6 +11466,7 @@ int runGame(Options& options, Session& session)
 		g_mapCalls.clear(); // a new map node's list (0x00784cf0)
 		g_reviveCalls.clear();
 		g_mapCallsHeard.clear();
+		g_mapRadioFlashes.clear();
 		g_mapCallsTime = -1;
 		struct TagsReset {
 			~TagsReset() { g_nametags = nullptr; }
@@ -10964,8 +11603,12 @@ int runGame(Options& options, Session& session)
 			}
 			// A joined game's scoreboard has the players' voice boxes.
 			g_scoreboardVoice = nullptr;
+			g_mapVoiceTalking = nullptr;
 			squadMenu.voiceState = nullptr;
 			if (session.client && session.voice) {
+				g_mapVoiceTalking = [&session](int id) {
+					return session.voice->client().talking(id) && !session.voice->client().muted(id);
+				};
 				squadMenu.voiceState = [&session, &squadMenu](int id) {
 					game::GameWorld::PlayerInfo info;
 					if (!squadMenu.playerInfoFor(id, info) || info.ai) {
@@ -11017,8 +11660,16 @@ int runGame(Options& options, Session& session)
 			// begins in 0x1002cef0; Renderer slot 0x30, 0x10030880): the commander
 			// screen's overhead picture leaves the camera the player's.
 			const uint32_t insideTitan = tagViewSeen ? round.cameraTitan({eye[0], eye[1], eye[2]}) : 0;
+			const bool wasScanning = hudManager.satelliteSweepActive();
 			updateHud(hudManager, hudWorld(), round, gameLogic, scoreboardHeld, commanderScreen, mapHeading, insideTitan,
 				tagViewSeen && hudCamera.firstPerson ? &tagView : nullptr);
+			const bool scanning = hudManager.satelliteSweepActive();
+			if (scanning != wasScanning) {
+				scanning ? sounds.playSound("HUD_Satellite_scan") : sounds.stopSound("HUD_Satellite_scan");
+				if (g_inputTrace) {
+					std::printf("hud-satellite %s t=%.2f\n", scanning ? "start" : "end", round.roundTime());
+				}
+			}
 			// The minimap's combat-area layer and framing (HudCombatArea.h):
 			// the areas that apply to the local player's team and the
 			// category of what he controls (0 on foot).
@@ -11318,6 +11969,39 @@ int runGame(Options& options, Session& session)
 			squadRequests.localPlayer = hudLocal();
 			squadRequests.tick(seconds);
 			questions.tick(seconds);
+			{
+				// 0x0079fe10: the commander's blinking request icon.
+				game::GameWorld::PlayerInfo me;
+				const host::HudWorld& shown = hudWorld();
+				bool any = false;
+				if (hudPlayer(hudLocal(), me) && me.commander) {
+					any = !shown.squadRequests(me.team).empty();
+					for (int squad = 1; squad < 10 && !any; ++squad) {
+						any = shown.squadOrderState(me.team, squad) == 1;
+					}
+				}
+				hudManager.set("ShowSquadLeaderRequestOrderIcon", requestIconBlink.update(any, seconds) ? 1.0f : 0.0f);
+			}
+			{
+				// The commander's order to our squad as the leader's question
+				// (2/0x1a: a joined game's message, a local round's order).
+				game::GameWorld::PlayerInfo me;
+				game::GameWorld::SquadOrder order;
+				const bool leader = hudPlayer(hudLocal(), me) && me.squadLeader && me.squad > 0;
+				if (orderPrompt.poll(joinedServer() != nullptr, leader, me.team, me.squad,
+						leader && hudOrder(me.team, me.squad, order) ? order.serial : 0)) {
+					if (orderPrompt.autoAccept) {
+						// 0x00756b60 case 0x1a with +0x261: both lines, the answer yes.
+						chat.addPersonal(localization.text("HUD_HUD_SQUAD_RECIEVED_NEW_ORDER_COMMANDER"));
+						questions.onQuestion(questions.localize("HUD_HUD_SQUAD_RECIEVED_ACCEPT_REJECT"));
+						autoAcceptOrder(false);
+						orderPrompt.clear();
+					} else {
+						questions.ask(dice::hfe::menu::HudQuestions::CommanderOrder, 1,
+							localization.text("HUD_HUD_SQUAD_RECIEVED_NEW_ORDER_COMMANDER"));
+					}
+				}
+			}
 			// The local round's offer of command to our player (offline the
 			// game posts 2/0x23 itself, 0x004c5070).
 			if (!joinedServer() && round.localPlayer() >= 0) {
@@ -11339,13 +12023,19 @@ int runGame(Options& options, Session& session)
 				// The minimap's UAV (0x00788600): its time run out or its
 				// asset gone, the local player hears "uav_offline" (game
 				// slot 0x58).
+				// Retail arms this only from its own team's 2/0x29 (0x005a2570)
+				// and clears it silently (0x00753605): no myTeam() fallback, and
+				// a team change or an unknown local player says nothing.
 				physics::Vec3 uavAt;
 				float uavRadius = 0;
-				const bool uavUp = round.uavArea(myTeam(), uavAt, uavRadius);
-				if (uavWasUp && !uavUp) {
+				game::GameWorld::PlayerInfo me;
+				const int team = hudPlayer(hudLocal(), me) && (me.team == 1 || me.team == 2) ? me.team : 0;
+				const bool uavUp = team != 0 && round.uavArea(team, uavAt, uavRadius);
+				if (uavWasUp && !uavUp && team == uavTeam) {
 					round.hearRadio(round.localPlayer(), 1, "uav_offline");
 				}
 				uavWasUp = uavUp;
+				uavTeam = team;
 			}
 			{
 				// The squad's orders in the world (the order object
@@ -11366,7 +12056,7 @@ int runGame(Options& options, Session& session)
 				for (size_t i = 0; i < 2; ++i) {
 					OrderMarker want;
 					const int kind = orders[i] ? static_cast<int>(orders[i]->type) : -1;
-					if (kind >= 4 && kind <= 9) {
+					if (kind >= 4 && kind <= 9 && !orders[i]->object) { // an order on an object has no ground marker (0x005b8b20)
 						want.kind = kind;
 						want.at = orders[i]->position;
 					}
@@ -11425,6 +12115,9 @@ int runGame(Options& options, Session& session)
 			std::vector<hud::HudQuad> quads = nametags.frame(round, round.objects(), tagView, seconds);
 			if (!rendererSettings.drawNametags) {
 				quads.clear(); // renderer.drawNametags (+0x697, 0x1002cef0)
+			}
+			for (hud::HudQuad& tag : quads) {
+				tag.underPost = true;
 			}
 			std::vector<hud::HudQuad> hud = hudManager.frame(seconds);
 			if (g_inputTrace) {
@@ -11495,6 +12188,7 @@ int runGame(Options& options, Session& session)
 			return round.skeletonPose(object, skeleton, world);
 		};
 		sources.objectRadius = [&round](uint32_t object) { return round.objectRadius(object); };
+		sources.templateRadius = [&round](const world::ObjectTemplate& t) { return round.templateRadius(t); };
 		sources.partTransforms = [&round](uint32_t object, std::vector<anim::Matrix>& parts) {
 			return round.partTransforms(object, parts);
 		};
@@ -11502,6 +12196,8 @@ int runGame(Options& options, Session& session)
 			return round.partBone(object, part, local);
 		};
 		sources.partLook = [&round](uint32_t object, const std::string& part) { return round.titanPartLook(object, part); };
+		// A joined game's vehicles are posed from their ghosts (partPose below): ask for every part there.
+		sources.partsPosed = [&round, &session](uint32_t object) { return session.client || round.posesParts(object); };
 		sources.vehicleWreckLook = [&round](uint32_t object) { return round.vehicleWreckLook(object); };
 		sources.partPose = [&round, &session, &ghostObjects](uint32_t object, const std::string& part, world::Vec3& offset,
 							   world::Vec3& rotation) {
@@ -11530,7 +12226,8 @@ int runGame(Options& options, Session& session)
 			return shownCamera().cockpit(cockpit) ? cockpit.vehicle : 0;
 		};
 		// Inside a vehicle in first person its cockpit geometry (0x00612880).
-		sources.geometryFor = [&shownCamera, &round, &objects](uint32_t object, const std::string& source, int& geometry, int& lod) {
+		sources.geometryFor = [&shownCamera, &round, &objects](uint32_t object, const std::string& source,
+			bool playerView, int& geometry, int& lod) {
 			// A kit on the ground: its template's geometry.dropGeom.
 			const world::Object* kit = round.isDroppedKit(object) ? objects.find(object) : nullptr;
 			if (kit && kit->objectTemplate()) {
@@ -11565,14 +12262,14 @@ int runGame(Options& options, Session& session)
 				return true;
 			}
 			PlayerCamera::Cockpit cockpit;
-			if (!shownCamera().cockpit(cockpit, object) || !PlayerCamera::cockpitCovers(cockpit, source)) {
+			if (!playerView || !shownCamera().cockpit(cockpit, object) || !PlayerCamera::cockpitCovers(cockpit, source)) {
 				return false;
 			}
 			geometry = cockpit.subGeometry;
 			lod = cockpit.lod;
 			return true;
 		};
-		sources.firstPerson = [&shownCamera, &sources](render::FirstPersonScene& scene) {
+		sources.firstPerson = [&shownCamera, &hudPlayer, &hudLocal](render::FirstPersonScene& scene) {
 			const std::vector<PlayerCamera::Model> models = shownCamera().models();
 			if (models.empty()) {
 				return false;
@@ -11593,6 +12290,9 @@ int runGame(Options& options, Session& session)
 			}
 			scene.effects = &shownCamera().effects();
 			scene.weaponZoomed = shownCamera().zoomed();
+			game::GameWorld::PlayerInfo me;
+			const int shown = g_follow.active ? g_follow.player : hudLocal();
+			scene.cloaked = hudPlayer(shown, me) && me.alive && !me.vehicle && me.cloaked;
 			// The weapon and hands sit at the tick's eye; drawn through the
 			// blended view with its per-frame look, they are carried along
 			// (LevelRenderer: tickBlendViewAdjustment).
@@ -11663,7 +12363,7 @@ int runGame(Options& options, Session& session)
 					return joinPending || (showMenu && menu.loaded()) || endOfRound.loaded();
 				};
 			}
-			if (startedGame) {
+			if (startedGame || (session.client && menu.loaded())) {
 				viewer.onEscape = [&showMenu, &joinPending] { if (joinPending) return; if (g_deploymentOpen) g_deploymentOpen = false; else showMenu = !showMenu; };
 			}
 			viewer.menuCursor = [&session, &showMenu] {
@@ -11829,10 +12529,14 @@ int runGame(Options& options, Session& session)
 					return 0.0f;
 				}
 				const float kick = remoteLook.pitch - joinedWindowPitch;
+				if (!std::isfinite(kick)) {
+					return 0.0f; // a NaN taken in stays in the window's pitch and the moves sent
+				}
 				joinedWindowPitch += kick;
 				return kick;
 			};
 			viewer.onPlayerInput = [&session, &scoreboardHeld, &options, &playerCamera, &remoteLook, &prediction,
+										&commanderScreen, &commanderKeyWas, &hudPlayer, &hudLocal,
 										&lastAimPitch = joinedWindowPitch, toggleCameraWas = false, cameraWas = 0, autoReloadTick = 0,
 										stance = ProneToggle{},
 										stanceSteps = 0u](const ViewerOptions::PlayerInput& raw) mutable {
@@ -11840,10 +12544,18 @@ int runGame(Options& options, Session& session)
 				if (!session.client) {
 					return;
 				}
+				if (raw.commanderScreen && !commanderKeyWas) {
+					game::GameWorld::PlayerInfo me;
+					commanderScreen = !commanderScreen && hudPlayer(hudLocal(), me) && me.commander;
+				}
+				commanderKeyWas = raw.commanderScreen;
 				ViewerOptions::PlayerInput in = raw;
 				itemListInput(in); // the HUD's pass first (0x00755d50)
 				// The look as we turn it (the server's angles lag behind).
 				remoteLook.yaw = std::remainder(remoteLook.yaw + in.turnDegrees, 360.0f);
+				// The window's pitch, which on foot takeAimKick keeps on the
+				// predicted soldier's (followPredictedLook: our recoil and sway
+				// are in its moves); the seat's own otherwise.
 				remoteLook.pitch = in.aimPitchDegrees;
 				remoteLook.fire = in.fire;
 				// The stance keys as the local round's (StanceKeys.h), the
@@ -11910,27 +12622,47 @@ int runGame(Options& options, Session& session)
 				session.client->setInput(net::playerInputFrom(input, lastAimPitch));
 				lastAimPitch = input.aimPitch;
 			};
-			viewer.wantsPointer = [&session] {
-				return g_deploymentOpen || joinedSpawnScreenShown() || (session.client && !session.client->world().hasControlObject());
+			viewer.wantsPointer = [&session, &commanderScreen] {
+				return commanderScreen || g_deploymentOpen || joinedSpawnScreenShown() || (session.client && !session.client->world().hasControlObject());
 			};
-			viewer.onClick = [&session, &hudManager, &localKit](float x, float y) {
+			viewer.onClick = [&session, &hudManager, &commanderScreen, &commanderClick, &mapMenuPoint](float x, float y) {
 				if (!session.client) {
+					return;
+				}
+				if (commanderScreen) {
+					if (g_mapMenu != 0) {
+						hudManager.click(x, y);
+						g_mapMenu = 0;
+						mapMenuPoint.reset();
+					} else if (!commanderClick(x, y)) {
+						hudManager.click(x, y);
+					}
 					return;
 				}
 				const int point = hudManager.mapMarkerAt(x, y);
 				if (dice::hfe::menu::joinedClick(session.client->world().hasControlObject() && !joinedSpawnScreenShown(), point)
 					== dice::hfe::menu::JoinedClick::SpawnAt && g_remoteHud) {
-					g_remoteHud->chosenSpawnMarker = point;
-					g_remoteHud->chosenSpawn = point == kMarkerLeader ? game::GameWorld::kSpawnOnLeader
-						: point == kMarkerBeacon ? game::GameWorld::kSpawnOnBeacon
-						: point >= kMarkerVehicle ? game::GameWorld::kSpawnInVehicle : point;
+					const auto groups = g_remoteHud->spawnGroups();
+					game::GameWorld::PlayerInfo me;
+					const bool knownPlayer = g_remoteHud->playerInfo(g_remoteHud->localPlayer(), me);
+					const auto group = std::find_if(groups.begin(), groups.end(), [point, &me, knownPlayer](const auto& candidate) {
+						return knownPlayer && candidate.id == point && candidate.team == me.team;
+					});
+					if (group != groups.end()) {
+						g_remoteHud->chosenSpawnMarker = group->id;
+						g_remoteHud->chosenSpawn = group->id;
+					}
 				} else {
 					hudManager.click(x, y);
 				}
 			};
 			// The right button's alternate commands and the pointer's moves
 			// (the roses' mouse-over) as in a local round.
-			viewer.onRightClick = [&hudManager](float x, float y) { hudManager.click(x, y, true); };
+			viewer.onRightClick = [&hudManager, &commanderScreen, &mapRightClick](float x, float y) {
+				if (!commanderScreen || !mapRightClick(x, y)) {
+					hudManager.click(x, y, true);
+				}
+			};
 			viewer.onRelease = [&hudManager, &kitMenu](float x, float y) {
 				hudManager.release(x, y); // the kit screen's drop slots
 				kitMenu.endDrag();
@@ -12092,18 +12824,15 @@ int runGame(Options& options, Session& session)
 					return;
 				}
 				const int point = hudManager.mapMarkerAt(x, y);
-				if (point >= kMarkerVehicle && point - kMarkerVehicle < static_cast<int>(g_spawnVehicles.size())) {
-					// A mobile spawn point: spawn in that vehicle.
-					g_spawnVehicle = g_spawnVehicles[static_cast<size_t>(point - kMarkerVehicle)];
-					round.setSpawnVehicle(round.localPlayer(), g_spawnVehicle);
-				} else if (point >= kMarkerTitan && point - kMarkerTitan < static_cast<int>(g_spawnTitans.size())) {
-					// Select only the chosen Titan's moving interior SpawnPoints.
-					round.setSpawnTitan(round.localPlayer(), g_spawnTitans[static_cast<size_t>(point - kMarkerTitan)]);
-				} else if (point == kMarkerLeader || point == kMarkerBeacon) {
+				if (point == kMarkerLeader || point == kMarkerBeacon) {
 					round.setSpawnChoice(round.localPlayer(),
 						point == kMarkerLeader ? game::GameWorld::kSpawnOnLeader : game::GameWorld::kSpawnOnBeacon);
 				} else if (point >= 0) {
-					round.setSpawnChoice(round.localPlayer(), point);
+					const auto groups = round.spawnableGroups(round.playerTeam(), round.localPlayer());
+					if (std::any_of(groups.begin(), groups.end(),
+							[point](const game::GameWorld::SpawnGroupInfo& group) { return group.id == point && group.available; })) {
+						round.setSpawnGroupChoice(round.localPlayer(), point);
+					}
 				} else {
 					hudManager.click(x, y);
 				}
@@ -12127,7 +12856,12 @@ int runGame(Options& options, Session& session)
 					hudManager.setCommanderMapZoom(next);
 				}
 			};
-			viewer.onPointerMove = [&hudManager](float x, float y) {
+			viewer.onPointerMove = [&hudManager, &commRoses](float x, float y) {
+				// A shown rose keeps the pointer in its box (0x00753e70); the cursor is put back on
+				// the edge so moving back answers at once, as retail's clamped relative pointer does.
+				if (commRoses.clampPointer(x, y)) {
+					g_pointerWarp = true;
+				}
 				g_pointerX = x;
 				g_pointerY = y;
 				hudManager.setPointer(x, y);
@@ -12245,9 +12979,24 @@ int runGame(Options& options, Session& session)
 		// The HUD's text boxes: the say keys open the chat's (0x00755020: not
 		// over a menu), and while a box is open the keys type into it and the
 		// soldier gets no input.
-		viewer.wantsText = [&chat, &squadNameBox] { return chat.typing() != Box::kNone || squadNameBox.typing(); };
-		viewer.onHudText = [&chat, &squadNameBox](const ViewerOptions::MenuInput& in) {
+		viewer.wantsText = [&chat, &squadNameBox, &consoleWindow] {
+			return consoleWindow.open() || chat.typing() != Box::kNone || squadNameBox.typing();
+		};
+		viewer.onHudText = [&chat, &squadNameBox, &consoleWindow, &consoleTyped](const ViewerOptions::MenuInput& in) {
 			const bool text = in.kind == ViewerOptions::MenuInput::Kind::Text;
+			if (consoleWindow.open()) {
+				// Queued like WM_CHAR codes; the game input below feeds them in (or drops them when ~ closes it).
+				if (text) {
+					for (const char c : in.text) {
+						if (c >= 0x20 && c < 0x7f) { // the font's characters; 0xa7 is never fed (0x00435dc0)
+							consoleTyped += c;
+						}
+					}
+				} else if (in.key == 13 || in.key == 8 || in.key == 9) { // Enter, Backspace, Tab: '\r' '\b' '\t'
+					consoleTyped += static_cast<char>(in.key == 13 ? '\r' : in.key);
+				}
+				return;
+			}
 			if (squadNameBox.typing()) {
 				text ? squadNameBox.type(in.text) : squadNameBox.key(in.key);
 			} else {
@@ -12258,8 +13007,8 @@ int runGame(Options& options, Session& session)
 			// The comm roses while their keys are held (Q the radio, T the
 			// tactical rose), with the pointer to pick an entry.
 			viewer.onPlayerInput = [inner = viewer.onPlayerInput, &commRoses, &round, &hudPlayer, &hudLocal, &helpPopups, &hudManager, &playerCamera, &showMenu, &startedGame,
-										&questions, &session, &localKit, &membersShown, &kitMenu, &selectRemoteKit, radioWas = false, tacticalWas = false, mapSizeWas = false, mapZoomWas = false,
-										map3dWas = false, yesWas = false, noWas = false, deploymentWas = false, rightMouseWas = false, manDownWas = false, spawnWasRequested = false, fireHeldByMenu = false](const ViewerOptions::PlayerInput& in) mutable {
+										&questions, &orderPrompt, &autoAcceptOrder, &chat, &session, &localKit, &membersShown, &kitMenu, &selectRemoteKit, &prepareRoseOrder, radioWas = false, tacticalWas = false, mapSizeWas = false, mapZoomWas = false,
+										map3dWas = false, yesWas = false, noWas = false, autoAcceptWas = false, deploymentWas = false, rightMouseWas = false, manDownWas = false, spawnWasRequested = false, fireHeldByMenu = false](const ViewerOptions::PlayerInput& in) mutable {
 				g_ctrlHeld = in.ctrl;
 				g_shiftHeld = in.shift;
 				game::GameWorld::PlayerInfo me;
@@ -12317,18 +13066,34 @@ int runGame(Options& options, Session& session)
 				const bool done = hudManager.number("HudDone") != 0 || enterConfirms;
 				const auto action = dice::main::deploymentDoneAction(done, playerPresent, alive, g_initialDeploymentPending, me.respawnIn);
 				if ((done && alive) || action != dice::main::DeploymentDoneAction::None) {
-					kitMenu.commit();
+					bool joinedPickCanSubmit = true;
 					if ((!alive || manDown) && session.client && g_remoteHud && g_remoteHud->chosenSpawnMarker >= 0) {
-						// (down: the server takes the group for when the wait is over)
-						selectRemoteKit(*session.client, me.team, localKit);
-						session.client->selectSpawnGroup(joinedSpawnGroup(g_remoteHud->chosenSpawnMarker));
-						g_remoteHud->requestedSpawn = true;
+						// F3 stores the compact id directly from the clicked received group.
+						const int group = g_remoteHud->chosenSpawnMarker;
+						const net::SpawnGroupInfo* received = session.client->world().spawnGroup(group);
+						joinedPickCanSubmit = dice::main::joinedSpawnPickCanSubmit(true, group,
+							received && received->team == me.team);
+						if (joinedPickCanSubmit) {
+							kitMenu.commit();
+							selectRemoteKit(*session.client, me.team, localKit);
+							session.client->selectSpawnGroup(group);
+							g_remoteHud->requestedSpawn = true;
+						}
 					} else if (!alive && !session.client) {
+						kitMenu.commit();
 						round.requestSpawn(round.localPlayer());
+					} else {
+						kitMenu.commit();
 					}
-					// setDone(true) closes even with no highlighted spawn group.
-					g_deploymentOpen = false;
-					if (!alive) g_spawnScreenHidden = true;
+					if (!joinedPickCanSubmit) {
+						// Dead players' deployment visibility is controlled by this
+						// flag, since g_deploymentOpen applies to living players.
+						g_spawnScreenHidden = false;
+					} else {
+						// setDone(true) closes even with no highlighted spawn group.
+						g_deploymentOpen = false;
+						if (!alive) g_spawnScreenHidden = true;
+					}
 				}
 				if ((deploymentPressed || done) && g_inputTrace) {
 					std::printf("deployment-input: enter=%d was-shown=%d confirms=%d alive=%d queued=%d\n",
@@ -12357,6 +13122,7 @@ int runGame(Options& options, Session& session)
 					helpPopups.enableTutorial(0x35);
 				} else if (alive && in.tacticalComm && !tacticalWas) {
 					commRoses.openTactical(me.commander, me.squadLeader, me.squad != 0);
+					prepareRoseOrder(); // 0x00753b40 at the press
 					g_allSquads = me.commander || me.squad != 0;
 				} else if ((!in.radioComm && radioWas) || (!in.tacticalComm && tacticalWas) || !alive) {
 					// Releasing the rose key chooses the entry under the pointer, as a click would (the user's mouse clicks
@@ -12397,6 +13163,21 @@ int runGame(Options& options, Session& session)
 				if (in.no && !noWas) {
 					questions.answer(false);
 				}
+				// c_GIAutoAccept (0x00754290, with a commander order's question
+				// up): on, the order is taken at once and the later ones too;
+				// pressed while on, the latch drops with its line.
+				if (in.autoAccept && !autoAcceptWas && questions.has(dice::hfe::menu::HudQuestions::CommanderOrder)) {
+					const bool wasOn = orderPrompt.autoAccept;
+					orderPrompt.autoAccept = !wasOn;
+					questions.forget(dice::hfe::menu::HudQuestions::CommanderOrder);
+					orderPrompt.clear();
+					if (wasOn) {
+						chat.addPersonal("Autoaccept disabled");
+					} else {
+						autoAcceptOrder(true);
+					}
+				}
+				autoAcceptWas = in.autoAccept;
 				yesWas = in.yes;
 				noWas = in.no;
 				mapSizeWas = in.mapSize;
@@ -12416,8 +13197,50 @@ int runGame(Options& options, Session& session)
 			viewer.pointerReason = [inner = viewer.pointerReason, &commRoses]() -> const char* {
 				return !commRoses.shown().empty() ? "comm-rose" : inner ? inner() : nullptr;
 			};
-			viewer.onPlayerInput = [inner = viewer.onPlayerInput, &chat, &squadNameBox, &round, &session,
-										keysWere = std::array<bool, 3> {}](const ViewerOptions::PlayerInput& in) mutable {
+			// A rose's pointer moves by the mouse's counts (0x00753e70): the game control map's
+			// c_GIMouseLookX/Y (0x006802c0: counts x axis scale x mouseSensitivity, the yaw/pitch
+			// ratio, Y negated when inverted) x setCommMouseSensitivity, in HUD units, then the box.
+			viewer.relativePointer = [&commRoses] { return !commRoses.shown().empty(); };
+			viewer.onPointerDelta = [&commRoses, &hudManager, &controls](float dx, float dy) {
+				const input::ControlMaps::MapSettings s = controls.settingsOf(input::ControlMaps::kGame);
+				float ax = 1, ay = s.invertMouse ? -1.0f : 1.0f;
+				if (s.pitchFactor < s.yawFactor && s.pitchFactor > 0) ax *= s.yawFactor / s.pitchFactor;
+				if (s.yawFactor < s.pitchFactor && s.yawFactor > 0) ay *= s.pitchFactor / s.yawFactor;
+				commRoses.movePointer(g_pointerX, g_pointerY, dx * s.mouseSensitivity * ax, dy * s.mouseSensitivity * ay);
+				g_pointerWarp = false; // the system cursor stays hidden
+				hudManager.setPointer(g_pointerX, g_pointerY);
+			};
+			viewer.onPlayerInput = [inner = viewer.onPlayerInput, &chat, &squadNameBox, &round, &session, &console, &consoleWindow,
+										&consoleTyped, keysWere = std::array<bool, 3> {},
+										consoleKeysWere = std::array<bool, 5> {}](const ViewerOptions::PlayerInput& in) mutable {
+				// The console window (the game input handler 0x004043e0): ~ opens or closes it and drops the
+				// characters typed meanwhile; while it is open it takes c_GIUp/Down/PageUp/PageDown (0x00670610)
+				// and the typed characters (0x00435dc0), and the rest of the game gets no input.
+				const std::array<bool, 5> consoleKeys {in.toggleConsole, in.up, in.down, in.pageUp, in.pageDown};
+				const auto pressed = [&](size_t i) { return consoleKeys[i] && !consoleKeysWere[i]; };
+				if (pressed(0) && chat.typing() == Box::kNone && !squadNameBox.typing()) {
+					consoleWindow.setOpen(!consoleWindow.open());
+					consoleTyped.clear();
+				}
+				if (consoleWindow.open()) {
+					static constexpr char kNavigation[] = {0x10, 0x0e, 0x02, 0x06};
+					for (size_t i = 1; i < consoleKeys.size(); ++i) {
+						if (pressed(i)) {
+							consoleWindow.type(kNavigation[i - 1], console);
+						}
+					}
+					for (const char c : std::exchange(consoleTyped, std::string())) {
+						consoleWindow.type(c, console);
+					}
+				}
+				consoleKeysWere = consoleKeys;
+				if (consoleWindow.open()) {
+					keysWere = {in.sayAll, in.sayTeam, in.saySquad};
+					ViewerOptions::PlayerInput idle;
+					idle.aimPitchDegrees = in.aimPitchDegrees;
+					inner(idle);
+					return;
+				}
 				const std::array<bool, 3> keys {in.sayAll, in.sayTeam, in.saySquad};
 				for (int i = 0; i < 3; ++i) {
 					if (keys[static_cast<size_t>(i)] && !keysWere[static_cast<size_t>(i)] && chat.typing() == Box::kNone) {

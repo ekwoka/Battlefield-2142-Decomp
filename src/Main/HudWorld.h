@@ -46,6 +46,11 @@ public:
 	using ControlPointInfo = game::GameWorld::ControlPointInfo;
 	using VehicleInfo = game::GameWorld::VehicleInfo;
 	using SquadRequest = game::GameWorld::SquadRequest;
+	struct SpawnGroupInfo {
+		int id = -1, team = 0, squad = -1;
+		float x = 0, z = 0;
+		bool active = false;
+	};
 	virtual ~HudWorld() = default;
 
 	// Whether the game is a server's (a joined game).
@@ -81,13 +86,13 @@ public:
 	// The control points a team may spawn at (the spawn manager's groups)
 	// and the one a player picked.
 	virtual std::vector<int> spawnablePoints(int team) const = 0;
+	virtual std::vector<SpawnGroupInfo> spawnGroups() const { return {}; }
 	// Not greyed out (spawn_*Inactive, 0x0078e9b0). A joined client's
 	// group finds no server interface (0x918c30) and answers true (0x006330ee).
 	virtual bool spawnGroupActive(int /*group*/, int /*player*/) const { return true; }
 	virtual int spawnChoice(int player) const = 0;
 	virtual bool spawnRequested(int /*player*/) const { return false; }
 	// The team's mobile spawn points (GameWorld::spawnVehicles): vehicles.
-	virtual std::vector<uint32_t> spawnVehicles(int) const { return {}; }
 	virtual std::vector<VehicleInfo> vehicleList() const = 0;
 	virtual std::vector<int> vehicleOccupants(uint32_t vehicle) const = 0;
 	// Local pilot's requested thrust, not engine output.
@@ -132,6 +137,8 @@ public:
 	// commander's; false for none.
 	using SquadOrder = game::GameWorld::SquadOrder;
 	virtual bool squadOrder(int team, int squad, bool fromCommander, SquadOrder& out) const = 0;
+	// The squad's state on the commander's map (2/0x19): 1 asking for orders.
+	virtual int squadOrderState(int team, int squad) const = 0;
 	// The local player's soldier and the vehicle it sits in, as objects of
 	// the level (nullptr: none, or dead).
 	virtual const world::Object* soldier() const = 0;
@@ -240,7 +247,6 @@ public:
 	bool spawnGroupActive(int group, int player) const override { return m_round.spawnGroupActive(group, player); }
 	int spawnChoice(int player) const override { return m_round.spawnChoice(player); }
 	bool spawnRequested(int player) const override { return m_round.spawnRequested(player); }
-	std::vector<uint32_t> spawnVehicles(int team) const override { return m_round.spawnVehicles(team); }
 	// The vehicle bodies and the map's other PlayerControlObjects (the
 	// sentry gun, the drones, the pods: GameWorld::mapObjects), as the
 	// game's list of them holds both (0x00793b60).
@@ -262,6 +268,7 @@ public:
 	}
 	bool seatYaw(uint32_t vehicle, int seat, float& yaw) const override { return m_round.seatYaw(vehicle, seat, yaw); }
 	std::vector<SquadRequest> squadRequests(int team) const override { return m_round.squadRequests(team); }
+	int squadOrderState(int team, int squad) const override { return m_round.squadOrderState(team, squad); }
 	bool squadOrder(int team, int squad, bool fromCommander, SquadOrder& out) const override
 	{
 		const SquadOrder* o = fromCommander ? m_round.squadOrder(team, squad) : m_round.squadLeaderOrder(team, squad);
@@ -288,7 +295,7 @@ private:
 
 // A joined game: the server's players (CreatePlayer and their
 // networkables), tickets (ghost 0x201), control points (their ghosts:
-// position, team; the ids of the spawn groups at them), spawn groups,
+// position, team), spawn groups,
 // requests, and our own soldier (the control-object record, our player's
 // own state), the ghosts as the level's objects (`ghostObjects`: ghost ->
 // object, kept by main.cpp's remote step).
@@ -313,11 +320,6 @@ public:
 	// The spawn group the local player asked for (6/6), -1 none.
 	int chosenSpawn = -1;
 	int chosenSpawnMarker = -1;
-	// The level's map (the primary terrain's origin and size, x and z): a
-	// retail server's spawn group names its place only in map bytes
-	// (CreateSpawnGroup, 0x006329c0: (position - origin) / size x 255), its
-	// ghost being the group's own networkable, not the control point's.
-	float mapOrigin[2] = {0, 0}, mapSize[2] = {0, 0};
 	bool requestedSpawn = false;
 	// Our soldier's ability battery as the prediction has it (the control
 	// record's, filled between records); false: none.
@@ -382,15 +384,9 @@ public:
 	std::vector<ControlPointInfo> controlPointList() const override;
 	bool insideControlPoint() const override;
 	std::vector<int> spawnablePoints(int team) const override;
+	std::vector<SpawnGroupInfo> spawnGroups() const override;
 	int spawnChoice(int player) const override { return player == localPlayer() ? chosenSpawn : -1; }
 	bool spawnRequested(int player) const override { return player == localPlayer() && requestedSpawn; }
-	// The vehicles the server's spawn groups ride (their ghosts' objects).
-	std::vector<uint32_t> spawnVehicles(int team) const override;
-	// The server's spawn group placed at an object here (a squad leader's
-	// soldier or a vehicle: the groups the spawn manager makes as the round
-	// goes, ids from 0xc0), -1 none: what the spawn screen's squad leader
-	// and vehicle markers ask for (6/6).
-	int spawnGroupAt(uint32_t object) const;
 	std::vector<VehicleInfo> vehicleList() const override;
 	std::vector<int> vehicleOccupants(uint32_t vehicle) const override;
 	float pilotThrust(uint32_t vehicle) const override;
@@ -401,6 +397,7 @@ public:
 	bool seatYaw(uint32_t vehicle, int seat, float& yaw) const override;
 	std::vector<SquadRequest> squadRequests(int team) const override;
 	bool squadOrder(int team, int squad, bool fromCommander, SquadOrder& out) const override;
+	int squadOrderState(int team, int squad) const override;
 	const world::Object* soldier() const override;
 	const world::Object* vehicle() const override;
 	float health() const override;

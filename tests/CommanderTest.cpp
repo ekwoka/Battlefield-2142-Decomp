@@ -512,6 +512,7 @@ TEST(Commander_OrdersAndBots)
 	const game::GameWorld::SquadOrder* order = world.squadOrder(2, 1);
 	CHECK(order && order->type == game::GameWorld::OrderType::MapDefend && order->position.z == 160 && !order->accepted
 		&& order->radius == 80);
+	const uint32_t firstSerial = order->serial;
 	world.acceptOrder(member, true); // not the leader's
 	CHECK(!world.squadOrder(2, 1)->accepted);
 	world.acceptOrder(leader, true);
@@ -532,7 +533,27 @@ TEST(Commander_OrdersAndBots)
 		game::GameWorld::PlayerInfo info;
 		CHECK(world.playerInfo(member, info) && info.position.z > 5 && std::fabs(info.position.x) < 10); // beside its leader in the line (AIDLL 0x100f53a0: 6.9 m)
 	}
+	// An identical order issued again is a new one (0x004c5530 sends each):
+	// its serial moves on and the leader's answer is asked for again.
+	CHECK(world.issueOrder(2, 1, game::GameWorld::OrderType::MapDefend, 0, 160, boss));
+	CHECK(world.squadOrder(2, 1)->serial > firstSerial && !world.squadOrder(2, 1)->accepted);
+	// The commander's map node (a local commander): the leader's request state, 0 for no member.
+	// (a commander on another machine keeps none here: the host relays it as 2/0x19)
+	CHECK(world.requestNewOrder(leader, 2, 1, 1) && world.squadOrderState(2, 1) == 0);
+	// The leader's answer to the question (0x0079d6e0 case 2): no clears the
+	// commander's order; yes passes it on as the leader's own and clears it.
+	world.issueSquadLeaderOrder(leader, game::GameWorld::OrderType::None, 0, 0); // (the bots' own, above)
+	world.answerOrder(member, true); // not the leader's
+	CHECK(world.squadOrder(2, 1) && !world.squadLeaderOrder(2, 1));
+	world.answerOrder(leader, false);
+	CHECK(!world.squadOrder(2, 1) && !world.squadLeaderOrder(2, 1));
+	CHECK(world.issueOrder(2, 1, game::GameWorld::OrderType::MapDefend, 0, 160, boss));
+	world.answerOrder(leader, true);
+	const game::GameWorld::SquadOrder* passedOn = world.squadLeaderOrder(2, 1);
+	CHECK(!world.squadOrder(2, 1) && passedOn && passedOn->type == game::GameWorld::OrderType::MapDefend
+		&& passedOn->position.z == 160 && !passedOn->fromCommander);
 	// Turned down, it goes.
+	CHECK(world.issueOrder(2, 1, game::GameWorld::OrderType::MapDefend, 0, 160, boss));
 	world.acceptOrder(leader, false);
 	CHECK(world.squadOrder(2, 1) == nullptr);
 }
@@ -603,7 +624,13 @@ TEST(Commander_OrbitalStrike)
 			&& std::fabs(fired[0].at.y - world.terrainHeight(0, 50) - 500) < 1);
 	}
 	CHECK(world.takeStrikeFires().empty());
-	field.run(3);
+	// The firearm's second round (0x005c50e0 tries fire and alt fire,
+	// both input 0x40): 46 ticks after the first (launch delay 45 + 1).
+	field.run(0.6f);
+	const auto second = world.takeStrikeFires();
+	CHECK(second.size() == 1 && !second[0].first);
+	CHECK(world.strikes().empty());
+	field.run(2.4f);
 	// Its projectile (damage 3000) kills the soldier it lands on; its blast
 	// is an EMP (detonation.isEMPWeapon: the detonation hands it to the
 	// game logic's EMP, 0x005a7ab0), which hurts nobody.
@@ -625,6 +652,130 @@ TEST(Commander_OrbitalStrike)
 	CHECK(world.abilityState(2, Ability::OrbitalStrike).available && world.abilityState(2, Ability::OrbitalStrike).armor == 0.5f);
 }
 
+TEST(Commander_RemasterHumanStrikeCooldowns)
+{
+	REMASTER_ONLY();
+	Field field("mods/Project_Remaster_v17_Final");
+	CHECK(field.loaded);
+	if (!field.loaded) {
+		return;
+	}
+	auto& world = *field.world;
+	world.setCommanderEnabled(true);
+	const int boss = world.addPlayer("Boss", 2, false);
+	CHECK(world.setCommander(2, boss));
+	CHECK(!world.useCommanderAbility(2, Ability::OrbitalStrike, 0, 50));
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).timeUntilReady == 0);
+	const uint32_t emp = field.place("commander_emp_strike", 2, -200, -200);
+	field.place("commander_orbital_strike_64", 2, -220, -200);
+	field.place("commander_emp_strike", 1, 200, 200);
+
+	CHECK(world.useCommanderAbility(2, Ability::OrbitalStrike, 0, 50));
+	CHECK(world.useCommanderAbility(2, Ability::Artillery, 50, 50));
+	CHECK(world.abilityState(2, Ability::OrbitalStrike).timeUntilReady == 5);
+	CHECK(world.abilityState(2, Ability::Artillery).timeUntilReady == 5);
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).timeUntilReady == 120);
+	CHECK(world.commanderInterfaceState(2, Ability::Artillery).timeUntilReady == 90);
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).reloaded == 0);
+	CHECK(world.commanderInterfaceState(1, Ability::OrbitalStrike).ready);
+
+	field.run(5);
+	CHECK(world.abilityReady(2, Ability::OrbitalStrike) && world.abilityReady(2, Ability::Artillery));
+	CHECK(!world.useCommanderAbility(2, Ability::OrbitalStrike, 0, 60));
+	CHECK(!world.useCommanderAbility(2, Ability::Artillery, 50, 60));
+	CHECK(world.commanderAction(2, Ability::OrbitalStrike, 0, 60, true));
+	CHECK(world.commanderAction(2, Ability::Artillery, 50, 60, true));
+
+	menu::SquadRequests requests(world);
+	const int leader = world.addPlayer("Squad leader", 2, false);
+	CHECK(world.joinSquad(leader, 1));
+	CHECK(world.storeSquadRequest(2, 1, 1, {0, 0, 70}));
+	CHECK(requests.answer(boss, 1, 1, true) == menu::SquadRequests::Answer::Unavailable);
+	CHECK(world.squadRequest(2, 1, 1));
+	field.run(55);
+	CHECK(std::fabs(world.commanderInterfaceState(2, Ability::OrbitalStrike).reloaded - 0.5f) < 0.001f);
+	world.setHitPoints(emp, 0);
+	CHECK(!world.commanderInterfaceState(2, Ability::OrbitalStrike).available);
+	world.setHitPoints(emp, 1000);
+	CHECK(!world.commanderInterfaceState(2, Ability::OrbitalStrike).ready);
+	field.run(29.9f);
+	CHECK(!world.commanderInterfaceState(2, Ability::Artillery).ready);
+	field.run(0.1f);
+	CHECK(world.commanderInterfaceState(2, Ability::Artillery).ready);
+	CHECK(world.useCommanderAbility(2, Ability::Artillery, 50, 70));
+	field.run(29.9f);
+	CHECK(!world.commanderInterfaceState(2, Ability::OrbitalStrike).ready);
+	CHECK(requests.answer(boss, 1, 1, true) == menu::SquadRequests::Answer::Unavailable);
+	field.run(0.1f);
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).ready);
+	CHECK(requests.answer(boss, 1, 1, true) == menu::SquadRequests::Answer::Accepted);
+	CHECK(!world.squadRequest(2, 1, 1));
+	CHECK(world.commanderInterfaceState(2, Ability::OrbitalStrike).timeUntilReady == 120);
+}
+
+// Made commander (HUD 2/0x21, 0x00756eb7..0x00756ed1): the HUD's EMP,
+// artillery and supply timers start (120, 90, 60 s); the UAV and the
+// satellite scan don't. A supply drop restarts its own 60 s (2/0x53).
+TEST(Commander_AssignedStartsHudTimers)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	game::GameWorld& world = *field.world;
+	world.setCommanderEnabled(true);
+	world.setCommander(1, world.addPlayer("Boss", 1, false));
+	CHECK(world.commanderInterfaceState(1, Ability::Supplies).ready);
+	world.noteCommanderAssigned(1);
+	CHECK(world.commanderInterfaceState(1, Ability::OrbitalStrike).timeUntilReady == 120);
+	CHECK(world.commanderInterfaceState(1, Ability::Artillery).timeUntilReady == 90);
+	CHECK(world.commanderInterfaceState(1, Ability::Supplies).timeUntilReady == 60);
+	CHECK(world.commanderInterfaceState(1, Ability::Satellite).timeUntilReady == 0);
+	CHECK(world.commanderInterfaceState(1, Ability::Uav).timeUntilReady == 0);
+	CHECK(world.commanderInterfaceState(2, Ability::Supplies).ready); // the other team's
+	CHECK(!world.useCommanderAbility(1, Ability::Supplies, 0, 50));
+	field.run(59.9f);
+	CHECK(!world.commanderInterfaceState(1, Ability::Supplies).ready);
+	field.run(0.2f);
+	CHECK(world.commanderInterfaceState(1, Ability::Supplies).ready);
+	CHECK(world.useCommanderAbility(1, Ability::Supplies, 0, 50));
+	CHECK(std::fabs(world.commanderInterfaceState(1, Ability::Supplies).timeUntilReady - 60) < 0.01f);
+}
+
+// The round plays (0x004ce910's tick restart; HUD 0/1 = 1 -> 0x00753500):
+// both teams' HUD timers start, and the server refuses a strike until its
+// interval less the controller's 60 launch ticks (0x005a15c0, 0x005a1270)
+// and a supply drop until 59.9 s (0x0043d4c0, 0x0043d6d0); the AI goes by
+// the server's.
+TEST(Commander_RoundStartRefusals)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	game::GameWorld& world = *field.world;
+	world.setCommanderEnabled(true);
+	world.setCommander(2, world.addPlayer("Boss", 2, false));
+	field.place("commander_emp_strike", 2, -200, -200); // vanilla minTimeBetweenActivation 115
+	world.startCommanderRound();
+	for (int team = 1; team <= 2; ++team) {
+		CHECK(world.commanderInterfaceState(team, Ability::OrbitalStrike).timeUntilReady == 120);
+		CHECK(world.commanderInterfaceState(team, Ability::Artillery).timeUntilReady == 90);
+		CHECK(world.commanderInterfaceState(team, Ability::Supplies).timeUntilReady == 60);
+		CHECK(world.commanderInterfaceState(team, Ability::Satellite).timeUntilReady == 0); // no HUD timer
+	}
+	CHECK(std::fabs(world.abilityState(2, Ability::OrbitalStrike).timeUntilReady - 113) < 0.01f);
+	CHECK(std::fabs(world.abilityState(2, Ability::Supplies).timeUntilReady - 59.9f) < 0.01f);
+	CHECK(!world.commanderAction(2, Ability::OrbitalStrike, 0, 50, true));
+	CHECK(!world.commanderAction(2, Ability::Supplies, 0, 50, true));
+	field.run(60);
+	CHECK(world.commanderAction(2, Ability::Supplies, 0, 50, true));
+	field.run(52.9f);
+	CHECK(!world.commanderAction(2, Ability::OrbitalStrike, 0, 50, true));
+	field.run(0.2f);
+	CHECK(world.commanderAction(2, Ability::OrbitalStrike, 0, 50, true));
+}
+
 TEST(Commander_Artillery)
 {
 	Field field;
@@ -639,10 +790,11 @@ TEST(Commander_Artillery)
 	const int target = field.soldier(2, 0, -60);
 	CHECK(world.commanderAction(1, Ability::Artillery, 0, -60));
 	// 16 rounds of 7 shells (fire.batchSize) a second (60 a minute), no
-	// launch delay.
-	CHECK(world.strikes().size() == 1 && world.strikes()[0].salvosLeft == 16);
+	// launch delay, and the alt-fire press's extra round on the first's
+	// tick (GameWorld::commanderAction).
+	CHECK(world.strikes().size() == 1 && world.strikes()[0].salvosLeft == 17);
 	field.run(0.1f);
-	CHECK(world.strikes()[0].salvosLeft == 15 && world.projectilesInFlight() == 7);
+	CHECK(world.strikes()[0].salvosLeft == 15 && world.projectilesInFlight() == 14);
 	// Each shell strays (SimpleDeviationComp, 0x005f5540): subProjectileDev
 	// 45 x 0.01 x the firearm's velocity 10 = 4.5 m/s, one standard
 	// deviation on each axis across its fall (the main one by the last
@@ -665,7 +817,98 @@ TEST(Commander_Artillery)
 	CHECK(std::fabs(world.abilityState(1, Ability::Artillery).timeUntilReady - (85 - 20.1f)) < 0.2f);
 }
 
-TEST(Commander_UavAndScanReveal)
+// The strike's status to the striking team (0x005a0980) and the HUD's
+// answer (0x007581b3): a human within 100 m of the target hears the
+// commander's warning, further away nothing; the commander the launch.
+TEST(Commander_ArtilleryHeadsUp)
+{
+	using G = game::GameWorld;
+	CHECK(G::strikeStatusVoice(Ability::Artillery, false, false, 99.9f) == "COMMSL_COMRADIO_artilleryheadsup");
+	CHECK(G::strikeStatusVoice(Ability::Artillery, false, false, 100.1f).empty());
+	CHECK(G::strikeStatusVoice(Ability::Artillery, false, true, 5).empty());
+	CHECK(G::strikeStatusVoice(Ability::Artillery, true, false, 1000) == "artillery_fire");
+	CHECK(G::strikeStatusVoice(Ability::OrbitalStrike, true, false, 1000) == "orbbomblaunch");
+
+	for (const float away : {40.0f, 150.0f}) {
+		Field field;
+		if (!field.loaded) {
+			return;
+		}
+		game::GameWorld& world = *field.world;
+		world.setCommanderEnabled(true);
+		world.setCommander(1, world.addPlayer("Boss", 1, true));
+		field.place("commander_orbital_strike_64", 1, 200, 200);
+		const int me = world.joinPlayer(1);
+		world.spawnSoldier(me);
+		game::GameWorld::PlayerInfo info;
+		world.playerInfo(me, info);
+		world.setSoldierPosition(info.soldier, {away, 0, -60});
+		world.takeRadioHeard();
+		CHECK(world.commanderAction(1, Ability::Artillery, 0, -60));
+		bool warned = false;
+		for (const auto& heard : world.takeRadioHeard()) {
+			warned |= heard.receiver == me && heard.voice == "COMMSL_COMRADIO_artilleryheadsup";
+		}
+		CHECK(warned == (away < 100));
+		const auto notices = world.takeStrikeNotices();
+		CHECK(notices.size() == 1 && notices[0].team == 1);
+	}
+}
+
+// The team's notices of a supply drop (HUD 2/0x53, 0x0075834b) and a UAV (2/0x29, 0x007585ee), by the AI commander
+// too; and a leader's request radio with no commander (0x007c7690: value 0, still sent, his own echo).
+TEST(Commander_AssetNoticeVoices)
+{
+	using G = game::GameWorld;
+	CHECK(G::strikeStatusVoice(Ability::Supplies, false, false, 99.9f) == "supplies_incoming");
+	CHECK(G::strikeStatusVoice(Ability::Supplies, false, false, 100.1f).empty());
+	CHECK(G::strikeStatusVoice(Ability::Supplies, true, false, 1000) == "supplies_dropinitiated");
+	CHECK(G::strikeStatusVoice(Ability::Supplies, true, true, 0).empty());
+	CHECK(G::strikeStatusVoice(Ability::Uav, false, false, 5000) == "uav_online");
+	CHECK(G::strikeStatusVoice(Ability::Uav, false, true, 0).empty());
+
+	// The crate starts 50 m up: a soldier under it is 50 m away, one 90 m aside about 103 m.
+	for (const float away : {0.0f, 90.0f}) {
+		Field field;
+		if (!field.loaded) {
+			return;
+		}
+		game::GameWorld& world = *field.world;
+		world.setCommanderEnabled(true);
+		const int me = world.joinPlayer(2);
+		world.spawnSoldier(me);
+		game::GameWorld::PlayerInfo info;
+		world.playerInfo(me, info);
+		world.setSoldierPosition(info.soldier, {40 + away, 0, 41});
+		world.takeRadioHeard();
+		CHECK(world.commanderAction(2, Ability::Supplies, 40, 41, true)); // the AI commander's
+		bool incoming = false;
+		for (const auto& heard : world.takeRadioHeard()) {
+			incoming |= heard.receiver == me && heard.voice == "supplies_incoming";
+		}
+		CHECK(incoming == (away < 50));
+		const auto notices = world.takeStrikeNotices();
+		CHECK(notices.size() == 1 && notices[0].ability == Ability::Supplies && notices[0].target.y == 50);
+	}
+
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	game::GameWorld& world = *field.world;
+	world.setCommanderEnabled(true);
+	const int leader = field.soldier(2, 10, 10);
+	world.joinSquad(leader, 1);
+	menu::SquadRequests requests(world);
+	requests.noCommanderNeeded = true; // sp1 / gpm_sp / gpm_coop
+	requests.localPlayer = leader;
+	std::vector<std::pair<std::string, int>> said;
+	requests.leaderRadio = [&](const std::string& voice, int value) { said.emplace_back(voice, value); };
+	CHECK(requests.send(leader, 2, 40, 41));
+	CHECK(said.size() == 1 && said[0].first == "PLAYER_REQUEST_requestuav" && said[0].second == 0);
+}
+
+TEST(Commander_UavAndSatelliteDoNotCreateOrdinarySpots)
 {
 	Field field;
 	if (!field.loaded) {
@@ -674,8 +917,8 @@ TEST(Commander_UavAndScanReveal)
 	game::GameWorld& world = *field.world;
 	world.setCommanderEnabled(true);
 	world.setCommander(2, world.addPlayer("Boss", 2, false));
-	const int inside = field.soldier(1, 300, 330);
-	const int outside = field.soldier(1, 300, 450);
+	field.soldier(1, 300, 330);
+	field.soldier(1, 300, 450);
 	CHECK(!world.commanderAction(2, Ability::Uav, 300, 300)); // no UAV trailer
 	field.place("commander_uav_drone_control", 2, -200, -200);
 	if (!field.templates.find("eu_drone")) {
@@ -702,31 +945,28 @@ TEST(Commander_UavAndScanReveal)
 	physics::Vec3 at;
 	float radius = 0;
 	CHECK(world.uavArea(2, at, radius) && at.x == 300 && radius == 100);
-	CHECK(world.isRevealed(inside, 2) && !world.isRevealed(outside, 2) && !world.isRevealed(inside, 1));
+	CHECK(world.revealedPlayers(2).empty() && world.revealedPlayers(1).empty());
 	// It stays 30 s and is ready again 5 s later.
 	field.run(24);
-	CHECK(world.isRevealed(inside, 2) && world.uavDrone(2) == drone);
+	CHECK(world.revealedPlayers(2).empty() && world.uavDrone(2) == drone);
 	field.run(1.5f);
-	CHECK(!world.isRevealed(inside, 2) && !world.uavArea(2, at, radius) && !world.abilityReady(2, Ability::Uav));
+	CHECK(!world.uavArea(2, at, radius) && !world.abilityReady(2, Ability::Uav));
 	CHECK(world.uavDrone(2) == 0 && !field.objects.find(drone)); // gone with the UAV's time
 	field.run(5);
 	CHECK(world.abilityReady(2, Ability::Uav));
-	// The satellite scan (commander_movement_analyst) shows everyone for
-	// 11 s, to the commander only.
+	// Sat Track runs for 11 s and produces no ordinary team spots.
 	field.place("commander_movement_analyst", 2, -220, -200);
-	const int mate = field.soldier(2, -300, -300);
 	CHECK(!world.abilityState(2, Ability::Satellite).satelliteSweep);
 	CHECK(world.commanderAction(2, Ability::Satellite, 0, 0));
 	CHECK(world.abilityState(2, Ability::Satellite).satelliteSweep == 0.0f);
 	field.run(0.1f);
-	const std::vector<int> seen = world.scannedPlayers(world.commander(2));
-	CHECK(seen.size() == 2 && world.scannedPlayers(mate).empty() && !world.isRevealed(outside, 2));
+	CHECK(world.revealedPlayers(2).empty());
+	CHECK(world.mapSpottedPlayers(world.commander(2)).empty());
 	field.run(5.4f);
 	const auto halfway = world.abilityState(2, Ability::Satellite).satelliteSweep;
 	CHECK(halfway && std::abs(*halfway - 0.5f) < 0.01f);
 	CHECK(!world.abilityState(1, Ability::Satellite).satelliteSweep);
 	field.run(5.6f);
-	CHECK(world.scannedPlayers(world.commander(2)).empty());
 	CHECK(!world.abilityState(2, Ability::Satellite).satelliteSweep);
 	CHECK(std::fabs(world.abilityState(2, Ability::Satellite).timeUntilReady - (27 - 11.1f)) < 0.2f);
 }
@@ -773,6 +1013,53 @@ TEST(Commander_SupplyDrop)
 	CHECK(world.supplyCrates().size() == 1);
 	field.run(10);
 	CHECK(world.supplyCrates().empty() && field.objects.find(crate) == nullptr);
+}
+
+TEST(Commander_UavOrbitKeepsItsCollisionMesh)
+{
+	if (!std::getenv("BF2142_GAME_DIR")) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		Field field(mod, true, nullptr, true);
+		CHECK(field.loaded);
+		std::string output;
+		field.console.run("Objects/Weapons/stationary/eu_drone/eu_drone.con", {}, output);
+		CHECK(field.templates.find("eu_drone"));
+		if (!field.loaded || !field.templates.find("eu_drone")) continue;
+
+		auto& world = *field.world;
+		world.setCommanderEnabled(true);
+		world.setCommander(2, world.addPlayer("Commander", 2, false));
+		field.place("commander_uav_drone_control", 2, -200, -200);
+		CHECK(world.commanderAction(2, Ability::Uav, 300, 300));
+		const uint32_t drone = world.uavDrone(2);
+		CHECK(drone != 0);
+		field.run(1);
+		const auto* object = field.objects.find(drone);
+		CHECK(object && world.projectileCollision(drone));
+		if (!object) continue;
+		const auto at = object->position();
+		CHECK(std::fabs(at.y - 70) < 0.01f && at.z > 313 && at.z < 314);
+		std::vector<physics::SoldierBody::Mover> movers;
+		world.soldierMovers({at.x, at.y, at.z}, 1, 0, 0, movers);
+		CHECK(std::any_of(movers.begin(), movers.end(), [drone](const auto& mover) {
+			return mover.owner == drone && std::fabs(mover.position.y - 70) < 0.01f
+				&& std::fabs(std::sqrt(physics::lengthSquared(mover.velocity)) - 14) < 0.01f;
+		}));
+
+		// An ordinary small-arms hit through the authored projectile LOD.
+		auto& round = field.templates.create("GenericProjectile", "uav_orbit_test_bullet")->settings();
+		round["material"] = "38";
+		round["damage"] = "30";
+		round["timeToLive"] = "1";
+		round["gravityModifier"] = "0";
+		CHECK(world.launchProjectile("uav_orbit_test_bullet", {at.x, at.y + 10, at.z}, {0, -900, 0}));
+		field.run(0.1f);
+		CHECK(world.hitPoints(drone) == 970);
+		field.run(4);
+		object = field.objects.find(drone);
+		CHECK(object && std::fabs(object->position().y - 70) < 0.01f);
+	}
 }
 
 TEST(Commander_MapMarkersUseOwningTeamAndToolTint)
@@ -980,6 +1267,31 @@ TEST(Commander_SquadRequests)
 	CHECK(!requests.send(leader, 2, 40, 41) && personal.size() == 1 && personal[0] == "HUD_HUD_SQUAD_ALIVE_TO_REQUEST");
 }
 
+// An order on an object (the record's +4, 0x005b8b20): the order keeps the object and takes its position as the
+// point; a leader's and a commander's alike; one with no such object is a point order.
+TEST(Commander_OrderOnAnObject)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	game::GameWorld& world = *field.world;
+	world.setCommanderEnabled(true);
+	const uint32_t station = field.place("commander_orbital_strike_64", 1, 120, 80);
+	const int leader = world.addPlayer("Lead", 1, false);
+	CHECK(world.spawnSoldier(leader));
+	world.joinSquad(leader, 1);
+	CHECK(world.issueSquadLeaderOrder(leader, game::GameWorld::OrderType::MapAttack, 5, 6, station));
+	const game::GameWorld::SquadOrder* order = world.squadLeaderOrder(1, 1);
+	CHECK(order && order->object == station && std::fabs(order->position.x - 120) < 0.01f && std::fabs(order->position.z - 80) < 0.01f);
+	CHECK(world.issueSquadLeaderOrder(leader, game::GameWorld::OrderType::MapMove, 5, 6));
+	order = world.squadLeaderOrder(1, 1);
+	CHECK(order && order->object == 0 && std::fabs(order->position.x - 5) < 0.01f);
+	CHECK(world.issueOrder(1, 1, game::GameWorld::OrderType::MapDefend, 0, 0, -1, station));
+	order = world.squadOrder(1, 1);
+	CHECK(order && order->object == station && order->type == game::GameWorld::OrderType::MapDefend);
+}
+
 // The AI commander's answers to the squad leaders' requests (AIDLL: the
 // store's AI event 3/0xf → IAIEventCourier 0x1004e6e0.. → the SAI's
 // 0x1009e020 artillery, 0x1009e200 orbital strike, 0x1009e3e0 UAV,
@@ -1080,6 +1392,93 @@ TEST(Commander_TitanAiDropsOneCrateAtATime)
 	CHECK(drops(silo) == 1);
 }
 
+// enhanced.botCommander's answers to the squad leaders' T-rose requests in gpm_ti (not retail: the decision is the
+// virtual commander's, the lines and flow are the commander's): with the switch off the refusal stands; on, a
+// request is stored and answered, accepted (the tool used at the point, "<tool>_accept" to the leader, "_deny" to
+// another squad's request of the kind) or turned down (the tool recharging: "_auto_deny"; its asset gone:
+// "_unavailable"), the lines said to the leader alone; with a human commander nothing changes.
+TEST(Commander_BotCommanderAnswersSquadRequests)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	game::GameWorld& world = *field.world;
+	world.setCommanderEnabled(true);
+	world.setGameMode("gpm_ti");
+	const int leader = world.addPlayer("Lead", 1, false);
+	CHECK(world.spawnSoldier(leader));
+	world.joinSquad(leader, 1);
+	const int other = world.addPlayer("Other", 1, false);
+	CHECK(world.spawnSoldier(other));
+	world.joinSquad(other, 2);
+	field.soldier(1, 60, 60); // the team has a bot
+	field.place("commander_uav_drone_control", 1, -200, -200); // a UAV trailer, no artillery
+	bool on = false;
+	const bool enhanced = true;
+	game::BotSettings settings;
+	settings.enhanced = &enhanced;
+	settings.botCommander = &on;
+	game::BotManager bots(world, settings);
+	menu::SquadRequests requests(world);
+	requests.maxRequests = 100;
+	const auto step = [&](float seconds) {
+		for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5f); ++i) {
+			bots.update(1 / 30.0f);
+			world.tick(1 / 30.0f);
+		}
+	};
+	const auto heard = [&](const std::string& voice, int receiver) {
+		int n = 0;
+		for (const auto& h : world.takeRadioHeard()) {
+			n += h.voice == voice && h.receiver == receiver ? 1 : 0;
+		}
+		return n;
+	};
+	step(0.1f);
+	// The switch off: the refusal, nothing stored.
+	world.takeRadioHeard();
+	CHECK(!requests.send(leader, 2, 40, 41) && !world.squadRequest(1, 1, 2));
+	CHECK(heard("no_commander_available", leader) == 1);
+	// On: stored, no refusal, nothing before the 2 s, then used at the point and accepted; the other squad's
+	// UAV request is denied and taken off.
+	on = true;
+	step(0.1f);
+	CHECK(requests.send(leader, 2, 40, 41) && requests.send(other, 2, 90, 91));
+	CHECK(heard("no_commander_available", leader) == 0);
+	// Its own UAV leaves the tool to the request.
+	bots.titanCommandAssetsNow(1, {40, 0, 40}, false);
+	CHECK(world.abilityState(1, game::GameWorld::CommanderAbility::Uav).ready);
+	step(1.5f);
+	CHECK(world.squadRequest(1, 1, 2) && world.squadRequest(1, 2, 2));
+	step(0.8f);
+	CHECK(!world.squadRequest(1, 1, 2) && !world.squadRequest(1, 2, 2));
+	CHECK(!world.abilityState(1, game::GameWorld::CommanderAbility::Uav).ready);
+	const auto lines = world.takeRadioHeard();
+	const auto said = [&](const std::string& voice, int receiver) {
+		return std::count_if(lines.begin(), lines.end(),
+			[&](const game::GameWorld::RadioHeard& h) { return h.voice == voice && h.receiver == receiver; });
+	};
+	CHECK(said("uav_accept", leader) == 1 && said("uav_deny", other) == 1 && said("uav_accept", other) == 0);
+	// The UAV recharging: the turn-down after 4 s (the bots' own UAV can't take it meanwhile).
+	CHECK(requests.send(leader, 2, 40, 41));
+	step(3.5f);
+	CHECK(world.squadRequest(1, 1, 2));
+	step(0.7f);
+	CHECK(!world.squadRequest(1, 1, 2) && heard("uav_auto_deny", leader) == 1);
+	// No artillery standing in the mode's level: unavailable.
+	CHECK(requests.send(leader, 0, 40, 41));
+	step(4.3f);
+	CHECK(!world.squadRequest(1, 1, 0) && heard("artillery_unavailable", leader) == 1);
+	// A human commander answers for himself.
+	const int boss = world.addPlayer("Boss", 1, false);
+	world.setCommander(1, boss);
+	step(0.1f);
+	CHECK(requests.send(leader, 2, 40, 41));
+	step(6);
+	CHECK(world.squadRequest(1, 1, 2) && heard("uav_auto_deny", leader) == 0);
+}
+
 // Exercise the installed Remaster scripts through the same Sound console
 // registration and VFS used by the game. The null OpenAL driver still builds
 // and starts actual Sound instances; StartedSound counts alone did not prove
@@ -1155,10 +1554,11 @@ TEST(Commander_RemasterOrbitalStrikeBlastSound)
 			const auto heard = [&triggered](const std::string& name) {
 				return std::any_of(triggered.begin(), triggered.end(), [&name](const auto& event) { return event.name == name; });
 			};
-			// Each of the 16 seven-shell salvos starts seven independent moving loops.
+			// Each of the 16 seven-shell salvos, and the alt-fire press's extra
+			// one, starts seven independent moving loops.
 			CHECK(std::count_if(triggered.begin(), triggered.end(), [&](const auto& event) {
 				return event.name == falling;
-			}) == 16 * 7);
+			}) == 17 * 7);
 			CHECK(heard("S_e_exp_orbital_strike_Start"));
 			CHECK(heard("S_Impact_Artillery"));
 			// Remaster v17 creates this firearm event template but does not
@@ -1299,8 +1699,131 @@ TEST(Commander_C4HurtsAssets)
 			const float after = field.world->hitPoints(asset);
 			std::fprintf(stderr, "  %s/%s: hp %.0f -> %.0f\n", mod, name, before, after);
 			CHECK(after < before);
+			game::GameWorld::PlayerInfo attackerInfo;
+			CHECK(field.world->playerInfo(enemy, attackerInfo));
+			CHECK(attackerInfo.hitIndicator > 0);
 		}
 	}
+}
+
+// Damaging and destroying a static commander asset (armor.canBeDestroyed 0):
+// hits flash the attacker's hit indicator and spawn static armor damage
+// effects; reaching 0 HP switches to the wreck look (geom2), raises
+// VehicleDestroyed once, stops the asset's spinning dish, and stays
+// repairable so repairing restores normal look and rotation.
+TEST(Commander_AssetDamageWreckEffectsAndSpinner)
+{
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	templates.registerType(1, "ControlPoint");
+	templates.registerType(2, "SpawnPoint");
+	templates.registerType(3, "Soldier");
+	templates.registerType(4, "PlayerControlObject");
+	templates.registerType(5, "RotationalBundle");
+	templates.registerType(6, "EffectBundle");
+	templates.registerType(7, "SpriteParticleSystem");
+	templates.registerType(8, "RemoteControlledObject");
+	auto* cp = templates.create("ControlPoint", "Home");
+	cp->settings()["controlPointId"] = "1";
+	cp->settings()["team"] = "1";
+	objects.create(cp, {0, 0, 0});
+	auto* sp = templates.create("SpawnPoint", "Spawn");
+	objects.create(sp, {0, 1, 0})->setControlPointId(1);
+	templates.create("Soldier", "soldier")->settings()["armor.maxHitPoints"] = "100";
+
+	const auto makeEffect = [&](const char* name) {
+		auto* fx = templates.create("EffectBundle", name);
+		fx->settings()["timeToLive"] = "CRD_NONE/1/0/0";
+		auto* ps = templates.create("SpriteParticleSystem", std::string(name) + "_ps");
+		ps->settings()["emitFrequency"] = "10";
+		ps->settings()["emitTime"] = "10";
+		ps->settings()["timeToLive"] = "1";
+		ps->settings()["textureName"] = "spark";
+		fx->children().push_back({ps->name(), {}, {}});
+	};
+	makeEffect("e_asset_smoke");
+	makeEffect("e_asset_fire");
+	makeEffect("e_asset_explode");
+
+	auto* dish = templates.create("RotationalBundle", "asset_dish");
+	dish->settings()["continousRotationSpeed"] = "90/0/0";
+	auto* rc = templates.create("RemoteControlledObject", "asset_rc");
+	rc->settings()["rcType"] = "RCSatellite";
+
+	auto* asset = templates.create("PlayerControlObject", "commander_radar_asset");
+	asset->settings()["armor.maxHitPoints"] = "100";
+	asset->settings()["armor.hitPoints"] = "100";
+	asset->settings()["armor.canBeDestroyed"] = "0";
+	asset->settings()["armor.canBeRepairedWhenWreck"] = "1";
+	asset->settings()["armor.addArmorEffect.list"] =
+		"50 e_asset_smoke 0/1/0 0/0/0;25 e_asset_fire 0/1/0 0/0/0;0 e_asset_explode 0/1/0 0/0/0;";
+	asset->children().push_back({"asset_dish", {0, 2, 0}, {0, 0, 0}});
+	asset->children().push_back({"asset_rc", {}, {}});
+
+	const world::Object* placed = objects.create(asset, {0, 0, 20});
+	const_cast<world::Object*>(placed)->setTeam(2);
+	io::FileManager files;
+	physics::CollisionTemplateManager collisionTemplates;
+	game::GameWorld world(templates, objects);
+	physics::Ground ground;
+	ground.height = [](float, float) { return 0.0f; };
+	ground.heightAndNormal = [](float, float, physics::Vec3& n) {
+		n = {0, 1, 0};
+		return 0.0f;
+	};
+	ground.material = [](float, float) { return 0u; };
+	world.enablePhysics(files, collisionTemplates, ground);
+	int destroyedEvents = 0;
+	world.setEventSink([&](const std::string& event, const game::ScriptArgs& args) {
+		if (event == "VehicleDestroyed" && args.size() >= 1 && args[0].kind == game::ScriptValue::Kind::Object
+			&& static_cast<uint32_t>(args[0].i) == placed->id()) {
+			++destroyedEvents;
+		}
+	});
+	world.startRound();
+	const int enemy = world.joinPlayer(1);
+	world.setKit(enemy, "", "soldier");
+	CHECK(world.spawnSoldier(enemy));
+
+	// Dish rotates while the asset is alive.
+	world::Vec3 off, rot0, rot1;
+	world.tick(0.25f);
+	CHECK(world.isCommanderAsset(placed->id()));
+	CHECK(world.partPose(placed->id(), "asset_dish", off, rot0));
+	world.tick(0.25f);
+	CHECK(world.partPose(placed->id(), "asset_dish", off, rot1));
+	CHECK(std::fabs(rot1.x - rot0.x) > 10.0f);
+
+	// Partial damage spawns static armor smoke effect without wrecking yet.
+	world.applyDamage(placed->id(), 60.0f, enemy);
+	world.tick(1 / 30.0f);
+	CHECK(!world.vehicleWreckLook(placed->id()));
+	CHECK(world.effects().emitters() > 0);
+	CHECK(destroyedEvents == 0);
+
+	// Destroying the asset triggers wreck look, VehicleDestroyed once, and stops the dish.
+	world.applyDamage(placed->id(), 50.0f, enemy);
+	CHECK(world.hitPoints(placed->id()) == 0.0f);
+	CHECK(!placed->destroyed()); // stays repairable
+	CHECK(world.vehicleWreckLook(placed->id()));
+	CHECK(destroyedEvents == 1);
+	world.applyDamage(placed->id(), 50.0f, enemy);
+	CHECK(destroyedEvents == 1);
+
+	world::Vec3 wreckRot0, wreckRot1;
+	CHECK(world.partPose(placed->id(), "asset_dish", off, wreckRot0));
+	world.tick(0.5f);
+	CHECK(world.partPose(placed->id(), "asset_dish", off, wreckRot1));
+	CHECK(std::fabs(wreckRot1.x - wreckRot0.x) < 1e-3f);
+
+	// Repairing restores normal look and resumes dish rotation.
+	CHECK(world.repair(placed->id(), 100.0f));
+	CHECK(!world.vehicleWreckLook(placed->id()));
+	world::Vec3 repairedRot0, repairedRot1;
+	CHECK(world.partPose(placed->id(), "asset_dish", off, repairedRot0));
+	world.tick(0.25f);
+	CHECK(world.partPose(placed->id(), "asset_dish", off, repairedRot1));
+	CHECK(std::fabs(repairedRot1.x - repairedRot0.x) > 10.0f);
 }
 
 // The shipped damage table against the armour of C4 and the mines
@@ -1568,7 +2091,7 @@ TEST(ArmouredRounds_DefuserRemovesMotionMines)
 			game::GameWorld::PlayerInfo me;
 			field.world->playerInfo(engineer, me);
 			if (lying) {
-				input.aimPitch = -std::atan2(me.position.y + 1.6f - lying->position.y, lying->position.z - me.position.z) * 57.29578f;
+				input.aimPitch = -std::atan2(me.position.y + 1.47f - lying->position.y, lying->position.z - me.position.z) * 57.29578f;
 			}
 			press(input, 15);
 		} else {
@@ -1587,7 +2110,7 @@ TEST(ArmouredRounds_DefuserRemovesMotionMines)
 					game::GameWorld::PlayerInfo me;
 					field.world->playerInfo(engineer, me);
 					const physics::Vec3 next = m->position + m->velocity * (1 / 30.0f);
-					input.aimPitch = -std::atan2(me.position.y + 1.6f - next.y, next.z - me.position.z) * 57.29578f;
+					input.aimPitch = -std::atan2(me.position.y + 1.47f - next.y, next.z - me.position.z) * 57.29578f;
 				}
 				press(fired ? input : game::SoldierInput {}, 1);
 			}

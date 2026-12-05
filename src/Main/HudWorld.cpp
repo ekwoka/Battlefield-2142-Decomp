@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <set>
 
 namespace dice::hfe::host {
 
@@ -340,9 +341,9 @@ bool RemoteHudWorld::insideControlPoint() const
 
 std::vector<HudWorld::ControlPointInfo> RemoteHudWorld::controlPointList() const
 {
-	// The control points' ghosts (ControlPoint networkables: team, flag);
-	// the id of a spawn group at one names it (the id the spawn screen
-	// asks for), else 1000 + the ghost.
+	// The control points' ghosts (ControlPoint networkables: position, team,
+	// flag). Spawn groups are separate networkables and are exposed by
+	// spawnGroups(); their compact ids must not replace control-point ids.
 	std::vector<ControlPointInfo> out;
 	for (const net::RemoteObject& o : m_world.objectList()) {
 		const world::Object* object = m_round.objects().find(objectOf(o.ghost));
@@ -357,6 +358,14 @@ std::vector<HudWorld::ControlPointInfo> RemoteHudWorld::controlPointList() const
 		cp.flagHeight = o.captureProgress;
 		cp.flagRate = o.captureRate;
 		cp.showOnMinimap = templateNumber(t, "showOnMinimap", 1) != 0;
+		cp.allowCapture[1] = o.allow[0];
+		cp.allowCapture[2] = o.allow[1];
+		if (t) {
+			game::ControlPoint supply {};
+			game::GameWorld::readSupplyLines(*t, supply);
+			cp.needsSupply[1] = !supply.supplyGroupsNeeded[1].empty();
+			cp.needsSupply[2] = !supply.supplyGroupsNeeded[2].empty();
+		}
 		if (t) {
 			for (const char* key : {"controlPointName", "name"}) {
 				const auto it = t->settings().find(key);
@@ -366,35 +375,6 @@ std::vector<HudWorld::ControlPointInfo> RemoteHudWorld::controlPointList() const
 						cp.name = cp.name.substr(1, cp.name.size() - 2);
 					}
 					break;
-				}
-			}
-		}
-		bool matched = false;
-		for (const auto& [id, group] : m_world.spawnGroups()) {
-			if (group.ghost == o.ghost) {
-				cp.id = id;
-				matched = true;
-			}
-		}
-		// A retail server's group: its ghost is its own networkable
-		// (0x00632e50 sends its netId, 0x202 + n), so the group at this
-		// point is the one whose map bytes are this point's, within a byte
-		// or two (the spawn points sit round the flag).
-		if (!matched && mapSize[0] > 0 && mapSize[1] > 0) {
-			const auto toByte = [](float v, float origin, float size) {
-				return std::clamp((v - origin) / size * 255.0f, 0.0f, 255.0f);
-			};
-			const float bx = toByte(cp.position.x, mapOrigin[0], mapSize[0]);
-			const float bz = toByte(cp.position.z, mapOrigin[1], mapSize[1]);
-			float best = 3.5f;
-			for (const auto& [id, group] : m_world.spawnGroups()) {
-				if (!group.hasPoints || m_world.object(group.ghost)) {
-					continue;
-				}
-				const float d = std::max(std::abs(group.mapX - bx), std::abs(group.mapZ - bz));
-				if (d < best) {
-					best = d;
-					cp.id = id;
 				}
 			}
 		}
@@ -414,26 +394,14 @@ std::vector<int> RemoteHudWorld::spawnablePoints(int team) const
 	return out;
 }
 
-std::vector<uint32_t> RemoteHudWorld::spawnVehicles(int team) const
+std::vector<HudWorld::SpawnGroupInfo> RemoteHudWorld::spawnGroups() const
 {
-	std::vector<uint32_t> out;
+	std::vector<HudWorld::SpawnGroupInfo> out;
+	out.reserve(m_world.spawnGroups().size());
 	for (const auto& [id, group] : m_world.spawnGroups()) {
-		const world::Object* object = group.team == team ? m_round.objects().find(objectOf(group.ghost)) : nullptr;
-		if (object && object->objectTemplate() && object->objectTemplate()->typeName() == "PlayerControlObject") {
-			out.push_back(object->id());
-		}
+		out.push_back({id, group.team, group.squad, group.position.x, group.position.z, group.active});
 	}
 	return out;
-}
-
-int RemoteHudWorld::spawnGroupAt(uint32_t object) const
-{
-	for (const auto& [id, group] : m_world.spawnGroups()) {
-		if (object != 0 && objectOf(group.ghost) == object) {
-			return id;
-		}
-	}
-	return -1;
 }
 
 std::vector<HudWorld::VehicleInfo> RemoteHudWorld::vehicleList() const
@@ -588,13 +556,20 @@ bool RemoteHudWorld::squadOrder(int team, int squad, bool fromCommander, SquadOr
 	}
 	out = {};
 	out.type = game::GameWorld::orderTypeFromKind(o->kind);
+	out.serial = o->serial;
 	out.position = {o->point.x, o->point.y, o->point.z};
 	if (const net::RemoteObject* on = o->object ? m_world.object(o->object) : nullptr; on && on->hasPosition) {
 		out.position = {on->position.x, on->position.y, on->position.z};
+		out.object = objectOf(o->object);
 	}
 	out.fromCommander = fromCommander;
 	out.accepted = o->accepted;
 	return true;
+}
+
+int RemoteHudWorld::squadOrderState(int, int squad) const
+{
+	return m_world.squadOrderState(squad);
 }
 
 const world::Object* RemoteHudWorld::soldier() const

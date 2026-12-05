@@ -270,9 +270,9 @@ struct ParticleTemplate {
 	// 0x1012f800) whichever its order.
 	bool drawBack = false;
 	// collisionEnable (+0xf0) with collisionSpeedAlongNormal / AlongPlane:
-	// world particles bounce off the ground (here the terrain under them,
-	// taken as flat: the original's system ground planes not decoded),
-	// keeping those shares of their speed across and along it.
+	// world particles bounce off their system's plane (Emitter::hasSurface;
+	// else the terrain under them, taken as flat), keeping those shares of
+	// their speed across and along it.
 	bool collision = false;
 	float collisionAlongNormal = 0.7f, collisionAlongPlane = 0.8f;
 	bool showFirstPerson = true; // showInFirstPerson
@@ -315,6 +315,9 @@ struct EmitContext {
 	float fov = 1.0f;
 	float aspect = 0.75f;
 	int* poolUsed = nullptr; // sprites alive in all systems
+	// The systems' intensity rolls: the C runtime's rand(), not RendDX9's
+	// particle random (0x10025420), so a stream of its own.
+	game::Random* intensityRandom = nullptr;
 	// The ground's height at a point (collisionEnable); none if empty.
 	std::function<float(float x, float z)> groundHeight;
 	// The frames drawn so far (the renderer's count, DAT_101f8e58 slot
@@ -371,6 +374,18 @@ public:
 	// system's own moves.
 	bool physicsVelocity = false;
 	Vec3 inheritedVelocity;
+	// The plane collisionEnable particles bounce off: the struck surface,
+	// n.x + d = 0 (BF2142.exe 0x00586fd0, given to every system of the
+	// bundle by 0x00618df0 from the material impact 0x005a31f0 and the
+	// contact effect 0x006b8c40; the system's slot 0x48, RendDX9 0x10144cb0
+	// mesh +0x200, 0x1013fce0 sprite +0x20c). Without one the rewrite keeps
+	// the terrain under the particle.
+	// shortcut: one plane per system; retail keeps the last 10 at 1/3 s
+	// (0x10144cf0) and a particle meets the one of its birth, which only
+	// differs for a system whose plane moves.
+	bool hasSurface = false;
+	Vec3 surfaceNormal;
+	float surfaceDistance = 0;
 	// Whether it emits at all (started within the view distance and of a
 	// quality the manager draws).
 	bool active() const { return m_active; }
@@ -425,6 +440,11 @@ private:
 	float m_preWarm = 0;   // pre-warm left (+0xf8)
 	float m_clock = 0, m_emitClock = 0, m_carry = 0; // +0xe8, +0xf0, +0xf4
 	float m_lodScale = 1;
+	// The particles' intensity (Particle::intensity): a sprite or
+	// non-screen-aligned system of particleShaderType 0 rolls rand() % 3600
+	// / 3600 once (constructors 0x1013f6a0 / 0x1013d32d, +0x230) and gives
+	// it to every particle (0x1013fec1, 0x1013d944); the heat shimmer 1.
+	float m_intensity = 1;
 	Vec3 m_previous;       // where it was at the last update (+0xc0)
 	Vec3 m_velocity;       // its own velocity (inherited by world particles)
 	Vec3 m_position;
@@ -835,8 +855,10 @@ public:
 	enum class View { Any, FirstPerson, ThirdPerson };
 
 	// Starts an effect bundle or a single particle system by template name;
-	// false if there is no such template.
-	bool spawn(const std::string& name, const Vec3& position, const Mat3& rotation = {}, View view = View::Any);
+	// false if there is no such template. `surface`: the normal of the
+	// surface struck at `position`, a bundle's bounce plane (Emitter::hasSurface).
+	bool spawn(const std::string& name, const Vec3& position, const Mat3& rotation = {}, View view = View::Any,
+		const Vec3* surface = nullptr);
 	// The same following an anchor: `position` and `rotation` are its place
 	// in the anchor's space, `tag` names it for stopAttached. Unless
 	// `driven` is false (ObjectEffects drives its own), a bundle with
@@ -1188,6 +1210,7 @@ private:
 
 	const world::ObjectTemplateManager& m_templates;
 	game::Random m_random;
+	game::Random m_intensityRandom {0x1a2b3c4d};
 	std::map<const world::ObjectTemplate*, std::unique_ptr<ParticleTemplate>> m_particleTemplates;
 	std::vector<std::unique_ptr<Emitter>> m_emitters;
 	std::map<uint32_t, Anchor> m_anchors;

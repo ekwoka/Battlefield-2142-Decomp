@@ -284,6 +284,14 @@ struct ProjectileSettings {
 	// Projectiles don't sleep (the class 0x9493 test of 0x006c9060).
 	bool basicNode = false;
 	physics::Vec3 boxSize;
+	physics::Vec3 boxLow; // that box's low corner (object space)
+	// projectileSubGeom (template +0x350): the mesh geometry the round
+	// draws; -1 (unset) leaves the object's own, the exterior (the object's
+	// update 0x005b6500 sets it only when not -1). The exterior, not the
+	// render object's constructed 0 (0x100c35c0): the portable shield's and
+	// the spawn beacon's geometry 0 is a one-triangle placeholder, and
+	// neither sets this. The grenades and mines set 1.
+	int subGeometry = -1;
 	physics::Vec3 dragModifier {1, 1, 1};
 	// A ForceObject child that holds the round over the ground (the IFV's
 	// mine, eu_ifv_laserguided_mine_FO; template defaults 0x0062d4f0; the
@@ -651,6 +659,30 @@ public:
 		}
 		return m_reloadLeft;
 	}
+	// The weapon HUD's reload share left (firearm slot 0x9c -> the ammo's
+	// 0x005f3910). With autoReload the minimumTimeUntilReload wait counts:
+	// a round that empties the magazine (slot 0x98, 0x005f37e0) with one to
+	// take marks shot + wait (0x005f4a40), and the share is
+	// (mark + reloadTime - now) / (wait + reloadTime), so the bar fills
+	// from the last shot. Else the reload's own share
+	// (0x005f3830). shortcut: a reload held past the wait's end (busy) shows
+	// no bar here where retail's mark keeps running; track the mark if seen.
+	float reloadShareLeft() const
+	{
+		const float reload = m_settings.reloadTime;
+		const float wait = m_settings.autoReload ? m_settings.minimumReloadTicks / 30.0f : 0;
+		if (wait + reload <= 0) {
+			return 0;
+		}
+		if (reloading()) {
+			return std::min(reloadLeft() / (wait + reload), 1.0f);
+		}
+		const bool canReload = m_settings.magSize > 0 && m_rounds <= 0 && (m_mags > 0 || m_settings.nrOfMags < 0);
+		if (wait > 0 && m_reloadIn > 0 && canReload) {
+			return std::min((m_reloadIn / 30.0f + reload) / (wait + reload), 1.0f);
+		}
+		return 0;
+	}
 	float heat() const { return std::min(m_heat, 1.0f); } // 0..1
 	// Resupply (ammo hubs): adds magazines up to the kit's number; false
 	// when full.
@@ -683,8 +715,8 @@ public:
 	// the trigger until it is out (the fire component's trigger 0x005f1370
 	// keeps the press at +0x6c; the round's count 0x005f1820 ends the burst
 	// at burstSize - 1, +0x24). A press that finds the gun busy (between
-	// rounds) waits for it; one that finds it reloading, overheated or
-	// empty is dropped.
+	// rounds) waits for it, except a MultiFireComp's, which is lost; one
+	// that finds it reloading, overheated or empty is dropped.
 	bool tick(float seconds, bool trigger, bool altTrigger = false);
 	// The power of the thrown round that left last (1 unless thrown soft).
 	float throwPower() const { return m_power; }

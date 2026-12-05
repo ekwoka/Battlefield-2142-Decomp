@@ -367,8 +367,31 @@ TEST(NetGame_RemoteWorldFromEvents)
 	}
 	world.apply(line);
 	const auto lines = world.takeKills();
-	CHECK(lines.size() == 1 && lines[0].victim == 2 && lines[0].attacker == 5 && lines[0].weaponTemplate == 0x22
-		&& lines[0].vehicleTemplate == 0x11);
+	CHECK(lines.size() == 1 && lines[0].victim == 2 && lines[0].attacker == 5 && lines[0].rawAttacker == 5
+		&& !lines[0].selfDeath && lines[0].weaponTemplate == 0x22 && lines[0].vehicleTemplate == 0x11);
+
+	// Unresolved killer bytes (0xfd/0xfe/0) stay in rawAttacker when !hasAttacker
+	// (0x0075a6ba..0x0075a8d3), and kNePlayerDead byte 4 controls selfDeath (0x007518d0).
+	for (uint8_t raw : {uint8_t(0xfd), uint8_t(0xfe), uint8_t(0)}) {
+		net::GameEvent noKiller;
+		noKiller.type = net::kEvKilledBy;
+		noKiller.values = {raw, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+		world.apply(noKiller);
+	}
+	std::string deadSilent = net::int32Payload(2);
+	deadSilent.resize(8, '\0');
+	deadSilent[4] = '\0';
+	world.apply(net::makePostRemote(net::kMsgNetworkCategory, net::kNePlayerDead, deadSilent));
+	std::string deadMyself = net::int32Payload(2);
+	deadMyself.resize(8, '\0');
+	deadMyself[4] = '\1';
+	world.apply(net::makePostRemote(net::kMsgNetworkCategory, net::kNePlayerDead, deadMyself));
+	const auto extra = world.takeKills();
+	CHECK(extra.size() == 4);
+	CHECK(extra[0].attacker == -1 && extra[0].rawAttacker == 0xfd && !extra[0].selfDeath);
+	CHECK(extra[1].attacker == -1 && extra[1].rawAttacker == 0xfe && !extra[1].selfDeath);
+	CHECK(extra[2].attacker == -1 && extra[2].rawAttacker == 0 && !extra[2].selfDeath);
+	CHECK(extra[3].victim == 2 && extra[3].selfDeath);
 
 	net::GhostBlock ghosts;
 	ghosts.present = true;
@@ -414,6 +437,26 @@ TEST(NetGame_SoldierInputMapping)
 		net::MoveInputState state;
 		CHECK(net::soldierInputFromMove(wheel, state).itemStep == step);
 	}
+}
+
+// A backlog's oldest move folded into the next (HostedGame drains so): the
+// two looks add up, a tap in either is held, the rest is the newer move's.
+TEST(NetGame_FoldMoveKeepsLookAndTaps)
+{
+	net::PlayerMove older, newer;
+	older.index = 7;
+	older.setAxis(net::kPIMouseLookX, 0.5f);
+	older.setAxis(net::kPIMouseLookY, -0.25f);
+	older.setAxis(net::kPIThrottle, 1.0f);
+	older.setTrigger(net::kPIFire, true);
+	newer.index = 8;
+	newer.setAxis(net::kPIMouseLookX, 0.25f);
+	newer.setTrigger(net::kPICrouch, true);
+	net::foldMove(older, newer);
+	CHECK(newer.index == 8);
+	CHECK(newer.axes[net::kPIMouseLookX] == 75 && newer.axes[net::kPIMouseLookY] == -25);
+	CHECK(newer.axes[net::kPIThrottle] == 0);
+	CHECK(newer.trigger(net::kPIFire) && newer.trigger(net::kPICrouch) && !newer.trigger(net::kPIUse));
 }
 
 // A move carries the raw lie key and the server toggles prone from it
@@ -623,6 +666,27 @@ size_t countType(const std::vector<net::GameEvent>& events, uint32_t type)
 }
 
 } // namespace
+
+// A server gone without its disconnect packet: the client gives up once
+// it has been silent past the limit, instead of staying connected for good.
+TEST(NetGame_SilentServerTimesOut)
+{
+	LoopbackServer server;
+	CHECK(server.start());
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.cdKey = "TEST-KEY";
+	CHECK(client.connect("127.0.0.1", server.port(), options));
+	CHECK(runUntil(client, server, [&] { return client.state() == net::GameClient::State::Connected; }));
+	client.setSilenceLimit(std::chrono::milliseconds(300));
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	while (client.state() == net::GameClient::State::Connected && std::chrono::steady_clock::now() < deadline) {
+		client.update(); // the server is no longer polled: silent
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	CHECK(client.state() != net::GameClient::State::Connected);
+	CHECK(client.disconnectReason() == net::kDisconnectTimedOut);
+}
 
 TEST(NetGame_LoopbackSession)
 {
@@ -906,6 +970,15 @@ TEST(NetGame_MouseLookAddsUpUntilAMove)
 	client.simulatedTick();
 	CHECK(sent.size() == 2 && sent[0].axes[net::kPIMouseLookX] == 37 && sent[1].axes[net::kPIMouseLookX] == 38);
 	CHECK(std::fabs(client.pendingLook(0)) < 1e-4f); // 0.75 sent in all
+	// The tick's own changes before the move is packed (the gun sway): sent
+	// with it, and its truncation kept for the next as the mouse's is.
+	sent.clear();
+	client.beforeMove = [](net::PlayerInput& in) { in.set(net::kPIMouseLookX, in.get(net::kPIMouseLookX) + 0.1f); };
+	client.setInput(frame);
+	client.simulatedTick();
+	client.beforeMove = nullptr;
+	CHECK(sent.size() == 1 && sent[0].axes[net::kPIMouseLookX] == 47);
+	CHECK(std::fabs(client.pendingLook(0) - 0.005f) < 1e-4f);
 
 	client.selectKit(2, {1, 0, 0, 0});
 	client.selectKit(2, {1, 0, 0, 0}); // the same again: nothing
@@ -1141,9 +1214,10 @@ TEST(NetGame_SpawnGroupGhostState)
 	group.team = 1;
 	group.mapX = 10;
 	group.mapZ = 20;
-	group.ghost = 515;
+	group.netId = 515;
 	world.apply(net::makeCreateSpawnGroup(group));
-	// Only the team and the place changed.
+	// Retail 0x10 supplies points while retail 0x08 marks the group inactive.
+	// Exercise the wire bits directly, independently of the encoder.
 	net::SpawnGroupState change;
 	change.mask = 0x02 | 0x01;
 	change.team = 2;
@@ -1166,9 +1240,26 @@ TEST(NetGame_SpawnGroupGhostState)
 	CHECK(groups.count(1) == 1);
 	if (groups.count(1)) {
 		const net::SpawnGroupInfo& g = groups.at(1);
-		CHECK(g.team == 2 && g.mapX == 54 && g.mapZ == 131 && g.ghost == 515);
+		CHECK(g.team == 2 && g.mapX == 54 && g.mapZ == 131 && g.netId == 515);
 	}
 	CHECK(world.object(515) == nullptr);
+	const auto updateFlag = [&](uint32_t tick, uint32_t mask, bool set) {
+		net::BitWriter bits;
+		bits.write(mask, 6);
+		bits.write(set ? 1 : 0, 1);
+		ghosts.tick = tick;
+		ghosts.updates[0].state = bits.data();
+		ghosts.updates[0].stateBits = bits.bits();
+		world.apply(ghosts);
+	};
+	updateFlag(11, 0x10, true);
+	CHECK(world.spawnGroup(1) && world.spawnGroup(1)->hasPoints && world.spawnGroup(1)->active);
+	updateFlag(12, 0x08, true);
+	CHECK(world.spawnGroup(1) && world.spawnGroup(1)->hasPoints && !world.spawnGroup(1)->active);
+	updateFlag(13, 0x08, false);
+	CHECK(world.spawnGroup(1) && world.spawnGroup(1)->hasPoints && world.spawnGroup(1)->active);
+	updateFlag(14, 0x10, false);
+	CHECK(world.spawnGroup(1) && !world.spawnGroup(1)->hasPoints && !world.spawnGroup(1)->active);
 }
 
 // Data block 2's level: the directory (GSLevelDirectory, "Levels/") and
@@ -2290,6 +2381,39 @@ TEST(NetGame_RemoteWorldUpdateAfterItsDestroy)
 	CHECK(problems == 1);
 }
 
+// A retail server's allocator hands objects ghost ids in the spawn groups'
+// 0x202..0x281 too (HostedGame::kFirstGhost): an object's updates there are
+// its own, not a group's never registered.
+TEST(NetGame_RemoteWorldObjectInTheSpawnGroupRange)
+{
+	net::RemoteWorld world;
+	world.setGhostTemplates([](uint32_t id) { return id == 1 ? buggy() : net::GhostTemplateNode {}; });
+	int problems = 0;
+	world.onProblem = [&problems](const std::string&, const std::string&) { ++problems; };
+	net::CreateObjectInfo car;
+	car.templateId = 1;
+	car.ghost = 0x210;
+	car.count = 2;
+	world.apply(net::makeCreateObject(car));
+	net::GhostBlock ghosts;
+	ghosts.present = true;
+	ghosts.tick = 10;
+	net::GhostUpdate update;
+	update.kind = 1;
+	update.ghost = 0x210;
+	update.state = {0xff, 0xff, 0xff};
+	update.stateBits = 20;
+	ghosts.updates.push_back(update);
+	world.apply(ghosts);
+	const net::RemoteObject* o = world.object(0x210);
+	CHECK(o && o->updates == 1);
+	// An id there no object took is still an unknown group's.
+	ghosts.updates[0].ghost = 0x220; // (0x211 is the car's second part)
+	const int before = problems;
+	world.apply(ghosts);
+	CHECK(!world.object(0x220) && problems == before + 1);
+}
+
 // The player's own state sends a firearm's heat (8 bits) only for one with
 // heatAddWhenFire (0x005c1360 reads the template's +0x2cc); the weapon's
 // index is its place in the control object's whole list (0x005a98b0). T6's
@@ -2691,19 +2815,101 @@ TEST(Net_SquadRequestSpawnGroupAndTeamEvents)
 	CHECK(roundTrip(net::makeAcceptOrder(answer), back) && net::parseAcceptOrder(back, answered));
 	CHECK(answered.squad == 3 && answered.team == 2 && answered.store == 2 && answered.kind == 1 && !answered.flag);
 	net::SpawnGroupInfo group;
-	group.id = 201;
+	group.id = 0x3f;
 	group.team = 1;
-	group.ghost = 600;
+	group.netId = net::spawnGroupNetId(group.id);
+	group.hasPoints = true;
 	net::SpawnGroupInfo got;
 	CHECK(roundTrip(net::makeCreateSpawnGroup(group), back) && net::parseSpawnGroup(back, got));
-	CHECK(got.id == 201 && got.team == 1 && got.ghost == 600);
+	CHECK(got.id == 0x3f && got.team == 1 && got.netId == 0x241);
+	CHECK(net::spawnGroupNetId(0xc0) == 0x242);
+	net::SpawnGroupInfo mobileGroup;
+	mobileGroup.id = 0xc0;
+	mobileGroup.team = 1;
+	mobileGroup.netId = net::spawnGroupNetId(mobileGroup.id);
+	net::SpawnGroupInfo mobileGot;
+	CHECK(roundTrip(net::makeCreateSpawnGroup(mobileGroup), back) && net::parseSpawnGroup(back, mobileGot));
+	CHECK(mobileGot.id == 0xc0 && mobileGot.netId == 0x242);
+	CHECK(net::spawnGroupNetId(0x40) == 0);
+	CHECK(net::spawnGroupNetId(0xbf) == 0);
+	net::SpawnGroupState stateInfo;
+	stateInfo.mask = 0x01 | 0x08 | 0x10 | 0x20;
+	stateInfo.mapX = 18;
+	stateInfo.mapZ = 229;
+	stateInfo.value4c = 3;
+	stateInfo.hasPoints = true;
+	stateInfo.pointFlag = false;
+	net::BitWriter groupState;
+	net::writeSpawnGroupState(groupState, stateInfo);
+	net::BitReader groupStateInput(groupState.data().data(), groupState.data().size());
+	groupStateInput.limit(groupState.bits());
+	net::SpawnGroupState decodedState;
+	CHECK(net::readSpawnGroupState(groupStateInput, decodedState));
+	CHECK(groupStateInput.position() == groupState.bits());
+	net::SpawnGroupInfo stateBack;
+	net::applySpawnGroupState(decodedState, stateBack);
+	CHECK(stateBack.mapX == 18 && stateBack.mapZ == 229 && stateBack.squad == 3 && stateBack.active);
 
 	net::RemoteWorld world;
-	CHECK(world.apply(net::makeCreateSpawnGroup(group)) && world.spawnGroups().count(201) == 1);
+	world.setTerrainBounds(-512, -256, 1024, 512);
+	CHECK(world.apply(net::makeCreateSpawnGroup(group)) && world.spawnGroups().count(0x3f) == 1);
+	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->netId == 0x241);
+	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->position.x == -512 && world.spawnGroup(0x3f)->position.z == -256);
+	// A group update is keyed by its own reserved netId and survives when its
+	// former carrier object is absent from RemoteWorld.
+	net::BitWriter movingGroup;
+	net::writeSpawnGroupState(movingGroup, stateInfo);
+	net::GhostBlock groupBlock;
+	groupBlock.present = true;
+	groupBlock.tick = 1;
+	net::GhostUpdate groupUpdate;
+	groupUpdate.kind = 1;
+	groupUpdate.ghost = 0x241;
+	groupUpdate.state = movingGroup.data();
+	groupUpdate.stateBits = movingGroup.bits();
+	groupBlock.updates.push_back(groupUpdate);
+	world.apply(groupBlock);
+	CHECK(world.object(0x241) == nullptr);
+	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->position.x > -512
+		&& world.spawnGroup(0x3f)->position.z > -256 && world.spawnGroup(0x3f)->squad == 3);
+	CHECK(world.apply(net::makeRemoveSpawnGroup(0x3f, 0x241)));
+	CHECK(world.apply(net::makeCreateSpawnGroup(group)));
+	groupBlock.tick = 1; // a delayed pre-removal update must not move the re-created group
+	world.apply(groupBlock);
+	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->position.x == -512);
+	groupBlock.tick = 2;
+	world.apply(groupBlock);
+	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->position.x > -512);
+	stateInfo.mapX = 80;
+	stateInfo.mapZ = 90;
+	net::BitWriter newestGroupState;
+	net::writeSpawnGroupState(newestGroupState, stateInfo);
+	groupBlock.updates[0].state = newestGroupState.data();
+	groupBlock.updates[0].stateBits = newestGroupState.bits();
+	groupBlock.tick = 3;
+	world.apply(groupBlock);
+	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->mapX == 80 && world.spawnGroup(0x3f)->mapZ == 90);
+	groupBlock.updates[0].state = movingGroup.data(); // An older block arriving after the newer state cannot roll the group back.
+	groupBlock.updates[0].stateBits = movingGroup.bits();
+	groupBlock.tick = 2;
+	world.apply(groupBlock);
+	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->mapX == 80 && world.spawnGroup(0x3f)->mapZ == 90);
+	groupBlock.updates[0].state = movingGroup.data();
+	groupBlock.updates[0].stateBits = 20; // Malformed after mapX: decode must not partially mutate the stored group.
+	groupBlock.tick = 4;
+	world.apply(groupBlock);
+	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->mapX == 80 && world.spawnGroup(0x3f)->mapZ == 90);
 	order.object = 0;
 	CHECK(world.apply(net::makeSquadOrder(order)) && world.squadRequests(2).size() == 1 && world.squadRequests(1).empty());
 	CHECK(world.apply(net::makeAcceptOrder(answer)) && world.squadRequests(2).empty());
-	CHECK(world.apply(net::makeRemoveSpawnGroup(201, 600)) && world.spawnGroups().empty());
+	CHECK(world.apply(net::makeRemoveSpawnGroup(0x3f, 0x241)) && world.spawnGroups().empty());
+	world.clear();
+	CHECK(world.apply(net::makeCreateSpawnGroup(group)));
+	groupBlock.updates[0].state = movingGroup.data();
+	groupBlock.updates[0].stateBits = movingGroup.bits();
+	groupBlock.tick = 1; // A new remote round may restart at a lower tick.
+	world.apply(groupBlock);
+	CHECK(world.spawnGroup(0x3f) && world.spawnGroup(0x3f)->mapX == 18 && world.spawnGroup(0x3f)->mapZ == 229);
 	// Tickets: the bits 0x400 / 0x400000, sign + 17 bits each; an update
 	// with one team keeps the other's.
 	CHECK(world.tickets(1) == -1);
@@ -2958,7 +3164,7 @@ TEST(NetGame_SpawnGroupForTeam)
 		g.id = id;
 		g.team = team;
 		g.hasPoints = points;
-		g.ghost = static_cast<uint16_t>(500 + id);
+		g.netId = static_cast<uint16_t>(500 + id);
 		world.apply(net::makeCreateSpawnGroup(g));
 	};
 	group(192, 1, false);

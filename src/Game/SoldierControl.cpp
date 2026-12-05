@@ -57,6 +57,24 @@ float soldierAnimationSpeed(float speed, SoldierPose pose, float lookScale)
 	}
 }
 
+std::vector<anim::NodeTurn> soldierAimBend(size_t nodes, float aimPitch, float twist, int stance)
+{
+	if (nodes <= 47) {
+		return {};
+	}
+	constexpr float kRadians = 3.14159265f / 180.0f;
+	const float pitch = stance == 3 ? 0.0f : stance == 2 ? std::clamp(-aimPitch, -30.0f, 5.0f) : std::clamp(-aimPitch, -70.0f, 70.0f);
+	const float turn = std::asin(std::clamp(std::sin(twist * kRadians) * std::cos(aimPitch * kRadians), -1.0f, 1.0f)) / kRadians;
+	const auto rotation = [&](float turnDegrees) {
+		const float a = pitch * 0.25f * kRadians, b = turnDegrees * kRadians;
+		const float ca = std::cos(a), sa = std::sin(a), cb = std::cos(b), sb = std::sin(b);
+		return anim::Matrix {cb, 0, -sb, 0, sa * sb, ca, sa * cb, 0, ca * sb, -sa, ca * cb, 0, 0, 0, 0, 1};
+	};
+	const anim::Matrix spine = rotation(turn / 3.0f);
+	return {{11, spine}, {12, spine}, {13, spine}, {47, rotation(0)}};
+}
+
+
 SoldierAnimationDirection soldierAnimationDirection(const physics::Vec3& velocity, float lookYawDegrees)
 {
 	const float speed = std::sqrt(velocity.x * velocity.x + velocity.z * velocity.z);
@@ -165,13 +183,10 @@ void SoldierControl::update(const SoldierInput& input, physics::SoldierBody& bod
 		m_minProne = stance::kMinProneTime;
 	}
 	m_lastPose = input.pose;
-	// The sprint (0x00645760 on the key's events, 0x006457f0 each tick from
-	// 0x0058d350): crouching or prone it can't (in a vehicle neither, but
-	// then this isn't called). Without the template's numbers, sprinting
-	// is the key.
-	// The zoomed weapon's speed index applies only when sprinting is off. The
-	// soldier cannot sprint while aiming, including the tick zoom starts.
-	const bool sprintInput = input.sprint && !m_zoomed;
+	// Retail's player input gate (0x004ce000) requires positive forward
+	// throttle before issuing sprint events. Track the gated input so holding
+	// Shift and then pressing forward sends a new request.
+	const bool sprintInput = input.sprint && input.throttle > 0 && !m_zoomed;
 	if (sprintInput) {
 		m_stamina.request(m_sprintHeld);
 	}
@@ -185,8 +200,8 @@ void SoldierControl::update(const SoldierInput& input, physics::SoldierBody& bod
 	// turn and catches the whole twist up (+0x280). Moving, any twist is
 	// caught up. Catching up turns the body 4 degrees a call (*0x00a68ee0)
 	// towards it and takes that off the twist. (Past the limit the body
-	// also takes the turn itself while the twist keeps it, so that tick the
-	// look moves twice the turn: as the original.)
+	// also takes the turn itself while the twist keeps it, as the original;
+	// the camera then holds the twist within the limit, below.)
 	const float turn = std::fabs(input.turn) < 0.001f ? 0.0f : input.turn;
 	float bodyTurn = turn; // local_2c
 	if (std::fabs(shape(input.throttle)) <= 0.01f) {
@@ -211,10 +226,9 @@ void SoldierControl::update(const SoldierInput& input, physics::SoldierBody& bod
 		bodyTurn += step;
 	}
 	body.yawDegrees += bodyTurn;
-	// 0x005890a0 (the camera's orientation, called at the end of the look)
-	// clamps the twist to the limit: past it the body has taken the turn and
-	// the head stays at 40 degrees (T4's server records: a twist of exactly
-	// -40.00 while ours, unclamped, reached -79.4).
+	// The soldier camera (0x005890a0, called at 0x0058af51) clamps the twist
+	// to the limit and stores it: a turn past it moves the look by the turn
+	// and the catch-up, not twice the turn.
 	m_twist = std::clamp(m_twist, -kTwistLimit, kTwistLimit);
 	// Movement follows the view, including head twist, so W/S and A/D
 	// stay independent and diagonal strafing follows the crosshair.
@@ -253,7 +267,8 @@ void SoldierControl::update(const SoldierInput& input, physics::SoldierBody& bod
 	// 0x00588420: the inputs eased towards the shaped ones, their direction
 	// at most 1 long.
 	m_throttle = ease(m_throttle, shape(input.throttle));
-	m_strafe = ease(m_strafe, shape(input.strafe));
+	// Sprinting (slot 0x100) the strafe is dropped and eases out (0x0058844d).
+	m_strafe = ease(m_strafe, sprinting && !sprintStrafe ? 0.0f : shape(input.strafe));
 	physics::Vec3 direction = forward * m_throttle + right * m_strafe;
 	const float length = std::sqrt(m_throttle * m_throttle + m_strafe * m_strafe);
 	if (length > 1.0f) {

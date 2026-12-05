@@ -63,6 +63,15 @@ TEST(DeploymentScreen_EnterClosesAndConfirmsWhileTimerRuns)
 	CHECK(dice::main::deploymentConfirmPressed(true, false, true, true)); // DONE closes either tab
 }
 
+TEST(DeploymentScreen_UnmatchedJoinedPickStaysOpen)
+{
+	using dice::main::joinedSpawnPickCanSubmit;
+	CHECK(joinedSpawnPickCanSubmit(false, -1, false)); // no explicit marker: no network submission
+	CHECK(joinedSpawnPickCanSubmit(true, 192, true));
+	CHECK(!joinedSpawnPickCanSubmit(true, 192, false)); // removed received ID: do not submit or close
+	CHECK(!joinedSpawnPickCanSubmit(true, -1, false)); // invalid explicit pick: do not submit or close
+}
+
 TEST(DeploymentScreen_KilledLinesShowOutsideTheSpawnScreen)
 {
 	using dice::main::killedInfoShown;
@@ -120,6 +129,58 @@ TEST(Hud_ShowLogicAndBars)
 	}
 	manager.set("IsSpectator", 1);
 	CHECK(manager.frame(0).empty());
+}
+
+// setBarNodeSnap is pixels (0x007eb2c0): the empty length rounds to whole
+// snap cells, ceiled from the left, floored from the right, swapped by
+// snapDir. The HUD's 105-pixel snap-4 bars move in 4-pixel steps.
+TEST(Hud_BarSnapIsPixels)
+{
+	Console console;
+	hud::HudManager manager(nullptr);
+	hud::registerHudConsoleMethods(console, manager);
+	std::string out;
+	for (const char* line : {
+			 "hudBuilder.createSplitNode Global Bars",
+			 "hudBuilder.setNodeLogicShowVariable NOT AffectedByEMPShow 1",
+			 "hudBuilder.createBarNode Bars Left 3 100 0 105 12",
+			 "hudBuilder.setBarNodeTexture 1 Ingame/left.tga",
+			 "hudBuilder.setBarNodeValueVariable Value",
+			 "hudBuilder.setBarNodeSnap 4",
+			 "hudBuilder.createBarNode Bars Right 2 100 20 105 12",
+			 "hudBuilder.setBarNodeTexture 1 Ingame/right.tga",
+			 "hudBuilder.setBarNodeValueVariable Value",
+			 "hudBuilder.setBarNodeSnap 4",
+			 "hudBuilder.createBarNode Bars LeftDir 3 100 40 105 12",
+			 "hudBuilder.setBarNodeTexture 1 Ingame/leftdir.tga",
+			 "hudBuilder.setBarNodeValueVariable Value",
+			 "hudBuilder.setBarNodeSnap 4",
+			 "hudBuilder.setBarNodeSnapDir 1",
+			 "hudBuilder.createBarNode Bars Default 3 100 60 200 10",
+			 "hudBuilder.setBarNodeTexture 1 Ingame/default.tga",
+			 "hudBuilder.setBarNodeValueVariable Value",
+		 }) {
+		CHECK(console.execute(line, out) != ConsoleResult::Error);
+	}
+	manager.set("Value", 0.6f); // 42 empty pixels: 10.5 cells
+	int seen = 0;
+	for (const auto& q : manager.frame(0)) {
+		if (q.texture.find("left.tga") != std::string::npos && q.texture.find("leftdir") == std::string::npos) {
+			++seen;
+			CHECK(q.x0 == 100 && q.x1 == 161); // 11 cells empty
+			CHECK(std::abs(q.u1 - 61 / 105.0f) < 1e-5f);
+		} else if (q.texture.find("right.tga") != std::string::npos) {
+			++seen;
+			CHECK(q.x0 == 140 && q.x1 == 205); // 10 cells empty
+		} else if (q.texture.find("leftdir.tga") != std::string::npos) {
+			++seen;
+			CHECK(q.x1 == 165); // floored by snapDir
+		} else if (q.texture.find("default.tga") != std::string::npos) {
+			++seen;
+			CHECK(q.x1 == 220); // default snap 1: 80 whole pixels empty
+		}
+	}
+	CHECK(seen == 4);
 }
 
 TEST(Hud_SameNamedListKeepsItsPictureParent)
@@ -926,6 +987,48 @@ TEST(Hud_MapOrderMarkerSizeAndAnchor)
 }
 
 
+// The order line (0x00791090 -> 0x0077bfd0, coloured by 0x0078b110): from the soldier to the order's point.
+TEST(Hud_MapOrderLine)
+{
+	Console console;
+	hud::HudManager manager(nullptr);
+	hud::registerHudConsoleMethods(console, manager);
+	std::string out;
+	for (const char* line : {
+			 "hudBuilder.createMapNode Global Minimap",
+			 "hudBuilder.setMaxiPos -122/-271",
+			 "hudBuilder.setMaxiSize 512/512",
+			 "hudBuilder.setMiniPos 245/-291",
+			 "hudBuilder.setMiniSize 146/146",
+			 "hudBuilder.setNodeLogicShowVariable NOT AffectedByEMPShow 1",
+		 }) {
+		console.execute(line, out);
+	}
+	manager.setMap("Levels/x/Hud/Minimap/ingameMap.dds", -512, -512, 1024, 1024);
+	const auto accepted = main::mapOrderLine(5, true, 0, 0, 0, 100); // the leader's answered attack order, north
+	const auto waiting = main::mapOrderLine(4, false, 0, 0, 100, 0);  // an unanswered move order, east
+	CHECK(accepted && waiting && !main::mapOrderLine(10, true, 0, 0, 1, 1));
+	if (!accepted || !waiting) {
+		return;
+	}
+	CHECK(accepted->texture == "Ingame/Minimap/map_Line.tga" && accepted->size == 8);
+	CHECK(accepted->color[0] == 0.792f && accepted->color[1] == 0.2f && accepted->color[2] == 0.949f && accepted->color[3] == 1 && accepted->iconAlpha);
+	CHECK(waiting->color[0] == 0.7f && waiting->color[3] == 0.8f && !waiting->iconAlpha);
+	manager.setMapMarkers({*accepted, *waiting});
+	manager.set("MapFullSize", 1);
+	const auto quads = manager.frame(0);
+	CHECK(quads.size() == 3);
+	if (quads.size() == 3) {
+		// 0.5 px a metre about the map point (534, 285): 50 px long, 8 wide, centred on the midpoint of its ends.
+		const auto& north = quads[1];
+		const auto& east = quads[2];
+		CHECK(north.x1 - north.x0 == 8 && north.y1 - north.y0 == 50 && north.x0 == 530 && north.y0 == 235);
+		CHECK(std::abs(north.rotation) < 0.01f);
+		CHECK(east.x1 - east.x0 == 8 && east.y1 - east.y0 == 50 && east.x0 == 555 && east.y0 == 260);
+		CHECK(std::abs(east.rotation - 90) < 0.01f); // its top towards the point
+	}
+}
+
 TEST(Hud_ListBordersSelectionScrollbar)
 {
 	Console console;
@@ -1065,9 +1168,21 @@ TEST(Hud_CommanderMapOverhead)
 	manager.set("CommanderShow", 1);
 	auto quads = manager.frame(0);
 	CHECK(!quads.empty() && quads[0].x0 == 100 && quads[0].y0 == 0 && quads[0].x1 == 700 && quads[0].y1 == 600);
-	// Its own zoom index: two steps to the overhead view.
+	// The intermediate step is a 2.3x textured map centred on the
+	// selected point, before the second step enables the live camera.
 	CHECK(manager.commanderMapZoom() == 0);
+	float x = 0, z = 0;
+	CHECK(manager.mapWorldAt(550, 300, x, z));
+	CHECK(std::abs(x - 256) < 1);
+	manager.setMapFocus(100, 0);
 	manager.cycleMapZoom();
+	quads = manager.frame(2);
+	CHECK(manager.commanderMapZoom() == 1 && !manager.overhead());
+	CHECK(quads.size() == 2 && quads[0].color[3] == 1);
+	CHECK(manager.mapWorldAt(400, 300, x, z));
+	CHECK(std::abs(x - 100) < 1 && std::abs(z) < 1);
+	CHECK(manager.mapWorldAt(550, 300, x, z));
+	CHECK(std::abs(x - (100 + 256 / 2.3f)) < 1);
 	manager.cycleMapZoom();
 	CHECK(manager.commanderMapZoom() == 2 && manager.mapZoom() == 1);
 	// 60 m across the node's 600 pixels, over the origin: the mark 10 m
@@ -1141,6 +1256,34 @@ TEST(Hud_CommanderMapSatelliteSweep)
 	manager.set("CommanderShow", 1);
 	manager.setSatelliteSweep(std::nullopt);
 	CHECK(!sweep());
+}
+
+TEST(Hud_CommanderSatelliteContactsCrossFadeAndStayPrivate)
+{
+	hud::HudManager manager(nullptr);
+	manager.setMap("map.dds", -300, -300, 600, 600);
+	std::vector<hud::HudManager::SatelliteTarget> targets {{1, -130, 20}, {2, 230, -100}};
+	std::vector<hud::HudManager::MapMarker> marks;
+	const auto sample = [&](int team, double now, std::optional<float> progress) {
+		manager.setSatelliteSweep(progress);
+		marks.clear();
+		return manager.appendSatelliteContacts(marks, team, now, targets);
+	};
+	CHECK(!sample(2, 0, 0.0f) && marks.empty());
+	CHECK(!sample(2, 1, 0.2f) && marks.empty()); // line at -150
+	CHECK(sample(2, 2, 0.3f) && marks.size() == 1);
+	if (marks.size() == 1) {
+		CHECK(marks[0].texture == "Ingame/Player/Icons/Minimap/mini_SatelliteObject.dds");
+		CHECK(marks[0].x == -130 && marks[0].z == 20 && marks[0].size == 16 && marks[0].id == -1);
+		CHECK(marks[0].color[0] == 1 && marks[0].color[1] == 0 && marks[0].color[2] == 0 && marks[0].color[3] == 1);
+	}
+	targets[0].z = 40;
+	CHECK(!sample(2, 2.1, 0.3f) && marks.size() == 1 && marks[0].z == 40);
+	CHECK(sample(2, 8, 0.8f) && marks.size() == 2); // skipped frames still cross
+	CHECK(!sample(2, 10, 0.9f) && marks.size() == 2 && marks[0].color[3] == 0.5f);
+	CHECK(!sample(2, 11, std::nullopt) && marks.size() == 1 && marks[0].x == 230);
+	CHECK(!sample(0, 11.2, std::nullopt) && marks.empty()); // command lost
+	CHECK(!sample(2, 11.3, std::nullopt) && marks.empty()); // no stale contacts
 }
 
 // A picture without a texture is a fill in its colour (the commander
@@ -1630,12 +1773,16 @@ TEST(Hud_TitanSpawnIsToldFromItsBasePoint)
 	CHECK(hud::titanSpawnLabel("EU Titan", "CP_BS_USBASE") == "EU Titan");
 }
 
-TEST(Hud_DeploymentMarkerNameShowsOnlyUnderThePointer)
+// The control points' names (BF2142.exe 0x0078bd00, map layer 0x29): every
+// named flag's name in setCPFont / setCPFontColor, a 100 x 10 box at the
+// point plus (-50, +5), text centred; a close second name steps 10 down; no
+// names on the playing minimap at zoom index 0; no name tooltip on spawns.
+TEST(Hud_ControlPointNamesFollowRetailLayer)
 {
 	const std::string font = "header\r\n2\r\ntest\r\n128\r\n64\r\n13.000000\r\nglyphs\r\n1\r\n"
 		"65\t0.125000\t4.250000\t0.025000\t2\t44\t16\t49\t25\r\nkerning\r\n0\r\n";
 	hud::HudManager manager([&font](const std::string& path, std::string& text) {
-		if (path.find("hudfontlocalbold_9.dif") == std::string::npos) {
+		if (path.find("cpfont.dif") == std::string::npos) {
 			return false;
 		}
 		text = font;
@@ -1645,40 +1792,54 @@ TEST(Hud_DeploymentMarkerNameShowsOnlyUnderThePointer)
 	hud::registerHudConsoleMethods(console, manager);
 	std::string out;
 	for (const char* line : {"hudBuilder.createMapNode Global Map", "hudBuilder.setMaxiPos -256/-256",
-			 "hudBuilder.setMaxiSize 512/512"}) {
+			 "hudBuilder.setMaxiSize 512/512", "hudBuilder.setMiniPos -73/-73", "hudBuilder.setMiniSize 146/146",
+			 "hudBuilder.setCPFont \"Fonts/cpfont.dif\"", "hudBuilder.setCPFontColor 23 232 0 1"}) {
 		console.execute(line, out);
 	}
 	manager.setMap("map.dds", 0, 0, 512, 512);
 	manager.set("MapFullSize", 1);
-	manager.set("SpawnShow", 1);
-	hud::HudManager::MapMarker spawn {"spawn.dds", 256, 256, 32};
+	hud::HudManager::MapMarker a {"flag.dds", 256, 256, 32};
+	a.label = "A";
+	hud::HudManager::MapMarker b = a; // 4 m off: inside the 80 x 10 overlap
+	b.x = 260;
+	b.z = 252;
+	hud::HudManager::MapMarker spawn {"spawn.dds", 100, 100, 16};
 	spawn.id = 3;
-	spawn.label = "A";
-	manager.setMapMarkers({spawn});
-	const auto hasText = [](const std::vector<hud::HudQuad>& quads) {
-		return std::any_of(quads.begin(), quads.end(), [](const hud::HudQuad& q) {
-			return q.texture.find("/hudfontlocalbold_9.dds") != std::string::npos;
-		});
-	};
-	// Retail draws the spawn points as bare icons: no name until the pointer is on one.
-	CHECK(!hasText(manager.frame(0)));
-	manager.setPointer(420, 300); // beside the icon, not on it
-	CHECK(!hasText(manager.frame(0)));
-	manager.setPointer(400, 300);
-	CHECK(hasText(manager.frame(0)));
-	CHECK(manager.mapMarkerAt(400, 300) == 3);
-	manager.setPointer(-1, -1);
-	manager.frame(0);
-	CHECK(manager.mapMarkerAt(420, 300) == -1); // the name is no click target
-	// A long fallback/localized name must not paint over the kit panel.
-	spawn.label = std::string(400, 'A');
-	manager.setMapMarkers({spawn});
-	manager.setPointer(400, 300);
-	for (const auto& q : manager.frame(0)) {
-		if (q.texture.find("/hudfontlocalbold_9.dds") != std::string::npos) {
-			CHECK(q.x0 >= 144 && q.x1 <= 656 && q.y0 >= 44 && q.y1 <= 556);
+	manager.setMapMarkers({a, b, spawn});
+	const auto names = [&] {
+		std::vector<hud::HudQuad> glyphs;
+		for (const auto& q : manager.frame(0)) {
+			const bool seen = std::any_of(glyphs.begin(), glyphs.end(), [&q](const hud::HudQuad& g) { return g.x0 == q.x0 && g.y0 == q.y0; });
+			if (q.texture.find("cpfont.dds") != std::string::npos && !seen) glyphs.push_back(q); // the test's map node draws twice
 		}
+		return glyphs;
+	};
+	auto glyphs = names();
+	CHECK(glyphs.size() == 2);
+	if (glyphs.size() == 2) {
+		// Point (400, 300); glyph 14 wide centred in [350, 450]; top at y + 5 + the glyph's top.
+		CHECK(std::abs((glyphs[0].x0 + glyphs[0].x1) * 0.5f - 400) <= 1);
+		CHECK(std::abs(glyphs[1].y0 - glyphs[0].y0 - 10) < 0.01f); // 4 px lower, so onto the first + 10
+		CHECK(std::abs(glyphs[0].color[0] - 23 / 255.0f) < 0.001f && std::abs(glyphs[0].color[1] - 232 / 255.0f) < 0.001f);
 	}
+	manager.setPointer(400 - 256 + 100, 300 + 256 - 100); // on the spawn icon: no tooltip text
+	CHECK(names().size() == 2);
+	// The playing minimap: names at zoom index 1, none at 0.
+	manager.set("MapFullSize", 0);
+	manager.setMapFocus(256, 256);
+	manager.setMapZoom(1);
+	hud::HudManager::MapMarker far = a; // well off the 146 px minimap
+	far.x = 480;
+	far.z = 480;
+	manager.setMapMarkers({a, b, far});
+	for (int i = 0; i < 20; ++i) manager.frame(0.5f); // the rect eases to the minimap
+	glyphs = names();
+	CHECK(glyphs.size() == 2); // the far name is cut away with the node
+	for (const auto& q : glyphs) {
+		CHECK(q.x0 >= 327 && q.x1 <= 473 && q.y0 >= 227 && q.y1 <= 373);
+	}
+	manager.setMapZoom(0);
+	CHECK(names().empty());
 }
 
 // Non-English text (coverage-7 P8; BF2142.exe 0x00405360): the strings in

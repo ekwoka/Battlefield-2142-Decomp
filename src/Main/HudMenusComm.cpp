@@ -252,6 +252,36 @@ void CommRoses::openSpotted()
 	show("Spotted");
 }
 
+bool CommRoses::clampPointer(float& x, float& y) const
+{
+	if (m_shown.empty()) {
+		return false;
+	}
+	const bool spotted = m_shown == "Spotted";
+	const auto pos = m_hud.setting(spotted ? "HudManager.setSpottedMenuPos" : "HudManager.setCommPos");
+	const auto size = m_hud.setting(spotted ? "HudManager.setSpottedMenuSize" : "HudManager.setCommSize");
+	if (size[0] <= 0 || size[1] <= 0) {
+		return false; // not set by the HUD scripts
+	}
+	// 0x0074ce80: [pos, pos + size] on each axis.
+	const float cx = std::clamp(x, pos[0], pos[0] + size[0]);
+	const float cy = std::clamp(y, pos[1], pos[1] + size[1]);
+	const bool moved = cx != x || cy != y;
+	x = cx;
+	y = cy;
+	return moved;
+}
+
+void CommRoses::movePointer(float& x, float& y, float dx, float dy) const
+{
+	// shortcut: ControlMap.setAxisScale is not ported; its default (0x0098eb0c) is used.
+	constexpr float kMouseAxisScale = 0.03f;
+	const float k = kMouseAxisScale * m_hud.setting("HudManager.setCommMouseSensitivity")[0];
+	x += dx * k;
+	y += dy * k;
+	clampPointer(x, y);
+}
+
 void CommRoses::close()
 {
 	for (CommRose& rose : m_roses) {

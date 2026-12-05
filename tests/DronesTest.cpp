@@ -51,7 +51,8 @@ struct Field {
 				"fire.projectileStartPosition", "ammo.magSize", "ammo.nrOfMags", "ammo.reloadTime", "ammo.autoReload", "velocity",
 				"projectileTemplate", "itemIndex", "pulse.fov", "pulse.viewDistance", "pulse.revealTime", "damage",
 				"minDamage", "distToStartLoseDamage", "distToMinDamage", "timeToLive", "material", "deviation.minDev",
-				"autoControllerTemplateName"});
+				"autoControllerTemplateName", "maxSpeed", "targetType", "minRotation", "maxRotation", "acceleration",
+				"startAutoRotateOnEnter"});
 		std::string out;
 		// The sentry drone's siren (Vehicles_server.zip's Car_horn_Alt, a
 		// root child of unl_drone_sentry before its gun): a GenericFireArm
@@ -70,8 +71,13 @@ struct Field {
 		templates.registerType(2, "SpawnPoint");
 		templates.registerType(3, "Soldier");
 		templates.registerType(6, "Kit");
+		// The shipped soldiers carry a UAVTarget (a TargetObject) 1.5 m over the origin.
+		templates.registerType(7, "TargetObject");
+		templates.create("TargetObject", "UAVTarget")->settings()["targetType"] = "TTUnique";
 		for (const char* name : {"us_light_soldier", "pac_light_soldier"}) {
-			templates.create("Soldier", name)->settings()["armor.maxHitPoints"] = "100";
+			world::ObjectTemplate* soldier = templates.create("Soldier", name);
+			soldier->settings()["armor.maxHitPoints"] = "100";
+			soldier->children().push_back({"UAVTarget", {0, 1.5f, 0}, {}});
 		}
 		for (int team = 1; team <= 2; ++team) {
 			world::ObjectTemplate* point = templates.create("ControlPoint", team == 1 ? "cp_pac" : "cp_eu");
@@ -150,13 +156,14 @@ TEST(Drones_HoverByTheirOwner)
 	CHECK(field.objects.find(drone)->objectTemplate()->name() == "unl_drone_recon");
 
 	// It settles within positionToleranceXZ (1.5 m) across the ground, at
-	// the height of its target's position (the soldier's physics origin, a
-	// metre over the feet), held against gravity a little below it.
+	// the height of its target's position (the soldier's UAVTarget, 1.5 m
+	// over the physics origin, itself a metre over the feet), held against
+	// gravity a little below it.
 	field.run(6);
 	field.world->playerInfo(leader, me);
 	physics::Vec3 hover = field.at(drone);
 	CHECK(across(hover, me.position) < 1.6f);
-	CHECK(std::abs(hover.y - (me.position.y + 1.0f)) < 0.3f);
+	CHECK(std::abs(hover.y - (me.position.y + 2.5f)) < 0.3f);
 	CHECK(!field.world->droneWarning(leader));
 
 	// It follows its owner 8 m off (still inside warningDistance 10).
@@ -259,6 +266,125 @@ static game::GameWorld::PlayerInfo me(Field& field, int player)
 	game::GameWorld::PlayerInfo info;
 	field.world->playerInfo(player, info);
 	return info;
+}
+
+// The sentry's camera head turns as its auto controller scans: its yaw
+// bundle is asked for a pose (partPose) and the drone is one that poses
+// parts, though no vehicle; the guns bundle under it only pitches.
+// A carrier without a TargetObject child (a mod's soldier) leaves the drone
+// holding over its physics origin, a metre over the feet.
+TEST(Drones_HoldOverTheOriginWithoutATargetObject)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	field.templates.find("us_light_soldier")->children().clear();
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	game::GameWorld::PlayerInfo me;
+	field.run(6);
+	CHECK(field.world->playerInfo(leader, me));
+	CHECK(std::abs(field.at(drone).y - (me.position.y + 1.0f)) < 0.3f);
+}
+
+// Moved off, the drone keeps its height over the new spot: the target is a
+// child fixed to the soldier, the same whatever the soldier does.
+TEST(Drones_KeepTheirHeightOverAMovedOwner)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	game::GameWorld::PlayerInfo me;
+	field.run(6);
+	CHECK(field.world->playerInfo(leader, me));
+	CHECK(std::abs(field.at(drone).y - (me.position.y + 2.5f)) < 0.3f);
+	field.world->setSoldierPosition(me.soldier, {8, 0, 0});
+	field.run(6);
+	CHECK(field.world->playerInfo(leader, me));
+	CHECK(across(field.at(drone), me.position) < 1.6f);
+	CHECK(std::abs(field.at(drone).y - (me.position.y + 2.5f)) < 0.3f);
+}
+
+// The head points where the gun does: tracking an enemy 20 m ahead, the cam
+// bundle's yaw plus the body's is the bearing to it (0 degrees: +z) and the
+// guns bundle tilts down to it, within its limits (-12 up to 40 down).
+TEST(Drones_SentryHeadTurnsToItsTarget)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = field.world->addPlayer("Pac", 1, true);
+	CHECK(field.world->spawnSoldier(enemy)); // 20 m ahead
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	field.run(1.5f);
+	field.world->reportBattlefieldObjects(leader, {enemy});
+	field.run(0.6f);
+	CHECK(field.world->drone(leader) == drone);
+	world::Vec3 offset, cam, guns;
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_cam", offset, cam));
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_guns", offset, guns));
+	const float body = field.objects.find(drone)->rotation().x;
+	CHECK(std::fabs(std::remainder(cam.x + body, 360.0f)) < 6.0f);
+	// From about 2.5 m up to the enemy's chest 20 m off: a few degrees down.
+	CHECK(guns.y > 0.5f && guns.y < 12.0f);
+}
+
+// The rotor runs from the start (startAutoRotateOnEnter): up to its 500
+// degrees a second.
+TEST(Drones_SentryRotorSpins)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	field.run(1.0f);
+	world::Vec3 offset, first, later;
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_rotor", offset, first));
+	field.run(0.1f);
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_rotor", offset, later));
+	const float turned = std::fmod(later.x - first.x + 540.0f, 360.0f) - 180.0f;
+	CHECK(std::fabs(turned - 50.0f) < 3.0f);
+}
+
+TEST(Drones_SentryHeadScansAsPosed)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	CHECK(field.world->posesParts(drone));
+	world::Vec3 offset, first, later;
+	field.run(3.0f); // settled over its owner: the body's heading steady
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_cam", offset, first));
+	// Scanning only turns the head: the guns bundle is posed, level.
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_guns", offset, later));
+	CHECK(later.x == 0 && later.y == 0);
+	field.run(0.5f);
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_cam/unl_drone_sentry_cam", offset, later));
+	// scanningSpeed 0.13 x 30 = 3.9 rad/s: 0.5 s is 112 degrees (wrapped), the body steady.
+	float turned = std::fmod(later.x - first.x + 540.0f, 360.0f) - 180.0f;
+	CHECK(std::fabs(turned - 111.7f) < 3.0f);
+	CHECK(std::fabs(first.y) < 0.001f && std::fabs(first.z) < 0.001f);
 }
 
 TEST(Drones_SentryShootsEnemies)

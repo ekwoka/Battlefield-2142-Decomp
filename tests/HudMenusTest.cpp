@@ -12,6 +12,8 @@
 #include "Main/HudMenusChat.h"
 #include "Main/HudMenusComm.h"
 #include "Main/HudMenusVehicles.h"
+#include "Main/MapCommanderMarkers.h"
+#include "Main/SpawnGroupMarkers.h"
 #include "Main/HudWorld.h"
 #include "Render/TextureSuffix.h"
 #include "Console/ConsoleBinding.h"
@@ -497,6 +499,37 @@ TEST(HudMenus_CommanderSquadList)
 	CHECK(commander.selected() == std::set<int> {1});
 }
 
+// A shown rose keeps the HUD pointer in the shipped box (0x00753e70 /
+// 0x0074ce80): CommPos 150 150 + CommSize 490 300, spotted 356 234 + 83 130.
+TEST(CommRose_PointerClampedToBox)
+{
+	hud::HudManager hud([](const std::string&, std::string&) { return false; });
+	menu::CommRoses roses(hud);
+	hud.setSetting("HudManager.setCommPos", {150, 150, 0, 0});
+	hud.setSetting("HudManager.setCommSize", {490, 300, 0, 0});
+	hud.setSetting("HudManager.setSpottedMenuPos", {356, 234, 0, 0});
+	hud.setSetting("HudManager.setSpottedMenuSize", {83, 130, 0, 0});
+	float x = 790, y = 10;
+	CHECK(!roses.clampPointer(x, y) && x == 790 && y == 10); // no rose: free pointer
+	roses.openTactical(false, false, true);
+	CHECK(roses.clampPointer(x, y) && x == 640 && y == 150);
+	x = 20, y = 590;
+	CHECK(roses.clampPointer(x, y) && x == 150 && y == 450);
+	x = 400, y = 300;
+	CHECK(!roses.clampPointer(x, y) && x == 400 && y == 300);
+	roses.openSpotted();
+	x = 800, y = 0;
+	CHECK(roses.clampPointer(x, y) && x == 439 && y == 234);
+	// Counts x 0.03 x setCommMouseSensitivity 22 = 0.66 HUD units a count.
+	hud.setSetting("HudManager.setCommMouseSensitivity", {22, 0, 0, 0});
+	roses.openTactical(false, false, true);
+	x = 400, y = 300;
+	roses.movePointer(x, y, 100, -50);
+	CHECK(std::fabs(x - 466) < 1e-3f && std::fabs(y - 267) < 1e-3f);
+	roses.movePointer(x, y, 1000, 0);
+	CHECK(x == 640);
+}
+
 // The comm roses (0x007b8310, 0x007b7130, 0x007b73d0): the string map's
 // texts on the HUD, a level below an entry, the command an entry runs.
 TEST(CommRose_LevelsAndCommands)
@@ -836,6 +869,24 @@ TEST(HudVehicle_SeatsAndMarkers)
 	CHECK(green[1] > green[0] && green[1] > green[2]);
 	CHECK(red[0] > red[1] && red[0] > red[2]);
 	CHECK(neutral[0] == 1 && neutral[1] == 1 && neutral[2] == 1);
+	// A vehicle's colour comes from its rider (0x00781900): the local player's own (a Titan's
+	// gun seat) is the team's blue, or his squad's green, not the neutral white.
+	menu::MateInput self;
+	self.sharesVehicle = true;
+	CHECK(menu::vehicleMapColor(R::Own, &self) == blue);
+	self.localSquad = self.squad = 2;
+	CHECK(menu::vehicleMapColor(R::Own, &self) == green);
+	menu::MateInput mate;
+	mate.localSquad = 2;
+	mate.squad = 3;
+	CHECK(menu::vehicleMapColor(R::Friendly, &mate) == blue);
+	mate.squad = 2;
+	CHECK(menu::vehicleMapColor(R::Friendly, &mate) == green);
+	CHECK(menu::vehicleMapColor(R::Enemy, &mate) == red);
+	CHECK(menu::vehicleMapColor(R::Friendly, nullptr) == blue);
+	CHECK(menu::vehicleMapColor(R::Neutral, nullptr) == neutral);
+	// The radio line's flash: yellow the first half of each second, for its 12 s.
+	CHECK(menu::radioFlashOn(12, 3.25f) && !menu::radioFlashOn(12, 3.75f) && !menu::radioFlashOn(0, 3.25f));
 	world::ObjectTemplateManager templates;
 	world::ObjectManager objects;
 	templates.registerType(1, "PlayerControlObject");
@@ -981,7 +1032,7 @@ TEST(HudWeapon_RangeFinderDefaultsOn)
 	world::ObjectTemplate launcher(1, "GenericFireArm", "launcher", 2);
 	launcher.settings()["weaponHud.hasDistanceCounter"] = "1";
 	in.weapon = &launcher;
-	in.travelled = 37;
+	in.burstDistance = 37;
 	weaponHud.update(hudManager, in);
 	CHECK(hudManager.string("TargetDistanceString") == "37");
 
@@ -1148,6 +1199,76 @@ TEST(HudVotes_VoterAnswersTheQuestion)
 	CHECK(!asked && !bobQuestions.front() && !bob.castVote(2, true, cast));
 }
 
+// The commander's order to a squad is the leader's question (2/0x1a,
+// 0x00756b60 case 0x1a -> 0x0079e440 with kind 2). A local round asks when
+// the order is issued while we lead the squad, an identical one again
+// included; a joined game on the message once the order is there (state and
+// message arrive in either order); a member hears nothing. The answer
+// takes the order asked about only.
+TEST(HudCommanderOrder_QuestionAndStaleAnswers)
+{
+	menu::CommanderOrderPrompt local;
+	// Leading, an order appears: asked. The same serial next frame: not again.
+	CHECK(!local.poll(false, true, 2, 1, 0));
+	CHECK(local.poll(false, true, 2, 1, 1));
+	CHECK(local.current(2, 1, 1));
+	CHECK(!local.poll(false, true, 2, 1, 1));
+	// An identical order issued again carries a new serial: a new question.
+	CHECK(local.poll(false, true, 2, 1, 2));
+	CHECK(!local.current(2, 1, 1) && local.current(2, 1, 2));
+	// Cancelled, then a new one: asked again; the old question is stale.
+	CHECK(!local.poll(false, true, 2, 1, 0));
+	CHECK(local.poll(false, true, 2, 1, 3));
+	CHECK(!local.current(2, 1, 2));
+	// Another squad's old order is not asked when we take the lead there,
+	// and the old question is no answer for it.
+	CHECK(!local.poll(false, false, 2, 1, 3));
+	CHECK(!local.poll(false, true, 2, 4, 9));
+	CHECK(!local.current(2, 4, 9));
+	CHECK(local.poll(false, true, 2, 4, 10) && local.current(2, 4, 10));
+
+	// A joined game: the message first, the order after.
+	menu::CommanderOrderPrompt joined;
+	joined.notice();
+	CHECK(!joined.poll(true, true, 1, 3, 0));
+	CHECK(joined.poll(true, true, 1, 3, 5) && joined.current(1, 3, 5));
+	CHECK(!joined.poll(true, true, 1, 3, 5)); // asked once
+	// The order first, the message after.
+	CHECK(!joined.poll(true, true, 1, 3, 6));
+	joined.notice();
+	CHECK(joined.poll(true, true, 1, 3, 6) && joined.current(1, 3, 6) && !joined.current(1, 3, 5));
+	// A member's HUD ignores the message (it does not wait for a promotion).
+	joined.notice();
+	CHECK(!joined.poll(true, false, 1, 3, 7));
+	CHECK(!joined.poll(true, true, 1, 3, 7));
+
+	// The question itself: kind 2, answered by c_GIYes, timed out unanswered.
+	menu::HudQuestions questions;
+	std::vector<std::pair<bool, bool>> answers;
+	questions.onAnswer = [&](const menu::HudQuestions::Question& q, bool yes, bool quiet) {
+		CHECK(q.kind == menu::HudQuestions::CommanderOrder);
+		answers.push_back({yes, quiet});
+	};
+	questions.ask(menu::HudQuestions::CommanderOrder, 1, "order");
+	questions.answer(true);
+	CHECK(answers.size() == 1 && answers[0] == std::make_pair(true, false) && !questions.front());
+	questions.ask(menu::HudQuestions::CommanderOrder, 1, "order");
+	questions.tick(31);
+	CHECK(answers.size() == 2 && answers[1] == std::make_pair(false, true));
+}
+
+// The commander's request icon (0x0079fe10): off with nothing asking, then it flips every second.
+TEST(HudCommander_RequestIconBlinks)
+{
+	menu::RequestIconBlink blink;
+	CHECK(!blink.update(false, 0.1f));
+	CHECK(blink.update(true, 0.1f)); // the first frame flips it on
+	CHECK(blink.update(true, 0.4f) && blink.update(true, 0.4f)); // 0.2 s left
+	CHECK(!blink.update(true, 0.4f)); // flipped off
+	CHECK(!blink.update(false, 0.1f));
+	CHECK(!blink.update(true, 0.1f)); // the held timer runs on from 1 s
+}
+
 // The scoreboard's kick box (0x007bc590 types 10 / 11 -> 0x00573f20):
 // silent while a vote runs, else the start's checks (self, the host, the
 // wait after one's own start).
@@ -1217,6 +1338,10 @@ TEST(HudMenus_CommanderSquadPanelAndInfo)
 	CHECK(s.world.issueOrder(2, 4, game::GameWorld::OrderType::MapMove, 10, 10, me));
 	commander.update(me);
 	commander.click(me, 0, 4);
+	commander.update(me);
+	// The panel shows the squad's own (the leader's) order, not the commander's (0x007ab790, slot 0x10).
+	CHECK(s.hud.listCell(15, 0, 2).empty());
+	CHECK(s.world.issueSquadLeaderOrder(a, game::GameWorld::OrderType::MapMove, 10, 10));
 	commander.update(me);
 	CHECK(s.hud.listCell(15, 0, 2) == "Ingame/Commander/Orders/orderMove.tga");
 	CHECK(s.hud.string("SquadOrderPicturePathString") == "Ingame/Commander/Orders/orderMove.tga"
@@ -1589,13 +1714,24 @@ TEST(HudMenus_CommanderRoseRows)
 	menu::sendRequestForOrder([&voices](int channel, const std::string& voice) { voices.push_back(std::to_string(channel) + voice); },
 		[&kind](int k) { kind = k; });
 	CHECK(voices == std::vector<std::string> {"2req_new_order"} && kind == 1);
-	// issueSquadRequest: the armed order at the rose's point, nothing else.
+	// issueSquadRequest places the order the T press prepared (0x00753b40): a move at the view's point, or at an object
+	// tag under the crosshair an attack, a defend of the player's team, a move for no team.
+	int placedKind = -1;
 	float placedX = -1, placedZ = -1;
-	const auto place = [&](float x, float z) { placedX = x, placedZ = z; };
-	const auto point = [](float& x, float& z) { return x = 30, z = 40, true; };
-	CHECK(!menu::issueSquadRequest(false, point, place) && placedX < 0);
-	CHECK(!menu::issueSquadRequest(true, [](float&, float&) { return false; }, place) && placedX < 0);
-	CHECK(menu::issueSquadRequest(true, point, place) && placedX == 30 && placedZ == 40);
+	uint32_t placedObject = 0;
+	const auto place = [&](int k, float x, float z, uint32_t o) { placedKind = k, placedX = x, placedZ = z, placedObject = o; };
+	CHECK(!menu::issueSquadRequest(menu::prepareRoseOrder(false, 0, 0, false, 0, 0, 0, 1), place) && placedKind < 0);
+	CHECK(menu::issueSquadRequest(menu::prepareRoseOrder(true, 30, 40, false, 0, 0, 0, 1), place) && placedKind == 4
+		&& placedX == 30 && placedZ == 40);
+	CHECK(menu::issueSquadRequest(menu::prepareRoseOrder(true, 30, 40, true, 2, 70, 80, 1), place) && placedKind == 5
+		&& placedX == 70 && placedZ == 80);
+	CHECK(menu::issueSquadRequest(menu::prepareRoseOrder(true, 30, 40, true, 1, 70, 80, 1, 55), place) && placedKind == 6
+		&& placedObject == 55);
+	CHECK(menu::issueSquadRequest(menu::prepareRoseOrder(true, 30, 40, false, 0, 0, 0, 1, 55), place) && placedObject == 0);
+	CHECK(menu::issueSquadRequest(menu::prepareRoseOrder(true, 30, 40, true, 0, 70, 80, 1), place) && placedKind == 5); // neutral
+	CHECK(menu::issueSquadRequest(menu::prepareRoseOrder(false, 0, 0, true, -1, 70, 80, 1), place) && placedKind == 4);
+	CHECK(std::string(menu::leaderOrderVoice(5, false)) == "attack_position" && std::string(menu::leaderOrderVoice(5, true)) == "attack_object"
+		&& std::string(menu::leaderOrderVoice(6, false)) == "defend" && std::string(menu::leaderOrderVoice(4, false)) == "move");
 }
 
 // The squad panel's voice icons (0x007aaf10) and the tactical rose's
@@ -1668,6 +1804,7 @@ struct RadarWorld : host::HudWorld {
 	float hitPoints(uint32_t) const override { return 100; }
 	float objectHealth(uint32_t) const override { return 1; }
 	bool squadOrder(int, int, bool, SquadOrder&) const override { return false; }
+	int squadOrderState(int, int) const override { return 0; }
 	std::vector<SquadRequest> squadRequests(int) const override { return {}; }
 	const world::Object* soldier() const override { return nullptr; }
 	const world::Object* vehicle() const override { return nullptr; }
@@ -1726,7 +1863,7 @@ TEST(HudRadar_DecoyAndVehicleMarkers)
 	CHECK(markers.size() == 4);
 	if (markers.size() == 4) {
 		CHECK(markers[0].x == 40 && markers[0].z == 10); // at his decoy
-		CHECK(markers[1].x == 20 && markers[1].z == 10); // in a vehicle: his own place
+		CHECK(markers[1].x == 100 && markers[1].z == 100 && markers[1].texture == "Ingame/mini_tank.tga");
 		CHECK(markers[2].x == -200);                     // too far from his
 		CHECK(markers[3].x == 30);                       // the decoys aren't his
 		CHECK(markers[0].texture == "Ingame/Player/Icons/Minimap/mini_Soldier.dds" && markers[0].size == 16);
@@ -1734,9 +1871,77 @@ TEST(HudRadar_DecoyAndVehicleMarkers)
 	}
 	// The reports' vehicle.
 	world.vehicles = {car};
-	markers = menu::radarMarkers(world, round, {});
+	auto gunner = riding;
+	gunner.id = 61;
+	world.players.push_back(gunner);
+	markers = menu::radarMarkers(world, round, {riding.id, gunner.id});
 	CHECK(markers.size() == 1 && markers[0].texture == "Ingame/mini_tank.tga" && markers[0].x == 100 && markers[0].size == 16);
 	CHECK(markers.size() == 1 && markers[0].yaw == 135);
+}
+
+TEST(HudRadar_CommanderUavShowsOneWalkerWhenThePulseCrosses)
+{
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	game::GameWorld round(templates, objects);
+	templates.registerType(1, "PlayerControlObject");
+	auto* mech = templates.create("PlayerControlObject", "as_heavy_mech");
+	const std::string icon = "Ingame/Vehicles/Icons/Minimap/mini_mech.tga";
+	mech->settings()["vehicleHud.miniMapIcon"] = icon;
+	const uint32_t walker = objects.create(mech, {250, 120, 100}, {135, 0, 0})->id();
+	const uint32_t outside = objects.create(mech, {305, 0, 100})->id();
+	RadarWorld world;
+	game::GameWorld::PlayerInfo driver;
+	driver.id = 1;
+	driver.alive = true;
+	driver.team = 1;
+	driver.vehicle = walker;
+	driver.position = {240, 120, 100};
+	auto gunner = driver;
+	gunner.id = 2;
+	gunner.position = {260, 120, 100};
+	auto other = driver;
+	other.id = 3;
+	other.vehicle = outside;
+	world.players = {driver, gunner, other};
+	round.noteCommanderUse(2, game::GameWorld::CommanderAbility::Uav, 200, 100);
+
+	Console console;
+	hud::HudManager hud(nullptr);
+	hud::registerHudConsoleMethods(console, hud);
+	std::string out;
+	for (const char* line : {"hudBuilder.createMapNode Global Minimap", "hudBuilder.setMaxiPos -300/-300",
+			 "hudBuilder.setMaxiSize 600/600", "hudBuilder.setMiniPos 245/-291", "hudBuilder.setMiniSize 146/146",
+			 "hudBuilder.setNodeLogicShowVariable NOT AffectedByEMPShow 1"}) {
+		console.execute(line, out);
+	}
+	hud.setMap("map.dds", -512, -512, 1024, 1024);
+	hud.set("MapFullSize", 1);
+	const auto sample = [&](float dt, bool expectBeep, int team) {
+		round.tick(dt);
+		hud.tickMapTurn(dt, false);
+		hud.setMapMarkers({});
+		CHECK(main::appendCommanderUavContacts(hud, world, round, team) == expectBeep);
+		std::vector<hud::HudQuad> contacts;
+		for (const auto& quad : hud.frame(0)) {
+			CHECK(quad.texture.find("mini_Soldier") == std::string::npos);
+			if (quad.texture == "Menu/HUD/Texture/" + icon) {
+				contacts.push_back(quad);
+			}
+		}
+		return contacts;
+	};
+	CHECK(sample(0.2f, false, 2).empty());
+	const auto hit = sample(0.5854f, true, 2);
+	CHECK(hit.size() == 1);
+	if (hit.size() == 1) {
+		CHECK(hit[0].rotation == 135 && hit[0].color[0] == 1 && hit[0].color[1] == 0 && hit[0].color[2] == 0);
+	}
+	const auto fade = sample(0.55f, false, 2);
+	CHECK(fade.size() == 1 && std::fabs(fade[0].color[3] - 0.5f) < 0.01f);
+	CHECK(sample(0.26f, false, 2).empty());
+	CHECK(sample(0.75f, true, 2).size() == 1);
+	CHECK(sample(0, false, 1).empty());
 }
 
 // The gunships' horizon (0x007a2b50) and climb arrow: a banked, pitched
@@ -2928,6 +3133,166 @@ TEST(HudMenus_CreateSquadWithoutTheBox)
 	CHECK(s.squads.createSquad(me) && s.squadOf(me) == 2);
 }
 
+// The squad leader's offer (0x004c6c80's last step, 2/0x24, the HUD's
+// question kind 4, 0x00756b60): a player joining a squad of two or more
+// that a bot leads, in the co-op modes, is asked; a squad of one, a bot or
+// the other modes ask nothing. A leader leaving hands the lead on at once to
+// the lowest id left (0x004c7bb0), asking nobody.
+TEST(HudMenus_SquadLeaderOffer)
+{
+	Squads s;
+	s.world.setAiRunning(true);
+	s.world.setGameMode("gpm_coop");
+	const int botA = s.world.addPlayer("BotA", 2, true);
+	const int botB = s.world.addPlayer("BotB", 2, true);
+	s.world.spawnPlayer(2);
+	const int me = s.world.localPlayer();
+	// The messages of one kind a player has heard since the last call.
+	const auto heard = [&](int player, int id) {
+		std::vector<game::GameWorld::SquadMessage> kind;
+		for (const auto& m : s.world.takeSquadMessages(player)) {
+			if (m.id == id) {
+				kind.push_back(m);
+			}
+		}
+		return kind;
+	};
+	CHECK(s.world.joinSquad(botB, 1) && s.world.joinSquad(botA, 1));
+	CHECK(s.world.squadLeader(2, 1) == botB); // the first to join leads
+	CHECK(heard(me, 0x24).empty());
+	int offers = 0;
+	s.squads.onLeaderOffer = [&] { ++offers; };
+	CHECK(s.world.joinSquad(me, 1));
+	auto offer = heard(me, 0x24);
+	CHECK(offer.size() == 1 && offer[0].value == me);
+	s.squads.squadMessage(0x24, me + 1); // another player's: not ours
+	CHECK(offers == 0);
+	s.squads.squadMessage(offer[0].id, offer[0].value);
+	CHECK(offers == 1);
+	// Slot 0x3c: the leader before no longer leads.
+	CHECK(s.world.setSquadLeader(2, 1, me) && s.world.squadLeader(2, 1) == me);
+	// The leader (we) leaves: the lowest id left leads, with no question.
+	CHECK(s.world.joinSquad(me, 0) && s.world.squadLeader(2, 1) == std::min(botA, botB));
+	CHECK(heard(me, 0x24).empty() && s.world.takeSquadMessages(botA).empty());
+	CHECK(s.world.joinSquad(std::min(botA, botB), 0) && s.world.squadLeader(2, 1) == std::max(botA, botB));
+	// A new squad's first member leads it and is asked nothing.
+	CHECK(s.world.joinSquad(me, 2) && s.world.squadLeader(2, 2) == me && heard(me, 0x24).empty());
+	// Outside the co-op modes the AI's +6 is true: no offer.
+	CHECK(s.world.joinSquad(me, 0));
+	s.world.setGameMode("gpm_cq");
+	CHECK(s.world.joinSquad(me, 1) && heard(me, 0x24).empty());
+}
+
+// The squad's notices (0x00756b60): 2/0x18 from slot 0x3c (0x004c7510, to the
+// squad's member set), 2/0x16 from the join (0x004c6c80, the joiner too) and
+// 2/0x15 or 2/0x14 (a kick) from the removal (0x004c7bb0, the leaver too).
+// The new leader hears himself named and says new_squadleader to the squad
+// when it has company, the others read his name; a new squad's first member
+// gets no 0x18, a bot nothing; the others read who joined, left or was kicked
+// while in a squad of their team; the player leaving hears 2/0x15, which drops
+// the commander orders, invites and join requests (0x00757f01); a kicked one
+// hears 2/0x14 (HUD_HUD_SQUAD_IS_KICKED and the menu sound "kicked").
+TEST(HudMenus_SquadLeaderNotice)
+{
+	Squads s;
+	s.world.spawnPlayer(2);
+	const int me = s.world.localPlayer();
+	const int other = s.world.addPlayer("Other", 2, false);
+	const int bot = s.world.addPlayer("Bot", 2, true);
+	const int enemy = s.world.addPlayer("Enemy", 1, false);
+	s.squads.setLocalizer([](const std::string& key) -> std::string {
+		if (key == "HUD_HUD_SQUAD_NEW_SQUADLEADER") return "#PLAYERNAME# is the new Squad Leader";
+		if (key == "HUD_HUD_SQUAD_HAS_JOINED") return "#PLAYERNAME# has joined";
+		if (key == "HUD_HUD_SQUAD_HAS_LEFT") return "#PLAYERNAME# has left";
+		if (key == "HUD_SQUAD_PLAYERKICKEDFROMSQUAD") return "#PLAYERNAME# was kicked";
+		return key;
+	});
+	std::vector<std::string> lines, sounds;
+	int radios = 0, left = 0;
+	s.squads.onLine = [&](const std::string& line) { lines.push_back(line); };
+	s.squads.onSound = [&](const std::string& name) { sounds.push_back(name); };
+	s.squads.onNewLeaderRadio = [&] { ++radios; };
+	s.squads.onLeftSquad = [&] { ++left; };
+	const auto take = [&](int player, int id) {
+		std::vector<game::GameWorld::SquadMessage> kind;
+		for (const auto& m : s.world.takeSquadMessages(player)) {
+			if (m.id == id) {
+				kind.push_back(m);
+			}
+		}
+		return kind;
+	};
+	const auto hear = [&](int player, int id) {
+		const auto messages = take(player, id);
+		CHECK(messages.size() == 1);
+		for (const auto& m : messages) {
+			s.squads.squadMessage(m.id, m.value);
+		}
+	};
+	// A join: the set's players, the joiner too (2/0x16); the first leads, no 0x18.
+	CHECK(s.world.joinSquad(other, 1));
+	CHECK(take(other, 0x16).size() == 1);
+	CHECK(s.world.joinSquad(bot, 1) && s.world.joinSquad(me, 1));
+	CHECK(take(me, 0x16).size() == 1); // our own
+	CHECK(take(other, 0x16).size() == 2 && s.world.takeSquadMessages(bot).empty());
+	s.world.takeSquadMessages(other);
+	// Lines: the others' joins while we are in a squad, not our own.
+	s.squads.squadMessage(0x16, other);
+	s.squads.squadMessage(0x16, me);
+	CHECK(lines.size() == 1 && lines[0] == "Other has joined");
+	s.squads.squadMessage(0x16, enemy); // another team's
+	CHECK(lines.size() == 1);
+	lines.clear();
+	// Slot 0x3c: every human member hears it, the bot nothing.
+	CHECK(s.world.setSquadLeader(2, 1, me));
+	auto toMe = take(me, 0x18);
+	auto toOther = take(other, 0x18);
+	CHECK(toMe.size() == 1 && toMe[0].value == me && toOther.size() == 1 && toOther[0].value == me);
+	CHECK(s.world.takeSquadMessages(bot).empty());
+	s.squads.squadMessage(toMe[0].id, toMe[0].value);
+	CHECK(radios == 1 && lines.size() == 1 && lines[0] == "HUD_HUD_SQUAD_SQUADLEADER");
+	// Another's lead: his name, no voice of ours.
+	CHECK(s.world.setSquadLeader(2, 1, other));
+	hear(me, 0x18);
+	CHECK(radios == 1 && lines.size() == 2 && lines[1] == "Other is the new Squad Leader");
+	// A leader leaving: he hears 2/0x15, those left 2/0x15 and the new leader 2/0x18.
+	s.world.takeSquadMessages(me);
+	s.world.takeSquadMessages(other);
+	CHECK(s.world.joinSquad(other, 0));
+	CHECK(take(other, 0x15).size() == 1);
+	toMe = s.world.takeSquadMessages(me);
+	CHECK(toMe.size() == 2 && toMe[0].id == 0x15 && toMe[0].value == other && toMe[1].id == 0x18 && toMe[1].value == me);
+	lines.clear();
+	s.squads.squadMessage(0x15, other);
+	CHECK(lines.size() == 1 && lines[0] == "Other has left");
+	// Our leaving drops the queued questions' kinds; the others' does not.
+	CHECK(left == 0);
+	s.squads.squadMessage(0x15, me);
+	CHECK(left == 1);
+	s.squads.squadMessage(0x15, other); // we are in a squad: the line again
+	CHECK(lines.size() == 2);
+	// A kick: the kicked hears 2/0x14, not 0x15; the others read his name, he reads his own line.
+	CHECK(s.world.joinSquad(other, 1));
+	s.world.takeSquadMessages(me);
+	s.world.takeSquadMessages(other);
+	CHECK(s.world.joinSquad(other, 0, true));
+	CHECK(take(other, 0x15).empty());
+	lines.clear();
+	CHECK(s.world.joinSquad(other, 1));
+	s.world.takeSquadMessages(other);
+	s.world.takeSquadMessages(me);
+	CHECK(s.world.joinSquad(me, 0, true) == true);
+	const auto kicked = take(me, 0x14);
+	CHECK(kicked.size() == 1 && kicked[0].value == me && take(other, 0x14).size() == 1);
+	s.squads.squadMessage(0x14, me);
+	CHECK(lines.size() == 1 && lines[0] == "HUD_HUD_SQUAD_IS_KICKED" && sounds == std::vector<std::string> {"kicked"});
+	s.squads.squadMessage(0x14, other);
+	CHECK(lines.size() == 2 && lines[1] == "Other was kicked");
+	// Alone: a new squad's first member leads it, with no 0x18.
+	CHECK(s.world.joinSquad(me, 2));
+	CHECK(take(me, 0x18).empty() && s.world.squadLeader(2, 2) == me);
+}
+
 // A private squad (the squad manager's join 0x004c7290, the HUD's
 // category-2 lines 0x00756b60 and question kind 0): the leader's lock
 // (column 8, slot 0x20) is the round's; a player without the squad's bit
@@ -2965,6 +3330,7 @@ TEST(HudMenus_PrivateSquadAsksTheLeader)
 	s.squads.clickSquadList(me, s.row(1, 2), 8);
 	CHECK(s.world.squadPrivate(2, 1) && s.squads.locked(2, 1));
 	using Join = game::GameWorld::SquadJoin;
+	s.world.takeSquadMessages(me); // our own 2/0x16
 	CHECK(s.world.requestJoinSquad(asker, 1) == Join::Private && s.squadOf(asker) == 0);
 	auto toLeader = s.world.takeSquadMessages(me);
 	auto toAsker = s.world.takeSquadMessages(asker);
@@ -2987,7 +3353,8 @@ TEST(HudMenus_PrivateSquadAsksTheLeader)
 	s.world.setSquadInvite(asker, 1, true);
 	CHECK(s.world.squadInvites(asker) == (1u << 1));
 	CHECK(s.world.requestJoinSquad(asker, 1) == Join::Joined && s.squadOf(asker) == 1 && s.world.squadInvites(asker) == 0);
-	CHECK(s.world.takeSquadMessages(me).empty());
+	const auto joined = s.world.takeSquadMessages(me); // the join's 2/0x16 alone
+	CHECK(joined.size() == 1 && joined[0].id == 0x16 && joined[0].value == asker);
 	// Six: full (2/0xb to the player, the squad).
 	for (int i = 0; i < 4; ++i) {
 		const int member = s.world.addPlayer("M" + std::to_string(i), 2, true);
@@ -3079,6 +3446,57 @@ TEST(HudMenus_OrderMapIcons)
 	CHECK(menu::orderMapIcon(2, true) == "Ingame/Minimap/Icons/icon_UAV.tga");
 	CHECK(menu::orderMapIcon(10, false) == "Ingame/Commander/tools/orbit_strike.tga");
 	CHECK(menu::orderMapIcon(10, true).empty() && menu::orderMapIcon(-1, false).empty() && menu::orderMapIcon(11, false).empty());
+}
+
+TEST(HudMenus_SquadLeaderSpawnMarkerTextures)
+{
+	const menu::SquadSpawnMarkerStyle unselected = menu::squadSpawnMarkerStyle(false, true);
+	CHECK(unselected.label == "HUD_TEXT_MENU_SPAWN_PLAYER_SL");
+	CHECK(unselected.texture == "Ingame/Minimap/Icons/spawn_SquadUnSelected.dds");
+	const menu::SquadSpawnMarkerStyle selected = menu::squadSpawnMarkerStyle(true, true);
+	CHECK(selected.label == unselected.label && selected.texture == "Ingame/Minimap/Icons/spawn_SquadSelected.dds");
+	const menu::SquadSpawnMarkerStyle unavailable = menu::squadSpawnMarkerStyle(false, false);
+	CHECK(unavailable.label == unselected.label
+		&& unavailable.texture == "Ingame/Minimap/Icons/spawn_SquadUnSelectedInactive.dds");
+	const menu::SquadSpawnMarkerStyle selectedUnavailable = menu::squadSpawnMarkerStyle(true, false);
+	CHECK(selectedUnavailable.label == unselected.label
+		&& selectedUnavailable.texture == "Ingame/Minimap/Icons/spawn_SquadSelectedInactive.dds");
+}
+
+TEST(HudMenus_JoinedSpawnGroupMarkersUseNetworkedGroups)
+{
+	// The APC's carrying object can be out of scope; its received group remains
+	// visible at the group's networked position and keeps the compact id.
+	const std::vector<host::HudWorld::SpawnGroupInfo> groups {
+		{1, 2, -1, -40.0f, 12.0f, true},       // control-point group
+		{194, 2, 3, 25.0f, -8.0f, false},      // own squad, inactive, independent of seat
+		{192, 2, -1, 912.0f, 940.0f, false},   // out-of-scope APC, over 850 m away
+		{193, 1, -1, 0.0f, 0.0f, true},        // another team's group
+	};
+	const auto markers = main::joinedSpawnGroupMarkers(groups, 2, 3, 194);
+	CHECK(markers.size() == 3);
+	CHECK(markers[0].id == 1 && markers[0].x == -40.0f && markers[0].z == 12.0f);
+	CHECK(markers[0].active && !markers[0].selected && !markers[0].ownSquad);
+	CHECK(main::joinedSpawnGroupTexture(markers[0]) == "Ingame/Minimap/Icons/spawn_UnSelected.dds");
+	CHECK(markers[1].id == 192 && markers[1].x == 912.0f && markers[1].z == 940.0f);
+	CHECK(!markers[1].active && !markers[1].ownSquad);
+	CHECK(main::joinedSpawnGroupTexture(markers[1]) == "Ingame/Minimap/Icons/spawn_UnSelectedInactive.dds");
+	CHECK(markers[2].id == 194 && markers[2].selected && !markers[2].active && markers[2].ownSquad);
+	CHECK(main::joinedSpawnGroupTexture(markers[2]) == "Ingame/Minimap/Icons/spawn_SquadSelectedInactive.dds");
+	CHECK(main::joinedOwnSquadSpawnGroup(groups, 2, 3) == 194);
+	CHECK(main::joinedOwnSquadSpawnGroup(groups, 2, 0) == -1);
+	CHECK(main::joinedOwnSquadSpawnGroup(groups, 1, 3) == -1);
+
+	const std::vector<host::HudWorld::SpawnGroupInfo> overlap {
+		{194, 2, 3, 50.0f, 50.0f, false},
+		{192, 2, -1, 50.0f, 50.0f, true},
+	};
+	const auto overlappingMarkers = main::joinedSpawnGroupMarkers(overlap, 2, 3, 194);
+	CHECK(overlappingMarkers.size() == 2);
+	CHECK(overlappingMarkers[0].id == 192 && !overlappingMarkers[0].ownSquad);
+	CHECK(overlappingMarkers[1].id == 194 && overlappingMarkers[1].ownSquad);
+	CHECK(overlappingMarkers[0].x == overlappingMarkers[1].x
+		&& overlappingMarkers[0].z == overlappingMarkers[1].z);
 }
 
 // The flares / active defence meter (0x007be490): ready full with the
@@ -3245,6 +3663,30 @@ TEST(HudQuestions_NewCommanderRefusesPendingButKeepsTheOffer)
 	}
 	CHECK(questions.front() && questions.front()->kind == Q::CommanderOffer);
 	CHECK(!shown.empty() && shown.front() == "offer");
+}
+
+// Our own leaving (2/0x15, 0x00757f01..27): the commander order, invite and
+// join request questions are answered no, quietly, the leadership offer and
+// the commander's offer stay.
+TEST(HudQuestions_LeavingTheSquadRefusesPendingButKeepsTheOffers)
+{
+	using Q = menu::HudQuestions;
+	Q questions;
+	std::vector<std::tuple<Q::Kind, int, bool, bool>> answers;
+	questions.onAnswer = [&](const Q::Question& q, bool yes, bool quiet) { answers.emplace_back(q.kind, q.value, yes, quiet); };
+	questions.ask(Q::JoinRequest, 7, "join");
+	questions.ask(Q::Invite, 3, "invite");
+	questions.ask(Q::CommanderOrder, 1, "order");
+	questions.ask(Q::SquadLeader, 1, "leader");
+	questions.ask(Q::CommanderOffer, 2, "offer");
+	questions.leftSquad();
+	CHECK(answers.size() == 3);
+	if (answers.size() == 3) {
+		CHECK(answers[0] == std::make_tuple(Q::CommanderOrder, 1, false, true));
+		CHECK(answers[1] == std::make_tuple(Q::Invite, 3, false, true));
+		CHECK(answers[2] == std::make_tuple(Q::JoinRequest, 7, false, true));
+	}
+	CHECK(questions.front() != nullptr);
 }
 
 TEST(HudCommander_ApplicationAndResultFeedback)

@@ -422,7 +422,7 @@ struct PlayerOwnState {
 	// and the +0x1cc component's slot 0x90 shifted up one), +0x1fc slot
 	// 0x14 (0x005c1b20: the fire component's mode, slot 0xdc); a client
 	// hands them back to the firearm (0x00595d90 -> slot 0x68, 0x005c25b0);
-	// the rewrite's host sends 0 and its client reads its own. The rounds
+	// the rewrite's host sends the hand weapon's mode and zoom level. The rounds
 	// (+0x1e4, 11 bits of value + 1) and the magazines (+0x214, 10 bits of
 	// value + 1); with a heat-carrying firearm (PlayerOwnStateHints) its
 	// 0..6 (+0x22c) in 8 bits.

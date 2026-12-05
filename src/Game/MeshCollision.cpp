@@ -193,6 +193,7 @@ GameWorld::MeshActor GameWorld::actorOf(Body& body) const
 	a.file = body.meshFile;
 	a.materials = &body.meshMaterials;
 	a.state = body.meshState;
+	a.fixed = isCommanderUav(body.object);
 	return a;
 }
 
@@ -294,7 +295,7 @@ void GameWorld::collideBodies(float seconds)
 	for (size_t i = 0; i < m_bodies.size(); ++i) {
 		Body& body = m_bodies[i];
 		body.rootSolvedBeforeWheels = false;
-		if (!findDrone(body.object) && !isTitan(body.object) && !isRemoteTitan(body.object) && !body.fixed
+		if (!isCommanderUav(body.object) && !findDrone(body.object) && !isTitan(body.object) && !isRemoteTitan(body.object) && !body.fixed
 			&& m_objects.find(body.object) && !asleep(body)) {
 			collideMover(body, i, seconds);
 			if (m_objects.find(body.object)) {
@@ -474,7 +475,7 @@ bool GameWorld::collideCandidates(Body& mover, size_t index, MeshActor& m, Colli
 		if (j == index || findDrone(other.object) || !m_objects.find(other.object)) {
 			continue;
 		}
-		const bool moved = j < index && !asleep(other);
+		const bool moved = j < index && !asleep(other) && !isCommanderUav(other.object);
 		// Its parts in their pose now (partActors), each a candidate with
 		// a response of its own.
 		partActors(other, parts);
@@ -631,7 +632,7 @@ void GameWorld::partsMove(Body& mover, size_t index, float seconds)
 				}
 			};
 			physics::collidePartWithGround(mover.body, part.response, *m.points, m.rotation, m.position, m_ground, {},
-				touched);
+				touched, groundMaterial(materials));
 		}
 		if (!collideCandidates(mover, index, m, CollisionPass::Part, seconds)) {
 			return;
@@ -1147,11 +1148,7 @@ physics::MassShares GameWorld::addMeshContact(MeshActor& a, MeshActor& b, const 
 	}
 	const physics::MassShares shares =
 		physics::massShares(a.node, b.node, approach, a.particle || b.particle, a.fixed, b.fixed);
-	physics::ContactMaterial material;
-	if (m_materials) {
-		material.friction = m_materials->friction(materialA, materialB);
-		material.elasticity = (m_materials->elasticity(materialA) + m_materials->elasticity(materialB)) * 0.5f;
-	}
+	const physics::ContactMaterial material = contactMaterial(materialA, materialB);
 	if (shares.wakeA && a.body) {
 		wake(*a.body);
 	}
@@ -1328,6 +1325,53 @@ void GameWorld::addStaticPart(StaticPart part)
 		}
 	}
 	m_staticParts.push_back(std::move(part));
+}
+
+bool GameWorld::treeNear(const physics::Vec3& at, float radius) const
+{
+	const int x0 = static_cast<int>(std::floor((at.x - radius) / kStaticCell));
+	const int x1 = static_cast<int>(std::floor((at.x + radius) / kStaticCell));
+	const int z0 = static_cast<int>(std::floor((at.z - radius) / kStaticCell));
+	const int z1 = static_cast<int>(std::floor((at.z + radius) / kStaticCell));
+	for (int x = x0; x <= x1; ++x) {
+		for (int z = z0; z <= z1; ++z) {
+			const auto cell = m_staticGrid.find(gridKey(x, z));
+			if (cell == m_staticGrid.end()) {
+				continue;
+			}
+			for (const uint32_t i : cell->second) {
+				const StaticPart& part = m_staticParts[i];
+				if (part.removed || !part.shape || (!part.shape->trunkFromTypeFour && part.trunkRadius <= 0)) {
+					continue;
+				}
+				const float dx = part.position.x - at.x, dz = part.position.z - at.z, r = radius + part.trunkRadius;
+				if (dx * dx + dz * dz < r * r) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+bool GameWorld::staticOver(const physics::Vec3& at) const
+{
+	const auto cell = m_staticGrid.find(gridKey(static_cast<int>(std::floor(at.x / kStaticCell)), static_cast<int>(std::floor(at.z / kStaticCell))));
+	if (cell == m_staticGrid.end()) {
+		return false;
+	}
+	const physics::Vec3 from {at.x, at.y + 300, at.z}, to {at.x, at.y + 0.5f, at.z};
+	for (const uint32_t i : cell->second) {
+		const StaticPart& part = m_staticParts[i];
+		if (part.removed || !part.shape || !part.shape->mesh) {
+			continue;
+		}
+		physics::CollisionWorld::Hit hit {};
+		if (part.shape->mesh->raycastShared(part.rotation.untransform(from - part.position), part.rotation.untransform(to - part.position), hit)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 // A collision mesh's vehicle LOD in its object's space, shared by the
@@ -1532,6 +1576,27 @@ void GameWorld::stickBody(uint32_t self, uint32_t other, const Vec3& normal, con
 	object->setPosition({r.position.x, r.position.y, r.position.z});
 	const Vec3 turn = r.rotation.yawPitchRoll();
 	object->setRotation({turn.x, turn.y, turn.z});
+}
+
+physics::ContactMaterial GameWorld::contactMaterial(uint32_t first, uint32_t second) const
+{
+	physics::ContactMaterial material;
+	if (m_materials) {
+		material.friction = m_materials->friction(first, second);
+		material.elasticity = (m_materials->elasticity(first) + m_materials->elasticity(second)) * 0.5f;
+	}
+	return material;
+}
+
+physics::GroundMaterial GameWorld::groundMaterial(const std::vector<uint32_t>& pointMaterials) const
+{
+	if (!m_materials) {
+		return {};
+	}
+	return [this, &pointMaterials](size_t index, const physics::Vec3& point) {
+		const uint32_t own = index < pointMaterials.size() ? pointMaterials[index] : 0;
+		return contactMaterial(own, m_ground.material ? m_ground.material(point.x, point.z) : 0);
+	};
 }
 
 // 0x005a3db0: the ground (or nothing) hurting `victim`: the material
@@ -1777,7 +1842,7 @@ void GameWorld::playContactEffects(Body& body)
 			const Vec3 right = normalised(physics::cross(e.direction, up));
 			frame.rows = {right, up, physics::cross(right, up)};
 		}
-		m_effects.spawn(name, e.point, frame);
+		m_effects.spawn(name, e.point, frame, effects::EffectManager::View::Any, &e.normal);
 	};
 	if (!m_materials) {
 		return;

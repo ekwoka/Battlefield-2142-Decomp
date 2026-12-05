@@ -549,6 +549,7 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			if (playing && wanted != pointer) {
 				pointer = wanted;
 			}
+			const bool relativePointer = playing && pointer && options.relativePointer && options.relativePointer();
 			SDL_Event event;
 			int windowWidth = 1, windowHeight = 1;
 			SDL_GetWindowSize(window, &windowWidth, &windowHeight);
@@ -661,20 +662,27 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				} else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE) {
 					running = false;
 				} else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT && pointer
-					&& options.onClick) {
+					&& !relativePointer && options.onClick) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
 					options.onClick(hudX(event.button.x, static_cast<float>(w)), event.button.y * 600.0f / static_cast<float>(h));
 				} else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT && pointer
-					&& options.onRelease) {
+					&& !relativePointer && options.onRelease) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
 					options.onRelease(hudX(event.button.x, static_cast<float>(w)), event.button.y * 600.0f / static_cast<float>(h));
 				} else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_RIGHT && pointer
-					&& options.onRightClick) {
+					&& !relativePointer && options.onRightClick) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
 					options.onRightClick(hudX(event.button.x, static_cast<float>(w)), event.button.y * 600.0f / static_cast<float>(h));
+				} else if (event.type == SDL_EVENT_MOUSE_MOTION && relativePointer && options.onPointerDelta
+					&& SDL_GetWindowRelativeMouseMode(window)) {
+					if (discardFirstRelativeMotion) {
+						discardFirstRelativeMotion = false;
+						continue;
+					}
+					options.onPointerDelta(event.motion.xrel, event.motion.yrel);
 				} else if (event.type == SDL_EVENT_MOUSE_MOTION && playing && pointer && options.onPointerMove) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
@@ -702,7 +710,7 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			// relative mode only when gameplay's desired state changes; SDL may have
 			// deferred the grab during a focus click, so retry once on focus gain.
 			const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
-			const bool capture = gameplayMouseCaptureWanted(playing, pointer, menuUp, focused);
+			const bool capture = gameplayMouseCaptureWanted(playing, pointer && !relativePointer, menuUp, focused);
 			const char* pointerWhy = options.pointerReason ? options.pointerReason() : nullptr;
 			const bool confine = gameplayPointerConfined(playing, pointer, menuUp, focused, pointerWhy);
 			if (capture != captureWantedBefore) {
@@ -865,6 +873,11 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				input.sayAll = c.pressed(map, "c_GISayAll", down);
 				input.sayTeam = c.pressed(map, "c_GISayTeam", down);
 				input.saySquad = c.pressed(map, "c_GISaySquad", down);
+				input.toggleConsole = c.pressed(map, "c_GIToggleConsole", down);
+				input.up = c.pressed(map, "c_GIUp", down);
+				input.down = c.pressed(map, "c_GIDown", down);
+				input.pageUp = c.pressed(map, "c_GIPageUp", down);
+				input.pageDown = c.pressed(map, "c_GIPageDown", down);
 				input.radioComm = c.pressed(map, "c_GIRadioComm", down);
 				input.tacticalComm = c.pressed(map, "c_GITacticalComm", down);
 				input.mapSize = c.pressed(map, "c_GIMapSize", down);
@@ -873,6 +886,7 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				input.deployment = c.pressed(map, "c_GIEnter", down);
 				input.yes = c.pressed(map, "c_GIYes", down);
 				input.no = c.pressed(map, "c_GINo", down);
+				input.autoAccept = c.pressed(map, "c_GIAutoAccept", down);
 				for (int item = 0; item < 9; ++item) {
 					if (c.pressed(map, "c_PIWeaponSelect" + std::to_string(item + 1), down)) {
 						input.item = item + 1;
@@ -1058,7 +1072,9 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			bool acquired = false;
 			{
 				Stats::Scope timed(Stats::Acquire);
+				const uint64_t waitStart = Stats::now();
 				acquired = SDL_WaitAndAcquireGPUSwapchainTexture(commands, window, &swapchain, &width, &height) && swapchain;
+				stats.lastAcquireNs = Stats::now() - waitStart;
 			}
 			if (!acquired) {
 				SDL_SubmitGPUCommandBuffer(commands);
@@ -1532,10 +1548,14 @@ void runKeyScript(const std::string& script, const ViewerOptions& viewer, const 
 	const auto setControl = [](ViewerOptions::PlayerInput& in, const std::string& c) {
 		static const std::pair<const char*, bool ViewerOptions::PlayerInput::*> kFlags[] = {
 			{"c_GISayAll", &ViewerOptions::PlayerInput::sayAll}, {"c_GISayTeam", &ViewerOptions::PlayerInput::sayTeam},
-			{"c_GISaySquad", &ViewerOptions::PlayerInput::saySquad}, {"c_GIRadioComm", &ViewerOptions::PlayerInput::radioComm},
+			{"c_GISaySquad", &ViewerOptions::PlayerInput::saySquad},
+			{"c_GIToggleConsole", &ViewerOptions::PlayerInput::toggleConsole}, {"c_GIUp", &ViewerOptions::PlayerInput::up},
+			{"c_GIDown", &ViewerOptions::PlayerInput::down}, {"c_GIPageUp", &ViewerOptions::PlayerInput::pageUp},
+			{"c_GIPageDown", &ViewerOptions::PlayerInput::pageDown}, {"c_GIRadioComm", &ViewerOptions::PlayerInput::radioComm},
 			{"c_GITacticalComm", &ViewerOptions::PlayerInput::tacticalComm}, {"c_GIMapSize", &ViewerOptions::PlayerInput::mapSize},
 			{"c_GIMapZoom", &ViewerOptions::PlayerInput::mapZoom}, {"c_GI3dMap", &ViewerOptions::PlayerInput::map3d},
 			{"c_GIYes", &ViewerOptions::PlayerInput::yes}, {"c_GINo", &ViewerOptions::PlayerInput::no},
+			{"c_GIAutoAccept", &ViewerOptions::PlayerInput::autoAccept},
 			{"c_GIShowScoreboard", &ViewerOptions::PlayerInput::scoreboard},
 			{"c_GILeader", &ViewerOptions::PlayerInput::commanderScreen},
 			{"c_GIVoipPushToTalk", &ViewerOptions::PlayerInput::voipPushToTalk},

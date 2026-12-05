@@ -86,8 +86,18 @@ public:
 		bool prone = false;
 	};
 	// A move just sent (GameClient::onMoveSent): one tick of it. Returns the
-	// soldier's state from before the step.
-	Feel step(const net::PlayerMove& move);
+	// soldier's state from before the step. `kickPitch` (degrees, up
+	// positive) and `kickTurn` (degrees, as the mouse's turn) are our
+	// firearm's recoil that tick (GameWorld::takeOwnKickPitch, takeOwnKickTurn):
+	// 0x0058a6d0 adds 0x005861a0's kick to +0x270 and 0x00586140's to the
+	// turn (+0x278's twist, or the body's yaw) on whichever machine steps
+	// the soldier, the server's and the client's replay (0x004b5000) alike,
+	// so the moves the server hasn't answered carry it and a record's angles
+	// already hold the server's own for the moves it took.
+	Feel step(const net::PlayerMove& move, float kickPitch = 0, float kickTurn = 0);
+	// The weapon's zoom for the moves to come (the zoomed speed and no
+	// sprint), as the server's soldier takes it (HostedGame::stepZoom).
+	void setZoomed(bool zoomed, float lookScale) { m_control.setZoomed(zoomed, lookScale); }
 	// A control-object record: the server's state after move `lastMove`.
 	void reconcile(int32_t lastMove, const net::NetworkableState& state, const net::Vec3f& feet);
 
@@ -140,8 +150,9 @@ private:
 		physics::SoldierBody body;
 		float battery = -1;
 		bool stepped = false; // a predicted state (moves sent before the soldier carry only their input)
+		float kickPitch = 0, kickTurn = 0; // our recoil on the move's tick (step), stepped again with it
 	};
-	void tick(const net::PlayerMove& move);
+	void tick(const net::PlayerMove& move, float kickPitch, float kickTurn);
 	void apply(const net::NetworkableState& state, const net::Vec3f& feet);
 
 	const game::GameWorld& m_round;

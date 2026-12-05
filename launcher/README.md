@@ -83,8 +83,12 @@ and the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unkno
 
   A "Level view" kept by an older launcher becomes "Play the map". Stop ends
   whichever build or run is going.
-- **Command.** The full command line, as run from the repository root, is shown
-  at the bottom; "Copy" puts it on the clipboard.
+- **Environment variables.** `NAME=value` words, quoted like the extra
+  arguments (`NAME='a b'`), are set for Run (not Build), over the launcher's own
+  environment; a `PATH` given here replaces the launcher's. Words without a name
+  and `=` are left out; values are taken as typed, with no `$VAR` expansion.
+- **Command.** The full command line, with the environment variables, as run from
+  the repository root, is shown at the bottom; "Copy" puts it on the clipboard.
 - **Saving.** Your choices are kept between launches, in the window's local
   storage.
 

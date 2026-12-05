@@ -1296,14 +1296,14 @@ bool BotManager::titanPodGoal(Bot& bot, const GameWorld::PlayerInfo& self, physi
 	return true;
 }
 
-// A pod's thrusters against the way still to go to `spot`, less the way it drifts.
+// A pod's thrusters against the way still to go to `spot`, less the way it drifts before it is down (podLead).
 void BotManager::steerPod(const GameWorld::PlayerInfo& self, const physics::Vec3& spot, SoldierInput& input) const
 {
 	const world::Object* pod = m_world.objects().find(self.vehicle);
 	if (!pod) {
 		return;
 	}
-	const physics::Vec3 want = spot - self.position - self.velocity * 1.5f;
+	const physics::Vec3 want = spot - self.position - self.velocity * m_world.podLead(self.id, spot);
 	const float yaw = pod->rotation().x * 0.017453292f;
 	input.throttle = std::clamp((want.x * std::sin(yaw) + want.z * std::cos(yaw)) / 8, -1.0f, 1.0f);
 	input.strafe = std::clamp((want.x * std::cos(yaw) - want.z * std::sin(yaw)) / 8, -1.0f, 1.0f);
@@ -1320,57 +1320,208 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 	if (!m_settings.titanPlay()) {
 		return false;
 	}
+	// In its Titan's array seat (the array turns from where it points now: chosen on the way, it may point
+	// elsewhere by then), the place chosen on the way looked at again once, and chosen again unless the
+	// array turns to it or the pod steers back to it (podArrayMiss).
+	const bool seated = self.vehicle != 0 && m_world.isTitan(self.vehicle);
 	if (m_time - bot.podLandingAt < 20) { // chosen on the way to the array; kept for the aim and the ride
-		spot = bot.podLanding;
-		return true;
+		if (!seated || bot.podLandingSeated == bot.podLandingAt || m_world.podArrayMiss(self.id, bot.podLanding) <= 10) {
+			bot.podLandingSeated = seated ? bot.podLandingAt : bot.podLandingSeated;
+			spot = bot.podLanding;
+			return true;
+		}
+	}
+	if (m_time - bot.podLandingFailedAt < 1) {
+		return false;
 	}
 	// From the launcher (a seated soldier's position is his Titan's, tens of metres off).
-	const physics::Vec3 origin = launcher ? *launcher : self.position;
-	const GameWorld::ControlPointInfo* goal = nullptr;
+	physics::Vec3 origin = launcher ? *launcher : self.position;
+	float water = -kInfinity;
+	m_world.waterLevel(water);
+	// The pod's steered reach from its array down to a goal's height (its launcher's speed and
+	// angle, the pod's drag and thrust: GameWorld::podArrayReach, a little short of what a pod
+	// flies), measured from the array's pivot. Without an array (a transport's pods): 110 m,
+	// Wake's, within 250.
+	physics::Vec3 pivot;
+	const auto reachTo = [&](const physics::Vec3& at) { return m_world.podArrayReach(self.id, at.y, true, &pivot); };
+	// The control point the bot was sent to (its strategy's area or a commander's order) when
+	// a pod gets there and the Titan isn't over it; else the nearest one the team doesn't
+	// hold. A formation slot or a script's goal is no objective (a squad's slot can be by
+	// the other Titan's beach).
 	const std::vector<GameWorld::ControlPointInfo> points = m_world.controlPointList();
-	float best = kInfinity;
+	physics::Vec3 goal;
+	float reach = 0;
+	bool ordered = false;
+	for (const GameWorld::ControlPointInfo& p : points) {
+		if (bot.hasGoal && p.id == bot.goalControlPoint && horizontal(p.position - origin) > 60) {
+			reach = reachTo(p.position);
+			ordered = reach > 0 && horizontal(p.position - pivot) <= reach;
+			goal = ordered ? p.position : goal;
+		}
+	}
+	float best = ordered ? 0 : kInfinity;
 	for (const GameWorld::ControlPointInfo& p : points) {
 		const float d = horizontal(p.position - origin) + (p.team == self.team || !p.capturable ? 1e5f : 0.0f);
 		if (d < best) {
 			best = d;
-			goal = &p;
+			goal = p.position;
 		}
 	}
-	if (!goal) {
+	if (best >= kInfinity) {
 		return false;
 	}
-	float water = -kInfinity;
-	m_world.waterLevel(water);
-	// A pod left to fall carries about 77 m from Wake's Titans; steered, further. Past
-	// that reach: the nearest dry place, whatever the objective, as close as it gets.
-	constexpr float kReach = 110;
+	if (!ordered) {
+		reach = reachTo(goal);
+	}
+	// Past the reach: the nearest dry place, whatever the objective, as close as it gets.
+	// shortcut: the flight model falls 7-11 % short of a steered pod (Wake 225 m of 242,
+	// Suez 284 of 315-320), so that last resort looks 15 % further; refit if the pods change.
+	float search = reach * 1.15f;
+	const bool arrayed = reach > 0;
+	if (arrayed) {
+		origin = pivot;
+	} else {
+		reach = 110;
+		search = 250;
+	}
 	// Dry ground on the infantry mesh (within 2 m of it: not a slope or ledge beside it), there and
 	// 10 m all round: a pod comes down within a few metres of where it was steered.
 	const auto standable = [&](float x, float z) {
 		const float y = m_world.terrainHeight(x, z);
 		return y >= water + 1 && (!m_navMesh || m_navMesh->findPolygon(ai::Vec3 {x, y, z}, 2.0f) >= 0);
 	};
+	// A place's look round, taken only for one nearer than the best yet (its sight rays are the search's cost).
+	const auto clear = [&](const physics::Vec3& p) {
+		// Nothing on it or 10 m round from above (the ray down meets a top's
+		// front faces; and the vehicle LOD the pod collides with, which the
+		// sight rays' projectile LOD can leave out: a frame by a Molokai silo): the
+		// terrain's mesh runs on under what stands there (a silo's frame, a
+		// roof), which would take the pod. No tree within 3 m either: a palm's
+		// crown holds a pod up, and no sight ray meets it.
+		const auto open = [&](float dx, float dz) {
+			const physics::Vec3 q {p.x + dx, m_world.terrainHeight(p.x + dx, p.z + dz), p.z + dz};
+			return m_world.lineOfSight(q + physics::Vec3 {0, 300, 0}, q + physics::Vec3 {0, 0.5f, 0}, self.vehicle)
+				&& !m_world.staticOver(q);
+		};
+		// The way there clear of the ground: a pod's arc runs over the line from its launcher down to the
+		// spot, and a hill rising over that line from half way to 90 % takes it (Molokai's ridge, 70 m
+		// short of a silo). A low launcher's line runs just over a flat beach (Wake's Titan, 30 m up).
+		const auto overGround = [&] {
+			for (int i = 10; i <= 18; ++i) {
+				const physics::Vec3 q = origin + (p - origin) * (0.05f * static_cast<float>(i));
+				if (m_world.terrainHeight(q.x, q.z) > q.y) {
+					return false;
+				}
+			}
+			return true;
+		};
+		// Nor a structure's edge within the 3 m a pod comes down off its spot (a ray down each way round).
+		const auto clearRound = [&] {
+			for (int k = 0; k < 8; ++k) {
+				const float a = 0.785398f * static_cast<float>(k), x = p.x + 3 * std::sin(a), z = p.z + 3 * std::cos(a);
+				if (m_world.staticOver({x, m_world.terrainHeight(x, z), z})) {
+					return false;
+				}
+			}
+			return true;
+		};
+		// Nor one on the way in, 4 and 8 m back towards the launcher: a pod comes down short of its spot along it
+		// (array pods 3.5-8.4 m; a transport's riders 7 m, onto the frame by a Molokai silo).
+		const auto shortClear = [&] {
+			const float r = horizontal(p - origin);
+			for (const float back : {4.0f, 8.0f}) {
+				const float x = p.x + (origin.x - p.x) * back / r, z = p.z + (origin.z - p.z) * back / r;
+				if (m_world.staticOver({x, m_world.terrainHeight(x, z), z})) {
+					return false;
+				}
+			}
+			return true;
+		};
+		return open(0, 0) && open(10, 0) && open(-10, 0) && open(0, 10) && open(0, -10) && !m_world.treeNear(p, 3) && clearRound()
+			&& shortClear() && overGround();
+	};
+	// The headings its array turns to, the shortest way round from where it points now (podArrayArc): a
+	// place past them is flown after.
+	float arcNow = 0, arcLo = -180, arcHi = 180;
+	const bool arc = arrayed && m_world.podArrayArc(self.id, arcNow, arcLo, arcHi);
+	const auto turnsTo = [&](const physics::Vec3& p) {
+		const float off = std::remainder(std::atan2(p.x - origin.x, p.z - origin.z) * 57.29578f - arcNow, 360.0f);
+		return off >= arcLo && off <= arcHi;
+	};
 	best = kInfinity;
-	for (float r = 30; r <= 250; r += 10) {
-		for (int k = 0; k < 72; ++k) {
-			physics::Vec3 p = origin + physics::Vec3 {std::sin(k * 0.08726646f), 0, std::cos(k * 0.08726646f)} * r;
+	std::vector<std::pair<float, physics::Vec3>> past; // those past where the array turns, flown after
+	// A 5 m grid fixed to the world (the places don't move with the launcher: a beach a few
+	// metres wide is found from either array), 30 m out to the search's reach.
+	for (float x = std::floor((origin.x - search) / 5) * 5; x <= origin.x + search; x += 5) {
+		for (float z = std::floor((origin.z - search) / 5) * 5; z <= origin.z + search; z += 5) {
+			physics::Vec3 p {x, 0, z};
+			const float r = horizontal(p - origin);
+			if (r < 30 || r > search) {
+				continue;
+			}
 			p.y = m_world.terrainHeight(p.x, p.z);
 			if (!standable(p.x, p.z) || !standable(p.x + 10, p.z) || !standable(p.x - 10, p.z) || !standable(p.x, p.z + 10)
 				|| !standable(p.x, p.z - 10)) {
 				continue;
 			}
-			const float d = r <= kReach ? horizontal(p - goal->position) : 1e5f + r;
-			if (d < best) {
+			// A pod falling short (the flight model's 7-11 %) on dry ground rather than a shore with the sea
+			// before it, where there is any in reach (Wake's Titan stands off the coast: every way in crosses it).
+			const physics::Vec3 shortOf = origin + (p - origin) * 0.9f;
+			const float d = (r <= reach ? horizontal(p - goal) : 1e5f + r) + (m_world.terrainHeight(shortOf.x, shortOf.z) < water + 1 ? 5e4f : 0.0f);
+			if (d >= best) {
+				continue;
+			}
+			if (arc && !turnsTo(p)) {
+				past.emplace_back(d, p);
+			} else if (clear(p)) {
 				best = d;
 				spot = p;
 			}
 		}
 	}
+	// And where the array turns to: it fires where it stops turning, and the pod is steered back from there.
+	// A spot past that, nearer than the best it turns to, flown (podArrayMiss) nearest first: taken when the
+	// limit puts the pod no more than 10 m further off than one fired straight at it. Measured: Wake's array
+	// 41 degrees short, 95 m out, +0.8 m; Suez's 13 degrees, 277 m, -0.3; Molokai's 19 degrees, 269 m, -0.1,
+	// and 51.7 degrees, 200 m, +4.0; 62 degrees, 272 m, +80 (it came down 63 m off). With none it turns to,
+	// the nearest regardless, as before (with no spot at all the array fires unaimed).
+	std::sort(past.begin(), past.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+	float nearest = kInfinity;
+	physics::Vec3 regardless;
+	int flown = 0;
+	for (const auto& [d, p] : past) {
+		if (d >= best) {
+			break;
+		}
+		if (!clear(p)) {
+			continue;
+		}
+		if (nearest >= kInfinity) {
+			nearest = d;
+			regardless = p;
+		}
+		// shortcut: no more than 8 flown (two flights each; a round's first tick has every bot choosing),
+		// then the best it turns to; raise it if a level's good ground lies further past an array's turn.
+		if (++flown > 8) {
+			break;
+		}
+		if (m_world.podArrayMiss(self.id, p) <= 10) {
+			best = d;
+			spot = p;
+			break;
+		}
+	}
+	if (best >= kInfinity && nearest < kInfinity) {
+		best = nearest;
+		spot = regardless;
+	}
 	if (best >= kInfinity) {
+		bot.podLandingFailedAt = m_time;
 		return false;
 	}
 	bot.podLanding = spot;
 	bot.podLandingAt = m_time;
+	bot.podLandingSeated = seated ? m_time : bot.podLandingSeated;
 	return true;
 }
 
@@ -1457,17 +1608,21 @@ bool BotManager::titanPod(Bot& bot, const GameWorld::PlayerInfo& self, SoldierIn
 		// (The crossing: each team at its own height, the two transports fly the same line.)
 		bot.titanFlyTo = spot + physics::Vec3 {0, bot.titanFlyDown ? 1.5f : d > 150 ? 25.0f + 30 * self.team : 45.0f, 0};
 		if (home && aboard(*home, self.position) && !bot.heli.airborne) {
+			const std::vector<uint32_t> spawns = m_world.spawnVehicles(self.team);
+			const bool mobile = std::find(spawns.begin(), spawns.end(), self.vehicle) != spawns.end();
 			if (bot.titanWaitFor != self.vehicle) {
 				bot.titanWaitFor = self.vehicle;
-				bot.titanWaitUntil = m_time + 6 + 12 * random();
+				bot.titanWaitUntil = m_time + (mobile ? 8 : 6 + 12 * random());
 			}
 			const std::vector<int> riders = m_world.vehicleOccupants(self.vehicle);
 			const auto free = std::count_if(riders.begin(), riders.end(), [](int r) { return r < 0; });
+			const bool rider = std::count_if(riders.begin(), riders.end(), [](int r) { return r >= 0; }) > 1;
 			bool coming = false;
 			for (const GameWorld::PlayerInfo& p : m_players) {
 				coming = coming || (p.id != self.id && p.team == self.team && p.alive && !p.vehicle && aboard(*home, p.position) && titanRole(p) == 1);
 			}
-			if (m_time < bot.titanWaitUntil && coming && free > 2) {
+			// A mobile spawn point holds 3 s once a rider is in, else 8 s: the rest can spawn into it on the way.
+			if (m_time < bot.titanWaitUntil - (mobile && rider ? 5 : 0) && coming && free > 2) {
 				bot.titanFlyMode = 1;
 			}
 		}
@@ -1609,9 +1764,11 @@ bool BotManager::titanCrew(Bot& bot, const GameWorld::PlayerInfo& self, SoldierI
 
 // A transport of its own Titan's deck while the enemy's shield is up (with
 // it down, titanPod's boarding run): its pilot waits 6..18 s on the deck for
-// riders (20 s more while one is still walking), then flies to a silo the
-// team doesn't hold. Riders leave by pod over the silo, or if the pilot is
-// lost. Gunners stay aboard and use ordinary combat AI; after the drop the
+// riders (20 s more while one is still walking; a mobile spawn point 3 s
+// once a rider is in, else 8 s), then flies to a silo the team doesn't
+// hold. Riders leave by pod over the silo, or if the pilot is lost; new
+// ones past the drop have it fly to a silo again. Cruise heights are the aircraft's own
+// (titanLayer). Gunners stay aboard and use ordinary combat AI; after the drop the
 // pilot supports a silo for 20 s, then repositions to another.
 bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& input, float seconds)
 {
@@ -1670,6 +1827,7 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 			if (bot.titanWaitFor != self.vehicle) {
 				bot.titanWaitFor = self.vehicle;
 				bot.titanWaitUntil = m_time + 20;
+				bot.titanLayerJitter = 5 * random();
 			}
 			bool coming = m_time < bot.titanWaitUntil - 17;
 			for (const auto& [id, other] : m_bots) {
@@ -1713,7 +1871,7 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 			}
 		}
 		bot.behaviour = "TitanTakeoff";
-		bot.titanFlyTo = {to.x, std::max(m_world.terrainHeight(to.x, to.z) + 70, m_world.titanToWorld(home->object, {0, 40, 0}).y), to.z};
+		bot.titanFlyTo = {to.x, std::max(m_world.terrainHeight(to.x, to.z) + 70, m_world.titanToWorld(home->object, {0, 40, 0}).y) + titanLayer(bot, self), to.z};
 		bot.titanFlyMode = 4;
 		return fly(bot, self, input, seconds);
 	}
@@ -1734,9 +1892,9 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 		if (pilot) {
 			const auto found = m_bots.find(pilotId);
 			const bool active = found != m_bots.end()
-				&& ((found->second.titanSortieVehicle == self.vehicle && found->second.titanSortie < 2)
+				&& ((found->second.titanSortieVehicle == self.vehicle && found->second.titanSortie < 3)
 					|| (found->second.titanSortieVehicle != self.vehicle && overDeck()));
-			bot.titanSortieRider = active ? self.vehicle : 0;
+			bot.titanSortieRider = active ? self.vehicle : 0; // (seated through the support leg: titanSortie 2 takes new riders back to a silo)
 		}
 		if (bot.titanSortieRider != self.vehicle) {
 			return false;
@@ -1758,6 +1916,13 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 		}
 		bot.behaviour = "TitanSortie";
 		input.use = over && std::fmod(m_time, 1.0f) < 0.1f;
+		if (input.use) {
+			// The pod it leaves in is steered to walkable ground, as one from the
+			// Titan's array (podLanding): dropped straight down over the silo it
+			// can come down on a roof (Molokai's command centre).
+			physics::Vec3 spot;
+			podLanding(bot, self, spot);
+		}
 		return true;
 	}
 	bot.titanSortieRider = 0;
@@ -1765,6 +1930,8 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 	for (size_t seat = 1; seat < occupants.size(); ++seat) {
 		riders += occupants[seat] >= 0 && !gunnerSeat(seat);
 	}
+	const std::vector<uint32_t> spawns = m_world.spawnVehicles(self.team);
+	const bool mobile = std::find(spawns.begin(), spawns.end(), self.vehicle) != spawns.end();
 	if (bot.titanSortieVehicle != self.vehicle) {
 		bot.titanSortieVehicle = self.vehicle;
 		bot.titanSortie = overDeck() ? 0 : 3;
@@ -1772,7 +1939,7 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 			return false;
 		}
 		bot.titanWaitFor = self.vehicle;
-		bot.titanWaitUntil = m_time + 6 + 12 * random();
+		bot.titanWaitUntil = m_time + (mobile ? 8 : 6 + 12 * random());
 	}
 	if (bot.titanSortie == 3) {
 		return false;
@@ -1804,7 +1971,8 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 			coming = coming || (mate && mate->team == self.team && mate->alive && !mate->vehicle);
 		}
 		const int free = static_cast<int>(std::count(occupants.begin(), occupants.end(), -1)) + static_cast<int>(seats.size() - std::min(seats.size(), occupants.size()));
-		const bool go = free == 0 || m_time >= bot.titanWaitUntil + (coming ? 20 : 0);
+		// A mobile spawn point goes 3 s after a rider is in, else at 8 s (the rest can spawn into it on the way, titanSortieSpawn).
+		const bool go = free == 0 || (mobile ? m_time >= bot.titanWaitUntil - (riders > 0 ? 5 : 0) : m_time >= bot.titanWaitUntil + (coming ? 20 : 0));
 		const GameWorld::SiloInfo* silo = go ? nearestSilo() : nullptr;
 		if (!silo) {
 			if (onDeck && !go) {
@@ -1816,7 +1984,17 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 			bot.titanSortie = 1;
 			bot.titanSortieSilo = silo->controlPoint;
 			bot.titanSortieUntil = 0;
+			bot.titanLayerJitter = 5 * random();
 		}
+	}
+	// Riders more than were left at the drop (spawned in on the way, titanSortieSpawn): to a silo again.
+	bot.titanDropRiders = std::min(bot.titanDropRiders, riders);
+	const GameWorld::SiloInfo* again = bot.titanSortie == 2 && riders > bot.titanDropRiders ? nearestSilo() : nullptr;
+	if (again) {
+		bot.titanSortie = 1;
+		bot.titanSortieSilo = again->controlPoint;
+		bot.titanSortieUntil = 0;
+		bot.titanLayerJitter = 5 * random();
 	}
 	if (bot.titanSortie == 1) {
 		const GameWorld::SiloInfo* silo = siloOf(bot.titanSortieSilo);
@@ -1834,12 +2012,14 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 			if (bot.titanSortieUntil > 0 && (riders == 0 || m_time > bot.titanSortieUntil)) {
 				bot.titanSortie = 2;
 				bot.titanFlyDown = false;
+				bot.titanDropRiders = riders;
 			} else {
 				// Over the Titan until clear of it: below its deck the pilot
 				// only presses down onto it.
-				const float clear = horizontal(self.position - home->position) < 200 ? m_world.titanToWorld(home->object, {0, 40, 0}).y : 0.0f;
+				const float layer = titanLayer(bot, self);
+				const float clear = horizontal(self.position - home->position) < 200 ? m_world.titanToWorld(home->object, {0, 40, 0}).y + layer : 0.0f;
 				bot.titanFlyTo = {silo->position.x,
-					std::max(clear, m_world.terrainHeight(silo->position.x, silo->position.z) + (d > 150 ? 70.0f : 30.0f)), silo->position.z};
+					std::max(clear, m_world.terrainHeight(silo->position.x, silo->position.z) + (d > 150 ? 70.0f + layer : 30.0f)), silo->position.z};
 				bot.titanFlyMode = 4;
 			}
 		}
@@ -1878,14 +2058,16 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 			bot.titanSupportSilo = support->controlPoint;
 			bot.titanSupportUntil = 0;
 			++bot.titanSupportStep;
+			bot.titanLayerJitter = 5 * random();
 		}
 		// Within the side guns' 220 m reach, with separate support stations.
 		const float angle = (self.id % 8 + bot.titanSupportStep) * 0.78539816f;
 		physics::Vec3 station = support->position + physics::Vec3 {150 * std::sin(angle), 0, 150 * std::cos(angle)};
+		const float layer = titanLayer(bot, self);
 		const float clear = horizontal(self.position - home->position) < 200
-			? m_world.titanToWorld(home->object, {0, 40, 0}).y : 0;
+			? m_world.titanToWorld(home->object, {0, 40, 0}).y + layer : 0;
 		station.y = std::max({clear, m_world.terrainHeight(station.x, station.z) + 30,
-			m_world.terrainHeight(support->position.x, support->position.z) + 60 + 10 * self.team});
+			m_world.terrainHeight(support->position.x, support->position.z) + 60 + layer});
 		if (bot.titanSupportUntil <= 0 && horizontal(station - self.position) < 40) {
 			bot.titanSupportUntil = m_time + 20;
 		}
@@ -2017,7 +2199,9 @@ bool BotManager::titanWantsEngineer(int team)
 // spawn vehicle of the team within 200 m of the enemy's Titan (a transport
 // parked on its deck, an APC beside it), else on its own Titan while the
 // transport there has room; any other while enemies are aboard its Titan
-// and it has fewer than two on foot there for each; enhanced.botTitanRepair:
+// and it has fewer than two on foot there for each; with the enemy's shield
+// up, a boarder or one of the rest in a deck sortie's transport
+// (titanSortieSpawn); enhanced.botTitanRepair:
 // one with the repair tool (chooseRespawn gave it the kit) aboard while its
 // Titan wants an engineer (titanWantsEngineer). False: the SAI's choice
 // stands.
@@ -2055,12 +2239,12 @@ bool BotManager::titanRespawn(const GameWorld::PlayerInfo& self)
 			}
 		}
 		if (!boarders || defenders >= 2 * boarders) {
-			return false;
+			return enemy->shield && titanSortieSpawn(self);
 		}
 	}
 	if (role == 1) {
 		if (enemy->shield) {
-			return false;
+			return titanSortieSpawn(self);
 		}
 		for (uint32_t vehicle : m_world.spawnVehicles(self.team)) {
 			for (const GameWorld::VehicleInfo& v : m_vehicles) {
@@ -2076,6 +2260,51 @@ bool BotManager::titanRespawn(const GameWorld::PlayerInfo& self)
 	}
 	m_world.setSpawnTitan(self.id, own->object);
 	return true;
+}
+
+// enhanced.botTitan (not retail): with the enemy's shield up, a bot not
+// defending spawns into a transport of its team's deck sortie with a seat
+// free (a mobile spawn point), as a player would: on the deck, on its way
+// to a silo, or past the drop (titanSortie takes it to a silo again).
+// False: none.
+bool BotManager::titanSortieSpawn(const GameWorld::PlayerInfo& self)
+{
+	for (uint32_t vehicle : m_world.spawnVehicles(self.team)) {
+		const auto v = std::find_if(m_vehicles.begin(), m_vehicles.end(), [&](const GameWorld::VehicleInfo& v) { return v.object == vehicle; });
+		const std::vector<int> occupants = m_world.vehicleOccupants(vehicle);
+		const auto pilot = v == m_vehicles.end() || !v->working || v->freeSeats <= 0 || occupants.empty() ? m_bots.end() : m_bots.find(occupants[0]);
+		if (pilot == m_bots.end() || pilot->second.titanSortieVehicle != vehicle || pilot->second.titanSortie >= 3) {
+			continue;
+		}
+		// The dead bots already set to spawn in it each hold a seat until then.
+		int claims = 0;
+		for (const auto& [id, r] : m_respawn) {
+			const GameWorld::PlayerInfo* p = id == self.id ? nullptr : playerOf(id);
+			claims += p && !p->alive && r.chosen && r.vehicle == vehicle;
+		}
+		if (claims < v->freeSeats) {
+			m_world.setSpawnVehicle(self.id, vehicle);
+			m_respawn[self.id].vehicle = vehicle;
+			return true;
+		}
+	}
+	return false;
+}
+
+// enhanced.botTitan (not retail): the height a deck aircraft adds to its
+// cruise, so no two fly at one: a 15 m slot by its rank among the aircraft
+// its team's bots fly (the teams' slots between each other's, four a team),
+// and 0..5 m drawn for each leg.
+float BotManager::titanLayer(const Bot& bot, const GameWorld::PlayerInfo& self)
+{
+	int rank = 0;
+	for (const auto& [id, other] : m_bots) {
+		const GameWorld::PlayerInfo* mate = id == self.id ? nullptr : playerOf(id);
+		const world::Object* o = mate && mate->alive && mate->driving && mate->team == self.team && mate->vehicle < self.vehicle
+			? m_world.objects().find(mate->vehicle) : nullptr;
+		rank += o && o->objectTemplate() && (m_settings.typeFlags(aiTemplateOf(o->objectTemplate()->name())) & kITAir);
+	}
+	return 15.0f * static_cast<float>((rank % 4) * 2 + (self.team == 2)) + bot.titanLayerJitter;
 }
 
 // A boarder on foot on the ground: to a vehicle within 120 m with a free
@@ -2689,6 +2918,8 @@ constexpr float kCommandEvery = 10;
 constexpr float kKeepFocus = 90;     // shortcut: a fixed hold; the Titan crosses ~95 m in it
 constexpr float kMissileClimb = 45;  // a silo missile's climb before it runs at the Titan (Suez, measured: 45 m up, turned within 40 m)
 constexpr float kSiloClearance = 10; // round the Titan's box
+constexpr float kOrderLine = 2;      // the commander's line after an order (0x10089e90): the virtual commander's answer to a usable request
+constexpr float kAutoTurnDown = 4;   // the HUD's turn-down of a request whose tool can't be used (0x007c8c00): its answer to the rest
 constexpr float kEmpEvery = 60;      // shortcut: the bots' own pace (Remaster's EMP is ready in 5 s; vanilla 115 s), tune by feel
 } // namespace
 
@@ -2873,10 +3104,104 @@ void BotManager::titanCommand()
 	}
 }
 
+bool BotManager::virtualCommands(int team) const
+{
+	return m_settings.titanCommander() && m_world.gameMode() == "gpm_ti" && m_world.commander(team) == -1
+		&& std::any_of(m_players.begin(), m_players.end(), [&](const GameWorld::PlayerInfo& p) { return p.ai && p.team == team; });
+}
+
+// The commander's answer (HudMenus.h, SquadRequests::answer / tick; 0x007c7e20, 0x007c8a60) to the squad leaders' asset
+// requests, said to the leader alone (as no_commander_available is). A request is answered 2 s on (kOrderLine) when
+// its tool is usable and 4 s on (kAutoTurnDown) when it isn't, by what the tool is then: used at the request's point
+// ("<tool>_accept" to the leader, "<tool>_deny" to every other squad's request of that kind, each taken off), or
+// turned down with 0x007c7a00's lines ("<tool>_auto_deny", "<tool>_unavailable"). The tool's own recharge is the
+// limit, and titanCommandAssets leaves a tool with a request standing to it.
+void BotManager::answerVirtualRequests()
+{
+	static const char* const kTools[] = {"artillery", "orbitalstrike", "uav", "supply"};
+	const auto say = [&](int team, int squad, const std::string& voice) {
+		for (const GameWorld::PlayerInfo& p : m_players) {
+			if (p.team == team && p.squad == squad && p.squadLeader) {
+				m_world.hearRadio(p.id, 2, voice);
+			}
+		}
+	};
+	for (int team = 1; team <= 2; ++team) {
+		if (!m_virtualCommander[team]) {
+			continue;
+		}
+		for (const GameWorld::SquadRequest& r : m_world.squadRequests(team)) {
+			if (std::none_of(m_virtualAnswers.begin(), m_virtualAnswers.end(), [&](const VirtualAnswer& a) {
+					return a.team == team && a.squad == r.squad && a.kind == r.kind && a.storedAt == r.storedAt;
+				})) {
+				const auto state = m_world.abilityState(team, GameWorld::requestAbility(r.kind));
+				m_virtualAnswers.push_back({team, r.squad, r.kind, r.storedAt, m_time + (state.available && state.ready ? kOrderLine : kAutoTurnDown)});
+			}
+		}
+	}
+	for (auto it = m_virtualAnswers.begin(); it != m_virtualAnswers.end();) {
+		const VirtualAnswer a = *it;
+		const GameWorld::SquadRequest* r = m_virtualCommander[a.team] ? m_world.squadRequest(a.team, a.squad, a.kind) : nullptr;
+		if (!r || r->storedAt != a.storedAt) {
+			it = m_virtualAnswers.erase(it); // answered elsewhere, taken off, or a new request since
+			continue;
+		}
+		if (m_time < a.due) {
+			++it;
+			continue;
+		}
+		it = m_virtualAnswers.erase(it);
+		const GameWorld::CommanderAbility ability = GameWorld::requestAbility(a.kind);
+		const std::string tool = kTools[a.kind];
+		if (m_world.commanderAction(a.team, ability, r->position.x, r->position.z, true)) {
+			if (ability == GameWorld::CommanderAbility::OrbitalStrike) {
+				m_titanCommands[a.team].empAt = m_time; // the same tool: its own EMP waits its pace again
+			}
+			for (int other = 1; other <= 9; ++other) {
+				if (m_world.squadRequest(a.team, other, a.kind)) {
+					m_world.removeSquadRequest(a.team, other, a.kind);
+					say(a.team, other, tool + (other == a.squad ? "_accept" : "_deny"));
+				}
+			}
+			continue;
+		}
+		const bool available = m_world.abilityState(a.team, ability).available;
+		m_world.removeSquadRequest(a.team, a.squad, a.kind);
+		say(a.team, a.squad, tool + (a.kind == 3 || available ? "_auto_deny" : "_unavailable")); // 0x007c7a00
+	}
+}
+
+// The virtual commander's order for a squad that asked for one: a map attack on the point it has the Titan for (a map
+// defend while it is the team's), else the squad's own order from the SAI (BotsSquad.cpp's answerOrderRequests); false
+// for none.
+bool BotManager::virtualOrder(int team, const Squad& squad, bool& attack, physics::Vec3& at) const
+{
+	if (const int focus = m_titanCommands[team].focus; focus > 0) {
+		for (const GameWorld::ControlPointInfo& p : m_world.controlPointList()) {
+			if (p.id == focus) {
+				attack = p.team != team;
+				at = p.position;
+				return true;
+			}
+		}
+	}
+	if (squad.state == 0 || !squad.takenFromCommander) {
+		return false;
+	}
+	attack = squad.takenKind == 0;
+	at = squad.takenAt;
+	return true;
+}
+
 void BotManager::titanCommandAssets(int team, const physics::Vec3& focus, bool silo)
 {
 	using A = GameWorld::CommanderAbility;
+	const std::vector<GameWorld::SquadRequest> asked = m_world.squadRequests(team);
 	const auto use = [&](A a, const physics::Vec3& p) {
+		// A leader's request for the tool stands: it has the tool first (answerVirtualRequests).
+		if (std::any_of(asked.begin(), asked.end(), [&](const GameWorld::SquadRequest& r) { return GameWorld::requestAbility(r.kind) == a; })) {
+			return false;
+		}
 		if (!m_world.abilityState(team, a).ready || !m_world.commanderAction(team, a, p.x, p.z, true)) {
 			return false;
 		}

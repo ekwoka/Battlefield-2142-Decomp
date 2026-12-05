@@ -166,6 +166,8 @@ struct GameSetup {
 	int scoreLimit = 0;
 	bool friendlyFire = true;
 	int roundsPerMap = 3;
+	std::string serverName; // the create page's ServerSettings.setServerName / setPassword
+	std::string password;
 	// enhanced.singleplayBotCount: the singleplayer page's target of
 	// players (MenuBindings::singleplayBotCount), 0 when it doesn't apply
 	// (retail: `bots` for every map).
@@ -578,6 +580,7 @@ public:
 	uint16_t joinedPort() const { return m_joinPort; }
 	// Its map as the server browser listed it (empty level when unknown).
 	const MenuMap& joinedMap() const { return m_joinMap; }
+	const std::string& joinPassword() const { return m_joinPassword; } // Multiplay.setJoinPassword
 	// The outcome of the last handshake probe ("" while none finished).
 	std::string joinOutcome() const;
 	// The menu's message (a LOCERROR_ key without the prefix) for a join
@@ -636,6 +639,7 @@ private:
 	struct LevelText {
 		std::string name, briefing, briefingKey;
 		std::vector<std::string> modes;
+		std::vector<std::vector<int>> sizes; // each mode's maptype players (+0x90 records' +0x20)
 	};
 	const LevelText* levelText(const std::string& level) const;
 	mutable std::map<std::string, std::optional<LevelText>> m_levelTexts;

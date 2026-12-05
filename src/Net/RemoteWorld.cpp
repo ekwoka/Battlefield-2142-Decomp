@@ -63,11 +63,29 @@ void RemoteWorld::clear()
 	m_inData = m_inString = false;
 	m_teamState = {};
 	m_spawnGroups.clear();
+	m_spawnGroupCreatedAfterTick.clear();
+	m_spawnGroupLatestStateTick.clear();
+	m_spawnGroupRetiredAtTick.clear();
 	m_requests.clear();
 	m_orders.clear();
+	m_orderStates.clear();
 	m_radar.clear();
 	m_radarVehicles.clear();
 	m_squadReports.clear();
+}
+
+void RemoteWorld::setTerrainBounds(float originX, float originZ, float sizeX, float sizeZ)
+{
+	m_terrainOriginX = originX;
+	m_terrainOriginZ = originZ;
+	m_terrainSizeX = sizeX;
+	m_terrainSizeZ = sizeZ;
+	for (auto& [id, group] : m_spawnGroups) {
+		(void)id;
+		group.position.x = m_terrainOriginX + static_cast<float>(group.mapX & 0xff) / 255.0f * m_terrainSizeX;
+		group.position.y = 0;
+		group.position.z = m_terrainOriginZ + static_cast<float>(group.mapZ & 0xff) / 255.0f * m_terrainSizeZ;
+	}
 }
 
 std::vector<RemoteWorld::SquadRequest> RemoteWorld::squadRequests(int team) const
@@ -441,6 +459,9 @@ bool RemoteWorld::apply(const GameEvent& event)
 				m_squadOrderMax = points;
 			}
 		}
+		if (info.category == 2 && info.id == 0x19 && info.payload.size() >= 12) {
+			m_orderStates[info.payloadInt(0)] = info.payloadInt(2);
+		}
 		if (info.category == kMsgGameCategory && info.id == 1) {
 			m_gameState = static_cast<uint32_t>(info.payloadInt());
 		}
@@ -450,8 +471,17 @@ bool RemoteWorld::apply(const GameEvent& event)
 		// tells every client of every spawn, the bots' included.
 		if (info.category == kMsgNetworkCategory && (info.id == kNePlayerSpawned || info.id == kNePlayerDead)
 			&& info.payload.size() >= 4) {
-			if (auto it = m_players.find(info.payloadInt()); it != m_players.end()) {
+			const int playerId = info.payloadInt();
+			if (auto it = m_players.find(playerId); it != m_players.end()) {
 				it->second.alive = info.id == kNePlayerSpawned;
+			}
+			// 0x004b6630 case 10 -> 0x004cd390 -> 0x007518d0 case 8: byte 4
+			// prints HUD_HUD_KILLEDBY_MYSELF when set (0x005b8424: attacker == NULL).
+			if (info.id == kNePlayerDead && info.payload.size() >= 5 && info.payload[4] != 0) {
+				KillReport report;
+				report.victim = playerId;
+				report.selfDeath = true;
+				m_kills.push_back(report);
 			}
 		}
 		// A radio spot (the minimap node's case 0x2e, 0x00791faa): the
@@ -489,6 +519,7 @@ bool RemoteWorld::apply(const GameEvent& event)
 		KillReport report;
 		report.victim = info.victim;
 		report.attacker = info.hasAttacker ? info.attacker : -1;
+		report.rawAttacker = info.attacker;
 		report.weapon = info.armorValue;
 		report.from = info.position;
 		report.vehicleTemplate = info.value2;
@@ -565,9 +596,23 @@ bool RemoteWorld::apply(const GameEvent& event)
 			return false;
 		}
 		if (event.type == kEvCreateSpawnGroup) {
+			if (const auto retired = m_spawnGroupRetiredAtTick.find(info.netId); retired != m_spawnGroupRetiredAtTick.end()) {
+				m_spawnGroupCreatedAfterTick[info.netId] = retired->second;
+				m_spawnGroupRetiredAtTick.erase(retired);
+			} else {
+				m_spawnGroupCreatedAfterTick.erase(info.netId);
+			}
+			info.position.x = m_terrainOriginX + static_cast<float>(info.mapX & 0xff) / 255.0f * m_terrainSizeX;
+			info.position.y = 0;
+			info.position.z = m_terrainOriginZ + static_cast<float>(info.mapZ & 0xff) / 255.0f * m_terrainSizeZ;
 			m_spawnGroups[info.id] = info;
 		} else {
-			m_spawnGroups.erase(info.id);
+			const auto found = m_spawnGroups.find(info.id);
+			if (found != m_spawnGroups.end() && found->second.netId == info.netId) {
+				m_spawnGroups.erase(found);
+				m_spawnGroupRetiredAtTick[info.netId] = m_tick;
+				m_spawnGroupCreatedAfterTick.erase(info.netId);
+			}
 		}
 		return true;
 	}
@@ -580,7 +625,7 @@ bool RemoteWorld::apply(const GameEvent& event)
 			// The squad's order (slot 0x48) or the commander's to it (0x4c),
 			// unanswered until the leader says (the commander's).
 			SquadOrder& order = m_orders[{info.team, info.squad, info.store}];
-			order = SquadOrder {info.team, info.squad, info.store, info.kind, info.object, info.point(), info.store == 0};
+			order = SquadOrder {info.team, info.squad, info.store, info.kind, info.object, info.point(), info.store == 0, ++m_orderSerial};
 			return true;
 		}
 		if (info.store != kSquadOrderStoreRequest) {
@@ -687,21 +732,6 @@ std::string describeBits(size_t decoded, size_t length)
 
 } // namespace
 
-SpawnGroupInfo* RemoteWorld::spawnGroupByGhost(uint16_t ghost)
-{
-	// A ghost the server made an object of is that object's (our own host
-	// names a group by the ghost of the object it is at).
-	if (ghost == 0 || m_objects.count(ghost) || m_hidden.count(ghost)) {
-		return nullptr;
-	}
-	for (auto& [id, group] : m_spawnGroups) {
-		if (group.ghost == ghost) {
-			return &group;
-		}
-	}
-	return nullptr;
-}
-
 // 0x0057fce0's kind 3: the object is hidden (0x0057bb10) only when it has
 // no parent (+0x34) and, with an owning player (its networkable's +0x18),
 // that player is alive (slot 0x60); without one, unless it is the root of
@@ -807,22 +837,6 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			m_objects[u.ghost] = std::move(it->second);
 			m_hidden.erase(it);
 		}
-		if (SpawnGroupInfo* group = spawnGroupByGhost(u.ghost)) {
-			// A spawn group's own networkable (0x00633270): the ghost its
-			// CreateSpawnGroup named, never a CreateObject's.
-			BitReader in(u.state.data(), (u.stateBits + 7) / 8);
-			in.limit(u.stateBits);
-			SpawnGroupState state;
-			const bool decoded = readSpawnGroupState(in, state);
-			if (onProblem && (!decoded || in.position() != u.stateBits)) {
-				onProblem("ghost length", "spawn group " + std::to_string(group->id) + " (ghost " + std::to_string(u.ghost)
-					+ "): " + describeBits(in.position(), u.stateBits) + (decoded ? "" : ", not decoded"));
-			}
-			if (decoded) {
-				applySpawnGroupState(state, *group);
-			}
-			continue;
-		}
 		if (u.ghost == kTeamStateGhost) {
 			// The teams' networkable (0x00560ff0), registered by 0x0042b8b0
 			// as the client connects: only the bits sent change.
@@ -920,8 +934,45 @@ void RemoteWorld::apply(const GhostBlock& ghosts)
 			}
 			continue;
 		}
+		const auto spawnGroup = std::find_if(m_spawnGroups.begin(), m_spawnGroups.end(), [&u](const auto& entry) {
+			return entry.second.netId == u.ghost;
+		});
+		if (spawnGroup != m_spawnGroups.end() && u.ghost && !m_objects.count(u.ghost)) {
+			SpawnGroupInfo& group = spawnGroup->second;
+			if (const auto created = m_spawnGroupCreatedAfterTick.find(u.ghost);
+				created != m_spawnGroupCreatedAfterTick.end() && ghosts.tick <= created->second) {
+				continue; // Ignore a late state from the previous group using this mobile netId.
+			}
+			if (const auto latest = m_spawnGroupLatestStateTick.find(u.ghost);
+				latest != m_spawnGroupLatestStateTick.end() && ghosts.tick < latest->second) {
+				continue; // State blocks can arrive late; never roll a reused netId back.
+			}
+			BitReader in(u.state.data(), (u.stateBits + 7) / 8);
+			in.limit(u.stateBits);
+			SpawnGroupState state;
+			const bool decoded = readSpawnGroupState(in, state) && in.position() == u.stateBits;
+			if (decoded) {
+				applySpawnGroupState(state, group);
+				group.position.x = m_terrainOriginX + static_cast<float>(group.mapX & 0xff) / 255.0f * m_terrainSizeX;
+				group.position.y = 0;
+				group.position.z = m_terrainOriginZ + static_cast<float>(group.mapZ & 0xff) / 255.0f * m_terrainSizeZ;
+				m_spawnGroupLatestStateTick[u.ghost] = ghosts.tick;
+			}
+			if (onProblem && (!decoded || in.position() != u.stateBits)) {
+				onProblem("spawn group state", "group " + std::to_string(group.id) + " netId " + std::to_string(u.ghost)
+					+ ": " + describeBits(in.position(), u.stateBits) + (decoded ? "" : ", not decoded"));
+			}
+			if (decoded) m_spawnGroupCreatedAfterTick.erase(u.ghost);
+			continue;
+		}
 		if (!m_objects.count(u.ghost) && m_destroyedSinceBlock.count(u.ghost)) {
 			++m_staleUpdates; // destroyed by this packet's events: no ghost to take it
+			continue;
+		}
+		// Retail's allocator hands objects ids in the groups' 0x202..0x281 too
+		// (HostedGame::kFirstGhost): only an id no object took is a group's.
+		if (u.ghost >= 0x202 && u.ghost <= 0x281 && !m_objects.count(u.ghost) && !m_ghostParts.count(u.ghost)) {
+			if (onProblem) onProblem("unknown spawn group", "state for unregistered netId " + std::to_string(u.ghost));
 			continue;
 		}
 		if (onProblem && !m_objects.count(u.ghost)) {

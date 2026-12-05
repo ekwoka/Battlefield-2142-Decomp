@@ -1,0 +1,61 @@
+#version 450
+// RTAO at half resolution (enhanced.rtaoResolutionScale 0.5; not retail):
+// the half AO back to the full target. Each pixel takes the four half
+// texels around it, bilinear weights each scaled down by how far the
+// texel's surface lies off this pixel's plane (share of the depth, edges.x)
+// and by its normal's turn (edges.y), so AO doesn't bleed across an edge.
+// Where every tap is rejected, the one nearest in depth.
+#extension GL_GOOGLE_include_directive : require
+#include "rt_layout.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+RT_BIND(0, 0, 0) uniform sampler2D normalDepth;
+RT_BIND(0, 1, 1) uniform sampler2D halfNormalDepth;
+RT_BIND(0, 2, 2) uniform sampler2D halfAo; // .x
+RT_BIND(1, 0, 3) uniform writeonly image2D upsampled;
+#include "rt_upsample.glsl"
+
+void main()
+{
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
+		return;
+	}
+	vec4 c = texelFetch(normalDepth, pixel, 0);
+	if (c.w >= edges.z) {
+		imageStore(upsampled, pixel, vec4(1.0));
+		return;
+	}
+	vec3 n = normalize(c.xyz);
+	vec3 p = rtFullViewPosition(pixel, c.w);
+	float tolerance = max(edges.x * c.w, 1e-4);
+	// Half texel (x, y) is full texel (2x, 2y): this pixel is at pixel / 2.
+	vec2 at = vec2(pixel) * 0.5;
+	ivec2 base = ivec2(floor(at));
+	vec2 f = at - vec2(base);
+	ivec2 last = ivec2(size.zw) - 1;
+	float sum = 0.0, weight = 0.0, nearest = 1e30, fallback = 1.0;
+	for (int k = 0; k < 4; ++k) {
+		ivec2 o = ivec2(k & 1, k >> 1);
+		ivec2 q = clamp(base + o, ivec2(0), last);
+		vec4 h = texelFetch(halfNormalDepth, q, 0);
+		float ao = texelFetch(halfAo, q, 0).x;
+		float bilinear = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+		if (bilinear <= 0.0) {
+			continue;
+		}
+		float plane = abs(dot(n, rtFullViewPosition(rtFullPixel(q), h.w) - p));
+		if (plane < nearest) {
+			nearest = plane;
+			fallback = ao;
+		}
+		if (h.w >= edges.z) {
+			continue;
+		}
+		float w = bilinear * exp(-plane / tolerance) * pow(max(dot(n, normalize(h.xyz)), 0.0), edges.y);
+		sum += w * ao;
+		weight += w;
+	}
+	imageStore(upsampled, pixel, vec4(weight > 1e-4 ? sum / weight : fallback));
+}

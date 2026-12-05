@@ -333,8 +333,32 @@ void GameAudio::tick(const Camera& given)
 	m_manager.setListener(camera.position, camera.forward, camera.up, camera.velocity, m_listenerState.insideTitan);
 	autoRadio();
 	materialRadio();
+	// The soldiers' footstep sets ride their soldier's matrix (0x007fd830:
+	// the object's slot 0x78, the body centre a metre above the feet, turned
+	// by its yaw). Shipped footstep templates sit at 0/-0.9/0.4 (prone
+	// 0/-0.63/0.25) in that frame, i.e. 0.1 m above flat ground.
+	const auto where = [&](uint32_t id, sound::Vec3& position, sound::Matrix4& rotation) {
+		const world::Object* object = m_objects.find(id);
+		if (!object) {
+			return false;
+		}
+		const world::Vec3& r = object->rotation();
+		position = toSound(object->position());
+		if (object->objectTemplate() && object->objectTemplate()->typeName() == "Soldier") {
+			position.y += 1.0f;
+		}
+		rotation = toSound(physics::Mat3::fromYawPitchRoll({r.x, r.y, r.z}));
+		return true;
+	};
+	m_sounds.placeHeld(where);
 	for (const auto& sound : m_round.takeSounds()) {
-		m_sounds.play(sound.sound, toSound(sound.position));
+		sound::Vec3 position;
+		sound::Matrix4 rotation;
+		if (sound.object && where(sound.object, position, rotation)) {
+			m_sounds.playOn(sound.object, sound.sound, position, rotation);
+		} else {
+			m_sounds.play(sound.sound, toSound(sound.position));
+		}
 	}
 	// A bundle plays its Sound children as it starts (0x00619700 makes the
 	// "Start" sound); the round's own bundles too, not only the renderer's.
@@ -343,6 +367,25 @@ void GameAudio::tick(const Camera& given)
 	}
 	weapons(camera);
 	engines();
+	// The root PCO's EMPShutdown sound runs for its local first-person
+	// occupant above EMP level 1 (0x005c92ef).
+	game::GameWorld::PlayerInfo me;
+	if (camera.firstPerson && playerInfo(localPlayer(), me) && me.alive && me.vehicle && me.seat == 0
+		&& m_round.empLevel(me.vehicle) > 1) {
+		const world::Object* vehicle = m_objects.find(me.vehicle);
+		const world::ObjectTemplate* t = vehicle ? vehicle->objectTemplate() : nullptr;
+		if (t) {
+			for (const auto& child : t->children()) {
+				const std::string suffix = "_EMPShutdown";
+				if (child.name.size() >= suffix.size()
+					&& child.name.compare(child.name.size() - suffix.size(), suffix.size(), suffix) == 0
+					&& m_manager.hasSound(child.name)) {
+					m_sounds.loop(ownerKey(5, me.vehicle), child.name, toSound(vehicle->position()), {}, 0, me.vehicle);
+					break;
+				}
+			}
+		}
+	}
 	// The vehicles' rolling-surface loops (GameWorld::rollingSounds: the
 	// PCO's contact sound object, 0x005c65d0 / 0x005c6510), at the vehicle
 	// (its position provider, vtable 0x0096cf7c), envelopes on the eased
@@ -397,6 +440,7 @@ void GameAudio::weapons(const Camera& camera)
 			: event.kind == Kind::Reload                                  ? sound::GameSounds::WeaponEvent::Reload
 			: event.kind == Kind::SwitchFireRate                          ? sound::GameSounds::WeaponEvent::SwitchFireRate
 			: event.kind == Kind::TriggerClick                            ? sound::GameSounds::WeaponEvent::TriggerClick
+			: event.kind == Kind::Zoom                                    ? sound::GameSounds::WeaponEvent::Zoom
 																		  : sound::GameSounds::WeaponEvent::Deploy;
 		const game::GameWorld::PlayerInfo* seated = event.player >= 0 ? info(event.player) : nullptr;
 		// A seat carries several fire components (cannon, launcher): each is

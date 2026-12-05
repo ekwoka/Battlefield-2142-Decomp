@@ -12,6 +12,7 @@
 #include "Geometry/GeometryTemplateManager.h"
 #include "IO/File/FileManager.h"
 #include "Main/DeploymentTeam.h"
+#include "Main/SpawnGroupMarkers.h"
 #include "Main/HudMenusComm.h"
 #include "Main/HudMenusVehicles.h"
 #include "Main/PlayerCamera.h"
@@ -73,6 +74,150 @@ struct Level {
 };
 
 } // namespace
+
+TEST(GameWorld_SpawnPointSetGroupProperty)
+{
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	templates.registerType(1, "SpawnPoint");
+	templates.registerType(2, "ControlPoint");
+	auto* point = templates.create("SpawnPoint", "sp_group");
+	auto* cp = templates.create("ControlPoint", "cp_group");
+	cp->settings()["controlPointId"] = "7";
+	cp->settings()["team"] = "2";
+	point->settings()["controlPointId"] = "7";
+	Console console;
+	world::registerWorldConsoleMethods(console, templates, objects);
+	std::string output;
+	CHECK(console.execute("ObjectTemplate.active sp_group", output) == ConsoleResult::Ok);
+	CHECK(console.execute("ObjectTemplate.setGroup 4294967295", output) == ConsoleResult::Ok);
+	CHECK(console.execute("ObjectTemplate.group 23", output) == ConsoleResult::Ok);
+	const auto group = point->settings().find("setGroup");
+	CHECK(group != point->settings().end() && group->second == "23");
+	point->settings()["setGroup"] = "4294967295";
+	objects.create(cp);
+	objects.create(point);
+	game::GameWorld round(templates, objects);
+	round.startRound();
+	const auto groups = round.spawnableGroups(2);
+	CHECK(groups.size() == 1);
+	if (groups.size() == 1) CHECK(groups[0].templateGroup == UINT32_MAX);
+}
+
+TEST(GameWorld_CapsControlSpawnGroupsAtCompactId63)
+{
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	templates.registerType(1, "SpawnPoint");
+	templates.registerType(2, "ControlPoint");
+	auto* cp = templates.create("ControlPoint", "cp_group_cap");
+	cp->settings()["controlPointId"] = "7";
+	cp->settings()["team"] = "2";
+	objects.create(cp);
+	for (int i = 0; i < 64; ++i) {
+		auto* point = templates.create("SpawnPoint", "sp_group_cap_" + std::to_string(i));
+		point->settings()["controlPointId"] = "7";
+		point->settings()["setGroup"] = std::to_string(i);
+		objects.create(point, {static_cast<float>(i), 0, 0});
+	}
+	game::GameWorld round(templates, objects);
+	round.startRound();
+	const auto groups = round.spawnGroups(2);
+	CHECK(groups.size() == 63);
+	CHECK(std::any_of(groups.begin(), groups.end(), [](const auto& group) { return group.id == 63; }));
+	CHECK(std::none_of(groups.begin(), groups.end(), [](const auto& group) { return group.id >= 64; }));
+}
+
+TEST(GameWorld_MobileSpawnGroupAveragesAllChildrenAndRetiresWithItsOwner)
+{
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	templates.registerType(1, "ControlPoint");
+	templates.registerType(2, "PlayerControlObject");
+	templates.registerType(3, "SpawnPoint");
+	auto* cp = templates.create("ControlPoint", "cp_mobile");
+	cp->settings()["controlPointId"] = "10";
+	cp->settings()["team"] = "2";
+	auto* ground = templates.create("SpawnPoint", "sp_ground");
+	ground->settings()["controlPointId"] = "10";
+	auto* first = templates.create("SpawnPoint", "sp_mobile_a");
+	first->settings()["setEnterOnSpawn"] = "1";
+	auto* second = templates.create("SpawnPoint", "sp_mobile_b");
+	second->settings()["setEnterOnSpawn"] = "1";
+	auto* mobile = templates.create("PlayerControlObject", "mobile_group_root");
+	mobile->settings()["armor.maxHitPoints"] = "100";
+	mobile->children().push_back({"sp_mobile_a", {8, 0, 0}, {}});
+	mobile->children().push_back({"sp_mobile_b", {0, 0, 12}, {}});
+	objects.create(cp);
+	objects.create(ground, {20, 0, 20});
+	auto* root = objects.create(mobile, {40, 2, 50}, {90, 0, 0});
+	root->setTeam(2);
+	const uint32_t rootId = root->id();
+	game::GameWorld round(templates, objects);
+	round.startRound();
+	auto groups = round.spawnableGroups(2);
+	const auto moving = std::find_if(groups.begin(), groups.end(), [rootId](const auto& group) {
+		return group.mobileObject == rootId;
+	});
+	CHECK(moving != groups.end());
+	if (moving == groups.end()) return;
+	CHECK(moving->id == 0xc0);
+	CHECK(moving->mobilePoints.size() == 2);
+	const physics::Mat3 rotation = physics::Mat3::fromYawPitchRoll({90, 0, 0});
+	const physics::Vec3 expected = physics::Vec3 {40, 2, 50}
+		+ rotation.transform(physics::Vec3 {4, 0, 6});
+	CHECK(std::fabs(moving->position.x - expected.x) < 0.01f);
+	CHECK(std::fabs(moving->position.y - expected.y) < 0.01f);
+	CHECK(std::fabs(moving->position.z - expected.z) < 0.01f);
+	const int player = round.addPlayer("Pending mobile selection", 2, true);
+	round.setSpawnGroupChoice(player, moving->id);
+	objects.remove(rootId);
+	round.tick(1.0f / 30.0f);
+	groups = round.spawnableGroups(2);
+	CHECK(std::none_of(groups.begin(), groups.end(), [rootId](const auto& group) { return group.mobileObject == rootId; }));
+	CHECK(round.spawnGroupChoice(player) == -1);
+}
+
+TEST(SpawnGroupMarkersKeepInactiveSelectionAndPreF8Labels)
+{
+	game::GameWorld::SpawnGroupInfo group;
+	group.id = 5;
+	group.position = {12, 0, 34};
+	group.available = false;
+	const auto markers = main::spawnGroupMarkers({group}, group.id);
+	CHECK(markers.size() == 1);
+	CHECK(markers[0].selected);
+	CHECK(!markers[0].active);
+	CHECK(markers[0].x == 12 && markers[0].z == 34);
+
+	world::ObjectTemplateManager templates;
+	templates.registerType(1, "PlayerControlObject");
+	auto* vehicle = templates.create("PlayerControlObject", "eu_apc");
+	vehicle->settings()["vehicleHud.hudName"] = "\"HUD_TEXT_EU_APC\"";
+	world::ObjectManager objects;
+	const world::Object* vehicleObject = objects.create(vehicle);
+	game::GameWorld::ControlPointInfo cp {902, 2, {}, 10};
+	cp.name = "CPNAME_SC_Ti_InnerBridgeLock";
+	const std::vector<game::GameWorld::ControlPointInfo> cps {cp};
+	const std::vector<game::GameWorld::TitanInfo> noTitans;
+	group.controlPoint = cp.id;
+	CHECK(main::spawnGroupLabel(group, cps, noTitans, objects, {}) == "CPNAME_SC_Ti_InnerBridgeLock");
+	group.mobileObject = vehicleObject->id();
+	CHECK(main::spawnGroupLabel(group, cps, noTitans, objects, {}) == "HUD_TEXT_EU_APC");
+	vehicle->settings().erase("vehicleHud.hudName");
+	CHECK(main::spawnGroupLabel(group, cps, noTitans, objects, {}) == "eu_apc");
+	game::GameWorld::TitanInfo titan;
+	titan.object = group.mobileObject;
+	titan.team = 2;
+	titan.controlPoint = cp.id;
+	const std::vector<game::GameWorld::TitanInfo> titans {titan};
+	const auto localize = [](const std::string& name) {
+		return name == "CPNAME_SC_Ti_InnerBridgeLock" ? std::string("EU Titan") : name;
+	};
+	CHECK(main::spawnGroupLabel(group, cps, titans, objects, localize) == "EU Titan (inside)");
+	titan.team = 1;
+	CHECK(main::spawnGroupLabel(group, cps, {titan}, objects, localize) == "PAC Titan");
+}
 
 TEST(GameWorld_SpawnerSpawnsForItsControlPointsTeam)
 {
@@ -901,7 +1046,7 @@ TEST(GameWorld_ExplosionsHurtAround)
 	CHECK(range.world->spawnPlayer(2) != nullptr);
 	game::SoldierInput fire;
 	fire.fire = true;
-	fire.aimPitch = -std::atan(1.6f / 19.0f) * 57.29578f;
+	fire.aimPitch = -std::atan(1.47f / 19.0f) * 57.29578f;
 	range.world->setPlayerInput(fire);
 	range.world->tick(1 / 30.0f);
 	range.world->setPlayerInput({});
@@ -2287,6 +2432,94 @@ TEST(GameWorld_EmptiedC4ComesBackAsDetonator)
 	CHECK(me.alive);
 }
 
+// Equipping Unl_c4 (which authors hasMobilePhysics 1 and physicsType Mesh)
+// must not create a colliding world physics Body (or emit world collision
+// sounds), altFire while holding another weapon must not detonate planted C4,
+// and selecting the emptied C4 brings out the visible detonator whose primary
+// fire detonates the charge and plays the detonator's fire sound.
+TEST(GameWorld_HeldC4HasNoPhysicsBodyAndDetonatorScoped)
+{
+	Range range;
+	world::ObjectTemplate* charge = nullptr;
+	giveGadget(range, "unl_c4", charge);
+	charge->settings()["detonation.explosionDamage"] = "1000";
+	charge->settings()["detonation.explosionMaterial"] = "80";
+	world::ObjectTemplate* det = range.templates.create("GenericFireArm", "Unl_c4_detonator");
+	world::ObjectTemplate* c4 = range.templates.find("unl_c4");
+	c4->components().push_back("ExplosivesFireComp");
+	c4->settings()["hasMobilePhysics"] = "1";
+	c4->settings()["hasCollisionPhysics"] = "1";
+	c4->settings()["physicsType"] = "Mesh";
+	c4->settings()["ammo.magSize"] = "1";
+	c4->settings()["ammo.nrOfMags"] = "0";
+	c4->settings()["ammo.toggleWhenNoAmmo"] = "1";
+	c4->settings()["fire.detonatorObject"] = det->name();
+	c4->children().push_back({det->name(), {}, {}});
+	CHECK(range.world->spawnPlayer(2) != nullptr);
+	range.world->takeSounds();
+	range.world->takeWeaponSounds();
+
+	// Selecting C4 must not spawn a rigid body or emit a collision beep.
+	game::SoldierInput input;
+	input.selectItem = 5;
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	range.world->setPlayerInput({});
+	for (int i = 0; i < 10; ++i) {
+		range.world->tick(1 / 30.0f);
+	}
+	CHECK(range.world->physicsBodies() == 0);
+	CHECK(range.world->takeSounds().empty());
+	game::GameWorld::PlayerInfo me;
+	CHECK(range.world->playerInfo(range.world->localPlayer(), me));
+	CHECK(!me.detonatorDrawn);
+
+	// Throw the single charge (toggleWhenNoAmmo returns to rifle).
+	input = {};
+	input.fire = true;
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	range.world->setPlayerInput({});
+	for (int i = 0; i < 15; ++i) {
+		range.world->tick(1 / 30.0f);
+	}
+	CHECK(range.world->projectilesInFlight() == 1);
+
+	// Alt-fire while holding the rifle must not detonate planted C4.
+	input = {};
+	input.altFire = true;
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	CHECK(range.world->projectilesInFlight() == 1);
+
+	// Switch back to slot 5: detonator is drawn and not hidden.
+	range.world->playerInfo(range.world->localPlayer(), me);
+	range.world->setSoldierPosition(me.soldier, me.position + physics::Vec3 {0, 0, 30});
+	input = {};
+	input.selectItem = 5;
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	range.world->setPlayerInput({});
+	for (int i = 0; i < 10; ++i) {
+		range.world->tick(1 / 30.0f);
+	}
+	CHECK(range.world->playerInfo(range.world->localPlayer(), me));
+	CHECK(me.detonatorDrawn);
+	CHECK(!range.world->weaponHidden(range.world->localPlayer()));
+
+	// Primary fire while holding the detonator sets off the charge with the detonator sound.
+	range.world->takeWeaponSounds();
+	input = {};
+	input.fire = true;
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	CHECK(range.world->projectilesInFlight() == 0);
+	const auto sounds = range.world->takeWeaponSounds();
+	CHECK(std::any_of(sounds.begin(), sounds.end(), [](const game::GameWorld::WeaponSoundEvent& s) {
+		return s.kind == game::GameWorld::WeaponSoundEvent::Fire && s.weapon == "Unl_c4_detonator";
+	}));
+}
+
 // The radius trigger (0x005e8aa0): the anti-personnel mine (MTYPco,
 // allowFriendlyFireDetonation 1) spares its owner's bots always and his
 // human teammates only with the server's friendlyFireWithMines off; an
@@ -2353,7 +2586,8 @@ TEST(GameWorld_MinesFriendlyFireAndTriggerTypes)
 // MagneticBait child, a TTMagnet TargetObject): a magnet seeker takes the
 // bait as it takes a vehicle's MagneticObject; overrideArmingSpeed arms it
 // though the bait lies still, so it flies at maxSpeed (0x005ecb30,
-// 0x005b3e60) and goes off at the bait. With switchPlayerOnLock the lock
+// 0x005b3e60) and swings over the bait without going off (the two share a
+// collision group bit, so they never collide). With switchPlayerOnLock the lock
 // makes the mine the bait thrower's (0x005b3e60 -> 0x0058e420).
 TEST(GameWorld_MotionMineBait)
 {
@@ -2401,11 +2635,16 @@ TEST(GameWorld_MotionMineBait)
 		Range range;
 		setUp(range, false);
 		bool locked = false;
+		float closest = 1e9f;
 		for (int i = 0; i < 90 && mineOf(range); ++i) {
 			range.world->tick(1 / 30.0f);
-			locked = locked || (mineOf(range) && mineOf(range)->lockedBait != 0);
+			if (const game::Projectile* m = mineOf(range)) {
+				locked = locked || m->lockedBait != 0;
+				closest = std::min(closest, std::sqrt(physics::lengthSquared(m->position - physics::Vec3 {0, 3, 10})));
+			}
 		}
-		CHECK(locked && !mineOf(range)); // it chased the still bait and went off there
+		CHECK(locked && closest < 1); // it chased the still bait over it
+		CHECK(mineOf(range) != nullptr); // and is still about
 	}
 	{
 		Range range;
@@ -2485,7 +2724,7 @@ TEST(GameWorld_DefibrillatorRevives)
 	range.world->tick(1 / 30.0f);
 	input = {};
 	input.fire = true;
-	input.aimPitch = -60; // down at the body
+	input.aimPitch = -58; // down at the body (0.92 m out from the 1.47 m standing eye)
 	range.world->setPlayerInput(input);
 	for (int i = 0; i < 5; ++i) {
 		range.world->tick(1 / 30.0f);
@@ -2592,7 +2831,7 @@ TEST(GameWorld_EnemyDefibrillatorDoesNothing)
 	range.world->tick(1 / 30.0f);
 	input = {};
 	input.fire = true;
-	input.aimPitch = -60; // down at the body
+	input.aimPitch = -58; // down at the body (0.92 m out from the 1.47 m standing eye)
 	range.world->setPlayerInput(input);
 	for (int i = 0; i < 5; ++i) {
 		range.world->tick(1 / 30.0f);
@@ -3005,6 +3244,60 @@ TEST(GameWorld_AutoReload)
 	CHECK(range.world->playerWeapon()->reloading()); // let go: the auto reload
 }
 
+// The EU assault's under-rifle launcher (eu_ar_rocket: busyUntilButtonRelease,
+// magazines linked with eu_ar_shotgun): its last round, the trigger let go,
+// starts the auto reload.
+TEST(GameWorld_AutoReloadLinkedLauncher)
+{
+	for (const bool linked : {false, true}) {
+		Range range;
+		range.templates.registerType(6, "Kit");
+		world::ObjectTemplate* rocket = range.templates.create("GenericFireArm", "eu_ar_rocket");
+		rocket->settings()["itemIndex"] = "3";
+		rocket->settings()["projectileTemplate"] = "bullet";
+		rocket->settings()["velocity"] = "50";
+		rocket->settings()["fire.roundsPerMinute"] = "100";
+		rocket->settings()["fire.busyUntilButtonRelease"] = "1";
+		rocket->settings()["ammo.magSize"] = "3";
+		rocket->settings()["ammo.nrOfMags"] = "5";
+		rocket->settings()["ammo.reloadTime"] = "3.75";
+		world::ObjectTemplate* shotgun = range.templates.create("GenericFireArm", "eu_ar_shotgun");
+		shotgun->settings()["itemIndex"] = "5";
+		shotgun->settings()["projectileTemplate"] = "bullet";
+		shotgun->settings()["velocity"] = "50";
+		shotgun->settings()["ammo.magSize"] = "3";
+		shotgun->settings()["ammo.nrOfMags"] = "5";
+		shotgun->settings()["ammo.reloadTime"] = "4.5";
+		if (linked) {
+			rocket->settings()["ammo.magLinkWeapon"] = "eu_ar_shotgun";
+			shotgun->settings()["ammo.magLinkWeapon"] = "eu_ar_rocket";
+		}
+		world::ObjectTemplate* kit = range.templates.create("Kit", "EU_Assault");
+		kit->children().push_back({"eu_ar_rocket", {}, {}});
+		kit->children().push_back({"eu_ar_shotgun", {}, {}});
+		CHECK(range.world->spawnPlayer(2) != nullptr);
+		for (int i = 0; i < 60; ++i) {
+			range.world->tick(1 / 30.0f);
+		}
+		game::SoldierInput click;
+		click.fire = true;
+		click.aimPitch = 45;
+		// A press and a release per round, the rate's wait between.
+		for (int i = 0; i < 200 && range.world->playerWeapon()->roundsInMag() > 0; ++i) {
+			range.world->setPlayerInput(i % 20 < 3 ? click : game::SoldierInput {});
+			range.world->tick(1 / 30.0f);
+		}
+		CHECK(range.world->playerWeapon()->roundsInMag() == 0);
+		bool reloaded = false;
+		for (int i = 0; i < 90 && !reloaded; ++i) {
+			range.world->setPlayerInput({});
+			range.world->tick(1 / 30.0f);
+			reloaded = range.world->playerWeapon()->reloading();
+		}
+		CHECK(reloaded);
+	}
+}
+
 // The ammo ability refills every firearm of the soldier's kit (0x004cf7b0:
 // the player's item containers' items through interface 0x94c0 slot 0x88,
 // 0x005f5110), not only the one in hand: a put-away rifle gets its
@@ -3182,6 +3475,84 @@ TEST(GameWorld_ActiveCamouflage)
 	}
 	range.world->playerInfo(range.world->localPlayer(), me);
 	CHECK(!me.cloaked && !range.objects.find(me.soldier)->hidden());
+}
+
+TEST(GameWorld_ActiveCamouflageSoundAndCloakedObjects)
+{
+	Range range;
+	range.templates.registerType(6, "Kit");
+	world::ObjectTemplate* camo = range.templates.create("GenericFireArm", "unl_active_camo");
+	camo->settings()["itemIndex"] = "5";
+	camo->settings()["ammo.magSize"] = "-1";
+	camo->settings()["fire.addFireRate"] = "2";
+	camo->settings()["delayToUse"] = "0.2";
+	camo->settings()["heatAddWhenFire"] = "0.02";
+	camo->settings()["coolDownPerSec"] = "0.08";
+	camo->settings()["overheatPenalty"] = "1.5";
+	camo->components().push_back("CamouflageAmmoComp");
+	range.templates.find("eu_ar_rifle")->settings()["itemIndex"] = "3";
+	world::ObjectTemplate* kit = range.templates.create("Kit", "EU_Assault");
+	kit->children().push_back({"eu_ar_rifle", {}, {}});
+	kit->children().push_back({"unl_active_camo", {}, {}});
+	CHECK(range.world->spawnPlayer(2) != nullptr);
+
+	game::SoldierInput input;
+	input.selectItem = 5;
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	CHECK(range.objects.find(range.world->playerWeaponObject())->objectTemplate()->name() == "unl_active_camo");
+	(void)range.world->takeWeaponSounds(); // drain deploy sound
+
+	// Hold fire through the remaining 5 ticks of the 0.2 s (6 tick) deploy delay:
+	// no premature cloak or fire sound (1 tick elapsed on the select tick).
+	input = {};
+	input.fire = true;
+	int fireSoundsDuringDelay = 0;
+	for (int i = 0; i < 5; ++i) {
+		range.world->setPlayerInput(input);
+		range.world->tick(1 / 30.0f);
+		for (const game::GameWorld::WeaponSoundEvent& e : range.world->takeWeaponSounds()) {
+			if (e.kind == game::GameWorld::WeaponSoundEvent::Fire) {
+				++fireSoundsDuringDelay;
+			}
+		}
+	}
+	game::GameWorld::PlayerInfo me;
+	range.world->playerInfo(range.world->localPlayer(), me);
+	CHECK(fireSoundsDuringDelay == 0);
+	CHECK(!me.cloaked);
+
+	// Next tick: cloak engages and emits WeaponSoundEvent::Fire for active camo.
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	const auto events = range.world->takeWeaponSounds();
+	int fireSounds = 0;
+	for (const game::GameWorld::WeaponSoundEvent& e : events) {
+		if (e.kind == game::GameWorld::WeaponSoundEvent::Fire && e.weapon == "unl_active_camo" && e.object == me.soldier) {
+			++fireSounds;
+		}
+	}
+	range.world->playerInfo(range.world->localPlayer(), me);
+	CHECK(fireSounds == 1);
+	CHECK(me.cloaked);
+	CHECK(range.world->isCloakedObject(me.soldier));
+	CHECK(me.weapon != 0 && range.world->isCloakedObject(me.weapon));
+
+	// Releasing fire uncloaks immediately and stops emitting fire sound events.
+	input.fire = false;
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	int fireSoundsAfterRelease = 0;
+	for (const game::GameWorld::WeaponSoundEvent& e : range.world->takeWeaponSounds()) {
+		if (e.kind == game::GameWorld::WeaponSoundEvent::Fire) {
+			++fireSoundsAfterRelease;
+		}
+	}
+	range.world->playerInfo(range.world->localPlayer(), me);
+	CHECK(!me.cloaked);
+	CHECK(!range.world->isCloakedObject(me.soldier));
+	CHECK(!range.world->isCloakedObject(me.weapon));
+	CHECK(fireSoundsAfterRelease == 0);
 }
 
 TEST(GameWorld_GuidedMissileFollowsTheAim)
@@ -3671,6 +4042,58 @@ void makeMobile(world::ObjectTemplate& t, const char* mesh)
 }
 
 } // namespace
+
+TEST(GameWorld_SquadMemberSpawnsIntoSeatedLeadersVehicle)
+{
+	Range range;
+	range.templates.registerType(20, "PlayerControlObject");
+	range.templates.registerType(23, "Engine");
+	range.templates.create("Engine", "squad_apc_engine")->settings()["engineType"] = "c_ETCar";
+	range.collisionTemplates.add("squad_apc_mesh", boxMesh(1));
+	world::ObjectTemplate* apc = range.templates.create("PlayerControlObject", "squad_apc");
+	range.addEntry(*apc);
+	makeMobile(*apc, "squad_apc_mesh");
+	apc->settings()["armor.maxHitPoints"] = "100";
+	apc->settings()["seatInformation"] = "driver 0/0/0 0/0/0";
+	apc->children().push_back({"squad_apc_passenger", {}, {}});
+	range.templates.create("PlayerControlObject", "squad_apc_passenger")->settings()["seatInformation"] =
+		"passenger 0/0/0 0/0/0";
+	apc->children().push_back({"squad_apc_engine", {}, {}});
+
+	const int leader = range.world->addPlayer("Leader", 2, false);
+	const int member = range.world->addPlayer("Member", 2, false);
+	const int third = range.world->addPlayer("Third", 2, false);
+	CHECK(range.world->joinSquad(leader, range.world->openSquad(2)));
+	CHECK(range.world->joinSquad(member, 1));
+	CHECK(range.world->joinSquad(third, 1));
+	CHECK(range.world->spawnSoldier(leader));
+	CHECK(range.world->squadLeaderSpawnActive(member)); // living leader on foot
+	game::GameWorld::PlayerInfo info;
+	CHECK(range.world->playerInfo(leader, info));
+	world::Object* vehicle = range.objects.create(apc, {info.position.x, info.position.y, info.position.z + 3});
+	vehicle->setTeam(2);
+	range.world->tick(1 / 30.0f);
+	range.world->setSoldierPosition(info.soldier, {vehicle->position().x, 0, vehicle->position().z - 3});
+	range.world->tick(1 / 30.0f);
+	game::SoldierInput enter;
+	enter.use = true;
+	range.world->setInput(leader, enter);
+	range.world->tick(1 / 30.0f);
+	range.world->setInput(leader, {});
+	range.world->tick(1 / 30.0f);
+	CHECK(range.world->playerInfo(leader, info) && info.vehicle == vehicle->id());
+	CHECK(range.world->squadLeaderSpawnActive(member)); // human free-seat check, within 5 m
+
+	range.world->setSpawnChoice(member, game::GameWorld::kSpawnOnLeader);
+	CHECK(range.world->spawnSoldier(member));
+	CHECK(range.world->playerInfo(member, info) && info.vehicle == vehicle->id());
+	CHECK(info.seat >= 0);
+	CHECK(range.world->vehicleOccupants(vehicle->id()).size() == 2);
+	CHECK(!range.world->squadLeaderSpawnActive(third)); // full vehicle is inactive
+	range.world->setSpawnChoice(third, game::GameWorld::kSpawnOnLeader);
+	CHECK(!range.world->spawnSoldier(third));
+	CHECK(range.world->playerInfo(third, info) && !info.alive);
+}
 
 TEST(GameWorld_ProjectileImpactUsesIncomingVelocityBeforePenetration)
 {
@@ -4244,6 +4667,28 @@ TEST(GameWorld_WalkerSpawnProbesUnderItsLegs)
 	}
 }
 
+// A soldier is a PlayerControlObject with a soldier LOD (0x006f2e90's
+// 0xc42d response): one standing on the spot holds the spawn back, so an
+// aircraft never spawns into him; 6 m off it doesn't.
+TEST(GameWorld_SoldierOnSpawnSpotHoldsTheSpawn)
+{
+	for (int off = 0; off < 2; ++off) {
+		Range range;
+		range.collisionTemplates.add("heli_mesh", boxMesh(0.5f));
+		range.templates.registerType(7, "PlayerControlObject");
+		world::ObjectTemplate* heli = range.templates.create("PlayerControlObject", "heli");
+		makeMobile(*heli, "heli_mesh");
+		const int bot = range.world->addPlayer("Bot", 1, true);
+		CHECK(range.world->spawnSoldier(bot));
+		game::GameWorld::PlayerInfo info;
+		CHECK(range.world->playerInfo(bot, info));
+		range.objects.find(info.soldier)->setPosition({off ? 6.0f : 0.0f, 0, 30});
+		const game::ObjectSpawner::SpotTest test = range.world->testSpawnSpot(*heli, {0, 1, 30}, {0, 0, 0}, {0, 1, 30});
+		std::fprintf(stderr, "  soldier %s: in use %d\n", off ? "6 m off" : "on the spot", test.inUse);
+		CHECK(test.inUse == !off && test.blockers.empty());
+	}
+}
+
 // The footstep set's material (0x007fda00): the other material of the
 // soldier's last collision event (0x00586a90's +0x32c), so on an object
 // its face's material and on the terrain the terrain's.
@@ -4285,6 +4730,27 @@ TEST(GameWorld_FootstepsOnObjectsUseTheirMaterial)
 		std::fprintf(stderr, "  on the %s: material %u, y %.2f\n", onSlab ? "slab" : "terrain", range.world->footstepMaterial(me), range.objects.find(range.world->playerObject())->position().y);
 		CHECK(range.world->footstepMaterial(me) == (onSlab ? 42u : 7u));
 	}
+}
+
+// The sound obstruction rays' terrain test: when a ray from above the ground
+// crosses below the terrain surface, even a short segment meets the terrain
+// where it crosses instead of stepping past it between samples.
+TEST(GameWorld_SegmentMeetsTerrainAtItsUnderGroundEnd)
+{
+	Range range;
+	physics::Ground ground;
+	ground.height = [](float, float) { return 0.0f; };
+	ground.heightAndNormal = [](float, float, physics::Vec3& normal) {
+		normal = {0, 1, 0};
+		return 0.0f;
+	};
+	range.world->enablePhysics(range.files, range.collisionTemplates, ground);
+	range.world->startRound();
+	float fraction = 0;
+	uint32_t object = 7;
+	CHECK(range.world->segmentHit({0, 1.6f, 0}, {0.4f, -0.9f, 0}, 0, fraction, object));
+	CHECK(object == 0 && std::fabs(fraction - 1.6f / 2.5f) < 0.02f);
+	CHECK(!range.world->segmentHit({0, 1.6f, 0}, {0.4f, 0.1f, 0}, 0, fraction, object));
 }
 
 // The held weapon's effect event N (0x2c + N) reaches its EffectBundle
@@ -4730,14 +5196,14 @@ TEST(GameWorld_SpawnPointOptions)
 	CHECK(out >= 1.5f - 1e-3f && out <= 9 + 1e-3f);
 }
 
-// The local soldier's own EMP level (its armour, with takesEmpDamage:
+// The local soldier's own EMP level (its armour:
 // level = ceil(amount / empDamageStepSize), wearing off a step every
 // empLevelTime) and the tinnitus of an explosion within 0.6 x its radius
 // (0x005a6e70, event 0xd), both for the post-production.
 TEST(GameWorld_SoldierEmpAndTinnitus)
 {
 	Range range;
-	range.templates.find("us_light_soldier")->settings()["armor.takesEmpDamage"] = "1";
+	range.templates.find("us_light_soldier")->components().push_back("Armor");
 	world::ObjectTemplate* blast = range.templates.create("GenericProjectile", "blast");
 	blast->components().push_back("DefaultDetonationComp");
 	blast->settings()["detonation.explosionDamage"] = "1";
@@ -4761,13 +5227,132 @@ TEST(GameWorld_SoldierEmpAndTinnitus)
 	range.world->playerInfo(range.world->localPlayer(), info);
 	CHECK(info.empLevel == 2);
 	CHECK(range.world->takeTinnitus() == 0); // an EMP rings no ears
+	CHECK(!range.world->takeTinnitusSound());
 	CHECK(range.world->takeCameraShake() == 0); // nor shakes the view (0x005a7ab0)
 	// The default radius 10: 0.6 x 10 = 6 m.
 	CHECK(range.world->detonate("blast", origin + physics::Vec3 {0, 0, 7}));
 	CHECK(range.world->takeTinnitus() == 0);
+	CHECK(!range.world->takeTinnitusSound());
 	CHECK(range.world->detonate("blast", origin + physics::Vec3 {0, 0, 5}));
 	CHECK(range.world->takeTinnitus() == 7);
 	CHECK(range.world->takeTinnitus() == 0); // taken once
+	// The same blast starts the ringing sound (0x005a718c), taken apart.
+	CHECK(range.world->takeTinnitusSound());
+	CHECK(!range.world->takeTinnitusSound());
+}
+
+// A joined client (no Player of its own in the round) runs the blast shake
+// for the visual rounds' detonations, as its game logic's slot 0xe8
+// (0x004cc4c0 -> 0x005a6e70) does: the shake, the tinnitus and its sound
+// for our player as the server's records give it.
+TEST(GameWorld_JoinedClientBlastShakesAndRings)
+{
+	Range range;
+	world::ObjectTemplate* blast = range.templates.create("GenericProjectile", "blast");
+	blast->components().push_back("DefaultDetonationComp");
+	blast->settings()["detonation.explosionDamage"] = "150";
+	blast->settings()["detonation.explosionForce"] = "20";
+	blast->settings()["detonation.explosionMaterial"] = "69";
+	const physics::Vec3 at {0, 0, 40};
+	const auto goOff = [&](uint32_t ghost, const physics::Vec3& where) {
+		range.world->launchRemoteProjectile(ghost, "blast", where, {});
+		range.world->endRemoteProjectile(ghost);
+	};
+	goOff(901, at + physics::Vec3 {0, 0, 5}); // no player of ours known: nothing
+	CHECK(range.world->takeCameraShake() == 0 && range.world->takeTinnitus() == 0 && !range.world->takeTinnitusSound());
+	game::GameWorld::PlayerInfo me;
+	me.alive = true;
+	me.soldier = 77;
+	me.position = at;
+	range.world->setJoinedLocal(&me);
+	goOff(902, at + physics::Vec3 {0, 0, 5}); // on foot, 5 m of the default 10
+	CHECK(std::fabs(range.world->takeCameraShake() - 4 * (1 - 5 / 30.0f)) < 1e-3f);
+	CHECK(range.world->takeTinnitus() == 7 && range.world->takeTinnitusSound());
+	goOff(903, at + physics::Vec3 {0, 0, 7}); // past 0.6 x 10: shaken, no ringing
+	CHECK(range.world->takeCameraShake() > 0 && range.world->takeTinnitus() == 0 && !range.world->takeTinnitusSound());
+	me.vehicle = 55; // seated: x 0.2 and no ringing
+	range.world->setJoinedLocal(&me);
+	goOff(904, at + physics::Vec3 {0, 0, 5});
+	CHECK(std::fabs(range.world->takeCameraShake() - 0.2f * 4 * (1 - 5 / 30.0f)) < 1e-3f);
+	CHECK(range.world->takeTinnitus() == 0 && !range.world->takeTinnitusSound());
+	me.vehicle = 0;
+	me.alive = false;
+	range.world->setJoinedLocal(&me);
+	goOff(905, at + physics::Vec3 {0, 0, 5});
+	CHECK(range.world->takeCameraShake() == 0 && range.world->takeTinnitus() == 0);
+}
+
+TEST(GameWorld_InfantryEmpDoesNotRequireInputFilterFlag)
+{
+	for (const char* flag : {"absent", "0"}) {
+		Range range;
+		auto* soldier = range.templates.find("us_light_soldier");
+		soldier->components().push_back("Armor");
+		if (std::string(flag) == "0") soldier->settings()["armor.takesEmpDamage"] = flag;
+		auto* emp = range.templates.create("GenericProjectile", "emp");
+		emp->components().push_back("DefaultDetonationComp");
+		emp->settings()["detonation.isEMPWeapon"] = "1";
+		emp->settings()["detonation.explosionMaterial"] = "0";
+		emp->settings()["detonation.explosionRadius"] = "9";
+		emp->settings()["detonation.explosionDamage"] = "500";
+		CHECK(range.world->spawnPlayer(2) != nullptr);
+		game::GameWorld::PlayerInfo info;
+		range.world->playerInfo(range.world->localPlayer(), info);
+		const physics::Vec3 origin = info.position + physics::Vec3 {0, 1, 0};
+		CHECK(range.world->detonate("emp", origin + physics::Vec3 {0, 0, 10}));
+		range.world->playerInfo(range.world->localPlayer(), info);
+		CHECK(info.empLevel == 0);
+		CHECK(range.world->detonate("emp", origin));
+		range.world->playerInfo(range.world->localPlayer(), info);
+		CHECK(info.empLevel == 3);
+		CHECK(range.world->hitPoints(info.soldier) == 100);
+		for (int i = 0; i < 30 * 16; ++i) range.world->tick(1 / 30.0f);
+		range.world->playerInfo(range.world->localPlayer(), info);
+		CHECK(info.empLevel == 0);
+		soldier->components().clear();
+		CHECK(range.world->detonate("emp", origin));
+		range.world->playerInfo(range.world->localPlayer(), info);
+		CHECK(info.empLevel == 0);
+	}
+}
+
+TEST(GameWorld_InfantryEmpShippedTemplates)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mod : {"bf2142", "Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		Range range;
+		range.files.setRootPath(gameDir);
+		range.files.addSearchPath(std::string("mods/") + mod);
+		CHECK(range.files.mountArchive("Objects/Soldiers_server.zip", "Objects/Soldiers"));
+		CHECK(range.files.mountArchive("Objects/Weapons_server.zip", "Objects/Weapons"));
+		Console console(&range.files);
+		geom::GeometryTemplateManager geometries;
+		world::registerWorldConsoleMethods(console, range.templates, range.objects);
+		geom::registerGeometryConsoleMethods(console, geometries);
+		world::registerUntypedTemplateProperties(console, range.templates,
+			{"armor.maxHitPoints", "armor.hitPoints", "armor.takesEmpDamage", "detonation.isEMPWeapon",
+				"detonation.explosionRadius", "detonation.explosionDamage", "detonation.explosionMaterial"});
+		std::string out;
+		CHECK(console.run("Objects/Soldiers/Us/US_LIGHT_SOLDIER.tweak", {}, out));
+		CHECK(console.run("Objects/Weapons/Handheld/Unl_Grenade_EMP/Unl_Grenade_EMP.con", {}, out));
+		auto* soldier = range.templates.find("us_light_soldier");
+		auto* projectile = range.templates.find("Unl_Grenade_EMP_Projectile");
+		CHECK(soldier && projectile);
+		if (!soldier || !projectile) continue;
+		CHECK(std::find(soldier->components().begin(), soldier->components().end(), "Armor") != soldier->components().end());
+		CHECK(soldier->settings().find("armor.takesEmpDamage") == soldier->settings().end());
+		const auto settings = game::ProjectileSettings::fromTemplate(*projectile);
+		CHECK(settings.emp && settings.explosionMaterial >= 0 && settings.explosionRadius > 0);
+		CHECK(range.world->spawnPlayer(2) != nullptr);
+		game::GameWorld::PlayerInfo info;
+		range.world->playerInfo(range.world->localPlayer(), info);
+		CHECK(range.world->detonate(projectile->name(), info.position + physics::Vec3 {0, 1, 0}));
+		range.world->playerInfo(range.world->localPlayer(), info);
+		CHECK(info.empLevel > 0);
+		CHECK(range.world->hitPoints(info.soldier) == 100);
+	}
 }
 
 // A blast's camera shake (0x005a6e70): min(damage / 150, 1) x min(force /
@@ -4794,6 +5379,7 @@ TEST(GameWorld_ExplosionCameraShake)
 	CHECK(std::fabs(shake - 4 * (1 - 5 / 30.0f)) < 1e-3f);
 	CHECK(range.world->takeCameraShake() == 0); // taken once
 	CHECK(range.world->takeTinnitus() == 0);   // material -1
+	CHECK(!range.world->takeTinnitusSound());
 	s.instigated = false;
 	s.damage = 75; // half of 150
 	range.world->cameraShake(s);
@@ -5374,6 +5960,61 @@ TEST(GameWorld_ReplacementItemKeepsTheFreeSlot)
 	CHECK(slots.size() == 3 && slots[2] == std::make_pair(6, std::string("gauss_rocket")));
 }
 
+// --unlock-all with nothing chosen owns every unlock but must not apply
+// every firearm replacement: the kit build (0x00570ab0, 0x0056dc10) applies
+// one only when its firearmReplacement item and the first item it replaces
+// are the player's (a base item or its container chosen). The Gauss rocket
+// took the rocket slot of a player who never picked the Gauss rifle.
+TEST(GameWorld_UnlockAllAppliesNoFirearmReplacement)
+{
+	Range range;
+	range.templates.registerType(6, "Kit");
+	range.templates.registerType(7, "ItemContainer");
+	range.templates.find("eu_ar_rifle")->settings()["itemIndex"] = "3";
+	const auto firearm = [&](const char* name, int slot) {
+		world::ObjectTemplate* t = range.templates.create("GenericFireArm", name);
+		t->settings()["itemIndex"] = std::to_string(slot);
+	};
+	firearm("eu_ar_rocket", 5);
+	firearm("gauss_rifle", 3);
+	firearm("gauss_rocket", 5);
+	world::ObjectTemplate* rocket = range.templates.create("ItemContainer", "UnlockRocket");
+	rocket->children().push_back({"eu_ar_rocket", {}, {}});
+	world::ObjectTemplate* rifle = range.templates.create("ItemContainer", "UnlockGaussRifle");
+	rifle->children().push_back({"gauss_rifle", {}, {}});
+	world::ObjectTemplate* gauss = range.templates.create("ItemContainer", "UnlockGaussRocket");
+	gauss->children().push_back({"gauss_rocket", {}, {}});
+	gauss->settings()["isFirearmReplacement"] = "1";
+	gauss->settings()["firearmReplacement"] = "gauss_rifle";
+	gauss->settings()["replaceItem.list"] = "eu_ar_rocket;";
+	world::ObjectTemplate* kit = range.templates.create("Kit", "EU_Assault");
+	for (const char* child : {"eu_ar_rifle", "UnlockRocket", "UnlockGaussRifle", "UnlockGaussRocket"}) {
+		kit->children().push_back({child, {}, {}});
+	}
+	const auto fiveSlot = [&](int player) {
+		game::GameWorld::PlayerInfo info;
+		range.world->playerInfo(player, info);
+		for (const auto& [slot, name] : info.carried) {
+			if (slot == 5) {
+				return name;
+			}
+		}
+		return std::string();
+	};
+	const int all = range.world->addPlayer("All", 2, false);
+	range.world->setUnlocks(all, {}, true);
+	range.world->setKit(all, "EU_Assault", "us_light_soldier");
+	CHECK(range.world->spawnSoldier(all));
+	CHECK(fiveSlot(all) == "eu_ar_rocket");
+	// Picked on the customise screen, the Gauss rifle's choice still swaps it.
+	const int picked = range.world->addPlayer("Picked", 2, false);
+	range.world->setUnlocks(picked, {}, true);
+	range.world->setKit(picked, "EU_Assault", "us_light_soldier");
+	range.world->setChosenUnlocks(picked, {"UnlockRocket", "UnlockGaussRifle"});
+	CHECK(range.world->spawnSoldier(picked));
+	CHECK(fiveSlot(picked) == "gauss_rocket");
+}
+
 // A lock-on weapon (target.targetSystem TSHeatSeeking): an enemy carrying
 // a TTHeat target object in the lock cone is locking at once and locked
 // after lockDelay; turned away, the lock holds for loseLockDelay, then
@@ -5741,9 +6382,12 @@ TEST(GameWorld_ArmorEffectLevels)
 {
 	using Step = game::GameWorld::ArmorEffectStep;
 	const std::vector<int> levels {50, 50, 0, -1, -100};
+	const int none = game::GameWorld::kNoArmorEffect;
 	int group = 0;
-	CHECK(game::GameWorld::armorEffectStep(levels, 100, 60, 0, group) == Step::Keep); // above every level
-	CHECK(game::GameWorld::armorEffectStep(levels, 60, 40, 0, group) == Step::Start && group == 50);
+	CHECK(game::GameWorld::armorEffectStep(levels, 100, 60, none, group) == Step::Keep); // above every level
+	CHECK(game::GameWorld::armorEffectStep(levels, 60, 40, none, group) == Step::Start && group == 50);
+	// Killed outright: the level-0 group (the wreck's explosion) from none.
+	CHECK(game::GameWorld::armorEffectStep(levels, 100, 0, none, group) == Step::Start && group == 0);
 	CHECK(game::GameWorld::armorEffectStep(levels, 40, 30, 50, group) == Step::Keep); // no level passed
 	CHECK(game::GameWorld::armorEffectStep(levels, 30, -20, 50, group) == Step::Start && group == -1);
 	CHECK(game::GameWorld::armorEffectStep(levels, 30, 0, 50, group) == Step::Start && group == 0);
@@ -6790,7 +7434,7 @@ TEST(GameWorld_SeatGunBarrelsAndCameraFrame)
 	if (seats.size() == 1) {
 		const auto& seat = seats[0];
 		CHECK(seat.barrels.size() == 2 && seat.cameras.size() == 1 && !seat.fireInCameraDof && seat.hasStartPosition);
-		CHECK(seat.barrels.size() == 2 && seat.barrels[0].x == 1 && seat.barrels[1].x == -1 && seat.barrels[0].z == 1);
+		CHECK(seat.barrels.size() == 2 && seat.barrels[0].restAt.x == 1 && seat.barrels[1].restAt.x == -1 && seat.barrels[0].restAt.z == 1);
 		CHECK(!seat.cameras.empty() && std::fabs(seat.cameras[0].at.y - 3) < 1e-6f && !seat.cameras[0].ridesGun);
 		CHECK(std::fabs(seat.yawPivot.y - 2) < 1e-6f);
 	}
@@ -7438,6 +8082,31 @@ TEST(GameWorld_AirburstDistance)
 	}
 }
 
+// The gun sway (0x005e0da0) nudges the look of the server's own player
+// only (its step 0x004ac660 calls the player's slot 0x3c, 0x005945b0, for
+// its local player): a joined client's sway comes in the look it sends.
+TEST(GameWorld_GunSwayOnlyOnTheServersPlayer)
+{
+	Range range;
+	world::ObjectTemplate* rifle = range.templates.find("eu_ar_rifle");
+	rifle->components().push_back("DefaultGunSwayComp");
+	rifle->settings()["sway.gunSwayPitchSteps"] = "10";
+	rifle->settings()["sway.gunSwayPitchFactor"] = "30";
+	rifle->settings()["sway.gunSwayPitchMax"] = "1";
+	const int joined = range.world->addPlayer("Client", 2, false);
+	CHECK(range.world->spawnSoldier(joined));
+	CHECK(range.world->spawnPlayer(2) != nullptr);
+	const int me = range.world->localPlayer();
+	for (int i = 0; i < 10; ++i) {
+		range.world->setInput(joined, {});
+		range.world->setPlayerInput({});
+		range.world->tick(1 / 30.0f);
+	}
+	std::fprintf(stderr, "  pitch: own %.3f, joined %.3f\n", range.world->aimPitchOf(me), range.world->aimPitchOf(joined));
+	CHECK(std::fabs(range.world->aimPitchOf(me)) > 0.1f);
+	CHECK(range.world->aimPitchOf(joined) == 0);
+}
+
 // A seated player's aim pitch is the sum of the mouse's changes
 // (net::MoveInputState, +-57000 degrees), so a hostile client can send one
 // far past a quarter turn. What aims along it takes the soldier's +-85
@@ -8070,6 +8739,19 @@ TEST(GameWorld_DestroyedGameEventReachesTheSpawners)
 	CHECK(range.world->spawners()[0]->active());
 }
 
+// posesParts: the renderer asks partBone / partPose for a vehicle's parts,
+// not for scenery's (LevelRenderer::collectParts).
+TEST(GameWorld_PosesPartsOnlyForPoseableObjects)
+{
+	ExitRange range;
+	range.id = range.objects.create(range.jeep, {0, 1, 3})->id();
+	const uint32_t rock = range.objects.create(range.templates.create("SimpleObject", "rock"), {20, 0, 20})->id();
+	range.world->tick(1 / 30.0f);
+	CHECK(range.world->posesParts(range.id));
+	CHECK(!range.world->posesParts(rock));
+	CHECK(!range.world->posesParts(0));
+}
+
 // toggleMouseLook (0x00611c80): the seat's camera turns on the mouse only
 // while PIMouseLook is held, and springs back by 0.75 a tick without it.
 TEST(GameWorld_ToggleMouseLookCamera)
@@ -8250,7 +8932,8 @@ TEST(GameWorld_MinesArmBeforeTheyTrigger)
 
 // detonation.detonateDistanceToTarget (0x005e9f60, the IFV's mine 3): a
 // magnet round goes off as soon as its target lies nearer than that at a
-// trigger test, short of it.
+// trigger test, short of it. Without one it never goes off at the bait (the
+// two never collide; GameWorld_MotionMineBait).
 TEST(GameWorld_ProximityFuseOnTheTarget)
 {
 	for (const bool fused : {false, true}) {
@@ -8284,6 +8967,7 @@ TEST(GameWorld_ProximityFuseOnTheTarget)
 		CHECK(range.world->launchProjectile("ifv_mine", {0, 3, 0}, {0, 0, 0}, range.world->localPlayer()));
 		CHECK(range.world->launchProjectile("bait_stationary", {0, 3, 10}, {0, 0, 0}, bot));
 		float last = -1;
+		bool wentOff = false;
 		for (int i = 0; i < 300; ++i) {
 			const game::Projectile* round = nullptr;
 			for (const auto& p : range.world->projectiles()) {
@@ -8292,13 +8976,14 @@ TEST(GameWorld_ProximityFuseOnTheTarget)
 				}
 			}
 			if (!round) {
+				wentOff = true;
 				break;
 			}
 			last = 10 - round->position.z;
 			range.world->tick(1 / 30.0f);
 		}
-		std::fprintf(stderr, "  %s: went off %.2f m short of the bait\n", fused ? "fused" : "contact", last);
-		CHECK(fused ? last > 1.5f && last < 3.2f : last >= 0 && last < 1.5f);
+		std::fprintf(stderr, "  %s: %s %.2f m short of the bait\n", fused ? "fused" : "unfused", wentOff ? "went off" : "still flying", last);
+		CHECK(fused ? wentOff && last > 1.5f && last < 3.2f : !wentOff);
 	}
 }
 
@@ -9111,5 +9796,37 @@ TEST(GameWorld_HeavyVehicleNearnessForTheCameraRumble)
 		CHECK(!heavy || client > 0.4f);
 		CHECK(range.world->heavyVehicleNearness(at, car->id(), {car->id()}) == 0);
 		CHECK(range.world->heavyVehicleNearness(at, 0, {}) == 0); // nobody driving
+	}
+}
+
+// The speed index (0x00586020 -> 0x00588420): standing with a zoomed weapon
+// the soldier walks at index 2 (1.5 m/s) in any direction; the strafe is
+// shaped as the throttle (0x0058a6d0) and moves at the same speed.
+TEST(GameWorld_ZoomedStrafeIsSlowed)
+{
+	for (const bool zoomed : {false, true}) {
+		for (const bool strafing : {false, true}) {
+			Range range;
+			CHECK(range.world->spawnPlayer(2) != nullptr);
+			const int me = range.world->localPlayer();
+			range.world->setZoomed(me, zoomed);
+			game::SoldierInput input;
+			(strafing ? input.strafe : input.throttle) = 1;
+			game::GameWorld::PlayerInfo info;
+			range.world->playerInfo(me, info);
+			physics::Vec3 start = info.position;
+			for (int i = 0; i < 60; ++i) {
+				if (i == 30) {
+					range.world->playerInfo(me, info);
+					start = info.position;
+				}
+				range.world->setPlayerInput(input);
+				range.world->tick(1 / 30.0f);
+			}
+			range.world->playerInfo(me, info);
+			const physics::Vec3 d = info.position - start;
+			const float speed = std::sqrt(d.x * d.x + d.z * d.z);
+			CHECK(std::fabs(speed - (zoomed ? 1.5f : 3.9f)) < 0.1f);
+		}
 	}
 }

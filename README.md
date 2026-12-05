@@ -163,13 +163,19 @@ run-windows.cmd --play-sound checkboxPress
 ```
 
 The local scripts expect CMake, LLVM-MinGW, SDL3, OpenAL Soft, glslang and
-SPIRV-Cross in the adjacent workspace `work/` directory. `build-windows.cmd` uses `Q:` as a
+SPIRV-Cross in the adjacent workspace `work/` directory. They also use the
+MSYS2 UCRT64 FFmpeg and pkgconf packages under `%USERPROFILE%\msys64` for Bink
+movies and dependency discovery. Install them in an MSYS2 UCRT64 shell with
+`pacman -S mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-pkgconf`. The
+Windows build links against patched OpenSSL 4.1.1-dev in
+`%USERPROFILE%\openssl-4.1.1-ucrt` for account-service TLS; the build and run
+scripts expect that user-level install.
+`build-windows.cmd` uses `Q:` as a
 temporary short path while compiling the embedded shaders; it removes that
-mapping when the build finishes. Windows builds may omit OpenSSL (account
-service login) and FFmpeg (Bink movies) if those libraries are not installed.
-The build also fetches Valve's pinned Steam Audio SDK (181 MB); pass `--enhanced`
-to use it for sound occlusion. Without `--enhanced`, the SDK is present but
-unused, and the game keeps retail sound obstruction.
+mapping when the build finishes. The build also fetches Valve's pinned Steam
+Audio SDK (181 MB); pass `--enhanced` to use it for sound occlusion. Without
+`--enhanced`, the SDK is present but unused, and the game keeps retail sound
+obstruction.
 
 Third-party libraries (libogg, libvorbis, zlib, Speex) are fetched and built by CMake;
 Valve's Steam Audio is fetched only when asked for (see below). OpenAL is
@@ -433,7 +439,8 @@ Every join prints one `join:` line per stage, with the milliseconds since the co
 | `BF2142_CONFIG_DIR` | The folder for profiles, settings, stats and demos, instead of `~/Library/Application Support/bf2142-recomp` (`%APPDATA%\bf2142-recomp`, `~/.config/bf2142-recomp`). Point it at a scratch folder for test runs of the menu. |
 | `BF2142_ACCOUNT`, `BF2142_PASSWORD`, `BF2142_SOLDIER`, `BF2142_CDKEY` | Online credentials, instead of `bf2142-online.cfg`. |
 | `BF2142_FRAME_BENCH=<n>` | With `--screenshot`, print the mean cost of n rendered frames. |
-| `BF2142_FRAME_STATS=<seconds>` | Every `<seconds>` (5 if not a number; off when 0 or empty), print the main thread's time per frame stage (mean, 95th percentile and max, ms) and the frames over 50 ms. Also prints the GPU driver at startup. |
+| `BF2142_FRAME_STATS=<seconds>` | Every `<seconds>` (5 if not a number; off when 0 or empty), print the main thread's time per frame stage (mean, 95th percentile and max, ms) and the frames over 50 ms. Also prints the GPU driver at startup, and a `particle-stats` line: the particles' overdraw in screens' worth of pixels (all, and those taking `enhanced.particleShadows`) and how many take the shadow. |
+| `BF2142_NO_VSYNC=1` | Present without vsync (immediate, else mailbox, else vsync after all; the `gpu:` line at startup says which), to measure a frame's cost below the refresh interval. Off when unset, empty or 0. |
 | `BF2142_BOT_SEED=<n>` | The bots' random seed, to compare rounds. Without it the seed comes from the clock, as in the original, except under `--simulate`, whose rounds repeat. |
 | `BF2142_BOT_STATS=1` | Per-bot statistics at the end of a run. |
 | `BF2142_SOUND_LOG=1` | Print every sound played. |
@@ -481,7 +488,7 @@ no socket and has no client but the demo's, so the round stays a local one.
 | How | What it does |
 |---|---|
 | `--record-demo <name>` | Record from the round's start. |
-| `demo.recordDemo <name>` / `demo.stopRecording` | The console commands (`--console`, the in-game console). |
+| `demo.recordDemo <name>` / `demo.stopRecording` | The console commands (`--console`, the in-game console, `~`). |
 | `sv.autoRecord 1` | Record each round from when it plays to its end, as `<mod>/demos/auto_<date>.bf2142demo` (`./mods/bf2142/demos/` by default). A local round takes `+sv.autoRecord 1`; a server its settings file too. |
 | `sv.demoQuality <1..10>` | The original's rate: 4 to 20 packets a second (1 by default). With `--enhanced`, `enhanced.demoQuality` (on) records every tick instead. |
 
@@ -551,24 +558,38 @@ The rest only change what you see or hear.
 | `enabled` | off | all | The master switch. Off, none of the options below apply. | — |
 | `taa` | on | graphics | Temporal anti-aliasing (camera jitter and a history buffer). The world is then drawn single-sampled: TAA replaces the MSAA setting. | no |
 | `ssao` | on | graphics | Ground-truth ambient occlusion (GTAO) darkens the lit shaders' ambient term. | no |
+| `gtaoResolutionScale` | 0.5 | graphics | GTAO's resolution: 0.5 half each way, then upsampled by depth and normal (the same pass as `rtaoResolutionScale`'s); 1 the full size. Other values snap to the nearer. If the GPU can't make the half-size targets, GTAO stays at the full size. | no |
 | `csm` | on | graphics | Cascaded sun shadows with PCF filtering. | no |
 | `lightRank` | on | graphics | A mesh's point lights are ranked by distance over reach, so a small flash doesn't push out a wall light. | no |
 | `staticShadows` | on | graphics | The terrain and lightmapped surfaces also take the static meshes' and the terrain's cascade shadows, over their baked ones (with `csm`). | no |
 | `softShadows` | on | graphics | The two nearest cascades' shadows are sharp where they touch the caster and widen with distance from it (with `csm`). | no |
 | `titanShadows` | on | graphics | A Titan's hull casts into the cascades as it moves (with `csm`). | no |
-| `particleShadows` | on | graphics | Smoke and dust take the cascades' shadows (with `csm`). | no |
+| `particleShadows` | off | graphics | Smoke and dust take the cascades' shadows (with `csm`). Off, they take the baked terrain shadow, as in retail. | no |
+| `particleVertexShadows` | on | graphics | With `particleShadows`, the particles' cascade shadow is looked up once a vertex and interpolated instead of once a pixel, at about the cost of no shadow. A sprite took one value over its quad anyway (its centre's), so it looks the same, the soft shadows' per-pixel noise aside; trails and non-screen-aligned quads blend it between their corners. Off, or where the vertex pipeline can't be built, it is looked up once a pixel. See `src/Render/Enhanced/particle-measure.sh`. | no |
 | `particleLights` | on | graphics | Smoke and dust are lit by the frame's point lights (explosions, muzzle flashes, lamps). | no |
 | `glowOcclusion` | on | graphics | A lamp's additive halo is skipped while the line from the camera to its centre is blocked; the original only depth-tests halos per pixel. | no |
 | `titanHullLods` | on | graphics | A Titan hull half drawn this frame takes its own LOD when the other half was culled, so a far Titan whose front half faded out draws whole; the original keeps the culled half's stale LOD. | no |
 | `actorRange` | on | graphics | Soldiers and vehicles are drawn out to the view distance and fade into the fog as the terrain does. The original drops them by their size on screen: unzoomed on high geometry a soldier is gone at about 176 m (141 m on medium, 106 m on low), well inside every level's fog and every weapon's reach, so from a Titan's ground guns, high above the ground, soldiers below barely show. What bots see is unchanged. | no |
+| `clearWater` | on | graphics | The sea is see-through, more so where it is shallow and seen from above; the original's opacity comes from the terrain lightmap and leaves open water opaque. | no |
 | `prepass` | off | graphics | The depth, normal and motion prepass even when neither `taa` nor `ssao` reads it. | no |
+| `rtao` | off | graphics | Experimental: with `ssao`, the ambient occlusion is ray traced against the level's static opaque meshes and terrain (a BVH built when it is turned on, traversed in compute shaders) instead of GTAO's screen-space search, so occluders behind the camera or off screen count. It is the one switch: turned on, the settings below come with it at their defaults (half size, the adaptive history by motion vectors, vehicles and soldiers occluding on a coarser LOD, culled, the ghost guard; one ray, no BMA), so nothing else needs setting; each stays for comparing. Nothing is built or uploaded while it is off. See [`src/Render/Enhanced/RayTracing`](src/Render/Enhanced/RayTracing/README.md). | no |
+| `rtaoRays` | 1 | graphics | RTAO's rays a pixel and frame (1 to 16); TAA and the blur gather them over frames. | no |
+| `rtaoResolutionScale` | 0.5 | graphics | RTAO's resolution: 1 the full size, 0.5 half each way (960×540 at 1080p), then upsampled by depth and normal. Other values snap to the nearer. | no |
+| `rtaoBma` | 0 | graphics | Experimental: BMA's start nodes for RTAO (Chen, Xie, Yuan 2026). 1 starts each pixel's rays at a node its 8×8 tile's neighbourhood agrees on and falls back to the rest of the tree, so the image is exact. The approximate mode (no fallback, misses occluders outside that node) is in `rtbench` only. Only the renderer uses it. | no |
+| `rtaoHistory` | 1 | graphics | Experimental: RTAO's adaptive history. 1 keeps the denoiser's history only where last frame's point lies on the same plane, believes a partly matching history for fewer frames, and starts it over on a camera cut (a jump over 10 m or a turn over 60°). No more rays or passes; 0 is the old history, for comparing. | no |
+| `rtaoMotion` | 1 | graphics | Experimental: RTAO's denoiser follows the motion vectors (the ones TAA uses, drawn for RTAO too when TAA is off), so the AO on a moving vehicle or soldier keeps its own history and doesn't take the background's. With TAA off it adds the motion pass for moving meshes; 0 reprojects by the camera alone, for comparing. | no |
+| `rtaoDynamic` | 1 | graphics | Experimental: moving rigid meshes occlude in RTAO too (vehicles and their turrets by part, Titans, a round's placed objects), in a second TLAS refitted each frame; only their instances and that tree are uploaded. Soldiers with `rtaoSkinned`; debris doesn't yet. 0: static geometry only. | no |
+| `rtaoSkinned` | 1 | graphics | Experimental, with `rtaoDynamic 1`: soldiers occlude in RTAO too. Each skinned model's BLAS tree is built once; per soldier only its bone palette is uploaded, and a compute shader skins its triangles and refits the tree's boxes each frame. 0: they don't. | no |
+| `rtaoCull` | 1 | graphics | Experimental, with `rtaoSkinned 1`: a soldier whose AO can't reach anything in view (hidden behind a wall, say) is not skinned or refitted that frame; the AO is the same. 0: every soldier is. | no |
+| `rtaoSkinnedLod` | 1 | graphics | Experimental, with `rtaoSkinned 1`: soldiers traced on a LOD that many steps coarser than drawn (0 to 4), cheaper to skin and trace; hits nearer than the coarse LOD stands off the drawn one are ignored, so it doesn't shade itself. 0: the drawn LOD. | no |
+| `rtaoGhost` | 1 | graphics | Experimental: RTAO's denoiser takes on the shade a moving occluder leaves behind (a vehicle driving off or destroyed, a soldier running past): where the AO changed, the history is pulled toward the last frames' rays and believed for a few frames, there alone, so the shade goes in about 5 frames instead of 25 to 50; no more rays. 0: the history as before, for comparing. | no |
 | `tvEffect` | off | graphics | Experimental: a guided round's view gets the TVEffect pass (grey, rolled by noise bands, rows shifted sideways so vertical edges lean). The original's renderer never runs it and shows the plain view. | no |
 | `botRecovery` | on | bots | Bots get out of a vehicle that makes no progress. | yes |
 | `botMovement` | on | bots | Bots on foot lie down only for far targets and don't walk sideways to look about; a gunner's aim starts afresh on a new target. | yes |
 | `botTitan` | on | bots | Bots aboard a Titan walk its decks to the consoles and the core, man its guns and fire them at what the guns can reach (the shipped guns have no AI weapon, so they are fought with one made from their rounds, and the gunners see as far as the guns shoot); a transport's side gunners reach 220 m from its support station; in Titan mode bots head for the silos. A Titan gunner is seen and aimed at where its gun hangs under the hull, and fought as heavy armour (no shipped weapon has a strength against a Titan, so nobody ever fired at a manned Titan gun). | yes |
 | `botOffMesh` | on | bots | A bot on foot where the level's infantry navigation mesh doesn't reach walks the terrain to its goal or onto the mesh. Each level ships one mesh, made for its 16-player layout, so the bigger layouts' spawns and points can lie off it (Cerbere Landing's 32 and 64 PAC spawns); the original's bots stand there doing nothing. A bot heading for a vehicle there walks to it too, a walker included (Cerbere Landing's 32-player PAC walker at the Harbor, which the bots never took). A driver bringing a vehicle parked off the vehicle mesh onto it (with `botRecovery`) follows its way there as a car can: for the farthest step of it within 12 m, then on over the mesh's edge (the same layout's PAC FAV at the Harbor, 74 m off the mesh, which wandered the docks). | yes |
 | `botAsyncPaths` | on | bots | The bots' costly Titan-deck ways (to the consoles and the core, and the pods' landing spots) are made while the level loads, and after a Titan part goes down or comes back they are made anew on background threads while the bots keep walking the last ones; a parked vehicle's search for the vehicle mesh is spread over ticks. Big Titan-mode rounds no longer freeze for half a second at those moments. | yes |
-| `botPilots` | on | bots | A gunship's bot pilot picks the best target its guns can hurt (a vehicle, an infantry group, an aircraft, an enemy Titan's gun hubs), favouring those by its goal, the silos and, while the enemy's shield is down, the enemy Titan, and flies shallow attack runs at it: at a Titan gun straight out from the hull, a little under the gun, around the Titan rather than under it, breaking off rather than hanging under the hull. Locked on or hit hard it breaks away for a few seconds; badly damaged it flies to a supply point that mends it (its Titan's deck) and comes back. A deck gunship's take-off ends 300 m out or after 25 s rather than hovering over a silo the Titan stands by. The original's pilots mostly fly their waypoints and fire only when a target lines up. | yes |
+| `botPilots` | on | bots | A gunship's bot pilot picks the best target its guns can hurt (a vehicle, an infantry group, an aircraft, an enemy Titan's gun hubs), favouring those by its goal, the silos and, while the enemy's shield is down, the enemy Titan, and flies shallow attack runs at it: at a Titan gun straight out from the hull, a little under the gun, around the Titan rather than under it, breaking off rather than hanging under the hull. Locked on or hit hard it breaks away for a few seconds; badly damaged it flies to a supply point that mends it (its Titan's deck) and comes back. A deck gunship's take-off ends 300 m out or after 25 s rather than hovering over a silo the Titan stands by. A bot transport pilot (also with `botTitan`) presses the collective down (S) to sink to a lower height: the transports' vertical regulator otherwise holds them up (the gunships sink without it). When another aircraft closes on a bot's aircraft to pass within 30 m across and 20 m up or down in the next 6 s, the higher of the two climbs 25 m and the lower sinks; within 3 s the bot also breaks off for 1.5 s, turning away from the other's pass (to the right when head-on). The original's pilots mostly fly their waypoints and fire only when a target lines up. | yes |
 | `botCommander` | on | bots | In Titan mode a team with bots and no commander has its Titan moved and its commander's tools used for it. | yes |
 | `botLoneSeat` | on | bots | A bot left alone in a passenger or gunner seat of a vehicle nobody drives (its driver got out, or it spawned beside one who left) takes the free driver's seat after 2 s, or gets out after 6 s if it can't; a bot driving alone no longer moves over to its own vehicle's gun seat. The original's bots sit there for the rest of the round. | yes |
 | `botThreat` | on | bots | A player who has killed lately (a busy Titan gun, a tank, a gunship) draws more attention: each kill in the last minute weighs it half as much again (up to four times) in the target choice of every bot whose weapons can hurt it, gunship pilots included. The original's target choice knows nothing of kills. | yes |
@@ -580,7 +601,6 @@ The rest only change what you see or hear.
 | `passengerWeapons` | on | gameplay | An air transport's passengers fire their own weapons (the pod only on the exit key). | yes |
 | `softLanding` | on | gameplay | A soldier landing on or walking into a slower object takes the ground's fall damage instead of a road kill. | yes |
 | `titanKitFloors` | on | gameplay | A kit dropped, or a beacon or shield placed, on a Titan stays on its walkable floor where the hull's bullet mesh has none (by the cargo bay's walls), and a portable shield or sentry gun set down on a Titan's deck starts standing on it. The original lets them fall through the hull. | yes |
-| `podExitAtRest` | on | gameplay | The rider of a landed drop pod gets out at rest on what it landed on. The original hands him the pod's own velocity, so a pod that came in at a slant and is still sliding over a Titan's deck throws him along it and off the edge. | yes |
 | `titanDeckMines` | on | gameplay | A Titan doesn't set off the mines lying on its own decks. The original's mine trigger takes the moving, driverless Titan for a vehicle running over them, so a motion or EMP mine on its deck goes off as soon as it moves. | yes |
 | `hudWidescreen` | off | interface | A mod without Project Remaster's hudfix gets the 4:3 HUD squeezed to the window's aspect ((4/3) ÷ aspect: the hudfix's 12/16 at 16:9, about 0.56 at 21:9), with its side pieces moved out to match (120 at 16:9) and the gunner frames widened to cover the window. It is laid out again when the window is resized. Ignored when the hudfix's shader is already installed, whose fixed 16:9 layout stays. | no |
 | `squadOrderPoints` | on | gameplay | The squads' order points, their HUD bar and the field upgrades it awards work on any server, offline included. The original runs them only on a ranked GameSpy server, so offline it never shows the bar. | yes |
@@ -648,7 +668,7 @@ feeds the simulation.
 bot round (Cerbere Landing, 15 bots) twice without `--enhanced`, to make sure
 the round repeats, and once with it, with the simulation options above
 (`botRecovery`, `botMovement`, `botTitan`, `botOffMesh`, `botAsyncPaths`, `botCommander`, `botPilots`, `botLoneSeat`, `botThreat`, `botTitanRepair`, `guidedCameraEase`,
-`cornerSteer`, `passengerWeapons`, `softLanding`, `titanKitFloors`, `titanDeckMines`, `podExitAtRest`, `squadOrderPoints`, `botSquadInvites`) turned off. It compares the state
+`cornerSteer`, `passengerWeapons`, `softLanding`, `titanKitFloors`, `titanDeckMines`, `squadOrderPoints`, `botSquadInvites`) turned off. It compares the state
 fingerprints each run prints and fails if `--enhanced` changed the
 simulation. A fourth run records the enhanced round (`--record-demo`, at
 `enhanced.demoQuality`'s full rate) and must match it: recording a demo

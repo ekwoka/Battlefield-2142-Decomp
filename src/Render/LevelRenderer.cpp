@@ -1,5 +1,6 @@
 #include "LevelRenderer.h"
 #include "FrameStats.h"
+#include "ParticleCoverage.h"
 #include "BundledShadow.h"
 #include "DistanceFade.h"
 #include "OvergrowthLod.h"
@@ -42,6 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <set>
 #include <sstream>
 
 namespace dice::hfe::render {
@@ -189,7 +191,31 @@ struct LevelRenderer::FpsText {
 	bool loaded = false;
 	uint64_t lastNs = 0;
 	double milliseconds = 0;
+	// BF2142_PERF_OVERLAY: the last frames' ms and swapchain waits (the graph's, oldest at `next`), a
+	// longer run for the 1% low and hitches, its outlined font, and the device's name and API, read once.
+	std::array<float, 160> history {}, waits {};
+	size_t next = 0;
+	std::array<float, 1000> longHistory {};
+	size_t longNext = 0, longCount = 0;
+	std::optional<hud::HudFont> panelFont;
+	std::string panelTexture;
+	std::array<std::string, 2> gpu;
 };
+
+namespace {
+// Not retail: BF2142_PERF_OVERLAY=1 draws a frame-time graph, resolution and
+// refresh rate in the HUD's bottom-left corner, in retail and enhanced modes.
+bool perfOverlayOn()
+{
+	static const bool on = [] {
+		const char* value = std::getenv("BF2142_PERF_OVERLAY");
+		return value && *value && std::string(value) != "0";
+	}();
+	return on;
+}
+// A HudQuad texture name that buildOverlay draws with the plain white texture.
+const char* const kWhiteQuad = "<white>";
+} // namespace
 
 LevelRenderer::LevelRenderer(GpuContext& gpu) : m_gpu(gpu) {}
 
@@ -285,6 +311,7 @@ SDL_GPUTexture* LevelRenderer::texture(const io::FileManager& files, const std::
 		byPath[path] = {skip, it->second};
 		return it->second;
 	}
+	FrameStats::Load timed(path);
 	SDL_GPUTexture* gpuTexture = nullptr;
 	std::vector<uint8_t> data;
 	// The level's customTextureSuffix variant where one exists (0x10018ca0).
@@ -325,6 +352,7 @@ SDL_GPUTexture* LevelRenderer::cubeTexture(const io::FileManager& files, const s
 	if (it != m_cubeTextures.end()) {
 		return it->second;
 	}
+	FrameStats::Load timed(path);
 	SDL_GPUTexture* gpuTexture = nullptr;
 	std::vector<uint8_t> data;
 	const std::string variant = customSuffixedTexturePath(path, m_textureSuffix); // 0x10018ca0
@@ -348,6 +376,7 @@ const LevelRenderer::GpuMesh* LevelRenderer::mesh(const LevelSources& sources, c
 	if (it != m_meshes.end()) {
 		return it->second.get();
 	}
+	FrameStats::Load timed(geometryName);
 	std::unique_ptr<GpuMesh>& slot = m_meshes[key];
 	const geom::GeometryTemplate* geometry = sources.geometries.find(geometryName);
 	std::vector<uint8_t> data;
@@ -693,7 +722,10 @@ const LevelRenderer::GpuMesh* LevelRenderer::mesh(const LevelSources& sources, c
 		submesh.blended = material.alphaMode == 1 || submesh.glow;
 		submesh.additive = submesh.glow || (submesh.blended && geometry->hasAdditiveAlpha);
 		gpuMesh->glow = gpuMesh->glow || submesh.glow;
-		if (submesh.additive) {
+		// Every alpha-mode-1 material scrolls, blended or added (RendDX9
+		// 0x100c3880 / 0x100c5030 copy the template's +0x26c/+0x270 for
+		// mode 1 whatever hasAdditiveAlpha): the motion mine bait's layer.
+		if (material.alphaMode == 1) {
 			submesh.uvScroll[0] = geometry->simpleUVTranslation[0];
 			submesh.uvScroll[1] = geometry->simpleUVTranslation[1];
 		}
@@ -899,8 +931,10 @@ void LevelRenderer::addTemplate(const LevelSources& sources, const world::Object
 				collectParts(sources, objectTemplate, Mat4 {}, instance.parts, 0);
 				instance.partsTemplate = &objectTemplate;
 			}
-			lightmapFor(sources, objectTemplate.geometry(), 0, world, instance.lightmap, instance.lightmapTransform);
-			if (!instance.lightmap && (gpuMesh->titanInterior || gpuMesh->titanExterior) && !gpuMesh->bundled && !gpuMesh->skinned) {
+			const bool titanStatic = (gpuMesh->titanInterior || gpuMesh->titanExterior) && !gpuMesh->bundled && !gpuMesh->skinned;
+			if (staticUsesLevelLightmap(titanStatic)) {
+				lightmapFor(sources, objectTemplate.geometry(), 0, world, instance.lightmap, instance.lightmapTransform);
+			} else {
 				// The Titans' parts are lit by their own baked maps (RendDX9 0x10152870), whole, not an atlas cell.
 				instance.lightmap = titanLightmap(sources, objectTemplate.geometry(), gpuMesh->titanExterior ? 0 : -1);
 				instance.lightmapTransform[0] = instance.lightmapTransform[1] = 1;
@@ -981,9 +1015,12 @@ std::shared_ptr<anim::Skeleton> LevelRenderer::skeleton(const io::FileManager& f
 {
 	auto& slot = m_skeletons[lower(path)];
 	std::vector<uint8_t> data;
-	if (!slot && files.readFile(path, data)) {
-		if (auto parsed = anim::parseSkeleton(data)) {
-			slot = std::make_shared<anim::Skeleton>(std::move(*parsed));
+	if (!slot) {
+		FrameStats::Load timed(path);
+		if (files.readFile(path, data)) {
+			if (auto parsed = anim::parseSkeleton(data)) {
+				slot = std::make_shared<anim::Skeleton>(std::move(*parsed));
+			}
 		}
 	}
 	return slot;
@@ -993,9 +1030,12 @@ std::shared_ptr<anim::Animation> LevelRenderer::animation(const io::FileManager&
 {
 	auto& slot = m_animations[lower(path)];
 	std::vector<uint8_t> data;
-	if (!slot && files.readFile(path, data)) {
-		if (auto parsed = anim::parseAnimation(data)) {
-			slot = std::make_shared<anim::Animation>(std::move(*parsed));
+	if (!slot) {
+		FrameStats::Load timed(path);
+		if (files.readFile(path, data)) {
+			if (auto parsed = anim::parseAnimation(data)) {
+				slot = std::make_shared<anim::Animation>(std::move(*parsed));
+			}
 		}
 	}
 	return slot;
@@ -1070,17 +1110,6 @@ static bool templateBlendsBetweenTicks(const world::ObjectTemplate& t)
 	return bone != t.settings().end() && std::atoi(bone->second.c_str()) >= 0;
 }
 
-// collectParts asks for every child each frame: the type compares and the
-// settings lookup once per template.
-bool LevelRenderer::blendsBetweenTicks(const world::ObjectTemplate& objectTemplate) const
-{
-	const auto known = m_blendsBetweenTicks.find(&objectTemplate);
-	if (known != m_blendsBetweenTicks.end()) {
-		return known->second;
-	}
-	return m_blendsBetweenTicks.emplace(&objectTemplate, templateBlendsBetweenTicks(objectTemplate)).first->second;
-}
-
 // Each part's blend test and the nearest part above it (-1: the object).
 static void markBlendedParts(const LevelSources& sources, const world::ObjectTemplate& objectTemplate,
 	std::vector<uint8_t>& blended, std::vector<int>& parents, int parent, int depth)
@@ -1101,30 +1130,78 @@ static void markBlendedParts(const LevelSources& sources, const world::ObjectTem
 	}
 }
 
+const std::vector<LevelRenderer::PartChild>& LevelRenderer::partChildren(const LevelSources& sources,
+	const world::ObjectTemplate& objectTemplate) const
+{
+	const auto known = m_partChildren.find(&objectTemplate);
+	if (known != m_partChildren.end() && known->second.size() == objectTemplate.children().size()) {
+		return known->second;
+	}
+	// shortcut: a template's children and their settings are taken as fixed after first use; a
+	// console edit of geometryPart/boneIndex/type during play would need this cleared.
+	std::vector<PartChild> list;
+	list.reserve(objectTemplate.children().size());
+	for (const world::ChildTemplate& child : objectTemplate.children()) {
+		PartChild c {sources.templates.find(child.name), poseName(&objectTemplate, child.name),
+			objectTransform(child.position, child.rotation)};
+		if (const world::ObjectTemplate* t = c.resolved) {
+			const auto part = t->settings().find("geometryPart");
+			const int index = part != t->settings().end() ? std::atoi(part->second.c_str()) : -1;
+			c.part = index > 0 && index < kMaxMeshParts ? index : -1;
+			c.blends = templateBlendsBetweenTicks(*t);
+			const AnimatedUVLook& look = animatedUVLook(*t);
+			c.keepsTurn = look.rotateUV && t->typeName() == "Spring";
+			const std::string name = lower(child.name);
+			c.asksAnyway = lower(t->typeName()) == "lookatobject" || name == "missile_silo_base" || name == "missile_silo_barrel";
+			c.look = look.settings.any() ? &look : nullptr;
+		}
+		list.push_back(std::move(c));
+	}
+	return m_partChildren[&objectTemplate] = std::move(list);
+}
+
 void LevelRenderer::collectParts(const LevelSources& sources, const world::ObjectTemplate& objectTemplate,
 	const Mat4& relative, std::vector<Mat4>& parts, int depth, uint32_t object,
-	std::vector<AnimatedUVPart>* animated, NodeTickBlend* tick) const
+	std::vector<AnimatedUVPart>* animated, NodeTickBlend* tick, bool posed) const
 {
 	if (depth > 8) {
 		return;
 	}
-	for (const world::ChildTemplate& child : objectTemplate.children()) {
-		const world::ObjectTemplate* childTemplate = sources.templates.find(child.name);
+	const std::vector<PartChild>& children = partChildren(sources, objectTemplate);
+	for (size_t k = 0; k < children.size(); ++k) {
+		const PartChild& cached = children[k];
+		const world::ChildTemplate& child = objectTemplate.children()[k];
+		// One not found when cached may have been made since: looked up, and read, as before.
+		const world::ObjectTemplate* childTemplate = cached.resolved ? cached.resolved : sources.templates.find(child.name);
 		if (!childTemplate) {
 			continue;
 		}
-		Mat4 node = objectTransform(child.position, child.rotation); // in its parent
+		const AnimatedUVLook* uvLook = cached.resolved ? cached.look : nullptr;
+		bool keepsTurn = cached.keepsTurn, blends = cached.blends;
+		int partIndex = cached.part;
+		if (!cached.resolved) {
+			const AnimatedUVLook& look = animatedUVLook(*childTemplate);
+			uvLook = look.settings.any() ? &look : nullptr;
+			keepsTurn = look.rotateUV && childTemplate->typeName() == "Spring";
+			blends = templateBlendsBetweenTicks(*childTemplate);
+			const auto part = childTemplate->settings().find("geometryPart");
+			const int index = part != childTemplate->settings().end() ? std::atoi(part->second.c_str()) : -1;
+			partIndex = index > 0 && index < kMaxMeshParts ? index : -1;
+		}
+		Mat4 node = cached.node; // in its parent
 		world::Vec3 offset, rotation;
 		anim::Matrix bone;
-		if (object != 0 && sources.partBone && sources.partBone(object, child.name, bone)) {
+		// Scenery's parts can't be posed: the game isn't asked (an unresolved child: asked as before).
+		const bool ask = object != 0 && (posed || cached.asksAnyway || !cached.resolved);
+		if (ask && sources.partBone && sources.partBone(object, child.name, bone)) {
 			// boneIndex (0x0063d470 -> the part's slot 0xe8): the bone's
 			// local matrix is the part's.
 			std::copy(bone.begin(), bone.end(), node.m.begin());
-		} else if (object != 0 && sources.partPose && sources.partPose(object, poseName(&objectTemplate, child.name), offset, rotation)) {
+		} else if (ask && sources.partPose && sources.partPose(object, cached.poseName, offset, rotation)) {
 			// A Spring with rotateUV keeps its mesh unturned: 0x006cace0
 			// and 0x006b7261 skip the set rotation (0x00614b50); its
 			// texture turns instead (AnimatedUV.h).
-			if (animatedUVLook(*childTemplate).rotateUV && childTemplate->typeName() == "Spring") {
+			if (keepsTurn) {
 				rotation = {};
 			}
 			node = objectTransform(offset, rotation) * node;
@@ -1142,25 +1219,18 @@ void LevelRenderer::collectParts(const LevelSources& sources, const world::Objec
 				previous[i] = ticked[i];
 			}
 			ticked[i] = node;
-			if (blendsBetweenTicks(*childTemplate)) {
+			if (blends) {
 				node = blendTransform(previous[i], ticked[i], tick->blend.alpha);
 			}
 		}
 		const Mat4 local = node * relative;
-		if (animated) {
-			const AnimatedUVLook& look = animatedUVLook(*childTemplate);
-			if (look.settings.any()) {
-				animated->push_back({&look.settings, local});
-			}
+		if (animated && uvLook) {
+			animated->push_back({&uvLook->settings, local});
 		}
-		const auto part = childTemplate->settings().find("geometryPart");
-		if (part != childTemplate->settings().end()) {
-			const int index = std::atoi(part->second.c_str());
-			if (index > 0 && index < kMaxMeshParts) {
-				parts[static_cast<size_t>(index)] = local;
-			}
+		if (partIndex > 0) {
+			parts[static_cast<size_t>(partIndex)] = local;
 		}
-		collectParts(sources, *childTemplate, local, parts, depth + 1, object, animated, tick);
+		collectParts(sources, *childTemplate, local, parts, depth + 1, object, animated, tick, posed);
 	}
 }
 
@@ -1730,23 +1800,23 @@ float LevelRenderer::overgrowthCloseDistance() const
 	return m_overgrowthCloseBase * m_overgrowthScriptScale * quality;
 }
 
-// The sea: a grid at sea level over each heightmap of the cluster (the
-// primary and the surrounding ones), each vertex carrying the water's depth
-// there (sea level minus the terrain's height) for its opacity, and a ring
-// of deep water beyond them to the horizon (RendDX9's WaterSurrounding and
-// WaterDistant shader variants draw those parts).
+// The sea: a grid at sea level over each terrain patch of the primary
+// heightmap, sampling that patch's lightmap, and over the surrounding
+// heightmaps and a ring beyond them to the horizon, without one.
 //
 // The original draws it per frame in terrain patches (DrawWater, 0x100b53c0):
 // each patch of the heightmap's grid that passes the view tests is a
 // quad at sea level (0x100b1f10), skipped where the patch's height (+0x98) is
-// above the water; outside the heightmap a patch takes WaterSurrounding,
-// beyond 40 m (+0x674) of the camera or with the camera over 40 m above the
-// sea WaterDistant, and near it the full Water technique only where one of
-// the light manager's +0x6f8 boxes meets the patch (slot 0xf8, 0x101a9b90;
-// else WaterDistant again). Those differ by USE_SHADOWS (the shade
-// the rewrite doesn't draw) against USE_HEIGHTALPHA, so the rewrite's grids
-// take one technique; their opacity from the depth stands in for the
-// lightmap's.
+// above the water, its LightMap the terrain patch's lightmap (+0x4c, passed to
+// 0x100b1f10; the terrain reads only its green and blue, the water its red
+// for opacity and green for shade); outside the heightmap a patch takes
+// WaterSurrounding (NO_LIGHTMAP: PointColor), beyond 40 m (+0x674) of the
+// camera or with the camera over 40 m above the sea WaterDistant, and near it
+// Water2D/3D/HighEnd3D where one of the light manager's +0x6f8 boxes meets the
+// patch (slot 0xf8, 0x101a9b90; else WaterDistant again; names by waterQuality
+// at 0x100b0fe0). Of those only WaterSurrounding3D defines USE_FRESNEL, and
+// they differ otherwise by USE_SHADOWS (the shade the rewrite doesn't draw),
+// so the rewrite's grids take one technique, fresnel only without a lightmap.
 void LevelRenderer::buildWater(const LevelSources& sources)
 {
 	const terrain::Heightmap* primary = sources.heightmaps.primary();
@@ -1763,7 +1833,10 @@ void LevelRenderer::buildWater(const LevelSources& sources)
 		}
 		return -1e4f;
 	};
-	const auto addGrid = [&](float x0, float z0, float x1, float z1, int cells) {
+	// A grid's texCoord is its lightmap's (0-1 over the patch, like the
+	// terrain's); lightmapCoord.x is 1 with a lightmap, .y the water's depth
+	// (sea level minus the ground's; enhanced.clearWater's opacity).
+	const auto addGrid = [&](float x0, float z0, float x1, float z1, int cells, SDL_GPUTexture* lightmap = nullptr) {
 		std::vector<Vertex> vertices;
 		vertices.reserve(static_cast<size_t>(cells + 1) * (cells + 1));
 		bool anyWater = false;
@@ -1774,8 +1847,11 @@ void LevelRenderer::buildWater(const LevelSources& sources)
 				v.position[1] = level;
 				v.position[2] = z0 + (z1 - z0) * y / cells;
 				v.normal[1] = 1;
-				v.texCoord[0] = std::min(level - groundAt(v.position[0], v.position[2]), 1000.0f);
-				anyWater = anyWater || v.texCoord[0] > -2.0f;
+				v.texCoord[0] = static_cast<float>(x) / cells;
+				v.texCoord[1] = static_cast<float>(y) / cells;
+				v.lightmapCoord[0] = lightmap ? 1.0f : 0.0f;
+				v.lightmapCoord[1] = std::min(level - groundAt(v.position[0], v.position[2]), 1000.0f);
+				anyWater = anyWater || v.lightmapCoord[1] > -2.0f;
 				vertices.push_back(v);
 			}
 		}
@@ -1795,6 +1871,7 @@ void LevelRenderer::buildWater(const LevelSources& sources)
 		block.indices = m_gpu.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX, indices.data(),
 			static_cast<uint32_t>(indices.size() * sizeof(uint16_t)));
 		block.indexCount = static_cast<uint32_t>(indices.size());
+		block.lightmap = lightmap;
 		block.boundsMin = {std::min(x0, x1), level - 1, std::min(z0, z1)};
 		block.boundsMax = {std::max(x0, x1), level + 1, std::max(z0, z1)};
 		m_waterBlocks.push_back(block);
@@ -1806,9 +1883,21 @@ void LevelRenderer::buildWater(const LevelSources& sources)
 		if (!heightmap->loaded()) {
 			continue;
 		}
-		const bool isPrimary = heightmap.get() == primary;
 		const float x0 = heightmap->originX(), z0 = heightmap->originZ();
-		addGrid(x0, z0, x0 + heightmap->worldWidth(), z0 + heightmap->worldDepth(), isPrimary ? 128 : 64);
+		if (heightmap.get() == primary && m_patchesPerSide > 0 && m_terrain.size() == static_cast<size_t>(m_patchesPerSide * m_patchesPerSide)) {
+			// The terrain's patches ("XXxYY" from the -x/-z corner, buildTerrain).
+			// One whose lightmap didn't load draws as if outside (NO_LIGHTMAP).
+			const int cells = std::max(128 / m_patchesPerSide, 1);
+			for (int py = 0; py < m_patchesPerSide; ++py) {
+				for (int px = 0; px < m_patchesPerSide; ++px) {
+					const float px0 = m_patchOrigin[0] + px * m_patchSize, pz0 = m_patchOrigin[1] + py * m_patchSize;
+					addGrid(px0, pz0, px0 + m_patchSize, pz0 + m_patchSize, cells,
+						m_terrain[static_cast<size_t>(py * m_patchesPerSide + px)].lightmap);
+				}
+			}
+		} else {
+			addGrid(x0, z0, x0 + heightmap->worldWidth(), z0 + heightmap->worldDepth(), heightmap.get() == primary ? 128 : 64);
+		}
 		lo[0] = std::min(lo[0], x0);
 		lo[1] = std::min(lo[1], z0);
 		hi[0] = std::max(hi[0], x0 + heightmap->worldWidth());
@@ -2241,8 +2330,12 @@ void LevelRenderer::syncObjects(TickBlend blend)
 	}
 	if (m_sources->drawnPositions) {
 		// What the HUD projects (retail draws it while the objects are blended).
+		// Updated in place: clearing and refilling it allocated a node per entry each frame.
 		auto& out = *m_sources->drawnPositions;
-		out.clear();
+		for (auto it = out.begin(); it != out.end();) {
+			const auto o = m_objectBlend.find(it->first);
+			it = o != m_objectBlend.end() && o->second.drawn.m != o->second.current.m ? std::next(it) : out.erase(it);
+		}
 		for (const auto& [id, o] : m_objectBlend) {
 			if (o.drawn.m != o.current.m) {
 				out[id] = {o.drawn.at(3, 0), o.drawn.at(3, 1), o.drawn.at(3, 2)};
@@ -2271,8 +2364,9 @@ void LevelRenderer::syncObjects(TickBlend blend)
 			instance.partsPrevious.swap(instance.partsTicked);
 		}
 		instance.partsTicked = instance.parts;
-		std::vector<uint8_t> done(n, 0);
-		const std::function<const Mat4&(size_t)> drawn = [&](size_t i) -> const Mat4& {
+		std::vector<uint8_t>& done = m_partsDoneScratch; // reused: no allocation per instance per frame
+		done.assign(n, 0);
+		const auto drawn = [&](const auto& self, size_t i) -> const Mat4& {
 			if (!done[i]) {
 				done[i] = 1; // a cycle can't occur (a template tree), but never recurse twice
 				const int p = instance.partsParent[i];
@@ -2282,14 +2376,17 @@ void LevelRenderer::syncObjects(TickBlend blend)
 				if (instance.partsBlended[i]) {
 					local = blendTransform(instance.partsPrevious[i] * affineInverse(parentBefore), local, blend.alpha);
 				}
-				instance.parts[i] = p < 0 ? local : local * drawn(static_cast<size_t>(p));
+				instance.parts[i] = p < 0 ? local : local * self(self, static_cast<size_t>(p));
 			}
 			return instance.parts[i];
 		};
 		for (size_t i = 0; i < n; ++i) {
-			drawn(i);
+			drawn(drawn, i);
 		}
 	};
+	// The overhead camera sees the exterior of the player's own objects.
+	OverheadView overhead;
+	m_playerObjectView = !(m_sources->overheadView && m_sources->overheadView(overhead));
 	// Move instances with their objects.
 	const world::Object* current = nullptr;
 	Mat4 objectWorld;
@@ -2304,7 +2401,7 @@ void LevelRenderer::syncObjects(TickBlend blend)
 				continue;
 			}
 			objectWorld = drawnTransform(*current);
-			hiddenInView = m_sources->hiddenInView && m_sources->hiddenInView(instance.object);
+			hiddenInView = m_playerObjectView && m_sources->hiddenInView && m_sources->hiddenInView(instance.object);
 		}
 		if (instance.posedRoot) {
 			instance.local = posedLocal(*instance.posedRoot, instance.posedPath, instance.object);
@@ -2321,7 +2418,7 @@ void LevelRenderer::syncObjects(TickBlend blend)
 		// The cockpit from inside: another geometry of its mesh.
 		if (instance.mesh->geometries > 1) {
 			int geometry = -1, lod = 0;
-			if (!(m_sources->geometryFor && m_sources->geometryFor(instance.object, instance.source, geometry, lod))) {
+			if (!(m_sources->geometryFor && m_sources->geometryFor(instance.object, instance.source, m_playerObjectView, geometry, lod))) {
 				geometry = -1;
 				lod = 0;
 			}
@@ -2380,6 +2477,43 @@ void LevelRenderer::syncObjects(TickBlend blend)
 				}
 			}
 			instance.cullRadius = std::max(radius, 0.0f) * scale;
+			// A child object (a Titan's gun) is faded on its own in the walk 0x006fe3b0: by its
+			// radius x its cullRadiusScale, with its group's records (0x006fb280: the nearest
+			// Soldier or PlayerControlObject from it up, else the root), the second one while
+			// it is under 0.8 x the group's. A gun's radius reaches its control station.
+			if (!instance.source.empty() && t) {
+				const auto actorType = [](const world::ObjectTemplate& o) {
+					return o.typeName() == "Soldier" || o.typeName() == "PlayerControlObject";
+				};
+				const auto scaleOf = [](const world::ObjectTemplate& o) {
+					const auto it = o.settings().find("cullRadiusScale");
+					return it == o.settings().end() ? 1.0f : static_cast<float>(std::atof(it->second.c_str()));
+				};
+				const auto radiusOf = [&](const world::ObjectTemplate& o) {
+					return m_sources->templateRadius ? m_sources->templateRadius(o) : 0.0f;
+				};
+				const world::ObjectTemplate* own = t;
+				const world::ObjectTemplate* group = t;
+				for (size_t from = 0; own;) {
+					const size_t slash = instance.source.find('/', from);
+					own = m_sources->templates.find(instance.source.substr(from, slash - from));
+					if (own && actorType(*own)) {
+						group = own;
+					}
+					if (slash == std::string::npos) {
+						break;
+					}
+					from = slash + 1;
+				}
+				if (own) {
+					const float ownRadius = radiusOf(*own);
+					instance.cullRadius = (ownRadius > 0 ? ownRadius : std::max(radius, 0.0f)) * scaleOf(*own);
+					const float rootRadius = group == t && m_sources->objectRadius ? m_sources->objectRadius(instance.object) : 0.0f;
+					const float groupRadius = (rootRadius > 0 ? rootRadius : radiusOf(*group)) * scaleOf(*group);
+					instance.cullActor = actorType(*group);
+					instance.cullChild = takesChildRecord(instance.cullRadius, groupRadius);
+				}
+			}
 		}
 		if (!instance.parts.empty() && m_sources->partTransforms) {
 			std::vector<anim::Matrix> placed(instance.parts.size(), anim::Matrix {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
@@ -2396,7 +2530,7 @@ void LevelRenderer::syncObjects(TickBlend blend)
 			m_animatedUVParts.clear();
 			NodeTickBlend tick {instance, blend};
 			collectParts(*m_sources, *instance.partsTemplate, Mat4 {}, instance.parts, 0, instance.object,
-				&m_animatedUVParts, &tick);
+				&m_animatedUVParts, &tick, !m_sources->partsPosed || m_sources->partsPosed(instance.object));
 			// The parts' animated UVs (0x0063b9b0, each object update): the
 			// distance each moved along its own z axis in the world.
 			instance.animatedUV = !m_animatedUVParts.empty();
@@ -2451,7 +2585,14 @@ void LevelRenderer::syncPlaced(const TickBlend& blend)
 		}
 		const std::string& geometry = placed.objectTemplate->geometry();
 		const size_t before = m_stats.meshes;
-		const GpuMesh* gpuMesh = mesh(*m_sources, geometry);
+		// A geometry the mesh lacks leaves the exterior (the setter
+		// 0x100c3260 ignores an index past the count).
+		int geometryIndex = placed.geometryIndex;
+		const GpuMesh* gpuMesh = mesh(*m_sources, geometry, geometryIndex);
+		if (!gpuMesh && geometryIndex >= 0) {
+			geometryIndex = -1;
+			gpuMesh = mesh(*m_sources, geometry, geometryIndex);
+		}
 		uploaded = uploaded || m_stats.meshes != before;
 		if (!gpuMesh) {
 			continue;
@@ -2478,6 +2619,7 @@ void LevelRenderer::syncPlaced(const TickBlend& blend)
 		}
 		instance.local = instance.world;
 		instance.geometry = geometry;
+		instance.shownGeometry = geometryIndex; // an explicit geometry keeps its LOD 0 (-1: distance LODs)
 		instance.placed = true;
 		if (gpuMesh->bundled) {
 			auto parts = m_placedParts.find(placed.objectTemplate);
@@ -2560,14 +2702,19 @@ void LevelRenderer::syncDebris(const TickBlend& blend)
 void LevelRenderer::buildOverlay()
 {
 	m_overlayGroups.clear();
-	const bool fps = m_sources && m_sources->renderer && m_sources->renderer->drawFps == 1;
-	if (!m_sources || (!m_sources->overlay && !fps)) {
+	const bool fps = perfOverlayOn() || (m_sources && m_sources->renderer && m_sources->renderer->drawFps == 1);
+	std::vector<hud::HudQuad> consoleQuads;
+	if (m_sources && m_sources->console) {
+		m_sources->console(consoleQuads);
+	}
+	if (!m_sources || (!m_sources->overlay && !fps && consoleQuads.empty())) {
 		return;
 	}
 	const uint64_t now = SDL_GetTicks();
 	const float seconds = m_lastOverlayTicks ? static_cast<float>(now - m_lastOverlayTicks) / 1000.0f : 0.0f;
 	m_lastOverlayTicks = now;
-	std::vector<Vertex> vertices;
+	std::vector<Vertex>& vertices = m_overlayScratch;
+	vertices.clear();
 	std::vector<hud::HudQuad> quads;
 	if (m_sources->overlay) {
 		quads = m_sources->overlay(seconds);
@@ -2575,8 +2722,10 @@ void LevelRenderer::buildOverlay()
 	if (fps) {
 		appendFpsText(quads);
 	}
+	quads.insert(quads.end(), consoleQuads.begin(), consoleQuads.end());
 	for (const hud::HudQuad& q : quads) {
-		SDL_GPUTexture* image = texture(m_sources->files, q.texture, scene::TextureClass::Interface);
+		SDL_GPUTexture* image = q.texture == kWhiteQuad ? m_gpu.whiteTexture()
+															: texture(m_sources->files, q.texture, scene::TextureClass::Interface);
 		if (!image) {
 			continue;
 		}
@@ -2584,61 +2733,84 @@ void LevelRenderer::buildOverlay()
 		const float cy = q.pivotSet ? q.pivot[1] : (q.y0 + q.y1) * 0.5f;
 		const float c = std::cos(q.rotation * 3.14159265f / 180.0f), s = std::sin(q.rotation * 3.14159265f / 180.0f);
 		// The quad's corners (x, y, u, v), turned about its centre, then cut
-		// to its clip rectangle when it has one (Sutherland-Hodgman).
-		std::vector<std::array<float, 4>> polygon;
-		for (const auto& corner : {std::array<float, 4> {q.x0, q.y0, q.u0, q.v0}, {q.x1, q.y0, q.u1, q.v0},
-				 {q.x1, q.y1, q.u1, q.v1}, {q.x0, q.y1, q.u0, q.v1}}) {
+		// to its clip rectangle when it has one (Sutherland-Hodgman). Four
+		// cuts of a convex quad leave at most 8 corners: held on the stack,
+		// as a heap vector per quad and per cut was most of the overlay's time.
+		using Corner = std::array<float, 4>;
+		struct Polygon {
+			std::array<Corner, 8> p;
+			size_t n = 0;
+			void add(const Corner& c)
+			{
+				if (n < p.size()) { // always: see above
+					p[n++] = c;
+				}
+			}
+		} polygon;
+		for (const Corner& corner : {Corner {q.x0, q.y0, q.u0, q.v0}, Corner {q.x1, q.y0, q.u1, q.v0},
+				 Corner {q.x1, q.y1, q.u1, q.v1}, Corner {q.x0, q.y1, q.u0, q.v1}}) {
 			const float dx = corner[0] - cx, dy = corner[1] - cy;
-			polygon.push_back({cx + dx * c - dy * s, cy + dx * s + dy * c, corner[2], corner[3]});
+			polygon.add({cx + dx * c - dy * s, cy + dx * s + dy * c, corner[2], corner[3]});
 		}
 		if (q.clipped) {
-			for (int edge = 0; edge < 4 && !polygon.empty(); ++edge) {
+			for (int edge = 0; edge < 4 && polygon.n > 0; ++edge) {
 				const int axis = edge % 2;
 				const float limit = q.clip[edge];
 				const bool low = edge < 2;
-				const auto inside = [&](const std::array<float, 4>& p) { return low ? p[axis] >= limit : p[axis] <= limit; };
-				std::vector<std::array<float, 4>> kept;
-				for (size_t i = 0; i < polygon.size(); ++i) {
-					const auto& a = polygon[i];
-					const auto& b = polygon[(i + 1) % polygon.size()];
+				const auto inside = [&](const Corner& p) { return low ? p[axis] >= limit : p[axis] <= limit; };
+				Polygon kept;
+				for (size_t i = 0; i < polygon.n; ++i) {
+					const Corner& a = polygon.p[i];
+					const Corner& b = polygon.p[(i + 1) % polygon.n];
 					if (inside(a)) {
-						kept.push_back(a);
+						kept.add(a);
 					}
 					if (inside(a) != inside(b)) {
 						const float t = (limit - a[axis]) / (b[axis] - a[axis]);
-						std::array<float, 4> p;
+						Corner p;
 						for (int k = 0; k < 4; ++k) {
 							p[k] = a[k] + (b[k] - a[k]) * t;
 						}
-						kept.push_back(p);
+						kept.add(p);
 					}
 				}
-				polygon = std::move(kept);
+				polygon = kept;
 			}
 		}
-		if (polygon.size() < 3) {
+		if (polygon.n < 3) {
 			continue;
 		}
-		// A wedge (HudQuad::sweep): the polygon cut to each quarter turn.
-		const auto pieces = q.sweep >= 0 ? hud::sweepPieces(polygon, q.sweepAbout ? q.sweepCentre[0] : (q.x0 + q.x1) * 0.5f,
-													 q.sweepAbout ? q.sweepCentre[1] : (q.y0 + q.y1) * 0.5f, q.sweep)
-										 : std::vector<std::vector<std::array<float, 4>>> {polygon};
+		float tint[4] = {q.color[0], q.color[1], q.color[2], q.color[3]};
+		if (q.underPost && (static_cast<int>(m_postFrame.contrast[3]) & kPostEmp)) {
+			empTagColor(m_postFrame, tint);
+		}
 		const uint32_t first = static_cast<uint32_t>(vertices.size());
-		for (const auto& piece : pieces) {
-			for (size_t i = 1; i + 1 < piece.size(); ++i) {
-				for (const auto& corner : {piece[0], piece[i], piece[i + 1]}) {
+		const auto fan = [&](const Corner* piece, size_t n) {
+			for (size_t i = 1; i + 1 < n; ++i) {
+				for (const Corner& corner : {piece[0], piece[i], piece[i + 1]}) {
 					Vertex v {};
 					v.position[0] = corner[0];
 					v.position[1] = corner[1];
 					v.texCoord[0] = corner[2];
 					v.texCoord[1] = corner[3];
-					v.normal[0] = q.color[0];
-					v.normal[1] = q.color[1];
-					v.normal[2] = q.color[2];
-					v.weight = q.color[3];
+					v.normal[0] = tint[0];
+					v.normal[1] = tint[1];
+					v.normal[2] = tint[2];
+					v.weight = tint[3];
 					vertices.push_back(v);
 				}
 			}
+		};
+		if (q.sweep >= 0) {
+			// A wedge (HudQuad::sweep): the polygon cut to each quarter turn.
+			const auto pieces = hud::sweepPieces(std::vector<Corner>(polygon.p.begin(), polygon.p.begin() + static_cast<std::ptrdiff_t>(polygon.n)),
+				q.sweepAbout ? q.sweepCentre[0] : (q.x0 + q.x1) * 0.5f, q.sweepAbout ? q.sweepCentre[1] : (q.y0 + q.y1) * 0.5f,
+				q.sweep);
+			for (const auto& piece : pieces) {
+				fan(piece.data(), piece.size());
+			}
+		} else {
+			fan(polygon.p.data(), polygon.n);
 		}
 		const uint32_t count = static_cast<uint32_t>(vertices.size()) - first;
 		if (!m_overlayGroups.empty() && m_overlayGroups.back().texture == image &&
@@ -2668,44 +2840,172 @@ void LevelRenderer::appendFpsText(std::vector<hud::HudQuad>& quads)
 		fps.milliseconds = static_cast<double>(now - fps.lastNs) / 1e6;
 	}
 	fps.lastNs = now;
+	fps.history[fps.next] = static_cast<float>(fps.milliseconds);
+	fps.waits[fps.next] = static_cast<float>(static_cast<double>(FrameStats::get().lastAcquireNs) / 1e6);
+	fps.next = (fps.next + 1) % fps.history.size();
+	fps.longHistory[fps.longNext] = static_cast<float>(fps.milliseconds);
+	fps.longNext = (fps.longNext + 1) % fps.longHistory.size();
+	fps.longCount = std::min(fps.longCount + 1, fps.longHistory.size());
 	if (!fps.loaded) {
 		fps.loaded = true;
-		for (const char* path : {"Fonts/800/system_8x11", "Fonts/system_8x11"}) {
-			std::string text;
-			if (m_sources->files.readText(std::string(path) + ".dif", text)) {
-				fps.font = hud::parseHudFont(text);
-				fps.texture = std::string(path) + ".dds";
-				break;
+		const auto load = [&](std::initializer_list<std::string> paths, std::optional<hud::HudFont>& font,
+							  std::string& texture) {
+			for (const std::string& path : paths) {
+				std::string text;
+				if (m_sources->files.readText(path + ".dif", text)) {
+					font = hud::parseHudFont(text);
+					texture = path + ".dds";
+					return;
+				}
+			}
+		};
+		load({"Fonts/800/system_8x11", "Fonts/system_8x11"}, fps.font, fps.texture);
+		if (perfOverlayOn()) {
+			// The chat's outlined font, from the set the HUD draws at every size (HudManager::font).
+			load({"Fonts/" + hud::language() + "/ingameChatFontLocalOutline_8", "Fonts/English/ingameChatFontLocalOutline_8"},
+				fps.panelFont, fps.panelTexture);
+		}
+	}
+	const auto usable = [](const std::optional<hud::HudFont>& font) {
+		return font && font->textureWidth > 0 && font->textureHeight > 0;
+	};
+	// Draws `line` at x, y (or only measures it) and returns where it ends; `tabular`
+	// gives every digit the widest digit's advance, so changing numbers don't jiggle.
+	const auto text = [&](const hud::HudFont& font, const std::string& texture, const char* line, float x, float y,
+						  bool draw = true, bool tabular = false) {
+		float digit = 0;
+		if (tabular) {
+			for (char d = '0'; d <= '9'; ++d) {
+				if (const hud::Glyph* glyph = font.glyph(static_cast<unsigned char>(d))) {
+					digit = std::max(digit, glyph->advance());
+				}
 			}
 		}
+		for (const char* c = line; *c; ++c) {
+			const hud::Glyph* glyph = font.glyph(static_cast<unsigned char>(*c));
+			if (!glyph) {
+				continue;
+			}
+			const bool cell = digit > 0 && *c >= '0' && *c <= '9';
+			const float shift = cell ? (digit - glyph->advance()) * 0.5f : 0;
+			hud::HudQuad q {};
+			q.texture = texture;
+			q.x0 = x + shift + glyph->before;
+			q.y0 = y + static_cast<float>(glyph->top);
+			q.x1 = q.x0 + static_cast<float>(glyph->x1 - glyph->x0);
+			q.y1 = q.y0 + static_cast<float>(glyph->y1 - glyph->y0);
+			q.u0 = static_cast<float>(glyph->x0) / static_cast<float>(font.textureWidth);
+			q.v0 = static_cast<float>(glyph->y0) / static_cast<float>(font.textureHeight);
+			q.u1 = static_cast<float>(glyph->x1) / static_cast<float>(font.textureWidth);
+			q.v1 = static_cast<float>(glyph->y1) / static_cast<float>(font.textureHeight);
+			q.color[0] = q.color[1] = q.color[2] = q.color[3] = 1;
+			if (draw) {
+				quads.push_back(q);
+			}
+			x += cell ? digit : glyph->advance();
+		}
+		return x;
+	};
+	const auto box = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+		hud::HudQuad q {};
+		q.texture = kWhiteQuad;
+		q.x0 = x0, q.y0 = y0, q.x1 = x1, q.y1 = y1;
+		q.u1 = q.v1 = 1;
+		q.color[0] = r, q.color[1] = g, q.color[2] = b, q.color[3] = a;
+		quads.push_back(q);
+	};
+	char line[96];
+	if (usable(fps.font) && m_sources->renderer && m_sources->renderer->drawFps == 1) {
+		std::snprintf(line, sizeof(line), "%.1f / %.1f", fps.milliseconds,
+			fps.milliseconds > 0 ? 1000.0 / fps.milliseconds : 0.0);
+		text(*fps.font, fps.texture, line, 6, 6);
 	}
-	if (!fps.font || fps.font->textureWidth <= 0 || fps.font->textureHeight <= 0) {
+	if (!perfOverlayOn()) {
 		return;
 	}
-	char line[64];
-	std::snprintf(line, sizeof(line), "%.1f / %.1f", fps.milliseconds,
-		fps.milliseconds > 0 ? 1000.0 / fps.milliseconds : 0.0);
-	const hud::HudFont& font = *fps.font;
-	float x = 6;
-	const float y = 6;
-	for (const char* c = line; *c; ++c) {
-		const hud::Glyph* glyph = font.glyph(static_cast<unsigned char>(*c));
-		if (!glyph) {
-			continue;
+	const bool outlined = usable(fps.panelFont);
+	if (!outlined && !usable(fps.font)) {
+		return;
+	}
+	const hud::HudFont& font = outlined ? *fps.panelFont : *fps.font;
+	const std::string& fontTexture = outlined ? fps.panelTexture : fps.texture;
+	// Resolution and refresh rate, asked each frame (cheap; follows a fullscreen switch or display move).
+	int width = 0, height = 0;
+	float hz = 0;
+	if (SDL_Window* window = m_gpu.window()) {
+		SDL_GetWindowSizeInPixels(window, &width, &height);
+		if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window))) {
+			hz = mode->refresh_rate;
 		}
-		hud::HudQuad q {};
-		q.texture = fps.texture;
-		q.x0 = x + glyph->before;
-		q.y0 = y + static_cast<float>(glyph->top);
-		q.x1 = q.x0 + static_cast<float>(glyph->x1 - glyph->x0);
-		q.y1 = q.y0 + static_cast<float>(glyph->y1 - glyph->y0);
-		q.u0 = static_cast<float>(glyph->x0) / static_cast<float>(font.textureWidth);
-		q.v0 = static_cast<float>(glyph->y0) / static_cast<float>(font.textureHeight);
-		q.u1 = static_cast<float>(glyph->x1) / static_cast<float>(font.textureWidth);
-		q.v1 = static_cast<float>(glyph->y1) / static_cast<float>(font.textureHeight);
-		q.color[0] = q.color[1] = q.color[2] = q.color[3] = 1;
-		quads.push_back(q);
-		x += glyph->advance();
+	}
+	const size_t n = fps.history.size();
+	double sum = 0, waitSum = 0, worst = 0;
+	for (size_t i = 0; i < n; ++i) {
+		sum += fps.history[i];
+		waitSum += fps.waits[i];
+		worst = std::max(worst, static_cast<double>(fps.history[i]));
+	}
+	const double mean = sum / static_cast<double>(n), wait = waitSum / static_cast<double>(n);
+	// 1% low: the fps of the 99th-percentile frame of the last 1000; hitches: those over 50 ms.
+	std::array<float, 1000> sorted = fps.longHistory;
+	const auto filled = sorted.begin() + static_cast<std::ptrdiff_t>(fps.longCount);
+	const auto at = sorted.begin() + static_cast<std::ptrdiff_t>(fps.longCount * 99 / 100);
+	std::nth_element(sorted.begin(), at, filled);
+	const double low = at < filled && *at > 0 ? 1000.0 / *at : 0.0;
+	const long hitches = std::count_if(sorted.begin(), filled, [](float ms) { return ms > 50.0f; });
+	if (fps.gpu[0].empty()) {
+		SDL_GPUDevice* device = m_gpu.device();
+		const char* api = SDL_GetGPUDeviceDriver(device);
+		fps.gpu[0] = "unknown GPU";
+		fps.gpu[1] = api ? api : "";
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+		const SDL_PropertiesID props = SDL_GetGPUDeviceProperties(device);
+		if (const char* name = SDL_GetStringProperty(props, SDL_PROP_GPU_DEVICE_NAME_STRING, nullptr); name && *name) {
+			fps.gpu[0] = name;
+		}
+		if (const char* version = SDL_GetStringProperty(props, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, nullptr);
+			version && *version) {
+			fps.gpu[1] += std::string(" ") + version;
+		}
+#endif
+	}
+	std::array<std::string, 4> lines;
+	std::snprintf(line, sizeof(line), "%.1f ms  %.0f fps  1%% low %.0f  max %.1f", mean, mean > 0 ? 1000.0 / mean : 0.0,
+		low, worst);
+	lines[0] = line;
+	std::snprintf(line, sizeof(line), "cpu %.1f ms  wait %.1f ms  hitches %ld", std::max(0.0, mean - wait), wait, hitches);
+	lines[1] = line;
+	const uint32_t samples = m_gpu.worldSamples();
+	std::snprintf(line, sizeof(line), "%dx%d  %.0f Hz  %s", width, height, static_cast<double>(hz), m_gpu.presentMode());
+	lines[2] = line;
+	if (samples > 1) {
+		lines[2] += "  msaa " + std::to_string(samples) + "x";
+	}
+	lines[3] = fps.gpu[0] + "  " + fps.gpu[1];
+	// In the bottom-left corner (the chat and kill feed hold the top-left). One HUD pixel a
+	// frame, 0 .. 50 ms high, guides at 16.7 and 33.3 ms (60 and 30 fps).
+	const float lineHeight = font.lineHeight > 0 ? font.lineHeight : 12, graphHeight = 30, scale = graphHeight / 50.0f;
+	const float left = 6, graphWidth = static_cast<float>(n), bottom = 600 - 6;
+	const float graphTop = bottom - graphHeight, top = graphTop - 2 - lineHeight * static_cast<float>(lines.size());
+	float right = left + graphWidth;
+	for (const std::string& l : lines) {
+		right = std::max(right, text(font, fontTexture, l.c_str(), left, 0, false, true));
+	}
+	box(left - 3, top - 3, right + 3, bottom + 3, 0, 0, 0, 0.45f);
+	for (size_t i = 0; i < lines.size(); ++i) {
+		text(font, fontTexture, lines[i].c_str(), left, top + lineHeight * static_cast<float>(i), true, true);
+	}
+	for (float ms : {1000.0f / 60.0f, 1000.0f / 30.0f}) {
+		box(left, bottom - ms * scale, left + graphWidth, bottom - ms * scale + 0.5f, 1, 1, 1, 0.3f);
+	}
+	// Green within 1.2 refresh periods (or 60 Hz), yellow within 2.4, red beyond.
+	const float period = 1000.0f / (hz > 0 ? hz : 60.0f);
+	for (size_t i = 0; i < n; ++i) {
+		const float ms = fps.history[(fps.next + i) % n];
+		const float h = std::min(ms, 50.0f) * scale;
+		const bool ok = ms <= period * 1.2f, slow = ms <= period * 2.4f;
+		box(left + static_cast<float>(i), bottom - h, left + static_cast<float>(i) + 1, bottom, ok ? 0.3f : 1.0f,
+			ok || slow ? 0.9f : 0.25f, 0.2f, 0.85f);
 	}
 }
 
@@ -2834,7 +3134,7 @@ void LevelRenderer::buildParticles(const Camera& camera, float aspect)
 		}
 	}
 	buildParticleBuffer({m_sources ? m_sources->effects : nullptr, m_sources ? m_sources->objectEffects : nullptr},
-		m_particleVertices, m_particleGroups, camera, true);
+		m_particleVertices, m_particleGroups, camera, true, false, aspect);
 	buildShimmer(camera);
 }
 
@@ -2933,7 +3233,7 @@ void LevelRenderer::buildShimmer(const Camera& camera)
 }
 
 void LevelRenderer::buildParticleBuffer(std::initializer_list<const effects::EffectManager*> managers,
-	SDL_GPUBuffer*& buffer, std::vector<ParticleGroup>& groups, const Camera& camera, bool weather, bool zoomed)
+	SDL_GPUBuffer*& buffer, std::vector<ParticleGroup>& groups, const Camera& camera, bool weather, bool zoomed, float aspect)
 {
 	const Vec3f eye = camera.position;
 	groups.clear();
@@ -2971,7 +3271,8 @@ void LevelRenderer::buildParticleBuffer(std::initializer_list<const effects::Eff
 				return;
 			}
 			const uint32_t first = static_cast<uint32_t>(vertices.size());
-			static const float corners[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+			// Four corners a sprite, drawn indexed (GpuContext::quadIndices: 0 1 2, 0 2 3).
+			static const float corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
 			for (const effects::Sprite& sprite : sprites) {
 				const std::array<float, 3> light = lightAt(sprite.position, sprite.lightMapOffset, additive);
 				// How much of the cascades' shadow it takes (enh_particle.vert reads the unused slot).
@@ -3012,10 +3313,10 @@ void LevelRenderer::buildParticleBuffer(std::initializer_list<const effects::Eff
 			// Normal-blend sprites fog, additive ones don't (RendDX9 0x1012f750, ParticleFog.h).
 			const bool fogged = spriteGroupFogged(additive, m_particleSettings.particleSystemShaderQuality);
 			if (!groups.empty() && groups.back().texture == image && groups.back().additive == additive
-				&& !groups.back().repeat && groups.back().fogged == fogged) {
+				&& groups.back().quads && groups.back().fogged == fogged) {
 				groups.back().vertexCount += static_cast<uint32_t>(vertices.size()) - first;
 			} else {
-				groups.push_back({image, additive, first, static_cast<uint32_t>(vertices.size()) - first, false, nullptr, fogged});
+				groups.push_back({image, additive, first, static_cast<uint32_t>(vertices.size()) - first, false, nullptr, fogged, true});
 			}
 		});
 		// Non-screen-aligned quads and trails: placed already (a negative
@@ -3121,9 +3422,58 @@ void LevelRenderer::buildParticleBuffer(std::initializer_list<const effects::Eff
 		groups.clear();
 		return;
 	}
+	if (aspect > 0 && FrameStats::get().enabled()) {
+		countParticleCoverage(vertices, groups, camera, aspect);
+	}
+	uint32_t quads = 0;
+	for (const ParticleGroup& group : groups) {
+		quads = group.quads ? std::max(quads, group.vertexCount / 4) : quads;
+	}
+	m_gpu.quadIndices(quads);
 	m_gpu.uploadDynamic(buffer, SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(),
 		static_cast<uint32_t>(vertices.size() * sizeof(Vertex)));
 	m_gpu.flushUploads();
+}
+
+// BF2142_FRAME_STATS' particle-stats line (ParticleCoverage.h): the screens'
+// worth the particle pass covers, all of it and what drawParticles gives the
+// cascades' shadow (enhanced.particleShadows: the normal-blend groups), and
+// how many particles take it.
+void LevelRenderer::countParticleCoverage(const std::vector<Vertex>& vertices, const std::vector<ParticleGroup>& groups,
+	const Camera& camera, float aspect) const
+{
+	const CoverageView view = coverageView(camera.position, camera.forward(), camera.right(), camera.fovY, aspect,
+		camera.nearPlane);
+	// As drawParticles decides it; the cascades' flag is last frame's here.
+	const bool shadowed = m_enh.particleShadows && m_enh.shadows.cascadeParams[0] > 0.5f;
+	double all = 0, shaded = 0, shadedCount = 0;
+	for (const ParticleGroup& group : groups) {
+		const bool shade = shadowed && !group.additive;
+		double share = 0;
+		const uint32_t end = group.firstVertex + group.vertexCount;
+		if (group.quads) {
+			for (uint32_t i = group.firstVertex; i + 3 < end; i += 4) {
+				const Vertex& a = vertices[i];
+				share += spriteScreenShare(view, {a.position[0], a.position[1], a.position[2]}, a.part, a.detailCoord[0],
+					a.detailCoord[1]);
+				shadedCount += shade ? 1 : 0;
+			}
+		} else {
+			for (uint32_t i = group.firstVertex; i + 2 < end; i += 3) {
+				const auto at = [&](uint32_t k) {
+					return Vec3f {vertices[k].position[0], vertices[k].position[1], vertices[k].position[2]};
+				};
+				share += triangleScreenShare(view, at(i), at(i + 1), at(i + 2));
+				shadedCount += shade ? 1.0 / 2 : 0; // two triangles a quad or a trail segment
+			}
+		}
+		all += share;
+		shaded += shade ? share : 0;
+	}
+	FrameStats& stats = FrameStats::get();
+	stats.count(FrameStats::ParticleOverdraw, all);
+	stats.count(FrameStats::ShadedParticleOverdraw, shaded);
+	stats.count(FrameStats::ShadedParticles, shadedCount);
 }
 
 // The lights of this frame (MeshLights.h): the effect managers'
@@ -3662,17 +4012,26 @@ void LevelRenderer::drawParticles(SDL_GPUCommandBuffer* commands, SDL_GPURenderP
 	for (const ParticleGroup& group : groups) {
 		if (!bound || group.additive != additive || group.fogged != fogged) {
 			const bool shade = shadowed && !group.additive;
-			SDL_BindGPUGraphicsPipeline(pass, shade ? m_gpu.enhancedPipelines().particle : m_gpu.particlePipeline(group.additive));
+			// enhanced.particleVertexShadows: the vertex shader reads the cascades.
+			const bool perVertex = shade && m_enh.particleVertexShadows;
+			SDL_BindGPUGraphicsPipeline(pass, perVertex ? m_gpu.enhancedPipelines().particleVertexShadows
+										: shade     ? m_gpu.enhancedPipelines().particle
+													: m_gpu.particlePipeline(group.additive));
 			SDL_PushGPUVertexUniformData(commands, 0, &uniforms, sizeof(uniforms));
 			fog.material[3] = particleMaterialFlags(group.fogged, group.additive); // particle.frag: fixed-function fog, additive mask
 			SDL_PushGPUFragmentUniformData(commands, 0, &fog, sizeof(fog));
 			if (shade) {
-				SDL_PushGPUFragmentUniformData(commands, 1, &m_enh.shadows, sizeof(m_enh.shadows));
 				SDL_GPUTextureSamplerBinding maps[2] = {
 					{m_enh.cascadeDynamic, m_gpu.shadowSampler()},
 					{m_enh.staticValid ? m_enh.cascadeStatic : m_gpu.emptyShadowMap(), m_gpu.shadowSampler()},
 				};
-				SDL_BindGPUFragmentSamplers(pass, 1, maps, 2);
+				if (perVertex) {
+					SDL_PushGPUVertexUniformData(commands, 1, &m_enh.shadows, sizeof(m_enh.shadows));
+					SDL_BindGPUVertexSamplers(pass, 0, maps, 2);
+				} else {
+					SDL_PushGPUFragmentUniformData(commands, 1, &m_enh.shadows, sizeof(m_enh.shadows));
+					SDL_BindGPUFragmentSamplers(pass, 1, maps, 2);
+				}
 			}
 			SDL_BindGPUVertexBuffers(pass, 0, &vertexBinding, 1);
 			bound = true;
@@ -3681,7 +4040,17 @@ void LevelRenderer::drawParticles(SDL_GPUCommandBuffer* commands, SDL_GPURenderP
 		}
 		SDL_GPUTextureSamplerBinding sampler {group.texture, group.repeat ? m_gpu.repeatSampler() : m_gpu.clampSampler()};
 		SDL_BindGPUFragmentSamplers(pass, 0, &sampler, 1);
-		SDL_DrawGPUPrimitives(pass, group.vertexCount, 1, group.firstVertex, 0);
+		if (group.quads) {
+			// Sprites: four vertices each, indexed (GpuContext::quadIndices).
+			SDL_GPUBufferBinding indexBinding {m_gpu.quadIndices(0), 0};
+			if (!indexBinding.buffer) {
+				continue;
+			}
+			SDL_BindGPUIndexBuffer(pass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+			SDL_DrawGPUIndexedPrimitives(pass, group.vertexCount / 4 * 6, 1, 0, static_cast<Sint32>(group.firstVertex), 0);
+		} else {
+			SDL_DrawGPUPrimitives(pass, group.vertexCount, 1, group.firstVertex, 0);
+		}
 	}
 }
 
@@ -3845,6 +4214,7 @@ void LevelRenderer::prepareInstances(const Camera& camera, const Mat4& viewProje
 	// enhanced.actorRange (not retail): soldiers and vehicles drawn to the view distance, into the fog.
 	const bool actorRange = m_sources && m_sources->enhanced && m_sources->enhanced->enabled && m_sources->enhanced->actorRange;
 	const CullRecord cullActor = actorRange ? actorRangeRecord(retailActor) : retailActor;
+	const CullRecord cullChild = childCullRecord(cullScales, zoom, viewFar, overgrowthSeconds);
 	for (Instance& instance : m_instances) {
 		const bool forceCloak = cloakAll && instance.mesh->skinned && !instance.hidden;
 		if ((instance.hidden || forceCloak) && instance.object != 0 && m_sources &&
@@ -3852,7 +4222,7 @@ void LevelRenderer::prepareInstances(const Camera& camera, const Mat4& viewProje
 			(forceCloak || (m_sources->cloaked && m_sources->cloaked(instance.object)))) {
 			// Active camouflage: hidden from the world pass, drawn into the
 			// camouflage mask (the first person's own soldier stays out).
-			if (!(m_sources->hiddenInView && m_sources->hiddenInView(instance.object))) {
+			if (!(m_playerObjectView && m_sources->hiddenInView && m_sources->hiddenInView(instance.object))) {
 				m_cloakedList.push_back({&instance, instance.mesh, nullptr, instance.lightmapTransform});
 			}
 			continue;
@@ -3934,7 +4304,7 @@ void LevelRenderer::prepareInstances(const Camera& camera, const Mat4& viewProje
 				: Vec3f {instance.world.at(3, 0), instance.world.at(3, 1), instance.world.at(3, 2)};
 			const Vec3f d = fadeOrigin - camera.position;
 			instance.distanceFade = stepDistanceFade(instance.distanceFade, instance.cullRadius, dot(d, d),
-				instance.cullActor ? cullActor : cullRoot);
+				instance.cullChild ? cullChild : instance.cullActor ? cullActor : cullRoot);
 			if (instance.distanceFade <= 0.0f) {
 				continue;
 			}
@@ -4203,8 +4573,59 @@ void LevelRenderer::build(const LevelSources& sources)
 	}
 	m_center = placed ? sum * (1.0f / placed) : Vec3f {};
 	m_stats.instances = m_instances.size();
+	preloadKits(sources);
 	m_gpu.flushUploads();
 	progress(1);
+}
+
+// Not retail: the kits' soldiers and weapons first appear after the load (a
+// spawn, a pick-up), where reading their Remaster textures (up to 22 MB,
+// ~70 ms to inflate) held the frame. Load them with the level instead: each
+// world mesh and its first-person geometry (PlayerCamera::models). The
+// spawners' vehicles too: a joined client's come as ghosts after its build
+// (Highway_Tampa: 268 ms in its first frame).
+void LevelRenderer::preloadKits(const LevelSources& sources)
+{
+	const uint64_t start = FrameStats::now();
+	const size_t meshes = m_meshes.size(), textures = m_textures.size();
+	std::vector<const world::ObjectTemplate*> pending;
+	for (const auto& t : sources.templates.templates()) {
+		const std::string& type = t->typeName();
+		if (type == "Kit" || type == "Soldier" || type == "GenericFireArm") {
+			pending.push_back(t.get());
+		} else if (type == "ObjectSpawner") {
+			for (const char* team : {"objectTemplate.team1", "objectTemplate.team2"}) {
+				const auto it = t->settings().find(team);
+				if (const world::ObjectTemplate* spawned = it != t->settings().end() ? sources.templates.find(it->second) : nullptr) {
+					pending.push_back(spawned);
+				}
+			}
+		}
+	}
+	std::set<const world::ObjectTemplate*> seen;
+	while (!pending.empty()) {
+		const world::ObjectTemplate* t = pending.back();
+		pending.pop_back();
+		if (!seen.insert(t).second) {
+			continue;
+		}
+		if (!t->geometry().empty()) {
+			mesh(sources, t->geometry());
+			if (t->typeName() == "Soldier" || t->typeName() == "GenericFireArm") {
+				mesh(sources, t->geometry(), 0, 0); // the arms', the weapon's first-person geometry
+			}
+		}
+		for (const auto& child : t->children()) {
+			if (const world::ObjectTemplate* next = sources.templates.find(child.name)) {
+				pending.push_back(next);
+			}
+		}
+		m_gpu.flushUploads(); // one template's uploads at a time
+	}
+	if (FrameStats::get().enabled()) {
+		std::printf("frame-stats: preloaded kits: %zu templates, %zu meshes, %zu textures, %.0f ms\n", seen.size(),
+			m_meshes.size() - meshes, m_textures.size() - textures, static_cast<double>(FrameStats::now() - start) / 1e6);
+	}
 }
 
 Camera LevelRenderer::suggestedCamera() const
@@ -4452,6 +4873,11 @@ void LevelRenderer::draw(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* color, 
 		});
 		m_gpu.flushUploads();
 	}
+	if (post && m_sceneColor) {
+		stepPost(); // before prepareInstances: m_cameraInTitan is a frame old (its blend is 0.5 a second)
+	} else {
+		m_postFrame = {};
+	}
 	{
 		FrameStats::Scope timed(FrameStats::Overlay);
 		buildOverlay();
@@ -4522,15 +4948,18 @@ void LevelRenderer::draw(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* color, 
 	m_enh.aoBound = m_enh.ssao; // the world's opaque draws take the AO
 	// The heat shimmer reads a copy of the scene: the world pass ends before it.
 	const bool shimmer = post && m_sceneColor && !m_shimmerGroups.empty() && m_gpu.shimmerPipeline();
-	if (!m_cloakedList.empty() || shimmer) {
+	const bool cloakedWorld = post && m_sceneColor && !m_cloakedList.empty();
+	const bool cloakedFirstPerson = post && m_sceneColor && m_hasFirstPerson && m_firstPerson.cloaked;
+	const bool cloaked = cloakedWorld || cloakedFirstPerson;
+	const bool drawFirstPersonColor = m_hasFirstPerson && !cloakedFirstPerson;
+	if (cloakedWorld || shimmer) {
 		depthTarget.store_op = SDL_GPU_STOREOP_STORE; // the camouflage mask tests against it
 		depthTarget.stencil_store_op = SDL_GPU_STOREOP_STORE;
 	}
 	// Multisampled, each part of the world pass resolves its colour as it
 	// ends, and keeps its samples too when another part follows (the
-	// shimmer's, the camouflage's or the first person's).
-	const bool cloaked = post && !m_cloakedList.empty();
-	int worldParts = 1 + (shimmer ? 1 : 0) + (cloaked ? 1 : 0) + (m_hasFirstPerson ? 1 : 0);
+	// shimmer's or the first person's).
+	int worldParts = 1 + (shimmer ? 1 : 0) + (drawFirstPersonColor ? 1 : 0);
 	const auto worldStore = [&]() {
 		return !multisampled ? SDL_GPU_STOREOP_STORE
 			: --worldParts > 0 ? SDL_GPU_STOREOP_RESOLVE_AND_STORE
@@ -4873,6 +5302,11 @@ void LevelRenderer::draw(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* color, 
 	// RaShaderSTM getDiffuse*Lighting: + lightmap.r x SinglePointColor, the baked lamps.
 	// SinglePointColor fades to (1, 1, 1) with the inside-Titan blend (0x10028301).
 	for (LightingUniforms& u : uniformsFor[1]) {
+		// Their sun is StaticSunColor whatever LightManager.enableSun says: that
+		// only flags the sun light object (0x1014a540 -> +0x784's +0x14, skipped by
+		// the light lists, 0x1006a352), and retail's Tunis_Harbor_Assault (enableSun
+		// 0) shows its lightmapped quays sunlit with their baked shadows.
+		std::copy(lights.staticSunColor.begin(), lights.staticSunColor.end(), u.sunColor);
 		for (int i = 0; i < 3; ++i) {
 			u.hemiObject[i] = lights.singlePointColor[static_cast<size_t>(i)] + (1.0f - lights.singlePointColor[static_cast<size_t>(i)]) * m_titanBlend;
 		}
@@ -4883,7 +5317,7 @@ void LevelRenderer::draw(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* color, 
 	const bool hemiAndShadows = !m_sources || !m_sources->quality || m_sources->quality->meshHemiAndShadows();
 	const GpuMesh* bound = nullptr;
 	bool culling = false;
-	const uint32_t inside = m_sources && m_sources->cockpitVehicle ? m_sources->cockpitVehicle() : 0;
+	const uint32_t inside = m_playerObjectView && m_sources && m_sources->cockpitVehicle ? m_sources->cockpitVehicle() : 0;
 	const auto drawInstance = [&](const DrawItem& item, MeshQueue queue) {
 		const Instance& instance = *item.instance;
 		bool any = false;
@@ -5166,6 +5600,7 @@ void LevelRenderer::draw(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* color, 
 			{m_water->specularColor[0], m_water->specularColor[1], m_water->specularColor[2], m_water->specularColor[3]},
 			{m_water->alphaAdd, m_water->alphaHeightMul, m_water->specularPower, m_waterEnvMap ? 1.0f : 0.0f},
 			{m_water->scroll[0], m_water->scroll[1], cycle, m_waterVolume ? 1.0f : 0.0f},
+			{m_sources && m_sources->enhanced && m_sources->enhanced->enabled && m_sources->enhanced->clearWater ? 1.0f : 0.0f, 0, 0, 0},
 		};
 		SDL_PushGPUFragmentUniformData(commands, 1, &water, sizeof(water));
 		TransformUniforms waterTransforms {viewProjection, Mat4 {}, {1, 1, 0, 0}, {}};
@@ -5183,6 +5618,8 @@ void LevelRenderer::draw(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* color, 
 			if (!frustum.containsBox(block.boundsMin, block.boundsMax)) {
 				continue;
 			}
+			const SDL_GPUTextureSamplerBinding lightmap {block.lightmap ? block.lightmap : flat, m_gpu.clampSampler()};
+			SDL_BindGPUFragmentSamplers(pass, 4, &lightmap, 1);
 			SDL_GPUBufferBinding vertexBinding {block.vertices, 0};
 			SDL_BindGPUVertexBuffers(pass, 0, &vertexBinding, 1);
 			SDL_GPUBufferBinding indexBinding {block.indices, 0};
@@ -5244,22 +5681,19 @@ void LevelRenderer::draw(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* color, 
 		pass = SDL_BeginGPURenderPass(commands, &keepColor, 1, &keepDepth);
 		drawShimmer(commands, pass, viewProjection, camera, target.width, target.height);
 	}
-	// The cloaked soldiers' mask, tested against the world's depth.
+	// The cloaked soldiers' and/or cloaked first-person view's mask.
 	if (cloaked) {
 		SDL_EndGPURenderPass(pass);
-		drawCamouflage(commands, depthTarget.texture, viewProjection, seconds);
-		SDL_GPUColorTargetInfo keepColor = colorTarget;
-		keepColor.load_op = SDL_GPU_LOADOP_LOAD;
-		keepColor.store_op = worldStore();
-		SDL_GPUDepthStencilTargetInfo keepDepth = depthTarget;
-		keepDepth.load_op = SDL_GPU_LOADOP_LOAD;
-		keepDepth.stencil_load_op = SDL_GPU_LOADOP_LOAD;
-		pass = SDL_BeginGPURenderPass(commands, &keepColor, 1, &keepDepth);
+		pass = nullptr;
+		drawCamouflage(commands, depthTarget.texture, viewProjection, seconds, cloakedFirstPerson, camera, aspect);
 	}
 	// The first-person pass: the world's depth cleared, the weapon and arms
-	// drawn with their own projection.
-	if (m_hasFirstPerson) {
-		SDL_EndGPURenderPass(pass);
+	// drawn with their own projection (skipped when drawn into the camo mask).
+	if (drawFirstPersonColor) {
+		if (pass) {
+			SDL_EndGPURenderPass(pass);
+			pass = nullptr;
+		}
 		SDL_GPUColorTargetInfo keepColor = colorTarget;
 		keepColor.load_op = SDL_GPU_LOADOP_LOAD;
 		keepColor.store_op = worldStore();
@@ -5267,12 +5701,15 @@ void LevelRenderer::draw(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* color, 
 		clearDepth.store_op = SDL_GPU_STOREOP_DONT_CARE;
 		clearDepth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 		pass = SDL_BeginGPURenderPass(commands, &keepColor, 1, &clearDepth);
-		drawFirstPerson(commands, pass, camera, static_cast<float>(target.width) / target.height, lights);
+		drawFirstPerson(commands, pass, camera, aspect, lights);
 	}
 	// The post-production into the target (renderer.drawPostProduction),
 	// the HUD and menu over it.
 	if (post && m_sceneColor) {
-		SDL_EndGPURenderPass(pass);
+		if (pass) {
+			SDL_EndGPURenderPass(pass);
+			pass = nullptr;
+		}
 		m_postSource = m_sceneColor;
 		if (m_enh.taa) {
 			resolveTaa(commands); // m_postSource: the resolve

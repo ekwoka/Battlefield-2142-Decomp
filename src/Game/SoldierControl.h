@@ -8,11 +8,30 @@
 // the soldier's pose, is the velocity the physics response is asked for.
 #pragma once
 
+#include "Animation/Pose.h"
 #include "Physics/SoldierPhysics.h"
 
 namespace dice::hfe::game {
 
 enum class SoldierPose { Stand = 0, Crouch = 1, Prone = 2, Swim = 3 };
+
+// The eye's height over the body's centre by pose: the soldier camera's local
+// position, ObjectTemplate.poseCameraPosition's y alone (0x005c0c70 drops x
+// and z; 0x005890a0 eases the camera there 0.2 a tick and adds nothing):
+// 0.47 / -0.05 / -0.63 for stand / crouch / prone in every shipped soldier,
+// vanilla and Remaster. The rounds of a fire.fireInCameraDof weapon (every
+// hand-held firearm) leave from that camera (0x005f1a20 -> slot 0x1b4(0)).
+constexpr float soldierEyeAboveBody(SoldierPose pose)
+{
+	return pose == SoldierPose::Prone ? -0.63f : pose == SoldierPose::Crouch ? -0.05f : 0.47f;
+}
+
+// One tick of the camera's move to its pose's height: 0.2 of the way
+// (0x005890a0 -> 0x0043dd80; *0x00a68e14 / 0x00a68e18 / 0x00a68eac, all 0.2).
+constexpr float easeSoldierEye(float eye, SoldierPose pose)
+{
+	return eye + (soldierEyeAboveBody(pose) - eye) * 0.2f;
+}
 
 // The soldier's look pitch's bound, degrees either way: Soldier.cpp's
 // camera update (0x005890a0, from the input handling 0x0058a6d0) clamps
@@ -142,14 +161,14 @@ inline bool waterTooDeep(const physics::Vec3& origin, const physics::Ground& gro
 float soldierSpeed(int index);
 // The speed index of a pose (0x00586020).
 int soldierSpeedIndex(SoldierPose pose, bool sprinting, bool zoomed = false);
-// The speed the soldier's third-person animation system sees (0x005ef250,
-// the 3p system, +0x2f0 == 0): crouched (pose +0x268 == 1) the horizontal
+// The speed the soldier's first-person animation system sees (0x005ef56a,
+// the 1p system, +0x2f0 == 0): crouched (pose +0x268 == 1) the horizontal
 // speed x anim-soldier-1p-speed-crouch (1.7, *0x00a71a08, static_init
 // 0x008e7d60), lying (2) x anim-soldier-1p-speed-prone (3.0, *0x00a719e0,
 // static_init 0x008e7d80), either held within 0 and 0x00586df0(3): speed
 // index 3's 3.9 m/s, crouched times the look's scale (0x00586420: zoomed
 // in, the field of view over the camera's times mouseSpeedMod; 1 else).
-// Standing and swimming it stays.
+// Standing, swimming, and third person (+0x2f0 != 0) keep the raw speed.
 // The speed the soldier moves at (0x00588420): the pose's speed index; crouched and zoomed it
 // is scaled by the look's scale as well.
 float soldierTargetSpeed(SoldierPose pose, bool sprinting, bool zoomed, float lookScale = 1);
@@ -183,6 +202,20 @@ struct SoldierAnimationDirection {
 	float forward = 0;
 	float side = 0;
 };
+
+// The aim on the spine (0x005efc00, each soldier posed in third person):
+// the aim's pitch off the body (-asin of the body's up . the aim, degrees,
+// looking up negative) within -70..70 (prone -30..5: the tweakables
+// 0x00a719c8 / 0x00a71a04, 0x00a719d8 / 0x00a719ac; swimming 0) and its
+// turn (asin of the body's right . the aim). Spine2, spine3 and torso
+// (nodes 11-13, the bones' +0x40 turns) each take a quarter of the pitch
+// and a third of the turn, the head (47) a quarter of the pitch: Rx x Ry
+// about the skeleton's axes (0x006ad0f0, 0x006ad180). Node 74 takes the
+// pitch times 0x00a719fc, 0 by default, so none. The head's idle look
+// around (+0x29c..+0x2ac, its turn here) is not kept: 0.
+// aimPitch: degrees, up positive; twist: the look's past the body's yaw,
+// degrees; stance: 0 stand, 1 crouch, 2 prone, 3 swim.
+std::vector<anim::NodeTurn> soldierAimBend(size_t nodes, float aimPitch, float twist, int stance);
 
 // Project horizontal movement into the soldier's animation frame. Infantry
 // movement follows the look direction (body yaw plus head twist), which can
@@ -257,6 +290,7 @@ public:
 	SprintStamina& stamina() { return m_stamina; }
 	const SprintStamina& stamina() const { return m_stamina; }
 	float jumpLoss = 0;     // the soldier template's sprintLossAtJump (+0x308)
+	bool sprintStrafe = false; // enhanced.sprintStrafe: keep the strafe while sprinting (retail drops it)
 	bool jumped() const { return m_jumped; } // this tick
 	// The jump hold of the soldier's slot 0xa4 (0x00586580, on its +0x18c
 	// interface): a jump's timer (+0x3f4) or the rise from prone's (+0x40c)
