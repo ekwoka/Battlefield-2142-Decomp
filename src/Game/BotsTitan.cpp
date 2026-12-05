@@ -1320,9 +1320,16 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 	if (!m_settings.titanPlay()) {
 		return false;
 	}
+	// In its Titan's array seat (the array turns from where it points now: chosen on the way, it may point
+	// elsewhere by then), the place chosen on the way looked at again once, and chosen again unless the
+	// array turns to it or the pod steers back to it (podArrayMiss).
+	const bool seated = self.vehicle != 0 && m_world.isTitan(self.vehicle);
 	if (m_time - bot.podLandingAt < 20) { // chosen on the way to the array; kept for the aim and the ride
-		spot = bot.podLanding;
-		return true;
+		if (!seated || bot.podLandingSeated == bot.podLandingAt || m_world.podArrayMiss(self.id, bot.podLanding) <= 10) {
+			bot.podLandingSeated = seated ? bot.podLandingAt : bot.podLandingSeated;
+			spot = bot.podLanding;
+			return true;
+		}
 	}
 	if (m_time - bot.podLandingFailedAt < 1) {
 		return false;
@@ -1433,12 +1440,13 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 		return open(0, 0) && open(10, 0) && open(-10, 0) && open(0, 10) && open(0, -10) && !m_world.treeNear(p, 3) && clearRound()
 			&& shortClear() && overGround();
 	};
-	// The headings its array turns through (podArrayArc): a place past them is flown after.
-	float arcFrom = 0, arcSweep = 360;
-	const bool arc = arrayed && m_world.podArrayArc(self.id, arcFrom, arcSweep);
+	// The headings its array turns to, the shortest way round from where it points now (podArrayArc): a
+	// place past them is flown after.
+	float arcNow = 0, arcLo = -180, arcHi = 180;
+	const bool arc = arrayed && m_world.podArrayArc(self.id, arcNow, arcLo, arcHi);
 	const auto turnsTo = [&](const physics::Vec3& p) {
-		const float off = (arcSweep < 0 ? -1.0f : 1.0f) * (std::atan2(p.x - origin.x, p.z - origin.z) * 57.29578f - arcFrom);
-		return std::fmod(std::fmod(off, 360.0f) + 360.0f, 360.0f) <= std::fabs(arcSweep);
+		const float off = std::remainder(std::atan2(p.x - origin.x, p.z - origin.z) * 57.29578f - arcNow, 360.0f);
+		return off >= arcLo && off <= arcHi;
 	};
 	best = kInfinity;
 	std::vector<std::pair<float, physics::Vec3>> past; // those past where the array turns, flown after
@@ -1514,6 +1522,7 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 	}
 	bot.podLanding = spot;
 	bot.podLandingAt = m_time;
+	bot.podLandingSeated = seated ? m_time : bot.podLandingSeated;
 	return true;
 }
 

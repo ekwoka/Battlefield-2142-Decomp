@@ -3050,14 +3050,15 @@ public:
 	float podArrayReach(int player, float groundY, bool steered, physics::Vec3* from = nullptr) const;
 	// enhanced.botTitan's landing planner: how much further from `spot` a pod from that array
 	// (podArrayReach's) comes down for its yaw bundle's minRotation..maxRotation than one fired straight
-	// at it, both steered there as a bot steers (podFlight): a bot fires where the array stops turning
-	// (Molokai's PAC array, 62 degrees short of an inland silo, put a pod 63 m off). 0 within the
-	// limits; infinite without an array. Not retail.
+	// at it, both steered there as a bot steers (podFlight). A bot turns the array the shortest way round
+	// from where it points now and fires where it stops turning (Molokai's PAC array, 62 degrees short
+	// of an inland silo, put a pod 63 m off). 0 when it turns that far; infinite without an array. Not
+	// retail.
 	float podArrayMiss(int player, const physics::Vec3& spot) const;
-	// The headings (degrees, atan2(x, z) from its pivot) that array's launcher turns through: from `from`,
-	// `sweep` degrees (signed, the way it turns with its yaw bundle's angle); false without an array or
+	// That array's launcher heading now (degrees, atan2(x, z)) and the headings off it (signed degrees,
+	// the shortest way round) it turns to before its yaw bundle's limits; false without an array or
 	// limits. Not retail.
-	bool podArrayArc(int player, float& from, float& sweep) const;
+	bool podArrayArc(int player, float& now, float& lo, float& hi) const;
 	// A pod's flight without contacts (podArrayReach's): its gravity x
 	// gravityModifier, drag (applyDrag, upright, its collision box), the
 	// PIThrottle ForceObject's push along its way when steered and the

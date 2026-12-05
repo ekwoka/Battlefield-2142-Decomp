@@ -1042,7 +1042,8 @@ struct PodDrop {
 	bool wet = false, walksOut = false;
 	physics::Vec3 from, at;
 	float nearestPoint = 1e9f;
-	float missed = 0; // how far (horizontally) from the spot its bot steered it to (BotManager::podSpot), 0 for none
+	bool steered = false; // its bot steered it to a place it chose (BotManager::podSpot)
+	float missed = 0;     // how far (horizontally) from that place it came down
 };
 
 static std::vector<PodDrop> runPodDrops(const char* gameDir, const std::string& map, int size, const char* mode, float seconds)
@@ -1113,6 +1114,7 @@ static std::vector<PodDrop> runPodDrops(const char* gameDir, const std::string& 
 				d.team = c.team;
 				d.from = c.from;
 				d.at = info.position;
+				d.steered = c.steered;
 				d.missed = c.steered ? std::hypot(d.at.x - c.spot.x, d.at.z - c.spot.z) : 0.0f;
 				drops.push_back(d);
 				aboard(id);
@@ -1171,6 +1173,8 @@ TEST(Titan_BotsPodToLandOnWakeCoop)
 // silo at -165/0, and a pod fired there (where it stopped turning) came down 63 m
 // off its spot, on dry ground. Aimed straight, a pod comes down 3.5-8.4 m short;
 // fired where the array stops and steered back (podArrayMiss), up to about 10 m.
+// The round makes that launch only while it plays out as it does now; the fixed
+// case is Titan_BotPodFromMolokaiPacArrayLandsWhereSteered.
 TEST(Titan_BotsPodToWalkableGroundOnMolokaiTitan)
 {
 	REMASTER_ONLY();
@@ -1182,6 +1186,7 @@ TEST(Titan_BotsPodToWalkableGroundOnMolokaiTitan)
 		++landed;
 		stuck += !d.walksOut;
 		CHECK(!d.wet);
+		CHECK(d.steered);
 		CHECK(d.missed < 20);
 		missed = std::max(missed, d.missed);
 	}
@@ -1189,6 +1194,81 @@ TEST(Titan_BotsPodToWalkableGroundOnMolokaiTitan)
 	std::fprintf(stderr, "  molokai titan: %d pod landings, %d off the mesh\n", landed, stuck);
 	CHECK(landed >= 4);
 	CHECK(stuck == 0);
+}
+
+// Molokai, Titan mode: the PAC Titan's array by its pod launcher at -162/-272 turns no
+// further than 62 degrees short of the way to the silo at -165/0, the nearest one its team
+// doesn't hold. A bot fires where the array stops turning: dropping for that silo, a pod came
+// down 63 m off its spot (the pod's thrusters don't make up the way off). Its spot is one the
+// array turns to, or one the pod steers back to from where it stops (podArrayMiss).
+TEST(Titan_BotPodFromMolokaiPacArrayLandsWhereSteered)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Molokai", 48, true, "mods/Project_Remaster_v17_Final", true, nullptr, "gpm_ti");
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	level.world->setWaterLevel(level.heightmaps.seaWaterLevel());
+	int team = 0;
+	for (int side : {1, 2}) {
+		const auto* t = level.titan(side);
+		const auto* o = t ? level.objects.find(t->object) : nullptr;
+		team = o && o->objectTemplate()->name().find("as_") == 0 ? side : team;
+	}
+	CHECK(team != 0);
+	if (!team) return;
+	game::BotSettings settings;
+	const bool enhanced = true;
+	settings.enhanced = &enhanced;
+	settings.botTitan = &enhanced;
+	game::BotManager bots(*level.world, settings);
+	std::vector<uint8_t> qtr, clb;
+	const std::string base = "Levels/Molokai/AIPathFinding/";
+	CHECK(level.files.readFile(base + "Infantry.qtr", qtr) && level.files.readFile(base + "Infantry.clb", clb));
+	auto mesh = ai::parseNavMesh(qtr, clb);
+	CHECK(mesh.has_value());
+	bots.setNavMesh(mesh ? &*mesh : nullptr);
+	const int id = level.world->addPlayer("Rider", team, true);
+	CHECK(level.world->spawnSoldier(id));
+	game::GameWorld::PlayerInfo info;
+	CHECK(level.world->playerInfo(id, info));
+	CHECK(level.world->setSoldierPosition(info.soldier, {-162, 186, -272}));
+	physics::Vec3 entry;
+	float radius = 0;
+	CHECK(level.world->titanPodEntry(id, entry, radius));
+	CHECK(level.world->setSoldierPosition(info.soldier, entry));
+	bool rode = false, out = false, steered = false, checkedArc = false, pastArc = false;
+	physics::Vec3 spot, last;
+	for (int i = 0; i < 900 && !out; ++i) {
+		bots.update(1 / 30.0f);
+		level.run(1 / 30.0f);
+		level.world->playerInfo(id, info);
+		if (!checkedArc && info.vehicle && level.world->isTitan(info.vehicle)) {
+			// From its pivot, the array points 141 degrees and turns -79..+91 off that; the silo is 133 off.
+			float now = 0, lo = 0, hi = 0;
+			physics::Vec3 pivot;
+			checkedArc = level.world->podArrayArc(id, now, lo, hi) && level.world->podArrayReach(id, 0, true, &pivot) > 0;
+			const float off = std::remainder(std::atan2(-165 - pivot.x, 0 - pivot.z) * 57.29578f - now, 360.0f);
+			pastArc = off < lo || off > hi;
+		}
+		if (level.world->ridingPod(id)) {
+			rode = true;
+			steered = bots.podSpot(id, spot);
+			for (const auto& pod : level.world->pods()) {
+				if (pod.player == id) last = pod.position;
+			}
+		}
+		out = rode && !level.world->ridingPod(id);
+	}
+	CHECK(out);
+	CHECK(checkedArc && pastArc); // the way to the silo past the array's turn: this test's case
+	CHECK(steered);
+	const float missed = std::hypot(last.x - spot.x, last.z - spot.z);
+	std::fprintf(stderr, "  molokai pac array: pod steered to %.0f %.0f %.0f came down %.1f m off it, at %.0f %.1f %.0f\n", spot.x, spot.y, spot.z,
+		missed, last.x, last.y, last.z);
+	CHECK(missed < 20);
+	CHECK(last.y > level.heightmaps.seaWaterLevel() + 1);
 }
 
 // GameWorld::staticOver (podLanding's look down at a landing spot and 3 m round it): on

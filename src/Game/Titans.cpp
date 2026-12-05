@@ -3284,23 +3284,29 @@ float GameWorld::podArrayMiss(int id, const physics::Vec3& spot) const
 		return std::numeric_limits<float>::infinity();
 	}
 	const SeatLayout& s = const_cast<GameWorld*>(this)->vehicleLayout(*root->objectTemplate()).seats[static_cast<size_t>(seat)];
-	// The bundle yaw that points the launcher (podArrayAim's way) at the spot, counted from its least
-	// the way the heading goes with the yaw; past its limits it stops at the nearer one.
-	const auto turned = [&](float yaw) { return body->body.rotation.transform(physics::Mat3::fromYawPitchRoll({yaw, 0, 0}).transform(array->direction)); };
-	const auto heading = [&](float yaw) { const physics::Vec3 way = turned(yaw); return std::atan2(way.x, way.z) * 57.29578f; };
-	const float least = std::isfinite(s.minYaw) ? s.minYaw : 0.0f;
-	const float sense = std::remainder(heading(least + 1) - heading(least), 360.0f) < 0 ? -1.0f : 1.0f;
-	const float bearing = std::atan2(spot.x - pivot.x, spot.z - pivot.z) * 57.29578f;
-	const float aimed = least + std::fmod(std::fmod(sense * (bearing - heading(least)), 360.0f) + 360.0f, 360.0f);
-	if (!std::isfinite(s.minYaw) || aimed <= s.maxYaw) {
+	if (!std::isfinite(s.minYaw)) {
 		return 0;
 	}
-	const float stops = aimed - s.maxYaw < s.minYaw + 360 - aimed ? s.maxYaw : s.minYaw;
-	const auto miss = [&](float yaw) {
-		const physics::Vec3 from = body->body.position
+	// As a bot turns it (Bots.cpp, in the array's seat): from the bundle's angle now, the shortest way
+	// round to the heading from the launcher to the spot, held at its limits.
+	const auto turned = [&](float yaw) { return body->body.rotation.transform(physics::Mat3::fromYawPitchRoll({yaw, 0, 0}).transform(array->direction)); };
+	const auto heading = [&](float yaw) { const physics::Vec3 way = turned(yaw); return std::atan2(way.x, way.z) * 57.29578f; };
+	const auto launcher = [&](float yaw) {
+		return body->body.position
 			+ body->body.rotation.transform(s.yawPivot + physics::Mat3::fromYawPitchRoll({yaw, 0, 0}).transform(array->launcher - s.yawPivot));
+	};
+	world::Vec3 offset, angles;
+	const float now = partPose(body->object, s.yawBundle, offset, angles, seat) ? angles.x : 0.0f;
+	const float sense = std::remainder(heading(now + 1) - heading(now), 360.0f) < 0 ? -1.0f : 1.0f;
+	const physics::Vec3 at = launcher(now);
+	const float aimed = now + sense * std::remainder(std::atan2(spot.x - at.x, spot.z - at.z) * 57.29578f - heading(now), 360.0f);
+	if (aimed >= s.minYaw && aimed <= s.maxYaw) {
+		return 0;
+	}
+	const float stops = std::clamp(aimed, s.minYaw, s.maxYaw);
+	const auto miss = [&](float yaw) {
 		physics::Vec3 landing;
-		return podFlight(*pod, from, turned(yaw) * array->velocity + titan->velocity, spot.y, true, &spot, landing)
+		return podFlight(*pod, launcher(yaw), turned(yaw) * array->velocity + titan->velocity, spot.y, true, &spot, landing)
 			? std::hypot(landing.x - spot.x, landing.z - spot.z)
 			: std::numeric_limits<float>::infinity();
 	};
@@ -3308,7 +3314,7 @@ float GameWorld::podArrayMiss(int id, const physics::Vec3& spot) const
 	return miss(stops) - miss(aimed);
 }
 
-bool GameWorld::podArrayArc(int id, float& from, float& sweep) const
+bool GameWorld::podArrayArc(int id, float& now, float& lo, float& hi) const
 {
 	const Player* player = findPlayer(id);
 	const Body* body = nullptr;
@@ -3327,8 +3333,12 @@ bool GameWorld::podArrayArc(int id, float& from, float& sweep) const
 		const physics::Vec3 way = body->body.rotation.transform(physics::Mat3::fromYawPitchRoll({yaw, 0, 0}).transform(array->direction));
 		return std::atan2(way.x, way.z) * 57.29578f;
 	};
-	from = heading(s.minYaw);
-	sweep = (std::remainder(heading(s.minYaw + 1) - from, 360.0f) < 0 ? -1.0f : 1.0f) * (s.maxYaw - s.minYaw);
+	world::Vec3 offset, angles;
+	const float yaw = partPose(body->object, s.yawBundle, offset, angles, seat) ? angles.x : 0.0f;
+	const float sense = std::remainder(heading(yaw + 1) - heading(yaw), 360.0f) < 0 ? -1.0f : 1.0f;
+	now = heading(yaw);
+	lo = std::min(sense * (s.minYaw - yaw), sense * (s.maxYaw - yaw));
+	hi = std::max(sense * (s.minYaw - yaw), sense * (s.maxYaw - yaw));
 	return true;
 }
 

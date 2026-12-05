@@ -1383,6 +1383,7 @@ private:
 		physics::Vec3 podLanding;  // BotsTitan.cpp podLanding: where a drop from its own Titan comes down, outside Titan mode
 		float podLandingAt = -1e9f;
 		float podLandingFailedAt = -1e9f; // its last search that found no place (not again for a second)
+		float podLandingSeated = -1e9f;   // the podLandingAt looked at again from its array's seat
 		uint32_t podRide = 0;      // the pod it rides, steered to podLanding the whole way when
 		bool podRideSteered = false; // the place was chosen within 20 s of the launch
 		float podAimOff = 1e9f;    // the pod array's last yaw error, degrees
