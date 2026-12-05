@@ -33,6 +33,7 @@ namespace {
 
 constexpr float kDegreesPerMouseLookUnit = 5.0f; // 0x0058a6d0's turn per PIMouseLook unit
 constexpr float kTickSeconds = 1.0f / 30;
+constexpr size_t kMovesKept = 3; // a joined player's moves waiting before the oldest is folded (100 ms)
 // The ghost block's header (0x00582cd0 reserves 0x2a bits: present, the
 // tick, the count, the record bit).
 constexpr size_t kGhostHeaderBits = 42;
@@ -183,7 +184,8 @@ HostedGame::~HostedGame()
 	for (const auto& [id, client] : m_clients) {
 		if (onLog) {
 			onLog("client " + std::to_string(id) + "'s moves: " + std::to_string(client.ticksStarved) + " ticks without one, at most "
-				+ std::to_string(client.mostWaiting) + " waiting, " + std::to_string(client.moves.size()) + " at the end");
+				+ std::to_string(client.mostWaiting) + " waiting, " + std::to_string(client.moves.size()) + " at the end, "
+				+ std::to_string(client.movesFolded) + " folded");
 		}
 	}
 	m_server.stop();
@@ -1115,7 +1117,8 @@ void HostedGame::left(int id)
 	sendVoteReplies(m_votes.playerLeft(player));
 	if (onLog) {
 		onLog("client " + std::to_string(id) + "'s moves: " + std::to_string(it->second.ticksStarved) + " ticks without one, at most "
-			+ std::to_string(it->second.mostWaiting) + " waiting, " + std::to_string(it->second.moves.size()) + " at the end");
+			+ std::to_string(it->second.mostWaiting) + " waiting, " + std::to_string(it->second.moves.size()) + " at the end, "
+			+ std::to_string(it->second.movesFolded) + " folded");
 	}
 	m_clients.erase(it);
 	// The game server's destroyPlayer (0x004acfb0): the round lets the
@@ -2209,6 +2212,17 @@ void HostedGame::applyMoves()
 		game::GameWorld::PlayerInfo seat;
 		client.moveState.seated = m_round->playerInfo(client.player, seat) && seat.vehicle != 0;
 		client.moveState.stance.prone = seat.pose == game::SoldierPose::Prone; // the pose the last tick gave
+		// Not the original's (one move a tick, the list unbounded): past
+		// kMovesKept waiting, the oldest is folded into the next (its look
+		// added, its keys held one tick more), so a backlog drains a move a
+		// tick. Otherwise every tick the host can't step (a frame over 10
+		// ticks drops the rest, TickTimer) delays the player's input for good.
+		if (client.moves.size() > kMovesKept) {
+			const net::PlayerMove oldest = client.moves.front();
+			client.moves.pop_front();
+			net::foldMove(oldest, client.moves.front());
+			++client.movesFolded;
+		}
 		if (!client.moves.empty()) {
 			const net::PlayerMove move = client.moves.front();
 			client.moves.pop_front();

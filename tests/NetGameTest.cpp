@@ -439,6 +439,26 @@ TEST(NetGame_SoldierInputMapping)
 	}
 }
 
+// A backlog's oldest move folded into the next (HostedGame drains so): the
+// two looks add up, a tap in either is held, the rest is the newer move's.
+TEST(NetGame_FoldMoveKeepsLookAndTaps)
+{
+	net::PlayerMove older, newer;
+	older.index = 7;
+	older.setAxis(net::kPIMouseLookX, 0.5f);
+	older.setAxis(net::kPIMouseLookY, -0.25f);
+	older.setAxis(net::kPIThrottle, 1.0f);
+	older.setTrigger(net::kPIFire, true);
+	newer.index = 8;
+	newer.setAxis(net::kPIMouseLookX, 0.25f);
+	newer.setTrigger(net::kPICrouch, true);
+	net::foldMove(older, newer);
+	CHECK(newer.index == 8);
+	CHECK(newer.axes[net::kPIMouseLookX] == 75 && newer.axes[net::kPIMouseLookY] == -25);
+	CHECK(newer.axes[net::kPIThrottle] == 0);
+	CHECK(newer.trigger(net::kPIFire) && newer.trigger(net::kPICrouch) && !newer.trigger(net::kPIUse));
+}
+
 // A move carries the raw lie key and the server toggles prone from it
 // (0x005889d0): a press goes down, the release stays, a press gets up; the
 // held key is the soldier's lieKey; the jump key from prone gets up (no jump).
