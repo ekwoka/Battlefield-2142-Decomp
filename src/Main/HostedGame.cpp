@@ -2783,6 +2783,16 @@ net::NetworkableState HostedGame::soldierState(uint32_t soldier, const world::Ob
 		s.ladder = std::min(info.ladder, 255);
 		s.ladderPosition = info.ladderPosition;
 	}
+	// A body down or dead (0x005fb8c0: with its ragdoll +0x28c awake, the
+	// mask is the health and the ragdoll's networked particles, 0x10040),
+	// which a client's body follows (driveRemoteRagDoll); unsent, it stood
+	// there unposed. Asleep it sends nothing new: the client keeps the last.
+	if (const anim::RagDoll* ragDoll = m_round->ragDoll(soldier); ragDoll && !ragDoll->sleeping()) {
+		s.mask = 0x10040;
+		for (const anim::Vec& p : ragDoll->networkedPositions()) {
+			s.ragdollParticles.push_back({p[0], p[1], p[2]});
+		}
+	}
 	return s;
 }
 
