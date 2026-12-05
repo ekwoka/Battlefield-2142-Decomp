@@ -3237,6 +3237,26 @@ bool GameWorld::ridingPod(int player) const
 	return std::any_of(m_pods.begin(), m_pods.end(), [player](const Pod& pod) { return pod.player == player; });
 }
 
+float GameWorld::podSteerLead(float above, float vy, float gravity)
+{
+	const float g = -gravity;
+	if (g <= 0) {
+		return 1.5f;
+	}
+	return std::clamp((vy + std::sqrt(std::max(vy * vy + 2 * g * above, 0.0f))) / g, 0.0f, 1.5f);
+}
+
+float GameWorld::podLead(int player, const physics::Vec3& spot) const
+{
+	for (const Pod& pod : m_pods) {
+		// The pod's rigid body (its Mesh physics' gravityModifier); Pod::gravityModifier is not filled.
+		if (const Body* body = pod.player == player ? const_cast<GameWorld*>(this)->findBody(pod.object) : nullptr) {
+			return podSteerLead(body->body.position.y - spot.y, body->body.velocity.y, physics::tuning::kGravity * body->body.gravityModifier);
+		}
+	}
+	return 1.5f;
+}
+
 const GameWorld::Titan::PodArray* GameWorld::podArrayOf(const Player& player, const Body*& body, int& seat, physics::Vec3& pivot) const
 {
 	// His seat's array, else (on foot) his Titan's nearest.
@@ -3412,7 +3432,8 @@ bool GameWorld::podFlight(const world::ObjectTemplate& pod, physics::Vec3 from, 
 		const float across = std::sqrt(body.velocity.x * body.velocity.x + body.velocity.z * body.velocity.z);
 		if (steerTo) {
 			// As a bot steers (BotManager::steerPod), its thrusters fixed to the way it left.
-			const physics::Vec3 want = *steerTo - body.position - body.velocity * 1.5f;
+			const physics::Vec3 want = *steerTo - body.position
+				- body.velocity * podSteerLead(body.position.y - steerTo->y, body.velocity.y, physics::tuning::kGravity * body.gravityModifier);
 			body.acceleration += ahead * (push * std::clamp(physics::dot(want, ahead) / 8, -1.0f, 1.0f))
 				+ right * (strafe * std::clamp(physics::dot(want, right) / 8, -1.0f, 1.0f));
 		} else if (steered && across > 1e-3f) {

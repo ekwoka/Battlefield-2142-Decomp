@@ -3129,6 +3129,9 @@ public:
 	// did). False when that is not known: everything may have changed.
 	bool titanMeshChange(uint32_t titan, uint32_t since, physics::Vec3& low, physics::Vec3& high, bool& changed) const;
 	bool ridingPod(int player) const;
+	// enhanced.botTitan: how far ahead (seconds) a bot riding a pod down to `spot` counts its drift
+	// (BotManager::steerPod): podSteerLead's for that pod; 1.5 without one. Not retail.
+	float podLead(int player, const physics::Vec3& spot) const;
 	// Hanging under a soldier's parachute (Parachutes.cpp).
 	bool ridingParachute(int player) const;
 	// The soldier's falling flag (+0x328, read through interface 0xc4d7's
@@ -5571,6 +5574,10 @@ private:
 	// podArrayReach's array: the player's seat's, else (on foot) his Titan's nearest; its
 	// Titan's body, seat and yaw pivot.
 	const Titan::PodArray* podArrayOf(const Player& player, const Body*& body, int& seat, physics::Vec3& pivot) const;
+	// A bot's pod steering lead: 1.5 s of drift, no more than the time left to fall `above` metres at
+	// `vy` under `gravity` (kGravity x the pod's gravityModifier), drag left out. A 1.5 s lead over the
+	// last 2 s of a drop eased off early: Molokai transport riders came down 10 m short, on a frame.
+	static float podSteerLead(float above, float vy, float gravity);
 	// podFlightReach's flight, steered at full throttle along its way or, with `steerTo`, as a bot steers
 	// to it (BotManager::steerPod: the PIThrottle and PIYaw ForceObjects' pushes ahead and across the
 	// way it left); where it comes down to `groundY`. False without a collision mesh.

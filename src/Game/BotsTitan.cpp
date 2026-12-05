@@ -1296,14 +1296,14 @@ bool BotManager::titanPodGoal(Bot& bot, const GameWorld::PlayerInfo& self, physi
 	return true;
 }
 
-// A pod's thrusters against the way still to go to `spot`, less the way it drifts.
+// A pod's thrusters against the way still to go to `spot`, less the way it drifts before it is down (podLead).
 void BotManager::steerPod(const GameWorld::PlayerInfo& self, const physics::Vec3& spot, SoldierInput& input) const
 {
 	const world::Object* pod = m_world.objects().find(self.vehicle);
 	if (!pod) {
 		return;
 	}
-	const physics::Vec3 want = spot - self.position - self.velocity * 1.5f;
+	const physics::Vec3 want = spot - self.position - self.velocity * m_world.podLead(self.id, spot);
 	const float yaw = pod->rotation().x * 0.017453292f;
 	input.throttle = std::clamp((want.x * std::sin(yaw) + want.z * std::cos(yaw)) / 8, -1.0f, 1.0f);
 	input.strafe = std::clamp((want.x * std::cos(yaw) - want.z * std::sin(yaw)) / 8, -1.0f, 1.0f);
@@ -1482,10 +1482,9 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 	// And where the array turns to: it fires where it stops turning, and the pod is steered back from there.
 	// A spot past that, nearer than the best it turns to, flown (podArrayMiss) nearest first: taken when the
 	// limit puts the pod no more than 10 m further off than one fired straight at it. Measured: Wake's array
-	// 41 degrees short, 95 m out, +1.8 m (it lands 5 m off); Suez's 13 degrees, 277 m, -1.1 (12 m off);
-	// Molokai's 19 degrees, 269 m, -1.2 (6.6 m off), and 51.7 degrees, 200 m, +9.8 (8.8 m off); 62 degrees,
-	// 272 m, +73 (63 m off). With none it turns to, the nearest regardless, as before (with no spot at all
-	// the array fires unaimed).
+	// 41 degrees short, 95 m out, +0.8 m; Suez's 13 degrees, 277 m, -0.3; Molokai's 19 degrees, 269 m, -0.1,
+	// and 51.7 degrees, 200 m, +4.0; 62 degrees, 272 m, +80 (it came down 63 m off). With none it turns to,
+	// the nearest regardless, as before (with no spot at all the array fires unaimed).
 	std::sort(past.begin(), past.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 	float nearest = kInfinity;
 	physics::Vec3 regardless;
