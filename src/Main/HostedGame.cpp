@@ -3244,6 +3244,12 @@ net::PlayerOwnState HostedGame::ownState(int player, net::PlayerOwnStateHints* h
 			net::PlayerOwnState::Weapon& w = s.weapons[0];
 			w.active = true;
 			w.index = static_cast<int>(i);
+			// The firearm's slot 0x14 (0x005c1b20 -> the fire component's
+			// slot 0xdc, 0x004b2900: its mode +0x28, 0 single, 1 burst, 2
+			// automatic) and slot 300 (the zoom level); a joined client's
+			// own weapon fires in that mode.
+			w.value1fc = info.fireMode;
+			w.value208 = info.zoomLevel;
 			if (const world::ObjectTemplate* gun = hints ? m_round->templates().find(info.carried[i].second) : nullptr) {
 				hints->weaponHeat[0] = net::firearmSendsHeat(*gun);
 			}
