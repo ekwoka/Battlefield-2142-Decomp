@@ -4249,6 +4249,83 @@ TEST(Host_RemoteSeatGunsFireRoundsFromTheTurret)
 	CHECK(round.takeWeaponSounds().size() == 1); // its sound and effects still
 }
 
+// A batch from a seat's gun (the heavy IFV's fire.batchSize 20): twenty
+// rounds from one place for one round of the magazine and one sound, the
+// sub-projectiles by subProjectileDev, the last one's offset kept for the
+// next shot's main round; zoomed, the main round flies straight
+// (0x005dedb0). A networked batch is the server's ghosts.
+TEST(Host_RemoteSeatGunsFireBatches)
+{
+	namespace world = dice::hfe::world;
+	namespace game = dice::hfe::game;
+	namespace client = dice::hfe::client;
+	for (const bool zoomed : {false, true}) {
+		world::ObjectTemplateManager templates;
+		world::ObjectManager objects;
+		world::ObjectTemplate* tank = templates.create("PlayerControlObject", "tank");
+		tank->settings()["seatInformation"] = "tank 0/1/0 0/0/0";
+		tank->children().push_back({"tank_gun", {0, 2, 0}, {}});
+		world::ObjectTemplate* gun = templates.create("GenericFireArm", "tank_gun");
+		gun->components().push_back("SimpleDeviationComp");
+		gun->settings()["deviation.minDev"] = "0.02";
+		gun->settings()["deviation.subProjectileDev"] = "8";
+		gun->settings()["fire.batchSize"] = "20";
+		gun->settings()["fire.roundsPerMinute"] = "600";
+		gun->settings()["fire.addFireRate.list"] = "0";
+		gun->settings()["ammo.magSize"] = "2";
+		gun->settings()["projectileTemplate"] = "tank_round";
+		gun->settings()["velocity"] = "100";
+		world::ObjectTemplate* pellet = templates.create("GenericProjectile", "tank_round");
+		pellet->settings()["timeToLive"] = "5";
+		templates.create("GenericProjectile", "round_tracer")->setGeometry("tracer_mesh");
+		pellet->settings()["tracerTemplate"] = "round_tracer";
+		pellet->settings()["tracerInterval"] = "4";
+		const uint32_t id = objects.create(tank, {0, 0, 0})->id();
+		game::GameWorld round(templates, objects);
+		client::RemoteSeatGuns guns;
+		client::RemoteSeatGuns::Seat seat;
+		seat.player = 2;
+		seat.vehicle = id;
+		seat.zoomed = zoomed;
+		const auto shoot = [&] {
+			const size_t had = round.projectiles().size();
+			for (int i = 0; i < 5; ++i) {
+				seat.firing[0] = i == 0;
+				guns.step(round, {seat}, 1 / 30.0f);
+			}
+			return std::vector<game::Projectile>(round.projectiles().begin() + static_cast<std::ptrdiff_t>(had),
+				round.projectiles().end());
+		};
+		const auto first = shoot(), second = shoot();
+		CHECK(first.size() == 20 && second.size() == 20);
+		CHECK(round.takeWeaponSounds().size() == 2);
+		if (first.size() != 20 || second.size() != 20) {
+			continue;
+		}
+		int tracers = 0;
+		for (size_t i = 0; i < 20; ++i) {
+			const game::Projectile& p = first[i];
+			CHECK(p.visual && p.ghostObject == 0 && p.shooter == id);
+			CHECK(p.origin.x == first[0].origin.x && p.origin.y == first[0].origin.y && p.origin.z == first[0].origin.z);
+			CHECK(i == 0 ? std::hypot(p.velocity.x, p.velocity.y) < 0.2f : std::hypot(p.velocity.x, p.velocity.y) > 1e-4f);
+			tracers += p.tracer;
+		}
+		CHECK(tracers == 5);
+		const auto &last = first[19].velocity, &main = second[0].velocity;
+		if (zoomed) {
+			CHECK(std::fabs(main.x) < 1e-4f && std::fabs(main.y) < 1e-4f);
+		} else {
+			CHECK(std::fabs(last.x / last.z - main.x / main.z) < 0.002f && std::fabs(last.y / last.z - main.y / main.z) < 0.002f);
+		}
+		CHECK(shoot().empty()); // two rounds in the magazine, not forty
+		// Networked: none made here.
+		pellet->settings()["networkableInfo"] = "BasicInfo";
+		guns = {};
+		CHECK(shoot().empty());
+		CHECK(round.takeWeaponSounds().size() == 1);
+	}
+}
+
 // Their deviation on the client: nothing networks or seeds it, so the
 // client's own SimpleDeviationComp (minDev, setFireDev; 0x005dedb0 /
 // 0x005f5540) strays its rounds, as fireSeatWeapon does on the server.

@@ -98,18 +98,14 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 				|| !(mode == game::kFireAutomatic ? s.firing[g] : gun.burstLeft > 0)) {
 				continue;
 			}
-			// A round: its projectile from the muzzle, its sound there and
+			// A round: its projectiles from the muzzle, its sound there and
 			// event 0 to the gun's children.
 			const physics::Mat3 turn = physics::Mat3::fromYawPitchRoll(
 				{vehicle->rotation().x, vehicle->rotation().y, vehicle->rotation().z});
 			physics::Vec3 at = physics::Vec3 {vehicle->position().x, vehicle->position().y, vehicle->position().z}
 				+ turn.transform(w->weaponPosition);
-			float deviation = 0;
-			if (gun.hasDeviation) {
-				deviation = gun.deviation.deviation();
-				gun.deviation.fired();
-			}
-			round.fireRemoteSeatRound(s.vehicle, s.seat, w->weapon, s.velocity, gun.barrel, gun.tracerCount, &at, deviation);
+			round.fireRemoteSeatRound(s.vehicle, s.seat, w->weapon, s.velocity, gun.barrel, gun.tracerCount, &at,
+				gun.hasDeviation ? &gun.deviation : nullptr, s.zoomed && g == 0);
 			round.remoteGunFired(s.vehicle, w->weapon, s.player, at, s.seat);
 			gun.nextRound = arm.roundsPerMinute > 0 ? 60.0f / static_cast<float>(arm.roundsPerMinute) : 0.1f;
 			gun.burstLeft = std::max(0, gun.burstLeft - 1);

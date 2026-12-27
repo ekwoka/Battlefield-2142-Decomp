@@ -423,6 +423,11 @@ public:
 		int rounds = -1;
 	};
 	bool remoteWeapon(uint32_t object, RemoteWeapon& out) const;
+	// Our own soldier's shots since `seen` (RemoteWeapon::shots) into his
+	// deviation: 0x005f5540 adds the fire deviation for each projectile our
+	// client makes, fire.batchSize a shot; a networked one only when it is
+	// predicted (localPredictOnClient, 0x005f1440).
+	void buildUpOwnShots(uint32_t object, uint32_t& seen, DeviationBuildUp& build) const;
 	// A server projectile's ghost on a joined client (a GenericProjectile
 	// with a networkable: the server's FireComp makes it, 0x005f31d0, and
 	// the client's leaves it to the ghost: 0x005f1440): it flies here as
@@ -833,15 +838,17 @@ public:
 	// 0x005f1a20) and the turret or bone part the gun rides; along the
 	// barrel at the firearm's velocity plus the vehicle's, a tracer every
 	// tracerInterval-th round (`tracerCount`, the fire comp's +0x78), the
-	// barrels in turn (`barrel`, +0x1a8). The firearm's deviation isn't
-	// networked or seeded: the client's own firearm strays the round
-	// (0x005f5540 on the client's SimpleDeviationComp state, its own random
-	// numbers), `deviation` here (degrees, the caller's build-up:
-	// RemoteSeatGuns), as fireSeatWeapon does on the server. False when
+	// barrels in turn (`barrel`, +0x1a8); fire.batchSize of them. The
+	// firearm's deviation isn't networked or seeded: the client's own
+	// firearm strays each (0x005f5540 on the client's SimpleDeviationComp
+	// state, its own random numbers) and builds up by it, `deviation` here
+	// (the caller's: RemoteSeatGuns; null without the component), as
+	// fireSeatWeapon does on the server. False when
 	// nothing was made; `muzzle` gets the round's start either way the gun
 	// is known.
 	bool fireRemoteSeatRound(uint32_t vehicle, int seat, const std::string& weapon, const physics::Vec3& velocity,
-		int& barrel, int& tracerCount, physics::Vec3* muzzle = nullptr, float deviation = 0);
+		int& barrel, int& tracerCount, physics::Vec3* muzzle = nullptr, DeviationBuildUp* deviation = nullptr,
+		bool zoomed = false);
 	// The commanders' strike firearms that fired since the last call: the
 	// asset object, its firearm (its template name) and where 0x005a0bf0
 	// moved it (orbitalBombardmentHeight over the target). The fire's event
@@ -5128,9 +5135,10 @@ private:
 	RemoteSoldier* startRemoteSoldier(uint32_t object);
 	bool remoteSeatSystem(RemoteSoldier& remote, const std::string& path);
 	void leaveRemoteSeat(RemoteSoldier& remote, world::Object& soldier);
-	// A remote soldier's round: the projectile its firearm makes on a
-	// client (one without a networkable), from the muzzle along the aim.
-	// `deviation` strays it as GameWorld::fire's main round (0 none).
+	// A remote soldier's round: the projectiles (fire.batchSize) its firearm
+	// makes on a client (ones without a networkable), from the muzzle along
+	// the aim. `deviation` strays the main one, subProjectileDev the rest, as
+	// GameWorld::fire's.
 	void fireRemoteRound(RemoteSoldier& remote, uint32_t object, const physics::Vec3& muzzle, const physics::Mat3& turn,
 		const physics::Vec3& velocity, float deviation = 0);
 	// A visual projectile's detonation: its end effect and the ambient

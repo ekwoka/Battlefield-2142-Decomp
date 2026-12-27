@@ -2485,8 +2485,9 @@ damage: the client game logic (vtable `0x0092a530`) has a return
 (`0x008c961e`) in the four hit slots `0xf8`..`0x104`, where the server's
 (`0x009294e8`) has `0x004ba440` (→ `0x005a4dd0`), `0x004ba500` (→
 `0x005a39d0`), `0x004ba5c0` and `0x004ba3f0`. The firearm's deviation
-isn't networked and the rewrite's client copy has none, so those rounds
-fly straight along the aim. The 84 networked ones (missiles, grenades,
+isn't networked: the client's own copy strays each of the
+`fire.batchSize` rounds and builds up by it (`0x005f5540`).
+The 84 networked ones (missiles, grenades,
 mines, C4, hubs, beacons: `networkableInfo BasicInfo`) are the server's
 ghosts (GenericProjectile, `0x006067c0` / `0x00606f20`): the rewrite's
 server ghosts its round's projectiles of such templates from their firing
@@ -10246,7 +10247,11 @@ the trigger decays toward the floor (`0x005dedb0`).
 **Batches** (`fire.batchSize`, the fire template's `+0x48`, 1 by default;
 property `0x004e2c5c` / `0x004e2d1a`). FireComp's fire (`0x005f31d0`)
 makes that many projectiles (`0x005f2bb0` each, at the same velocity, each
-counting toward the tracer interval and taking the next barrel), and the
+counting toward the tracer interval, all from the one frame it takes before
+the loop, `0x005f322c`; a MultiFireComp's rounds, `0x005d67c0`, are one a
+barrel and don't run this loop. Native limitation: the host's
+`fireSeatWeapon` takes the next barrel for each; no shipped batch weapon is a
+MultiFireComp), and the
 firing's end (`0x005c3cb0`) strays every one of them through the
 deviation component (above): the first is the main round, the rest
 sub-projectiles by `subProjectileDev`. The recoil, the fire sound and the
@@ -11480,9 +11485,13 @@ reloadWithoutPlayer 1, allowReplenish 1, the rest 0.
   it as "localPredictOnClient"). The real `localPredictOnClient`
   (executor `0x004efe5a`: the template's interface at `+0x298`, vtable
   `0x00969318`, slots 0x30 / 0x34 → `+0x9c`, the template's `+0x334`; 24
-  templates set 1) has no reader either: nothing else calls that slot or
-  reads `+0x334` of a projectile template, so a 1.51 client doesn't
-  predict its own networked rounds; they appear with the server's ghost.
+  templates set 1) does have a reader: FireComp's `0x005f1440` calls slot
+  `0x34` (`0x005f149c`), so a 1.51 client makes the local player's own
+  networked rounds itself where it is set (see "Rounds and tracers in
+  joined clients"). How it reconciles them with the server's ghosts is
+  untraced. Native limitation: the rewrite doesn't draw them early (they
+  appear with the ghost); it only counts them in our own soldier's
+  deviation (`GameWorld::buildUpOwnShots`).
 - **Reloading.** The round's ammo use (`0x005f45e0`, slot `0x38`) marks an
   emptied magazine (`+0x41`) and, only with `ammo.autoReload` (`+0x28`;
   111 shipped: the grenades, mines, tools and the vehicles' guns; the

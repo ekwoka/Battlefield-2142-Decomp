@@ -9119,6 +9119,7 @@ int runGame(Options& options, Session& session)
 							gunner.firing[0] = remoteLook.fire;
 							gunner.firing[1] = gunner.firing[2] = false;
 							gunner.presses = -1;
+							gunner.zoomed = playerCamera.zoomLevel() > 0;
 						}
 						gunners.push_back(gunner);
 					} else {
@@ -9229,15 +9230,9 @@ int runGame(Options& options, Session& session)
 				round.animateRemoteSoldier(found->second, state, 1.0f / 30.0f);
 				animated.insert(found->second);
 				if (p.local) {
-					// Each of our rounds builds the deviation up (0x005f5540
-					// adds the fire deviation a round, on whichever machine
-					// fires it); the next move's update takes it in.
-					if (game::GameWorld::RemoteWeapon run; round.remoteWeapon(found->second, run)) {
-						for (uint32_t i = remoteDeviation.shots; i < run.shots && remoteDeviation.deviation.present; ++i) {
-							remoteDeviation.deviation.fire.fired();
-						}
-						remoteDeviation.shots = run.shots;
-					}
+					// Each of our projectiles builds the deviation up (0x005f5540,
+					// on whichever machine makes it); the next move's update takes it in.
+					round.buildUpOwnShots(found->second, remoteDeviation.shots, remoteDeviation.deviation.fire);
 					// Our reload press (c_PIReload, the firearm's action 10 on
 					// the press, as the server's soldier takes it): our weapon
 					// reloads at once, unless reloading or full; the server's

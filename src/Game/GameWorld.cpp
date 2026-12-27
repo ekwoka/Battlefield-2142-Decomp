@@ -11520,9 +11520,6 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			++remote.shots;
 			fireRemoteRound(remote, object, muzzle, turnTo, state.velocity,
 				state.hasEye ? state.deviation : remote.deviation.present ? remote.deviation.deviation() : 0.0f);
-			if (!state.hasEye && remote.deviation.present) {
-				remote.deviation.fire.fired(); // 0x005f5540: each round builds it up
-			}
 			if (state.own && remote.recoil.hasRecoilForce) { // the shot's forces (0x005dd3f0)
 				const float zoomScale = state.zoomed ? remote.recoil.zoomModifier : 1.0f;
 				remote.recoilForceUp = remote.recoilUp.sample(m_random) * zoomScale;
@@ -11616,6 +11613,34 @@ void GameWorld::removeRemoteSoldier(uint32_t object)
 	m_remoteSoldiers.erase(it);
 }
 
+namespace {
+
+// Whether a projectile template has a networkable info (its vt+0x88 -> +0x14).
+bool networkedRound(const world::ObjectTemplate& t)
+{
+	const auto info = t.settings().find("networkableInfo");
+	return info != t.settings().end() && !info->second.empty();
+}
+
+} // namespace
+
+void GameWorld::buildUpOwnShots(uint32_t object, uint32_t& seen, DeviationBuildUp& build) const
+{
+	const auto it = m_remoteSoldiers.find(object);
+	if (it == m_remoteSoldiers.end() || it->second.weaponName.empty()) {
+		return;
+	}
+	const RemoteSoldier& remote = it->second;
+	const world::ObjectTemplate* round = m_templates.find(remote.fireArm.projectileTemplate);
+	const bool made = round && (!networkedRound(*round) || flag(*round, "localPredictOnClient", false));
+	for (; made && seen < remote.shots; ++seen) {
+		for (int i = 0; i < remote.fireArm.batchSize; ++i) {
+			build.fired();
+		}
+	}
+	seen = remote.shots;
+}
+
 // A remote soldier's round on a joined client: FireComp's fire (0x005f31d0)
 // makes each projectile through 0x005f2bb0 when the template has no
 // networkable info (its vt+0x88 -> +0x14 empty), on the server, or for a
@@ -11623,9 +11648,10 @@ void GameWorld::removeRemoteSoldier(uint32_t object)
 // networked ones come as ghosts (launchRemoteProjectile). So a client
 // makes the bullets and shells of everyone's firing itself, with their
 // tracers (the fire comp's +0x78 count, the first round with one), from
-// the muzzle along the networked aim. The firearm's own deviation isn't
-// networked, and the client's copy has no soldier deviation state here:
-// the rounds fly straight along the aim.
+// the muzzle along the networked aim, fire.batchSize of them a round, each
+// straying (0x005f5540) and building the client's own deviation up as
+// GameWorld::fire's do. A networked one leaves an empty place in the batch
+// (0x005f3659), which 0x005f5540 skips: no build-up either.
 void GameWorld::fireRemoteRound(RemoteSoldier& remote, uint32_t object, const physics::Vec3& muzzle,
 	const physics::Mat3& turn, const physics::Vec3& velocity, float deviation)
 {
@@ -11637,44 +11663,45 @@ void GameWorld::fireRemoteRound(RemoteSoldier& remote, uint32_t object, const ph
 	if (!t) {
 		return;
 	}
-	const auto info = t->settings().find("networkableInfo");
-	if (info != t->settings().end() && !info->second.empty()) {
+	if (networkedRound(*t)) {
 		return; // the server's ghost brings it
 	}
 	const ProjectileSettings* settings = projectileFor(arm.projectileTemplate);
 	if (!settings) {
 		return;
 	}
-	physics::Vec3 direction = turn.transform({0, 0, 1});
-	if (deviation > 0.01f) {
-		// The main round's stray (0x005f5540, as GameWorld::fire's).
-		const physics::Vec3 right = turn.transform({1, 0, 0}), up = turn.transform({0, 1, 0});
-		const float alongUp = m_gaussian.next(m_random) * deviation;
-		const float alongRight = m_gaussian.next(m_random) * deviation;
-		direction = deviateVelocity(direction, right, up, 1, 1, alongUp, alongRight);
-		direction = direction * (1 / std::sqrt(physics::lengthSquared(direction)));
+	const physics::Vec3 right = turn.transform({1, 0, 0}), up = turn.transform({0, 1, 0});
+	for (int index = 0; index < arm.batchSize; ++index) {
+		physics::Vec3 direction = turn.transform({0, 0, 1});
+		float alongUp = 0, alongRight = 0;
+		const bool strays = batchDeviation(remote.deviation.fire, index > 0, deviation, alongUp, alongRight);
+		remote.deviation.fire.fired();
+		if (strays) {
+			direction = deviateVelocity(direction, right, up, 1, 1, alongUp, alongRight);
+			direction = direction * (1 / std::sqrt(physics::lengthSquared(direction)));
+		}
+		Projectile p;
+		p.visual = true;
+		p.origin = muzzle;
+		p.position = muzzle;
+		p.velocity = velocity + direction * arm.velocity;
+		p.settings = settings;
+		p.timeLeft = settings->timeToLive.sample(m_random);
+		p.shooter = object;
+		p.yaw = std::atan2(direction.x, direction.z) * 57.29578f;
+		p.keepProjectiles = arm.keepProjectiles;
+		if (!settings->tracerGeometry.empty() && --remote.tracerCount < 1) {
+			remote.tracerCount = settings->tracerInterval;
+			p.tracer = true;
+			p.tracerStart = p.origin;
+		}
+		p.serial = ++m_projectileSerial;
+		m_projectiles.push_back(p);
 	}
-	Projectile p;
-	p.visual = true;
-	p.origin = muzzle;
-	p.position = muzzle;
-	p.velocity = velocity + direction * arm.velocity;
-	p.settings = settings;
-	p.timeLeft = settings->timeToLive.sample(m_random);
-	p.shooter = object;
-	p.yaw = std::atan2(direction.x, direction.z) * 57.29578f;
-	p.keepProjectiles = arm.keepProjectiles;
-	if (!settings->tracerGeometry.empty() && --remote.tracerCount < 1) {
-		remote.tracerCount = settings->tracerInterval;
-		p.tracer = true;
-		p.tracerStart = p.origin;
-	}
-	p.serial = ++m_projectileSerial;
-	m_projectiles.push_back(p);
 }
 
 bool GameWorld::fireRemoteSeatRound(uint32_t vehicle, int seat, const std::string& weapon, const physics::Vec3& velocity,
-	int& barrel, int& tracerCount, physics::Vec3* muzzle, float deviation)
+	int& barrel, int& tracerCount, physics::Vec3* muzzle, DeviationBuildUp* deviation, bool zoomed)
 {
 	const world::Object* object = m_objects.find(vehicle);
 	if (!object || !object->objectTemplate() || seat < 0) {
@@ -11738,8 +11765,7 @@ bool GameWorld::fireRemoteSeatRound(uint32_t vehicle, int seat, const std::strin
 	if (!round) {
 		return false;
 	}
-	const auto info = round->settings().find("networkableInfo");
-	if (info != round->settings().end() && !info->second.empty()) {
+	if (networkedRound(*round)) {
 		return false; // the server's ghost brings it (launchRemoteProjectile)
 	}
 	const ProjectileSettings* settings = projectileFor(arm.projectileTemplate);
@@ -11749,39 +11775,48 @@ bool GameWorld::fireRemoteSeatRound(uint32_t vehicle, int seat, const std::strin
 	const float yaw = (layout.frameYaw + gunYaw) * 3.14159265f / 180.0f;
 	const float pitch = (gunPitch + layout.restPitch) * 3.14159265f / 180.0f;
 	const physics::Vec3 local {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
-	physics::Vec3 direction = (mount.turn * hull).transform(local);
+	physics::Vec3 straight = (mount.turn * hull).transform(local);
 	if (launchFrame) {
 		const auto& forward = launchFrame->turn.rows[2];
-		direction = forward * (1 / std::sqrt(physics::lengthSquared(forward)));
+		straight = forward * (1 / std::sqrt(physics::lengthSquared(forward)));
 	}
-	// The client's own deviation (0x005f5540, as fireSeatWeapon): two normal
-	// numbers x the deviation x 0.01 along the round's up and right.
-	if (deviation > 0.01f) {
-		const float across = std::sqrt(direction.x * direction.x + direction.z * direction.z);
-		const physics::Vec3 right =
-			across > 1e-4f ? physics::Vec3 {direction.z / across, 0, -direction.x / across} : physics::Vec3 {1, 0, 0};
-		const physics::Vec3 up = physics::cross(direction, right);
-		const float alongUp = m_gaussian.next(m_random), alongRight = m_gaussian.next(m_random);
-		direction = deviateVelocity(direction, right, up, 1, deviation, alongUp, alongRight);
-		direction = direction * (1 / std::sqrt(physics::lengthSquared(direction)));
+	const float across = std::sqrt(straight.x * straight.x + straight.z * straight.z);
+	const physics::Vec3 right =
+		across > 1e-4f ? physics::Vec3 {straight.z / across, 0, -straight.x / across} : physics::Vec3 {1, 0, 0};
+	const physics::Vec3 up = physics::cross(straight, right);
+	// The batch leaves one frame (0x005f31d0 takes it before its loop) and
+	// strays by the client's own deviation (0x005f5540, as fireSeatWeapon):
+	// the main round by what it was before the batch, 0 zoomed (0x005dedb0).
+	const float mainDeviation = deviation && !zoomed ? deviation->deviation() : 0.0f;
+	for (int index = 0; index < arm.batchSize; ++index) {
+		physics::Vec3 direction = straight;
+		if (deviation) {
+			float alongUp = 0, alongRight = 0;
+			const bool strays = batchDeviation(*deviation, index > 0, mainDeviation, alongUp, alongRight);
+			deviation->fired();
+			if (strays) {
+				direction = deviateVelocity(direction, right, up, 1, 1, alongUp, alongRight);
+				direction = direction * (1 / std::sqrt(physics::lengthSquared(direction)));
+			}
+		}
+		Projectile p;
+		p.visual = true;
+		p.origin = origin;
+		p.position = origin;
+		p.velocity = velocity + direction * arm.velocity;
+		p.settings = settings;
+		p.timeLeft = settings->timeToLive.sample(m_random);
+		p.shooter = vehicle;
+		p.yaw = std::atan2(direction.x, direction.z) * 57.29578f;
+		p.keepProjectiles = arm.keepProjectiles;
+		if (!settings->tracerGeometry.empty() && --tracerCount < 1) {
+			tracerCount = settings->tracerInterval;
+			p.tracer = true;
+			p.tracerStart = p.origin;
+		}
+		p.serial = ++m_projectileSerial;
+		m_projectiles.push_back(p);
 	}
-	Projectile p;
-	p.visual = true;
-	p.origin = origin;
-	p.position = origin;
-	p.velocity = velocity + direction * arm.velocity;
-	p.settings = settings;
-	p.timeLeft = settings->timeToLive.sample(m_random);
-	p.shooter = vehicle;
-	p.yaw = std::atan2(direction.x, direction.z) * 57.29578f;
-	p.keepProjectiles = arm.keepProjectiles;
-	if (!settings->tracerGeometry.empty() && --tracerCount < 1) {
-		tracerCount = settings->tracerInterval;
-		p.tracer = true;
-		p.tracerStart = p.origin;
-	}
-	p.serial = ++m_projectileSerial;
-	m_projectiles.push_back(p);
 	return true;
 }
 

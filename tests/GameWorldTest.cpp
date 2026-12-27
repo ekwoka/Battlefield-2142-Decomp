@@ -17,6 +17,7 @@
 #include "Main/HudAlerts.h"
 #include "Main/HudMenusVehicles.h"
 #include "Main/PlayerCamera.h"
+#include "Main/RemoteGuns.h"
 #include "Net/RemoteInput.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "Physics/MaterialManager.h"
@@ -9528,6 +9529,323 @@ TEST(GameWorld_FireBatch)
 			most = std::max(most, x);
 		}
 		CHECK(batch == 1 ? most == least : most - least > 0.01f);
+	}
+}
+
+namespace {
+
+// A joined client's soldier firing (GameWorld::animateRemoteSoldier), ours
+// (its deviation run beside it, as main.cpp's moves do) or another's.
+struct JoinedShooter {
+	Range& range;
+	bool own;
+	anim::AnimationSystems systems {[](const std::string&, std::vector<uint8_t>&) { return false; }};
+	uint32_t id = 0, seen = 0;
+	game::SoldierDeviation feel;
+	game::GameWorld::RemoteSoldierState state;
+
+	JoinedShooter(Range& r, const std::string& weapon, bool ours) : range(r), own(ours)
+	{
+		range.world->setAnimationSystems(&systems, [](const std::string&) { return nullptr; });
+		id = range.objects.create(range.templates.find("us_light_soldier"), {0, 0, 0})->id();
+		feel = game::SoldierDeviation::fromTemplate(*range.templates.find(weapon));
+		state.weapon = weapon;
+		state.remoteFire = true;
+		state.fireMode = game::kFireSingle;
+		state.own = state.predicted = state.hasEye = own;
+		state.eye = {0, 1.6f, 0};
+	}
+	void tick(bool firing)
+	{
+		feel.update(0, 0, 0, 0, false, firing, 0, false);
+		state.firing = firing;
+		state.deviation = own ? feel.deviation() : 0.0f;
+		range.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+		if (own) {
+			range.world->buildUpOwnShots(id, seen, feel.fire);
+		}
+	}
+	// One press, let go until the next round may go: the rounds it made.
+	std::vector<game::Projectile> shoot(int rest = 20)
+	{
+		const size_t had = range.world->projectiles().size();
+		tick(true);
+		for (int i = 0; i < rest; ++i) {
+			tick(false);
+		}
+		const auto& all = range.world->projectiles();
+		return {all.begin() + static_cast<std::ptrdiff_t>(had), all.end()};
+	}
+};
+
+// How far a round flies off straight ahead (+z), per unit along it.
+float strayOf(const game::Projectile& p)
+{
+	return std::hypot(p.velocity.x, p.velocity.y) / p.velocity.z;
+}
+
+// A mod's own archives and typed console in a Range, for shipped templates.
+struct ShippedRange : Range {
+	Console console {&files};
+
+	ShippedRange(const char* gameDir, const std::string& mod)
+	{
+		files.setRootPath(gameDir);
+		files.addSearchPath("mods/" + mod);
+		if (mod != "bf2142") {
+			files.addSearchPath("mods/bf2142");
+		}
+		files.setMountingAllowed(true);
+		bindMethod(console, "fileManager.mountArchive", ConsoleAccess::Anyone,
+			[this](std::string archive, std::string mount, bool) { files.mountArchive(archive, mount); }, 2);
+		world::registerWorldConsoleMethods(console, templates, objects);
+		std::vector<std::string> untyped;
+		std::ifstream table(std::string(BF2142_SOURCE_DIR) + "/symbols/BF2142.exe.console.csv");
+		std::string line, out;
+		std::getline(table, line);
+		while (std::getline(table, line)) {
+			std::vector<std::string> columns;
+			std::stringstream row(line);
+			for (std::string column; std::getline(row, column, ',');) columns.push_back(column);
+			if (columns.size() >= 6 && columns[0] == "ObjectTemplate" && !console.hasMethod("ObjectTemplate." + columns[1])
+				&& (columns[2] == "property" || (columns[2] == "method" && columns[4] == "1" && columns[5] == "1"))) {
+				untyped.push_back(columns[1]);
+			}
+		}
+		world::registerUntypedTemplateProperties(console, templates, untyped);
+		CHECK(console.run("ServerArchives.con", {}, out));
+		files.setMountingAllowed(false);
+	}
+	void run(const std::string& path)
+	{
+		std::string out;
+		CHECK(console.run(path, {}, out));
+	}
+};
+
+} // namespace
+
+// A joined client's rounds are batches too (FireComp 0x005f31d0 runs its
+// loop on every machine), ours and another's: each projectile adds its fire
+// deviation (0x005f5540), so the second shot's main round strays by twelve
+// steps (0.06), where one step (0.005) is below the 0.01 it takes.
+TEST(GameWorld_JoinedFireBatchBuildsUpPerProjectile)
+{
+	for (const bool own : {false, true}) {
+		for (const int batch : {1, 12}) {
+			Range range;
+			auto& gun = *range.templates.find("eu_ar_rifle");
+			gun.settings()["fire.batchSize"] = std::to_string(batch);
+			gun.settings()["deviation.setFireDev"] = "1 0.005 0";
+			gun.components().push_back("SoldierDeviationComp");
+			JoinedShooter shooter(range, "eu_ar_rifle", own);
+			const auto first = shooter.shoot(), second = shooter.shoot();
+			CHECK(static_cast<int>(first.size()) == batch && static_cast<int>(second.size()) == batch);
+			for (const auto& p : first) {
+				CHECK(p.visual && p.ghostObject == 0 && strayOf(p) < 1e-6f);
+			}
+			for (size_t i = 0; i < second.size(); ++i) {
+				CHECK((strayOf(second[i]) > 1e-6f) == (batch > 1 && i == 0));
+			}
+			if (own) {
+				CHECK(std::fabs(shooter.feel.fire.value - 0.01f * static_cast<float>(batch)) < 1e-5f);
+			}
+			// One round of the magazine and one sound a shot.
+			game::GameWorld::RemoteWeapon run;
+			CHECK(range.world->remoteWeapon(shooter.id, run) && run.shots == 2 && run.rounds == 28);
+			CHECK(range.world->takeWeaponSounds().size() == 2);
+		}
+	}
+}
+
+// The sub-projectiles stray by subProjectileDev, and the last one's offset
+// stays for the next shot's main round (the component's +0xc / +0x10); the
+// tracers count projectiles (0x005f2e1b).
+TEST(GameWorld_JoinedFireBatchSpreadAndTracers)
+{
+	for (const bool own : {false, true}) {
+		Range range;
+		auto& gun = *range.templates.find("eu_ar_rifle");
+		gun.settings()["fire.batchSize"] = "12";
+		gun.settings()["deviation.minDev"] = "0.02";
+		gun.settings()["deviation.subProjectileDev"] = "8";
+		gun.components().push_back("SoldierDeviationComp");
+		range.templates.create("GenericProjectile", "bullet_tracer")->setGeometry("tracer_mesh");
+		range.templates.find("bullet")->settings()["tracerTemplate"] = "bullet_tracer";
+		range.templates.find("bullet")->settings()["tracerInterval"] = "3";
+		JoinedShooter shooter(range, "eu_ar_rifle", own);
+		const auto first = shooter.shoot(), second = shooter.shoot();
+		CHECK(first.size() == 12 && second.size() == 12);
+		if (first.size() != 12 || second.size() != 12) continue;
+		CHECK(strayOf(first[0]) < 0.002f); // by the main deviation alone
+		for (size_t i = 1; i < 12; ++i) {
+			CHECK(strayOf(first[i]) > 1e-6f && std::fabs(first[i].velocity.x - first[i - 1].velocity.x) > 1e-6f);
+		}
+		const auto &last = first[11].velocity, &main = second[0].velocity;
+		CHECK(std::fabs(last.x / last.z - main.x / main.z) < 0.002f && std::fabs(last.y / last.z - main.y / main.z) < 0.002f);
+		CHECK(std::count_if(first.begin(), first.end(), [](const auto& p) { return p.tracer; }) == 4);
+		CHECK(first[0].tracer && first[3].tracer && !first[1].tracer);
+	}
+}
+
+// A networked batch (the EU AV's four) comes as the server's ghosts, one
+// each; the firing makes none here. It builds our deviation up only where
+// 0x005f1440 predicts it (localPredictOnClient), and another's never: the
+// first local batch after it shows what the shooter has built up.
+TEST(GameWorld_JoinedNetworkedBatchIsTheGhosts)
+{
+	for (const bool own : {false, true}) {
+		for (const bool predicted : {false, true}) {
+			Range range;
+			auto& gun = *range.templates.find("eu_ar_rifle");
+			gun.settings()["fire.batchSize"] = "4";
+			gun.settings()["deviation.setFireDev"] = "4 1 0";
+			gun.components().push_back("SoldierDeviationComp");
+			auto& round = *range.templates.find("bullet");
+			round.settings()["networkableInfo"] = "BasicInfo";
+			round.settings()["localPredictOnClient"] = predicted ? "1" : "0";
+			JoinedShooter shooter(range, "eu_ar_rifle", own);
+			CHECK(shooter.shoot().empty());
+			if (own) {
+				CHECK(shooter.feel.fire.value == (predicted ? 4.0f : 0.0f));
+			}
+			for (int again = 0; again < 2; ++again) {
+				for (uint32_t ghost = 1001; ghost <= 1004; ++ghost) {
+					range.world->launchRemoteProjectile(ghost, "bullet", {0, 1, 0}, {0, 0, 50});
+				}
+			}
+			CHECK(range.world->projectiles().size() == 4);
+			// The same rounds made here: the main one strays by the build-up
+			// before its batch, so the second batch's always does.
+			round.settings().erase("networkableInfo");
+			for (const bool strays : {own && predicted, true}) {
+				const auto batch = shooter.shoot();
+				CHECK(batch.size() == 4);
+				for (size_t i = 0; i < batch.size(); ++i) {
+					CHECK((strayOf(batch[i]) > 1e-6f) == (strays && i == 0));
+				}
+			}
+		}
+	}
+}
+
+// The shipped shotgun in both mods (12 pellets): the server's
+// shots against ours and another's, and our deviation after each the
+// server's. The EU AV's rockets are networked and predicted; the heavy IFV's
+// 20 are the client's own.
+TEST(GameWorld_JoinedFireBatchShipped)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mod : {"bf2142", "Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		constexpr size_t pellets = 12;
+		ShippedRange range(gameDir, mod);
+		range.run("Objects/Weapons/Handheld/EU_AR_Shotgun/eu_ar_shotgun.con"); // its projectile
+		range.run("Objects/Weapons/Handheld/as_ar_shotgun/as_ar_shotgun.con");
+		const auto* gun = range.templates.find("as_ar_shotgun");
+		CHECK(gun);
+		if (!gun) continue;
+		CHECK(game::FireArmSettings::fromTemplate(*gun).batchSize == static_cast<int>(pellets));
+		range.templates.registerType(6, "Kit");
+		range.templates.create("Kit", "EU_Assault")->children().push_back({"as_ar_shotgun", {}, {}});
+		CHECK(range.world->spawnPlayer(2));
+		game::SoldierInput input;
+		input.selectItem = 5; // its itemIndex
+		range.world->setPlayerInput(input);
+		range.world->tick(1 / 30.0f);
+		input = {};
+		range.world->setPlayerInput(input);
+		for (int i = 0; i < 90; ++i) {
+			range.world->tick(1 / 30.0f);
+		}
+		std::vector<float> server; // the deviation each tick after each shot
+		for (int shot = 0; shot < 2; ++shot) {
+			for (int i = 0; i <= 14; ++i) {
+				input.fire = i == 0;
+				range.world->setPlayerInput(input);
+				range.world->tick(1 / 30.0f);
+				if (i == 0) {
+					const auto& all = range.world->projectiles();
+					CHECK(static_cast<size_t>(std::count_if(all.begin(), all.end(), [](const auto& p) {
+						return p.alive && !p.visual;
+					})) == pellets);
+				}
+				server.push_back(range.world->weaponDeviation(range.world->localPlayer()));
+			}
+			for (int i = 0; i < 90; ++i) { // the pellets gone
+				input.fire = false;
+				range.world->setPlayerInput(input);
+				range.world->tick(1 / 30.0f);
+			}
+		}
+		for (const bool own : {false, true}) {
+			JoinedShooter shooter(range, "as_ar_shotgun", own);
+			std::vector<float> ours;
+			for (int shot = 0; shot < 2; ++shot) {
+				const size_t had = range.world->projectiles().size();
+				for (int i = 0; i <= 14; ++i) {
+					shooter.tick(i == 0);
+					if (own && i == 0) {
+						CHECK(std::fabs(shooter.feel.fire.value - 2.4f) < 1e-4f);
+					}
+					ours.push_back(shooter.feel.deviation());
+				}
+				CHECK(range.world->projectiles().size() - had == pellets);
+				for (int i = 0; i < 90; ++i) {
+					shooter.tick(false);
+				}
+			}
+			CHECK(ours.size() == server.size());
+			for (size_t i = 0; own && i < ours.size() && i < server.size(); ++i) {
+				CHECK(std::fabs(ours[i] - server[i]) < 1e-4f);
+			}
+		}
+
+		range.run("Objects/Weapons/Handheld/EU_AV/eu_av.con");
+		range.run("Objects/Weapons/Armament/missiles/eu_av_missile/eu_av_missile.con");
+		CHECK(range.templates.find("eu_av") && range.templates.find("eu_av_missile"));
+		{
+			CHECK(range.templates.find("eu_av_missile")->settings()["localPredictOnClient"] == "1");
+			const size_t had = range.world->projectiles().size();
+			JoinedShooter shooter(range, "eu_av", true);
+			shooter.tick(true);
+			CHECK(range.world->projectiles().size() == had);
+			CHECK(shooter.feel.fire.value == 4); // four steps of 1
+		}
+
+		range.templates.registerType(20, "PlayerControlObject");
+		range.run("Objects/Vehicles/bp1/heavy_ifv/eu_ifv.con");
+		auto* ifv = range.templates.find("eu_ifv");
+		CHECK(ifv);
+		if (!ifv) continue;
+		client::RemoteSeatGuns::Seat seat;
+		seat.player = 2;
+		seat.vehicle = range.objects.create(ifv, {50, 0, 50})->id();
+		const auto layout = range.world->vehicleSeats(seat.vehicle);
+		int group = -1;
+		for (size_t i = 0; i < layout.size(); ++i) {
+			for (const auto& w : layout[i].weapons) {
+				if (w.weapon == "EU_IFV_MainGun_barrel" || w.weapon == "eu_ifv_maingun_barrel") {
+					seat.seat = static_cast<int>(i);
+					group = w.group;
+				}
+			}
+		}
+		CHECK(group >= 0);
+		if (group < 0) continue;
+		client::RemoteSeatGuns guns;
+		for (int shot = 0; shot < 2; ++shot) {
+			const size_t had = range.world->projectiles().size();
+			seat.firing[group] = true;
+			guns.step(*range.world, {seat}, 1 / 30.0f);
+			CHECK(range.world->projectiles().size() - had == 20);
+			seat.firing[group] = false;
+			for (int i = 0; i < 300; ++i) { // its one-round magazine reloads
+				guns.step(*range.world, {seat}, 1 / 30.0f);
+			}
+			CHECK(range.world->projectiles().size() - had == 20);
+		}
 	}
 }
 

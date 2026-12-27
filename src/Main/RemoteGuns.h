@@ -23,7 +23,7 @@
 // fire mode (single and burst a press, automatic while held), the server's
 // rounds in the magazine while it fires and the reload after reloadTime
 // when the simulated magazine runs out with ammo.autoReload; each round
-// is GameWorld::remoteGunFired, and its projectile the client's own
+// is GameWorld::remoteGunFired, and its projectiles (fire.batchSize) the client's own
 // (GameWorld::fireRemoteSeatRound: FireComp's 0x005f2bb0 makes a round
 // without networkable info on every machine; a networked one is the
 // server's ghost). The exe's client finds the muzzle through its copy of
@@ -63,6 +63,7 @@ public:
 		int active[3] {-1, -1, -1};
 		int presses = -1; // the fire's presses (mask 0x4000000), group 0's
 		physics::Vec3 velocity; // the vehicle's (its ghost's), which the rounds keep
+		bool zoomed = false; // our own seat's zoom (group 0's weapon): no main deviation
 	};
 	// One tick: fires the seats' guns; forgets the guns of players not listed.
 	void step(game::GameWorld& round, const std::vector<Seat>& seats, float seconds);
