@@ -883,6 +883,10 @@ public:
 	// A bot's AI target for the repair tool (the AI interface's slot 8, which
 	// 0x005d84a0 takes when the tool's ray meets nothing to treat); 0 none.
 	void setAiAbilityTarget(int player, uint32_t object);
+	// The seat a bot's get-in plan heads for (the AI's IAIPlayerCourier slot 4,
+	// which the use key's entry search 0x005a98e0 asks for an AI player):
+	// its use key takes that seat, or none. Vehicle 0: no target, any free seat.
+	void setAiEntryTarget(int player, uint32_t vehicle, int seat);
 	// The pitch (degrees, up positive) the weapon's recoil has kicked the
 	// player's aim by since the last call: the original adds the kick to the
 	// soldier's own angles (0x0058a6d0), so a viewer sending absolute pitches
@@ -1007,6 +1011,12 @@ public:
 	// Local deployment's explicit SpawnGroup choice. Unlike the CP choice
 	// retained by bots and scripts, this resolves only the group's points.
 	void setSpawnGroupChoice(int player, int group);
+	// A bot whose AI chooses where it spawns: its choice goes, and it spawns
+	// once it has one, its wait is over and that group can take it. A group
+	// that cannot is cleared (retail 0x004bf3ac), for the AI to choose again.
+	void awaitSpawnChoice(int player);
+	// The spawn points' own random numbers (see m_spawnRandom).
+	void setSpawnSeed(uint32_t seed) { m_spawnRandom = CrtRandom(seed); }
 	// Interactive deployment keeps a highlighted point separate from DONE's
 	// confirmed request (retail player +0xe8, HUD 0x0074e680).
 	void requireSpawnConfirmation(int player);
@@ -2896,8 +2906,16 @@ public:
 	// before it posts the AI event 3/0x10.
 	bool aiAnswersOrderRequests() const
 	{
-		return m_aiRunning && (m_gameMode == "sp1" || m_gameMode == "gpm_sp" || m_gameMode == "gpm_coop");
+		return m_aiRunning && botMode();
 	}
+	// The modes the original runs bots in (0x004af22a, 0x004d3b22): the others
+	// load AIDefaultMultiplayer.ai, with no bots, and not the level's AI/AI.ai.
+	bool botMode() const { return m_gameMode == "sp1" || m_gameMode == "gpm_sp" || m_gameMode == "gpm_coop"; }
+	// A bot waits for a point nobody stands on (0x005b24f0 for its group). In
+	// the other modes bots are the rewrite's own, and the levels' meshes, made
+	// for the bot modes, miss whole bases there: a bot off the mesh never
+	// leaves its point, so the points are shared as a last resort.
+	bool waitsForFreePoint(bool ai) const { return ai && botMode(); }
 	// The ladder's camera (the LadderContainer's LadderContainerCamera,
 	// DummyObjects.con: 1.5 m over the container and 0.4 m behind it, the
 	// mouse's PIMouseLookX / Y within -130..140 and -60..60 degrees of the
@@ -3212,6 +3230,9 @@ private:
 	world::ObjectTemplateManager& m_templates;
 	world::ObjectManager& m_objects;
 	Random m_random;
+	// Which point of a group a player spawns at: the C library's rand()
+	// (0x00634fc0), which the game seeds from the clock (0x004af019).
+	CrtRandom m_spawnRandom;
 	Gaussian m_gaussian; // the deviation components' normal numbers
 	RoundState m_state = RoundState::BeforeStart;
 	std::vector<ControlPoint> m_controlPoints;
@@ -4193,6 +4214,7 @@ private:
 		float eyeAboveBody = soldierEyeAboveBody(SoldierPose::Stand);
 		std::vector<HitBone> hitBones;
 		bool spawnConfirmationRequired = false, spawnRequested = false;
+		bool awaitsSpawnChoice = false; // awaitSpawnChoice
 		int spawnChoice = -1;
 		int spawnGroupChoice = -1;
 		uint32_t spawnVehicle = 0; // spawnChoice kSpawnInVehicle: the vehicle
@@ -4429,6 +4451,8 @@ private:
 		// ladder's, by the mouse, within -130..140 degrees.
 		float ladderLook = 0;
 		float ladderSpeed = 0; // the container's climb this tick (m/s, up positive)
+		uint32_t aiEntryVehicle = 0; // a bot's: the seat its use key takes (setAiEntryTarget)
+		int aiEntrySeat = -1;
 	};
 	// Ladders (template class Ladder, 0x0059fb00): placed with their
 	// buildings; their soldier LOD's box (mesh slot 0x54(2)) gives the
@@ -4678,7 +4702,7 @@ private:
 	void registerMobileSpawnGroupsForObject(uint32_t owner);
 	void retireMissingMobileSpawnGroups();
 	void updateSpawnGroups();
-	bool spawnGroupAvailable(const SpawnGroupInfo& group, int team, const Player* player) const;
+	bool spawnGroupAvailable(const SpawnGroupInfo& group, int team, const Player* player, bool spotClear = false) const;
 	bool carriesHealing(const Player& player) const; // TCLocalTeamMedic's receivers (Radio.cpp)
 	Player* soldierPlayer(uint32_t object) const;
 	world::Object* spawnSoldier(Player& player);

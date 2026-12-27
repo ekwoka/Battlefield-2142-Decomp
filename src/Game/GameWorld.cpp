@@ -7808,6 +7808,14 @@ void GameWorld::setSpawnGroupChoice(int id, int group)
 	}
 }
 
+void GameWorld::awaitSpawnChoice(int id)
+{
+	if (Player* player = findPlayer(id)) {
+		setSpawnGroupChoice(id, -1);
+		player->awaitsSpawnChoice = true;
+	}
+}
+
 void GameWorld::requireSpawnConfirmation(int id)
 {
 	if (Player* player = findPlayer(id)) {
@@ -7873,7 +7881,8 @@ std::vector<int> GameWorld::spawnablePoints(int team) const
 	return ids;
 }
 
-bool GameWorld::spawnGroupAvailable(const SpawnGroupInfo& group, int team, const Player* player) const
+// `spotClear`: with nobody on one of the points, as well.
+bool GameWorld::spawnGroupAvailable(const SpawnGroupInfo& group, int team, const Player* player, bool spotClear) const
 {
 	const auto holdsCp = [this, team](int id) {
 		return std::any_of(m_controlPoints.begin(), m_controlPoints.end(), [id, team](const ControlPoint& cp) {
@@ -7887,7 +7896,7 @@ bool GameWorld::spawnGroupAvailable(const SpawnGroupInfo& group, int team, const
 			if (!point || !point->objectTemplate()) continue;
 			const world::ObjectTemplate& t = *point->objectTemplate();
 			const int cp = point->controlPointId() != -1 ? point->controlPointId() : integer(t, "controlPointId", -1);
-			if (cp == group.controlPoint && (!player || spawnPointUsable(*point, *player, false))) return true;
+			if (cp == group.controlPoint && (!player || spawnPointUsable(*point, *player, spotClear))) return true;
 		}
 		return false;
 	}
@@ -7926,7 +7935,7 @@ bool GameWorld::spawnGroupAvailable(const SpawnGroupInfo& group, int team, const
 	if (!titan) return false;
 	for (const Titan::Spawn& spawn : titan->spawnPoints) {
 		const world::Object* point = m_objects.find(spawn.object);
-		if (point && spawnPointUsable(*point, *player, false)) return true;
+		if (point && spawnPointUsable(*point, *player, spotClear)) return true;
 	}
 	return false;
 }
@@ -7991,8 +8000,13 @@ std::vector<GameWorld::SpawnGroupInfo> GameWorld::humanSpawnGroups(int team, int
 std::vector<GameWorld::SpawnGroupInfo> GameWorld::spawnableGroups(int team, int playerId) const
 {
 	std::vector<SpawnGroupInfo> result;
+	// A bot's AI waits for a free point, or takes another group (0x00633060
+	// runs the points' whole test 0x005b24f0).
+	const Player* player = findPlayer(playerId);
 	for (SpawnGroupInfo& group : spawnGroups(team, playerId)) {
-		if (group.available) result.push_back(std::move(group));
+		if (group.available && (!player || spawnGroupAvailable(group, team, player, waitsForFreePoint(player->ai)))) {
+			result.push_back(std::move(group));
+		}
 	}
 	return result;
 }
@@ -8478,6 +8492,14 @@ void GameWorld::setAiAbilityTarget(int player, uint32_t object)
 	}
 }
 
+void GameWorld::setAiEntryTarget(int player, uint32_t vehicle, int seat)
+{
+	if (Player* p = findPlayer(player)) {
+		p->aiEntryVehicle = vehicle;
+		p->aiEntrySeat = seat;
+	}
+}
+
 void GameWorld::setInput(int id, const SoldierInput& input)
 {
 	if (Player* player = findPlayer(id)) {
@@ -8503,7 +8525,7 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	const SpawnGroupInfo* selectedGroup = nullptr;
 	if (player.spawnGroupChoice >= 0) {
 		const auto found = m_spawnGroups.find(player.spawnGroupChoice);
-		if (found == m_spawnGroups.end() || !spawnGroupAvailable(found->second, team, &player)) {
+		if (found == m_spawnGroups.end() || !spawnGroupAvailable(found->second, team, &player, waitsForFreePoint(player.ai))) {
 			player.spawnRequested = false;
 			return nullptr;
 		}
@@ -8597,6 +8619,8 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	}
 	if (!clear.empty()) {
 		choices = std::move(clear);
+	} else if (waitsForFreePoint(player.ai) && selectedGroup && selectedGroup->mobilePoints.empty()) {
+		return nullptr;
 	}
 	// The kit (the spawn menu's choice, else the team's assault kit), its
 	// soldier, and its primary weapon: the GenericFireArm child with
@@ -8657,7 +8681,7 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 			}
 		}
 		if (selectedGroup && !selectedGroup->mobilePoints.empty() && !viable.empty()) {
-			const size_t index = viable[m_random.next() % viable.size()];
+			const size_t index = viable[m_spawnRandom.next() % viable.size()];
 			selectedMobilePoint = selectedGroup->mobilePoints[index];
 			if (index < selectedGroup->mobilePointOffsets.size()) offset = selectedGroup->mobilePointOffsets[index];
 		}
@@ -8689,7 +8713,7 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	if ((!withSquad && !mobile && choices.empty()) || !soldier) {
 		return nullptr;
 	}
-	const world::Object* at = withSquad || mobile ? squadAt : choices[m_random.next() % choices.size()];
+	const world::Object* at = withSquad || mobile ? squadAt : choices[m_spawnRandom.next() % choices.size()];
 	// Where on the point (0x005b2200): scattered round it with
 	// setScatterSpawnPositions, else at its position plus its offset (the
 	// soldier's origin). The squad's spot is its own (spawnAtSquad).
@@ -12425,10 +12449,13 @@ void GameWorld::stepPlayersAfter(float seconds)
 			}
 			// Retail 0x004bfff8 requires a confirmed group even after the
 			// countdown ends. Bots and diagnostic callers retain autoRespawn.
+			const bool hasChoice = player.spawnChoice != -1 || player.spawnGroupChoice != -1;
 			if (autoRespawn && player.respawnIn <= 0
-				&& (player.spawnConfirmationRequired ? player.spawnRequested : hadRespawnTimer)) {
+				&& (player.spawnConfirmationRequired ? player.spawnRequested
+						: player.awaitsSpawnChoice	 ? hasChoice
+													 : hadRespawnTimer)) {
 				if (player.manDown) finishDeath(player);
-				spawnSoldier(player);
+				if (!spawnSoldier(player) && player.awaitsSpawnChoice) awaitSpawnChoice(player.id);
 			}
 		}
 	}
@@ -15284,7 +15311,9 @@ bool GameWorld::mayEnter(const Body& body, int team) const
 
 // Entering: inside an EntryPoint's radius (entryRadius, 3 m) of a vehicle
 // with a free seat (and of a team that lets him in, mayEnter); the soldier takes the first free one (the driver's
-// first). Leaving: to the seat's setSoldierExitLocation, else the
+// first). A bot whose get-in plan names a seat (setAiEntryTarget) takes that
+// one or none, through the nearest EntryPoint within 15 m whatever its
+// entryRadius (0x005a9909..0x005a9932, 0x005a9cc7..0x005a9cee). Leaving: to the seat's setSoldierExitLocation, else the
 // vehicle's altSoldierExitPosition, else 2.5 m to the left.
 void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 {
@@ -15391,7 +15420,11 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 	int freeSeat = -1;
 	float best = 1e30f;
 	const auto freeAt = [](const Body& body, size_t i) { return i >= body.occupants.size() || body.occupants[i] < 0; };
+	const uint32_t aimed = player.ai ? std::exchange(player.aiEntryVehicle, 0u) : 0; // for this press only
 	for (Body& body : m_bodies) {
+		if (aimed && body.object != aimed) {
+			continue;
+		}
 		// A vehicle, or a Titan (its gun seats, Titans.cpp).
 		const Titan* titan = body.vehicle ? nullptr : titanByObject(body.object);
 		const world::Object* object = body.vehicle || (titan && !titan->wrecked) ? m_objects.find(body.object) : nullptr;
@@ -15403,7 +15436,7 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 		const VehicleLayout& layout = vehicleLayout(*object->objectTemplate());
 		int seat = -1;
 		for (size_t i = 0; i < layout.seats.size() && seat < 0; ++i) {
-			if (freeAt(body, i)) {
+			if (freeAt(body, i) && (!aimed || static_cast<int>(i) == player.aiEntrySeat)) {
 				seat = static_cast<int>(i);
 			}
 		}
@@ -15413,12 +15446,13 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 		// Only through its EntryPoints (0x005a98e0); a silo or a seat part has none.
 		for (const VehicleLayout::Entry& entry : layout.entries) {
 			// A seat's own entry leads to that seat only; a Titan has no other.
-			if ((entry.seat >= 0 && !freeAt(body, static_cast<size_t>(entry.seat))) || (titan && entry.seat < 0)) {
+			if ((entry.seat >= 0 && (aimed ? entry.seat != seat : !freeAt(body, static_cast<size_t>(entry.seat))))
+				|| (titan && entry.seat < 0)) {
 				continue;
 			}
 			const physics::Vec3 at = body.body.position + body.body.rotation.transform(entry.position);
 			const float distance = physics::lengthSquared(at - player.body.position);
-			if (distance <= entry.radius * entry.radius && distance < best) {
+			if (distance <= (aimed ? 225.0f : entry.radius * entry.radius) && distance < best) {
 				best = distance;
 				nearest = &body;
 				freeSeat = entry.seat >= 0 ? entry.seat : seat;

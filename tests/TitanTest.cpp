@@ -3659,9 +3659,18 @@ TEST(Titan_FriendlyWalkerAAGunOnSuez)
 	const bool crowded = std::getenv("BF2142_TITAN_CROWD_TEST") != nullptr;
 	for (bool alt : {false, true}) for (bool down : {false, true}) {
 		geom::GeometryTemplateManager geometries;
-		TitanLevel level(gameDir, "Suez_Canal", 48, true, "mods/Project_Remaster_v17_Final", crowded, &geometries);
+		TitanLevel level(gameDir, "Suez_Canal", 48, false, "mods/Project_Remaster_v17_Final", crowded, &geometries);
 		CHECK(level.loaded);
 		if (!level.loaded) return;
+		// Aimed shots: the launcher's own spread (minDev 10) can carry a missile past the hull from here.
+		for (const char* gun : {"us_heavy_mech_AAcannon_barrel", "us_heavy_mech_AA_Launcher"}) {
+			auto* firearm = level.templates.find(gun);
+			CHECK(firearm != nullptr);
+			if (!firearm) return;
+			firearm->settings()["deviation.minDev"] = "0";
+		}
+		level.world->startRound(); // (reads the vehicles' weapons)
+		level.run(0.1f);
 		const auto titan = *level.titan(2);
 		if (down) { level.world->setHitPoints(titan.object, titan.maxHitPoints * 0.59f); level.run(0.5f); }
 		auto* vehicle = level.templates.find("us_heavy_mech");
@@ -4908,117 +4917,123 @@ TEST(Titan_ThrownSupplyHubsLandOnDeck)
 		}
 		for (const auto& [kit, expected] : {std::pair {"EU_Assault", "unl_hub_medic_stationary"},
 				 std::pair {"EU_Support", "unl_hub_ammo_stationary_model"}}) {
-			TitanLevel level(gameDir, "Suez_Canal", 48, true, mod);
-			const auto* titan = level.loaded ? level.titan(2) : nullptr;
-			CHECK(titan);
-			if (!titan) {
-				continue;
-			}
-			const int id = level.world->joinPlayer(2);
-			level.world->setKit(id, kit, "us_light_soldier");
-			level.world->setSpawnTitan(id, titan->object);
-			CHECK(level.world->spawnSoldier(id));
-			level.run(1);
-			game::GameWorld::PlayerInfo player;
-			CHECK(level.world->playerInfo(id, player) && player.alive);
-			CHECK(player.position.y > 150 && player.position.y < 170);
-			CHECK(level.world->soldierBody(id) && level.world->soldierBody(id)->onGround());
-
-			level.world->setBattery(id, 1);
-			game::SoldierInput select;
-			select.selectItem = 4;
-			level.world->setInput(id, select);
-			level.run(0.1f);
-			level.world->setInput(id, {});
-			level.run(1);
-
-			game::SoldierInput fire;
-			fire.fire = true;
-			fire.aimPitch = -45; // reproduce a sideways landing on the deck
-			level.world->setInput(id, fire);
-			for (int tick = 0; tick < 60 && level.world->supplyObjects().empty(); ++tick) {
-				level.world->tick(1 / 30.0f);
-			}
-			level.world->setInput(id, {});
-			const auto hubs = level.world->supplyObjects();
-			CHECK(hubs.size() == 1);
-			if (hubs.size() != 1) {
-				continue;
-			}
-			const world::Object* hub = level.objects.find(hubs.front());
-			CHECK(hub && hub->objectTemplate()->name() == expected);
-			if (!hub) {
-				continue;
-			}
-			const world::Vec3 launch = hub->position();
-			CHECK(launch.y - player.position.y > 1.3f && launch.y - player.position.y < 1.8f);
-			CHECK(std::hypot(launch.x - player.position.x, launch.z - player.position.z) < 0.3f);
-			level.run(4 / 30.0f);
-			hub = level.objects.find(hubs.front());
-			CHECK(hub);
-			if (!hub) {
-				continue;
-			}
-			const float yaw = player.yaw * 3.14159265f / 180.0f;
-			const float distance = (hub->position().x - launch.x) * std::sin(yaw) + (hub->position().z - launch.z) * std::cos(yaw);
-			CHECK(distance > 0.5f && distance < 0.9f);
-
-			level.run(2);
-			hub = level.objects.find(hubs.front());
-			CHECK(hub);
-			if (hub) {
-				const auto angles = hub->rotation();
-				const auto frame = physics::Mat3::fromYawPitchRoll({angles.x, angles.y, angles.z});
-				std::fprintf(stderr, "  %s %s: deck %.3f, launch %.3f, landed %.3f, up %.3f\n",
-					mod, kit, player.position.y, launch.y, hub->position().y, frame.rows[1].y);
-				CHECK(std::fabs(hub->position().y - player.position.y) < 0.5f);
-				if (std::string_view(kit) != "EU_Support") {
+			// Several spawn points of the deck: how the hub comes to rest depends
+			// on where it is thrown from; from seed 7's, on its side.
+			for (const uint32_t seed : {1u, 2u, 3u, 7u}) {
+				TitanLevel level(gameDir, "Suez_Canal", 48, true, mod);
+				const auto* titan = level.loaded ? level.titan(2) : nullptr;
+				CHECK(titan);
+				if (!titan) {
 					continue;
 				}
-				// A deployed ammo hub can restore a spare magazine while lying on its side.
-				CHECK(std::fabs(frame.rows[1].y) < 0.25f);
-				game::SoldierInput rifle;
-				rifle.selectItem = 3;
-				level.world->setInput(id, rifle);
+				const int id = level.world->joinPlayer(2);
+				level.world->setKit(id, kit, "us_light_soldier");
+				level.world->setSpawnSeed(seed);
+				level.world->setSpawnTitan(id, titan->object);
+				CHECK(level.world->spawnSoldier(id));
+				level.run(1);
+				game::GameWorld::PlayerInfo player;
+				CHECK(level.world->playerInfo(id, player) && player.alive);
+				CHECK(player.position.y > 150 && player.position.y < 170);
+				CHECK(level.world->soldierBody(id) && level.world->soldierBody(id)->onGround());
+
+				level.world->setBattery(id, 1);
+				game::SoldierInput select;
+				select.selectItem = 4;
+				level.world->setInput(id, select);
 				level.run(0.1f);
 				level.world->setInput(id, {});
-				level.run(2.5f);
-				const auto spareMagazines = [&] {
-					for (const auto& ammo : level.world->weaponAmmo(id)) {
-						if (ammo.inHand && ammo.magSize > 0) {
-							return ammo.magsLeft;
-						}
-					}
-					return -1;
-				};
-				const int full = spareMagazines();
-				game::SoldierInput shoot;
-				shoot.fire = true;
-				shoot.aimPitch = 35;
-				level.world->setInput(id, shoot);
 				level.run(1);
-				level.world->setInput(id, {});
-				game::SoldierInput reload;
-				reload.reload = true;
-				level.world->setInput(id, reload);
-				level.run(1.0f / 30);
-				level.world->setInput(id, {});
-				int spent = full;
-				for (int tick = 0; tick < 180 && spent == full; ++tick) {
-					level.world->tick(1.0f / 30);
-					spent = spareMagazines();
+
+				game::SoldierInput fire;
+				fire.fire = true;
+				fire.aimPitch = -45; // reproduce a sideways landing on the deck
+				level.world->setInput(id, fire);
+				for (int tick = 0; tick < 60 && level.world->supplyObjects().empty(); ++tick) {
+					level.world->tick(1 / 30.0f);
 				}
-				level.run(8);
-				const int refilled = spareMagazines();
-				const auto* rested = level.objects.find(hubs.front());
-				CHECK(rested);
-				if (rested) {
-					const auto a = rested->rotation();
-					const auto up = physics::Mat3::fromYawPitchRoll({a.x, a.y, a.z}).rows[1].y;
-					std::fprintf(stderr, "  %s: spare magazines %d -> %d -> %d, hub up %.3f\n", mod, full, spent, refilled, up);
-					CHECK(std::fabs(up) < 0.25f);
+				level.world->setInput(id, {});
+				const auto hubs = level.world->supplyObjects();
+				CHECK(hubs.size() == 1);
+				if (hubs.size() != 1) {
+					continue;
 				}
-				CHECK(full > spent && spent >= 0 && refilled == full);
+				const world::Object* hub = level.objects.find(hubs.front());
+				CHECK(hub && hub->objectTemplate()->name() == expected);
+				if (!hub) {
+					continue;
+				}
+				const world::Vec3 launch = hub->position();
+				CHECK(launch.y - player.position.y > 1.3f && launch.y - player.position.y < 1.8f);
+				CHECK(std::hypot(launch.x - player.position.x, launch.z - player.position.z) < 0.3f);
+				level.run(4 / 30.0f);
+				hub = level.objects.find(hubs.front());
+				CHECK(hub);
+				if (!hub) {
+					continue;
+				}
+				const float yaw = player.yaw * 3.14159265f / 180.0f;
+				const float distance = (hub->position().x - launch.x) * std::sin(yaw) + (hub->position().z - launch.z) * std::cos(yaw);
+				CHECK(distance > 0.5f && distance < 0.9f);
+
+				level.run(2);
+				hub = level.objects.find(hubs.front());
+				CHECK(hub);
+				if (hub) {
+					const auto angles = hub->rotation();
+					const auto frame = physics::Mat3::fromYawPitchRoll({angles.x, angles.y, angles.z});
+					std::fprintf(stderr, "  %s %s seed %u: deck %.3f, launch %.3f, landed %.3f, up %.3f\n",
+						mod, kit, seed, player.position.y, launch.y, hub->position().y, frame.rows[1].y);
+					CHECK(std::fabs(hub->position().y - player.position.y) < 0.5f);
+					if (std::string_view(kit) != "EU_Support") {
+						continue;
+					}
+					// A deployed ammo hub restores a spare magazine, lying on its side too.
+					const bool lying = std::fabs(frame.rows[1].y) < 0.25f;
+					CHECK(lying || seed != 7);
+					game::SoldierInput rifle;
+					rifle.selectItem = 3;
+					level.world->setInput(id, rifle);
+					level.run(0.1f);
+					level.world->setInput(id, {});
+					level.run(2.5f);
+					const auto spareMagazines = [&] {
+						for (const auto& ammo : level.world->weaponAmmo(id)) {
+							if (ammo.inHand && ammo.magSize > 0) {
+								return ammo.magsLeft;
+							}
+						}
+						return -1;
+					};
+					const int full = spareMagazines();
+					game::SoldierInput shoot;
+					shoot.fire = true;
+					shoot.aimPitch = 35;
+					level.world->setInput(id, shoot);
+					level.run(1);
+					level.world->setInput(id, {});
+					game::SoldierInput reload;
+					reload.reload = true;
+					level.world->setInput(id, reload);
+					level.run(1.0f / 30);
+					level.world->setInput(id, {});
+					int spent = full;
+					for (int tick = 0; tick < 180 && spent == full; ++tick) {
+						level.world->tick(1.0f / 30);
+						spent = spareMagazines();
+					}
+					level.run(8);
+					const int refilled = spareMagazines();
+					const auto* rested = level.objects.find(hubs.front());
+					CHECK(rested);
+					if (rested) {
+						const auto a = rested->rotation();
+						const auto up = physics::Mat3::fromYawPitchRoll({a.x, a.y, a.z}).rows[1].y;
+						std::fprintf(stderr, "  %s: spare magazines %d -> %d -> %d, hub up %.3f\n", mod, full, spent, refilled, up);
+						CHECK(!lying || std::fabs(up) < 0.25f);
+					}
+					CHECK(full > spent && spent >= 0 && refilled == full);
+				}
 			}
 		}
 	}

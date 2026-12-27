@@ -1567,8 +1567,8 @@ status.
 **Entering a vehicle.** The use key (`0x004bb570`) and the spawn points'
 enterOnSpawn (`0x005b24f0`) both ask the entry search `0x005a98e0` with
 the soldier's team (player slot `0xf8`): the EntryPoint objects (class
-`0x9477`) within the radius (3 m on foot, 5 m on spawn, 15 m for a bot's
-spawn, or each entry's entryRadius `+0x23c`), the nearest first. A
+`0x9477`) within the radius (3 m on foot, 5 m on spawn, 15 m for a bot
+on spawn or getting into the seat its plan names, or each entry's entryRadius `+0x23c`), the nearest first. A
 vehicle (its root's PlayerControlObject, interface `0xc4c5`) is passed
 when its team (slot `0x9c`: the first seated player's, else its own) is
 neither the soldier's nor 0, its template is a PlayerControlObject
@@ -15340,11 +15340,22 @@ vehicle's riders as hit.
   HeterogeneousCondition) aren't in any shipped .ai file, whose four
   conditions are constant. Not rewritten: inert.
 - **Assignment:** the best NumberOfAttacks and NumberOfDefences areas
-  (0x100a21a0, 0x100a2630) get squads, nearest first, until each has its
-  required strength: the enemies' strategic strengths (each rounded; index
-  1 in an owned area, 0 elsewhere), at least 1, × 2 when owned, else × (2
-  − S(the friendly share of the strengths)) × 1.25. An area releases a
-  spare squad.
+  (one more attack than that, 0x100a2944) get the squads without an order,
+  nearest first. The defences go first (0x100a21a0) and only share: one
+  squad at a time to the area with the lowest assigned / required, a whole
+  division (0x10063160), ties in the order of the original's own heap
+  (0x1009c3d0, 0x1009c440). Then the attacks (0x100a2630), those attacked
+  already first: each takes squads until it holds more than its required
+  strength (0x10062b80), then they share what is left the same way, so no
+  squad stays without an order while an area is chosen. Required: the
+  enemies' strategic strengths (each cut to a whole number, 0x1005f692;
+  index 1 in an owned area, 0 elsewhere), at least 1, × 2 when owned, else
+  × (2 − S(the friendly share of the strengths)) × 1.25, the fraction
+  dropped (0x1005f947). The 1.1 rule (0x1005ece0) takes single bots off an
+  area's list, never a squad. An area becoming the side's or ceasing to be
+  frees every area's squads (0x1009c7c0) but those within 30 m of their
+  spot. A squad a human leads gets the side's orders too; the leader's own
+  order stands over them.
 - **Anti-aircraft** (the Armament plug-in's setIsAntiAircraft, 0x00884739;
   read through AIDLL 0x100f0840): Fire3d's motion test and doubled temperature
   take it (0x1007d6c0); the fire plan's ITAir clause (0x100795a0): at an
@@ -16002,7 +16013,8 @@ Avoid.
 A seat's value is health × (k × weapons + move), k 2 for a vehicle seat
 with an Armament plug-in, else 1:
 
-- **Refused (0):** a seat another bot reserved (+0x2c/+0x30); with
+- **Refused (0):** a seat another bot's running get-in plan reserved
+  (+0x2c/+0x30, 0x100d4a00 to 0x100d4a90; one seat, not the vehicle); with
   `other`, one whose driver's seat is taken; a vehicle whose Unit team is
   not 0 or the bot's; below 0.3 health (AIMain +0xdc; × 0.3 for the
   vehicle the bot drives); the root seat of a non-ITAir vehicle a human
@@ -16018,7 +16030,8 @@ with an Armament plug-in, else 1:
   and +5 with `setHasExposedSoldier`).
 - **Move** (0x100d39a0) × 0.3, with a Mobile plug-in on the root: its
   maxSpeed × 0.5 × 1.5 at the root's seat; at another, × 5 behind a
-  driver of the bot's squad, × 1 of its group, 0 without a driver.
+  driver of the bot's squad, × 1 of its group, 0 without a driver. Another
+  bot that reserved the root's seat counts as its driver (0x100d3ab5).
 - × 1.15 for the seat the bot reserved itself.
 - **Transport** (0x100d3730, 0x1005d840): `orderClose` (the order's
   spot within its area), `transportClose` (the bot's or the vehicle's
@@ -16027,7 +16040,8 @@ with an Armament plug-in, else 1:
   seat stays close only when the order's spot is outside a capturable
   control point (area flag bit 16; capturable = not
   `unableToChangeTeam`, IAIGame vt+0x24 0x00895d90) or when threatened
-  and unarmed.
+  and unarmed. The area is the squad's (+0x28), which a member in the
+  formation and a dropped order (0x100c0f00) still have, not the bot's goal.
 
 Change (0x1006c520): the vehicles within 75 m (IAIInformationEnvironment
 0x100ca9e0; one without Mobile within 75/√2 m), on the vehicle mesh, each
@@ -16088,13 +16102,14 @@ a seat without one) + the bot's + 1 m. The move's goal is the vehicle's
 spot on the bot's map (its step 0x100d07a0 reads the root's Mobile record
 through 0x100a4510), which the bot never reaches: it walks on into the
 hull, pressing use, and the game's use key (BF2142.exe 0x004bb570 → the
-entry search 0x005a98e0) lets it in once it stands within an entry
-point's 3 m. The bot walks on while it presses: a bot that stopped at the
-press distance stood outside every entry point. (The rewrite pressed
-within 2.5 m of the origin across, which the hull's side keeps soldiers
-from: bots stood about 3 m from it, pushing. The rewrite's choice on foot
-is a vehicle, any seat: the root's object and radius.) The plan's other
-statements (the req_pickup radio, the wait to be seated 0x100d4d30, the
+entry search 0x005a98e0) puts it in the seat the plan names
+(SetObjectToEnter 0x100d4d30, `GameWorld::setAiEntryTarget`), or in none
+when that one is taken, from up to 15 m to the nearest entry point
+(0x005a9909). The seat taken, the plan ends and the bot chooses again. The
+press distance here is from the root's object: the seat's own radius isn't
+traced. A bot without a named seat (Titan guns and pods, Enhanced crews)
+keeps a player's 3 m and first free seat. The plan's other
+statements (the req_pickup radio, the
 target without a Mobile part walked to by MoveToFinding at the chosen
 spot) are as before.
 
@@ -16196,8 +16211,20 @@ slot (23). The weapon, kit and AI templates (`weaponTemplate.*`,
   `GameWorld::autoControllerTemplate` / `autoControllerStrength`); the
   seat is stepped as a gunner's (`GameWorld::stepSeatControllers`,
   `Titan_RemasterAAAutoControllerFiresAtTransport`).
-- **Not commands:** the shipped AIDefault.ai's `aiSettings.setAutoSpawnBots`
-  (AIDLL's is `aiSettings.autoSpawnBots`), so autoSpawn stays off.
+- **autoSpawnBots** is a property (type 1, AIDLL 0x10011446), so the
+  console's set prefix reaches it (BF2142.exe 0x00665c52): the shipped
+  AIDefault.ai's `aiSettings.setAutoSpawnBots 1` turns it on.
+- **The menu's bot settings** (AIDLL 0x100010a0, after AIDefault.ai): its
+  bot count, humans-included switch and skill replace the scripts' unless
+  `aiSettings.overrideMenuSettings` is 1. The fill (0x10056680) then makes
+  maxBots less the humans (with maxBotsIncludeHumans) less the bots:
+  Vanilla's default 16 gives 15 bots at the menu's skill, Project
+  Remaster's AIDefault.ai (override, 48, 0.85) 47 at 0.85
+  (`BotSettings::startSingleplay`). `--bots`, `--bot-skill` and
+  `enhanced.singleplayBotCount` are the rewrite's own and stay over the
+  scripts' (the slider's games keep an overriding script's skill). Only a
+  gpm_sp game the menu starts works this way; hosted games and a level
+  given on the command line without the menu play the count they were given.
 - **Scripted bots** (`ai.*`): `botMoveTo <radius> <x/y/z> <bot>`
   (0x100284a0), `botFlyTo <bot> <radius> <height> <unused> <x/y/z>`
   (0x100285a0, ITAir only), `botSetWaypoints_Patrol <bot> <radius>
@@ -16569,12 +16596,25 @@ the pause's stamp.
 ### Respawn, kit and the bots' population
 
 - **Respawn** (SAI step 4 0x100a1a80 → 0x100f0590, after the death hook
-  0x100a1270; the game's timer decides when, the SAI where and with
-  what; `BotManager::chooseRespawn`): 20 % of the time the last spawn
-  point is kept while usable; else the chooser (0x100eff20): unless (U ≤
-  0.3 and the leader is a bot), with the leader alive and up, the usable
-  spawn point nearest the squad's spot on the mesh; else a roulette over
-  the usable points by their area: max(1, (1 + 0.033 E) T − 0.1 D), T the
+  0x100a1270, and before a bot's first spawn; the game's timer decides
+  when, the SAI where and with what; `BotManager::chooseRespawn`). The
+  choice is a spawn group (control point and setGroup); the game draws the
+  point in it with the C library's `rand()` (0x00634fc0), seeded from the
+  clock (0x004af019). For a bot a group is usable only with a point nobody
+  stands on (0x00633060 → 0x005b24f0). One that can't take it when the wait
+  ends is cleared (0x004bf3ac) and the SAI chooses again,
+  for as long as it takes. The original has bots only in sp1, gpm_sp and
+  gpm_coop (0x004af22a; the others run AIDefaultMultiplayer.ai, no bots,
+  and not the level's AI/AI.ai, 0x004d3b22), whose bases the meshes cover.
+  In the other modes, the rewrite's own, a bot off the mesh never leaves its
+  point, so there a taken point is used when no other is left
+  (`GameWorld::waitsForFreePoint`). 20 % of the time,
+  after a death in a strategic area, the usable group nearest that area
+  (0x100f06e3; the test before it, for the last group, never passes, as
+  the death hook cleared it, 0x100a12e1); else the chooser (0x100eff20):
+  unless (U ≤ 0.3 and the leader is a bot), with the leader alive and up,
+  the usable group nearest the squad's spot on the mesh; else a roulette
+  over the usable control points' groups (0x100f020d) by their area: max(1, (1 + 0.033 E) T − 0.1 D), T the
   area's temperature for the side, E the basicTemp of empty vehicles
   within 50 m, D the area's distance to the squad's spot. The kit
   (0x100f04a0): floor(U × 4), the four kits alike. Its unlocks
@@ -16627,14 +16667,14 @@ the pause's stamp.
   with no area held, all defend with every area held), A / (A + D) of the
   rounded strategic strengths kept to the share (`ai::assignsAttack`). In
   the shipped game every bot is in a squad, so this is bookkeeping (its
-  release flags feed 0x100a21a0 / 0x100a2630 branches not decoded); the
+  release flags feed 0x100a21a0 / 0x100a2630 branches, below); the
   rewrite's bot outside squads takes its role's areas first. The release
   flags: step 11 sets +0x23d (attackers over their share × 1.2, unless
   the last bot dealt went to defence) and +0x23c (defenders over theirs ×
   1.2 when it did), both with +0x23e; step 10 (cleared +0x23e first)
   then releases every loner of the over-full kind from its areas
-  (0x1009f740, setting +0x23e again). 0x100a21a0 (attacks) with +0x23c
-  set and nothing released, and 0x100a2630 (defences) with +0x23d, sum
+  (0x1009f740, setting +0x23e again). 0x100a21a0 (defences) with +0x23c
+  set and nothing released, and 0x100a2630 (attacks) with +0x23d, sum
   the loners their chosen areas still need (0x10063060 / 0x10063080) and,
   with none, skip the pass that hands the areas out. With no loners
   (the shipped game) both tallies stay 0 and the flags clear, so none of
@@ -16654,10 +16694,9 @@ the pause's stamp.
   maximum, the fill (slot 20, 0x10056680) adds setMaxNBots less the humans
   less the bots, through the AI player factory (slot 0x18; here `addBot`
   on the side with fewer players), when autoSpawnBots (IAISettings slot
-  40, +0x36) and the game's slot 0x5c hold. `aiSettings.autoSpawnBots` is
-  a command (0x10011420); the shipped AIDefault.ai says
-  `setAutoSpawnBots`, which isn't, so the fill doesn't run in the shipped
-  game. `BotManager::population`.
+  40, +0x36) and the game's slot 0x5c hold. The shipped AIDefault.ai turns
+  it on, AIDefaultMultiplayer.ai off. (Here a host's or `--bots`' count is
+  what plays, so autoSpawnBots is off there.) `BotManager::population`.
 - **Revives and team kills** (the bot manager's slots 15, 16 and 24,
   vtable 0x10119738, reached through IAIEventCourier 0x1004e620 /
   0x1004e130 / 0x1004e3e0 from BF2142.exe's AI event listener 0x00894860,
@@ -16699,9 +16738,12 @@ keeps no copy). Kept as the binary does it.
   for (BBIdle's 0x1006b1f0) when that one asked for a pickup
   (req_pickup 2, unanswered) within 40 m (a bot only while a seat is free):
   roger_that (6) on channel 6, 1 s.
-- **The get-in plan** (0x1006dac0): walking to a vehicle whose driver's
-  seat is taken (0x100d4190) and holding no get_in: req_pickup (2) to the
-  driver, channel 6, once. Seated (0x100d4a90): out of the root's seat
+- **The get-in plan** (0x1006dac0): made on foot, holding no get_in or
+  bail_out, for a vehicle with someone at the wheel or with the wheel
+  reserved (0x1006ee1e): once the wheel is taken (0x100d4190), req_pickup
+  (2) to that one, channel 6, once; with neither, no request. The driver
+  waits only for a bot whose request is for it and whose reserved seat is
+  in its vehicle (0x10069af0). Seated (0x100d4a90): out of the root's seat
   with a driver and no other seat reserved, gogogo (11); else, when
   someone aboard holds a get_in from it, thankyou (8): channel 7, 1 s.
 - **Guided aim point** (0x100da710): the target's point; a soldier target

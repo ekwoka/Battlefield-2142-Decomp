@@ -48,6 +48,21 @@ private:
 	uint32_t m_state;
 };
 
+// The C library's srand / rand (MSVCR71.dll, 0..0x7fff).
+class CrtRandom {
+public:
+	explicit CrtRandom(uint32_t seed = 1) : m_state(seed) {}
+
+	uint32_t next()
+	{
+		m_state = m_state * 214013u + 2531011u;
+		return (m_state >> 16) & 0x7fff;
+	}
+
+private:
+	uint32_t m_state;
+};
+
 // "CRD_UNIFORM/0.52/1.05/0" (RandomDistribution in scripts): a
 // distribution and its parameters; a plain number is constant.
 struct RandomDistribution {

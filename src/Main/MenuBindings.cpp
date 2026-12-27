@@ -3320,12 +3320,14 @@ bool MenuBindings::startLevel(const LevelStart& start)
 	if (start.bots >= 0) {
 		// The command line's count: that many bots on every map.
 		setup.bots = start.bots;
+		setup.botsGiven = true;
 		setup.botsIncludeHumans = false;
 		setup.playerTarget = 0;
 		setup.maxPlayers = std::max(setup.maxPlayers, start.bots + 1);
 	}
 	if (start.botSkill >= 0) {
 		setup.botSkill = std::clamp(start.botSkill, 0.0f, 1.0f);
+		setup.botSkillGiven = true;
 	}
 	if (start.timeLimit >= 0) {
 		setup.timeLimit = start.timeLimit;

@@ -1428,6 +1428,7 @@ TEST(MenuBindings_StartLevel)
 		CHECK(started->maps[0].level == "Cerbere_Landing" && started->maps[0].gameMode == "gpm_sp" && started->maps[0].size == 16);
 		CHECK(started->bots == 8 && started->botsIncludeHumans && started->botSkill == 0.25f && started->ticketRatio == 150);
 		CHECK(menu::playersForMap(*started, 16).bots == 7);
+		CHECK(!started->botsGiven && !started->botSkillGiven); // the AI scripts may override them
 	}
 
 	// The command line's: that many bots, its skill and time limit.
@@ -1442,6 +1443,7 @@ TEST(MenuBindings_StartLevel)
 		const menu::MapPlayers players = menu::playersForMap(*started, 32);
 		CHECK(players.bots == 40 && players.maxPlayers >= 41);
 		CHECK(started->botSkill == 0.75f && started->timeLimit == 600);
+		CHECK(started->botsGiven && started->botSkillGiven);
 	}
 	start.bots = 0;
 	CHECK(bindings.startLevel(start));

@@ -4,10 +4,12 @@
 #include "TitanLevel.h"
 #include "World/TemplateFiles.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 using namespace dice::hfe;
 
@@ -33,6 +35,8 @@ struct RadioRound {
 		// The human keeps the primary weapon drawn; the bot must draw its own hub.
 		human = add("Caller", false, "EU_Assault");
 		helper = add("Helper", true, kit);
+		// Open ground, wherever they spawned: 15 m east of some spawn points is a building.
+		CHECK(level.world->setSoldierPosition(info(human).soldier, {0.7f, level.heightmaps.primary()->heightAt(0.7f, -5.6f), -5.6f}));
 		const auto at = info(human).position;
 		const float x = at.x + 15;
 		CHECK(level.world->setSoldierPosition(info(helper).soldier,
@@ -361,17 +365,26 @@ TEST(Launcher_FiresFromTheWeaponBone)
 	CHECK(r.level.console.run("Objects/Soldiers/Common/Animations/ValueHolders.inc", {}, out));
 	r.level.world->setAnimationSystems(&systems, [&](const std::string& path) { return systems.get(path, [&] { r.level.console.run(path, {}, out); }); });
 	const int me = r.add("Shooter", true, "EU_Anti-Vehicle");
+	// A shot is four rounds, each off by the spread: three more of the squad fire for the mean.
+	std::vector<int> shooters {me};
+	for (int i = 0; i < 3; ++i) shooters.push_back(r.add("Shooter", true, "EU_Anti-Vehicle"));
 	game::SoldierInput in;
 	in.selectItem = 3; // eu_av
-	for (int i = 0; i < 60; ++i) { r.level.world->setInput(me, in); r.level.world->tick(1 / 30.0f); in.selectItem = 0; }
+	for (int i = 0; i < 60; ++i) { for (const int id : shooters) r.level.world->setInput(id, in); r.level.world->tick(1 / 30.0f); in.selectItem = 0; }
 	const auto info = r.info(me);
 	CHECK(info.weapon != 0);
 	in.fire = true;
-	r.level.world->setInput(me, in);
+	for (const int id : shooters) r.level.world->setInput(id, in);
 	r.level.world->tick(1 / 30.0f);
 	const game::Projectile* round = nullptr;
-	for (const auto& p : r.level.world->projectiles()) if (p.player == me) round = &p;
+	int rounds = 0;
+	float climb = 0;
+	for (const auto& p : r.level.world->projectiles()) {
+		if (p.player == me) round = &p;
+		if (std::count(shooters.begin(), shooters.end(), p.player)) { ++rounds; climb += p.heading.y; }
+	}
 	CHECK(round != nullptr);
+	CHECK(rounds == 16);
 	if (!round) return;
 	const float yaw = info.yaw * 3.14159265f / 180.0f;
 	const physics::Vec3 rel = round->origin - info.position;
@@ -382,5 +395,6 @@ TEST(Launcher_FiresFromTheWeaponBone)
 	CHECK(rightOf > 0.25f && rightOf < 0.5f); // the bone's 0.2 m plus the start's 0.15 m
 	CHECK(along > 0.05f && along < 0.4f);
 	// Along the aim (level), not the bone.
-	CHECK(std::fabs(round->heading.y) < 0.05f);
+	std::fprintf(stderr, "  heading up %.3f, the mean of %d %.3f\n", round->heading.y, rounds, climb / rounds);
+	CHECK(std::fabs(climb / rounds) < 0.05f);
 }

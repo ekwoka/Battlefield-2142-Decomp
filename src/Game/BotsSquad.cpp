@@ -277,8 +277,7 @@ void BotManager::updateSquads()
 // 8, 0x10056d10) leaves its squad (0x10089860) and, with
 // maxBotsIncludeHumans and bots plus humans under the maximum, the fill
 // (slot 20, 0x10056680) runs: with autoSpawnBots (IAISettings slot 40,
-// +0x36: aiSettings.autoSpawnBots, which the shipped scripts don't use;
-// their setAutoSpawnBots is no command) and the game's slot 0x5c, as many
+// +0x36: the shipped scripts' setAutoSpawnBots) and the game's slot 0x5c, as many
 // bots as setMaxNBots less the humans (with maxBotsIncludeHumans) less
 // the bots there are, through the AI player factory (slot 0x18: here
 // addBot, on the side with fewer players). The original counts the
@@ -331,10 +330,8 @@ void BotManager::population()
 		}
 	}
 	m_humansSeen = counted;
-	if (leaving && m_settings.maxBotsIncludeHumans && m_serverMaxPlayers > 0 && bots + static_cast<int>(counted.size()) < m_serverMaxPlayers
-		&& m_settings.autoSpawnBots) {
-		int wanted = m_settings.maxBots - (m_settings.maxBotsIncludeHumans ? static_cast<int>(counted.size()) : 0) - bots;
-		for (; wanted > 0; --wanted) {
+	if (leaving && m_settings.maxBotsIncludeHumans && m_serverMaxPlayers > 0 && bots + static_cast<int>(counted.size()) < m_serverMaxPlayers) {
+		for (int wanted = m_settings.botsToSpawn(static_cast<int>(counted.size()), bots); wanted > 0; --wanted) {
 			int count[3] = {0, 0, 0};
 			for (const GameWorld::PlayerInfo& p : m_world.playerList()) {
 				count[p.team == 1 || p.team == 2 ? p.team : 0] += 1;
@@ -1617,129 +1614,173 @@ int BotManager::respawnPoint(int player) const
 	return it == m_respawn.end() ? -1 : it->second.controlPoint;
 }
 
-// The SAI's respawn of a dead bot (step 4 0x100a1a80 -> 0x100f0590, once
-// the death hook 0x100a1270 queued it; the game's timer decides when it
-// spawns, the SAI where and with what):
-//   - a spawn point already chosen stays (vt+0xb0 slot 0x3c);
-//   - 20 % of the time (U > 0.8) the last one is kept while the team may
-//     still use it (IAIGame slot 0x40), no new kit;
+int BotManager::respawnGroup(int player) const
+{
+	const auto it = m_respawn.find(player);
+	return it == m_respawn.end() ? -1 : it->second.group;
+}
+
+// The SAI keeps the area each bot is in (its record's +4: written as the
+// bot enters one, 0x1009f610, -1 as it leaves, 0x100a0fa0). Here the bounds
+// updateStrategy counts an area's units by.
+int BotManager::areaHolding(const physics::Vec3& at) const
+{
+	const auto& areas = m_settings.strategy.areas;
+	int chosen = -1;
+	float best = 3.4028235e38f;
+	for (size_t i = 0; i < areas.size(); ++i) {
+		physics::Vec3 centre {areas[i].position[0], 0, areas[i].position[1]};
+		float radius = 0;
+		int team = 0;
+		const bool point = areaPosition(static_cast<int>(i), centre, radius, team);
+		radius = std::max(radius, areas[i].temperature);
+		const float d2 = horizontalDistance2(at, centre);
+		if ((point ? d2 <= radius * radius : areas[i].box && areas[i].insideBox(at.x, at.z)) && d2 < best) {
+			best = d2;
+			chosen = static_cast<int>(i);
+		}
+	}
+	return chosen;
+}
+
+// The SAI's choice for a bot without a soldier (step 4 0x100a1a80 ->
+// 0x100f0590): before its first spawn, and once the death hook 0x100a1270
+// queued it. The game's timer decides when it spawns, the SAI where and with
+// what. It chooses a spawn group; the game draws the point in it.
+//   - a group already chosen stays (vt+0xb0 slot 0x3c); the game clears one
+//     it cannot use (0x004bf3ac) and the SAI chooses again;
+//   - 20 % of the time (U > 0.8), after a death in a strategic area, the
+//     usable group nearest that area. (The test before it, for the bot's
+//     group still being usable, never passes: the death hook has cleared
+//     that group, 0x100a12e1.) None usable: no choice this time;
 //   - else the chooser (0x100eff20): unless (U <= 0.3 and the squad's
-//     leader is a bot), with the leader alive and up, the usable spawn
-//     point nearest the squad's spot (on the infantry mesh); else a
-//     roulette over the usable points in a strategic area, each weighing
+//     leader is a bot), with the leader alive and up, the usable group
+//     nearest the squad's spot (on the infantry mesh); else a roulette over
+//     the usable control points' groups in a strategic area (a vehicle's or
+//     Titan's has no control point, +0x90 -1, 0x100f020d), each weighing
 //     max(1, (1 + 0.033 E) T - 0.1 D): T the area's temperature for the
 //     side (+0xa0 + 4 side), E the basicTemp of the empty vehicles within
-//     50 m of the point (IAIInformationEnvironment slot 0x20, filter
+//     50 m of the group (IAIInformationEnvironment slot 0x20, filter
 //     0x100ef6a0), D the 2-D distance from the area to the squad's spot;
 //   - the kit (0x100f04a0): floor(U x 4), the four kits alike (the SAI's
 //     per-kit counts are passed and not read); the unlock levels one over
 //     the best human's, at most 4 (vt+0xa0; 1 with no humans: the bots'
 //     kits stay unlock-free here).
-// The rewrite's spawn choice is a control point (GameWorld::setSpawnChoice):
-// the point chosen gives its control point, whose spawn points the game
-// draws from. Usable: a SpawnPoint of a control point the team holds.
+// A group's place is its points' mean. Usable: GameWorld::spawnableGroups
+// (IAIGame slot 0x40, 0x00895720: one of its points free for the bot).
 void BotManager::chooseRespawn(const GameWorld::PlayerInfo& self)
 {
 	Respawn& r = m_respawn[self.id];
-	if (r.chosen || (self.team != 1 && self.team != 2)) {
+	if (self.team != 1 && self.team != 2) {
 		return;
+	}
+	const bool cleared = m_world.spawnChoice(self.id) == -1 && m_world.spawnGroupChoice(self.id) == -1;
+	if (r.chosen && !(cleared && self.respawnIn <= 0)) {
+		return;
+	}
+	ensureAreas();
+	if (!r.chosen) {
+		r.diedIn = r.lived ? areaHolding(self.position) : -1;
+		r.lived = false;
 	}
 	r.chosen = true;
 	r.vehicle = 0;
-	ensureAreas();
-	struct Spawn {
-		physics::Vec3 at;
-		int controlPoint;
-	};
-	std::vector<Spawn> spawns;
-	const std::vector<GameWorld::ControlPointInfo> points = m_world.controlPointList();
-	for (const auto& owned : m_world.objects().objects()) {
-		const world::ObjectTemplate* t = owned->objectTemplate();
-		if (!t || t->typeName() != "SpawnPoint") {
-			continue;
-		}
-		int cp = owned->controlPointId();
-		if (cp == -1) {
-			const auto it = t->settings().find("controlPointId");
-			cp = it != t->settings().end() ? std::atoi(it->second.c_str()) : -1;
-		}
-		for (const GameWorld::ControlPointInfo& p : points) {
-			if (p.id == cp && p.team == self.team) {
-				spawns.push_back({{owned->position().x, owned->position().y, owned->position().z}, cp});
-			}
-		}
+	m_world.awaitSpawnChoice(self.id);
+	const std::vector<GameWorld::SpawnGroupInfo> groups = m_world.spawnableGroups(self.team, self.id);
+	if (groups.empty()) {
+		return; // vt+0x104(-1, 0xe)
 	}
-	if (spawns.empty()) {
-		m_world.setSpawnChoice(self.id, -1); // vt+0x104(-1, 0xe)
-		return;
-	}
-	if (random() > 0.8f) {
-		for (const Spawn& sp : spawns) {
-			if (sp.controlPoint == r.controlPoint) {
-				m_world.setSpawnChoice(self.id, r.controlPoint);
-				return;
-			}
-		}
-	}
-	// The chooser (0x100eff20).
-	const Squad* squad = self.squad ? this->squad(self.team, self.squad) : nullptr;
-	const physics::Vec3 spot = squad ? squad->at : self.position;
-	const GameWorld::PlayerInfo* leader = squad ? squadLeaderOf(*squad) : nullptr;
 	int chosen = -1;
-	const bool skipNear = random() <= 0.3f && leader && leader->ai;
-	if (!skipNear && leader && leader->alive && !leader->manDown) {
+	if (random() > 0.8f && r.diedIn >= 0) {
+		const ai::StrategicArea& area = m_settings.strategy.areas[static_cast<size_t>(r.diedIn)];
+		physics::Vec3 centre {area.position[0], 0, area.position[1]};
+		float radius = 0;
+		int team = 0;
+		areaPosition(r.diedIn, centre, radius, team);
+		if (area.hasOrderPosition[0]) {
+			centre = {area.orderPosition[0][0], area.orderPosition[0][1], area.orderPosition[0][2]};
+		}
 		float best = 3.4028235e38f;
-		for (size_t i = 0; i < spawns.size(); ++i) {
-			const float d = distance2(spawns[i].at, spot);
-			if (d < best && reachable(spawns[i].at)) {
+		for (size_t i = 0; i < groups.size(); ++i) {
+			if (const float d = horizontalDistance2(groups[i].position, centre); d < best) {
 				best = d;
 				chosen = static_cast<int>(i);
 			}
 		}
-	}
-	if (chosen < 0) {
-		const Side& side = m_sides[self.team];
-		std::vector<std::pair<float, int>> wheel;
-		float total = 0;
-		for (size_t i = 0; i < spawns.size(); ++i) {
-			physics::Vec3 centre;
-			const int area = areaAt(spawns[i].at, self.team, &centre);
-			if (area < 0) {
-				continue;
+	} else {
+		// The chooser (0x100eff20).
+		const Squad* squad = self.squad ? this->squad(self.team, self.squad) : nullptr;
+		const physics::Vec3 spot = squad ? squad->at : self.position;
+		const GameWorld::PlayerInfo* leader = squad ? squadLeaderOf(*squad) : nullptr;
+		const bool skipNear = random() <= 0.3f && leader && leader->ai;
+		if (!skipNear && leader && leader->alive && !leader->manDown) {
+			float best = 3.4028235e38f;
+			for (size_t i = 0; i < groups.size(); ++i) {
+				const float d = distance2(groups[i].position, spot);
+				if (d < best && reachable(groups[i].position)) {
+					best = d;
+					chosen = static_cast<int>(i);
+				}
 			}
-			const float temperature = static_cast<size_t>(area) < side.temperature.size() ? side.temperature[static_cast<size_t>(area)] : 0;
-			float empty = 0;
-			for (const GameWorld::VehicleInfo& v : m_vehicles) {
-				if (m_vehicleTeams.count(v.object) || !v.working || distance2(v.position, spawns[i].at) > 2500.0f) {
+		}
+		if (chosen < 0) {
+			const Side& side = m_sides[self.team];
+			std::vector<std::pair<float, int>> wheel;
+			float total = 0;
+			for (size_t i = 0; i < groups.size(); ++i) {
+				if (groups[i].mobileObject || groups[i].controlPoint == -1) {
 					continue;
 				}
-				const world::Object* o = m_world.objects().find(v.object);
-				if (o && o->objectTemplate()) {
-					const UnitAi& u = unitAiOf(o->objectTemplate());
-					empty += u.basicTemp;
+				physics::Vec3 centre;
+				const int area = areaAt(groups[i].position, self.team, &centre);
+				if (area < 0) {
+					continue;
+				}
+				const float temperature =
+					static_cast<size_t>(area) < side.temperature.size() ? side.temperature[static_cast<size_t>(area)] : 0;
+				float empty = 0;
+				for (const GameWorld::VehicleInfo& v : m_vehicles) {
+					if (m_vehicleTeams.count(v.object) || !v.working || distance2(v.position, groups[i].position) > 2500.0f) {
+						continue;
+					}
+					const world::Object* o = m_world.objects().find(v.object);
+					if (o && o->objectTemplate()) {
+						empty += unitAiOf(o->objectTemplate()).basicTemp;
+					}
+				}
+				const float d = std::sqrt(horizontalDistance2(centre, spot));
+				const float w = std::max(1.0f, (1 + 0.033f * empty) * temperature - 0.1f * d);
+				wheel.push_back({w, static_cast<int>(i)});
+				total += w;
+			}
+			if (!wheel.empty()) {
+				float spin = random() * total;
+				chosen = wheel.back().second;
+				for (const auto& [w, i] : wheel) {
+					if ((spin -= w) <= 0) {
+						chosen = i;
+						break;
+					}
 				}
 			}
-			const float d = std::sqrt(horizontalDistance2(centre, spot));
-			const float w = std::max(1.0f, (1 + 0.033f * empty) * temperature - 0.1f * d);
-			wheel.push_back({w, static_cast<int>(i)});
-			total += w;
 		}
-		if (!wheel.empty()) {
-			float spin = random() * total;
-			chosen = wheel.back().second;
-			for (const auto& [w, i] : wheel) {
-				if ((spin -= w) <= 0) {
-					chosen = i;
-					break;
-				}
+		if (chosen < 0) {
+			// Not retail: a side whose only groups are vehicles' or its Titan's
+			// (none a control point's, taken or free) would never spawn a bot
+			// without a leader up; one of them, all alike.
+			const std::vector<GameWorld::SpawnGroupInfo> all = m_world.spawnGroups(self.team, self.id);
+			if (std::none_of(all.begin(), all.end(), [&](const GameWorld::SpawnGroupInfo& g) {
+					return !g.mobileObject && areaAt(g.position, self.team) >= 0;
+				})) {
+				chosen = std::min(static_cast<int>(random() * static_cast<float>(groups.size())), static_cast<int>(groups.size()) - 1);
 			}
 		}
 	}
 	if (chosen < 0) {
-		m_world.setSpawnChoice(self.id, -1);
 		return;
 	}
-	r.controlPoint = spawns[static_cast<size_t>(chosen)].controlPoint;
+	r.group = groups[static_cast<size_t>(chosen)].id;
+	r.controlPoint = groups[static_cast<size_t>(chosen)].controlPoint;
 	// The kit (0x100f04a0).
 	const auto& kits = m_teamKits[static_cast<size_t>(self.team)];
 	r.kit = static_cast<int>(std::floor(random() * 4));
@@ -1762,7 +1803,7 @@ void BotManager::chooseRespawn(const GameWorld::PlayerInfo& self)
 		});
 	}
 	if (!titanRespawn(self)) {
-		m_world.setSpawnChoice(self.id, r.controlPoint);
+		m_world.setSpawnGroupChoice(self.id, r.group);
 	}
 }
 

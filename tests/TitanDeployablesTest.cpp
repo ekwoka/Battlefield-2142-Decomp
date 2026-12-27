@@ -62,9 +62,11 @@ struct DeckRound {
 		level.templates.find("EU_Assault")->children() = {{"eu_ar_rifle", {}, {}}, {item, {}, {}}};
 		id = level.world->joinPlayer(team);
 		level.world->setKit(id, "EU_Assault", "us_light_soldier");
+		level.world->setSpawnSeed(7); // the spawn point on the open top deck; another stands a floor lower
 		level.world->setSpawnTitan(id, titan.object);
 		CHECK(level.world->spawnSoldier(id));
 		level.run(1);
+		CHECK(std::fabs(inTitan(me().position).y - kDeck) < 0.3f);
 	}
 	bool ready() const { return id >= 0; }
 

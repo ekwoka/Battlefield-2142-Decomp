@@ -21,8 +21,10 @@
 // temperature by the area's status; areas get an attack value (not owned,
 // next to an owned one) or a defence value (owned), and the best
 // NumberOfAttacks / NumberOfDefences of them get squads, the nearest free
-// squad first, until each has the strength it requires (0x100a21a0,
-// 0x100a2630, 0x10089730). Squads get the area's order position as an
+// squad first (0x10089730): each attack area until it has the strength it
+// requires, then every squad left goes to the area with the lowest assigned
+// over required (0x100a2630); the defence areas, served before them, only
+// share that way (0x100a21a0). Squads get the area's order position as an
 // attack or defend order.
 #pragma once
 
@@ -216,21 +218,32 @@ struct AreaState {
 	bool hostileNeighbour = false, neutralNeighbour = false, ownedNeighbour = false;
 };
 
-// Required strength (FUN_1005f210): the enemies' strategic strengths' sum, at least 1, x 2 when owned, else
-// x (2 - S(friendly / (friendly + enemy) battle strength)) x 1.25.
+// Required strength (FUN_1005f210): the enemies' strategic strengths' sum (each cut to a whole number by the caller,
+// 0x1005f692), at least 1, x 2 when owned, else x (2 - S(friendly / (friendly + enemy) battle strength)) x 1.25, the
+// fraction dropped (0x1005f8fc, 0x1005f947).
 int requiredStrength(float enemyStrategicStrength, bool owned, float friendlyRatio = 0);
 // The strategy's modifiers on an area's temperature (0x1005def0).
 float modifiedTemperature(const Strategy& strategy, float temperature, AreaStatus status, bool controlPoint,
 	bool hostileNeighbour);
 // A squad's strength for an attack (index 0) or a defence (1)
 // (0x100c26d0): its members' strategic strengths summed, plus 0.5,
-// rounded to nearest even (the FPU's ROUND).
+// the fraction dropped (fistp with the control word's RC bits set, 0x100c278b).
 int squadStrength(float strategicSum);
 // How many of the free squads (their strengths, nearest first) an area
 // takes (0x10062b80): none when it holds its required strength already;
 // else one at a time, each adding twice its strength (0x10089730), while
 // the assigned strength is not over the required.
 int squadsToPick(int assigned, int required, const std::vector<int>& strengths);
+// How well an area is served (0x10063160): a whole division, 1 when it requires nothing.
+int areaRatio(int assigned, int required);
+// The areas sharing out the squads left (0x100a2bc4, 0x100a2520): a heap with the lowest ratio on top. Ratios are
+// often equal, so the order among equals is the original's own (0x1009c3d0, 0x1009c440), not a standard library's.
+struct AreaShare {
+	int ratio = 0;
+	int area = -1;
+};
+void pushArea(std::vector<AreaShare>& heap, AreaShare share);
+AreaShare popArea(std::vector<AreaShare>& heap);
 // Defence value of an owned area (slot 10): (enemyStrength + temp) * 2,
 // x1.5 with a hostile neighbour, else x1.25 with a neutral one.
 float defenceValue(const AreaState& area);
@@ -242,7 +255,7 @@ float defenceValue(const AreaState& area);
 float attackValue(const AreaState& area, float enemyAverageStrategicStrength = 1);
 // The areas kept for attack/defence from candidates (value, index) sorted
 // best first: the top n, then ranks n+1..2n with at least `keep` times the
-// value at rank n (0.8 attack, 0.9 defence).
+// value at rank n (0.8 attack, 0.9 defence). Of equal values the later candidate is the better.
 std::vector<int> selectAreas(std::vector<std::pair<float, int>> candidates, int n, float keep);
 
 } // namespace dice::hfe::ai

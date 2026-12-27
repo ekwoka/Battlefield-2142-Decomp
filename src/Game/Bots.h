@@ -733,9 +733,25 @@ struct BotSettings {
 	int sides = 0;                   // setNSides (+0x30)
 	float saiUpdateFrequency = 35;   // setSAIUpdateFrequency (+0x28): the SAI's gate (see updateStrategy)
 	bool respawnAllowed = true;      // setRespawnAllowed (+0x34)
-	bool autoSpawnBots = false;      // autoSpawnBots (+0x36; aiSettings.setAutoSpawnBots, which the
-	                                 // shipped AIDefault.ai uses, is no command of AIDLL's)
+	bool autoSpawnBots = false;      // autoSpawnBots (+0x36; a property: AIDefault.ai's setAutoSpawnBots)
 	bool overrideMenuSettings = false; // +0x184
+	// The menu's bot settings over the scripts', unless those override them
+	// (0x100010a0, run after AIDefault.ai).
+	void applyMenu(int menuMaxBots, bool menuIncludeHumans, float menuSkill);
+	// The bots the fill makes (0x10056680), with `humans` and `bots` about.
+	int botsToSpawn(int humans, int bots) const;
+	// What a game from the singleplayer page asks for. `count` (-1 none): a
+	// number of its own (--bots, enhanced.singleplayBotCount), which the
+	// scripts don't change; skillGiven: so is the skill (--bot-skill).
+	struct MenuBots {
+		int maxBots = 16;
+		bool includeHumans = true;
+		float skill = 0.5f;
+		int count = -1;
+		bool skillGiven = false;
+	};
+	// Settles them with the scripts' (already run); the bots to start with.
+	int startSingleplay(const MenuBots& menu, int humans);
 	// setVehicleClusterMapping <type> <type> (0x10050030): the first type
 	// takes the second's cluster index (+0x28 of its record; read through
 	// IAISettings slot 0x60).
@@ -1117,6 +1133,7 @@ public:
 	// The kit the SAI chose at the bot's last death (-1 none).
 	int respawnKit(int player) const;
 	int respawnPoint(int player) const;
+	int respawnGroup(int player) const; // GameWorld::SpawnGroupInfo::id
 	// The sensing agent's chosen sector (-1 none) and whether a look plan runs.
 	int lookSector(int player) const;
 	// Whether the look-around may face sector 0..7 (sectorAllowed).
@@ -1281,7 +1298,21 @@ private:
 		physics::Vec3 orderPosition;
 		// Change.
 		uint32_t vehicleTarget = 0;
-		int seatTarget = -1;         // a seat of the bot's own vehicle (-1: any seat of vehicleTarget)
+		int seatTarget = -1;         // the seat of vehicleTarget (-1 with none: the way out)
+		// The running get-in plan's one seat, reserved from the plan's making
+		// (0x100d4a00 -> 0x100a8eb0, the seat's +0x2c/+0x30) to its end
+		// (0x100d4a90 -> 0x100a8db0); vehicleTarget/seatTarget above are only
+		// the urgency's choice, also held while another behaviour runs.
+		uint32_t planVehicle = 0;
+		int planSeat = -1;
+		bool pickupRequest = false; // the plan has a req_pickup to say (0x1006ee99..0x1006eed6)
+		int pickupDriver = -1;      // the comm's +0x70: whom the last such plan's request is for
+		void endPlan()
+		{
+			planVehicle = 0;
+			planSeat = -1;
+			pickupRequest = false;
+		}
 		// Flee (BBPFlee's plan 0x10085fc0).
 		physics::Vec3 fleeDirection;
 		bool planLocked = false;     // bot+0x7c: the plan runs to its end, no arbitration
@@ -1607,11 +1638,13 @@ private:
 		float startedAt = 0;
 		float nextUpdate = 0;
 		std::map<int, int> squadArea; // squad -> area index it attacks/defends
+		std::vector<ai::AreaStatus> statusWas; // per area at the last update (0x1009c7c0)
+		std::vector<char> attacked;            // per area: last served as an attack (+0xeb + side)
 		// The SAI's order per squad. It stays in AIDLL (the squad's order,
 		// 0x100c1eb0): the AI never sends the game a commander's order
 		// (IBFCommander's order slots 3..5, 0x008971c0.., are called only to
 		// repeat the taken order to a leader who asks for a new one,
-		// 0x10089fa0 and 0x10062b80 / 0x10062ce0 (the last two untraced),
+		// 0x10089fa0, and to post each pick, 0x10062b80 / 0x10062ce0),
 		// so otherwise no player sees it; a bot leader taking it orders its
 		// squad (BotManager::acceptOrder).
 		std::map<int, GameWorld::SquadOrder> orders;
@@ -1642,6 +1675,8 @@ private:
 	// Urgencies (BB slot 9) of the behaviours in the set.
 	bool repickFlag(Bot& bot, const ai::BehaviourSetup& behaviour, float urgencyNow, size_t index);
 	void newPlan(Bot& bot, const GameWorld::PlayerInfo& self, const std::string& lastPattern, bool planDone, int64_t choice);
+	// The living bot other than `except` whose get-in plan reserves the seat (any of the vehicle's: -1), or -1.
+	int seatHolder(uint32_t vehicle, int seat, int except) const;
 	float urgency(Bot& bot, const ai::BehaviourSetup& behaviour, float weight, const GameWorld::PlayerInfo& self,
 		const std::vector<GameWorld::PlayerInfo>& players);
 	float fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const std::vector<GameWorld::PlayerInfo>& players);
@@ -1678,6 +1713,8 @@ private:
 	bool answerRadio(Bot& bot, int type);
 	// A seat's value (0x100d3e70): `vehicle` 0 for the bot's own soldier.
 	float seatValue(const Bot& bot, const GameWorld::PlayerInfo& self, uint32_t vehicle, int seat, bool other) const;
+	// The strategic area of the bot's order for the transport test, -1 for none.
+	int orderArea(const Bot& bot, const GameWorld::PlayerInfo& self) const;
 	// The seat value's transport test (0x100d3730): true when the bot's
 	// order is close (see Bots.cpp).
 	bool orderClose(const Bot& bot, const GameWorld::PlayerInfo& self, const GameWorld::VehicleInfo& vehicle,
@@ -1889,16 +1926,20 @@ private:
 	void releaseSquad(int team, int id, int area);
 	bool reachable(const physics::Vec3& at) const;
 	int areaAt(const physics::Vec3& at, int team, physics::Vec3* centre = nullptr, float* radius = nullptr) const;
+	// The area whose bounds hold `at`, the nearest of several; -1 outside all.
+	int areaHolding(const physics::Vec3& at) const;
 	ai::AreaStatus areaStatus(int area, int team) const;
 	SquadMember* memberOf(Squad& squad, int player);
 	const GameWorld::PlayerInfo* squadLeaderOf(const Squad& squad) const;
 	bool humanCommands(int team) const;
 	std::map<std::pair<int, int>, Squad> m_squads; // (team, squad id)
 	// The SAI's respawn (0x100f0590): per bot, whether this death's choice is
-	// made, and the control point of the last spawn point chosen (the
-	// player's vt+0xf4, kept 20 % of the time).
+	// made, the spawn group chosen and its control point.
 	struct Respawn {
 		bool chosen = false;
+		bool lived = false; // it spawned since the last choice: the next is a death's
+		int diedIn = -1;    // the strategic area it died in (the queue node's +0x10), -1 for none
+		int group = -1;
 		int controlPoint = -1;
 		int kit = -1;
 		uint32_t vehicle = 0; // titanSortieSpawn's transport, a seat claimed until the spawn

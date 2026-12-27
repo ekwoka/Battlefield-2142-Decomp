@@ -3521,8 +3521,9 @@ int main(int argc, char** argv)
 		options.level = map.level;
 		options.gameMode = map.gameMode;
 		options.mapSize = map.size;
-		if (session.startedGame && session.startedGame->playerTarget > 0) {
-			// enhanced.singleplayBotCount: this map's own count (playersForMap).
+		if (session.startedGame) {
+			// This map's own count (playersForMap): the last one's may be the AI
+			// scripts' (BotSettings::startSingleplay).
 			const dice::hfe::menu::MapPlayers players = dice::hfe::menu::playersForMap(*session.startedGame, map.size);
 			options.bots = players.bots;
 			if (options.director && (session.startedGame->botsIncludeHumans || session.startedGame->playerTarget > 0)) {
@@ -5152,17 +5153,32 @@ int runGame(Options& options, Session& session)
 		options.playTeam = 0; // our soldier is the server's
 		gameLogic.mapSize = options.mapSize;
 	}
-	if (options.bots > 0) {
+	const dice::hfe::menu::GameSetup* singleplay =
+		session.startedGame && !session.client && !options.host && options.gameMode == "gpm_sp" ? &*session.startedGame : nullptr;
+	if (options.bots > 0 || (singleplay && singleplay->bots > 0)) {
 		run("AI/AIBehaviours.ai");
 		run("AI/AIDefault.ai");
-		if (options.botSkill >= 0) {
-			botSettings.skill = options.botSkill;
+		if (singleplay) {
+			game::BotSettings::MenuBots menuBots;
+			menuBots.maxBots = singleplay->bots;
+			menuBots.includeHumans = singleplay->botsIncludeHumans;
+			menuBots.skill = singleplay->botSkill;
+			menuBots.count = singleplay->botsGiven || singleplay->playerTarget > 0 ? options.bots : -1;
+			menuBots.skillGiven = singleplay->botSkillGiven;
+			options.bots = botSettings.startSingleplay(menuBots, options.director ? 0 : 1);
+			// Retail fills up after the player joined; here he joins them, and
+			// must not cost one its place (BotManager::population).
+			options.maxPlayers = std::max(options.maxPlayers, options.bots + 1);
+		} else {
+			if (options.botSkill >= 0) {
+				botSettings.skill = options.botSkill;
+			}
+			// --bots and a host's count are what plays: AIDefault.ai's setMaxNBots 16
+			// would refuse those past 16, its setAutoSpawnBots add some later.
+			botSettings.maxBots = std::max(botSettings.maxBots, options.bots);
+			botSettings.autoSpawnBots = false;
 		}
-		// The count asked for (the singleplayer page's players slider, enhanced.singleplayBotCount,
-		// or --bots) all play: AIDefault.ai's setMaxNBots 16 would leave the bots past 16
-		// unactivated (BotManager's refusal). Retail has no --bots; its menu plays 16.
-		botSettings.maxBots = std::max(botSettings.maxBots, options.bots);
-		std::printf("bots: skill %.2f, Fire weight %.1f\n", botSettings.skill, botSettings.modifier("Fire"));
+		std::printf("bots: skill %.2f, Fire weight %.1f, %d to start with\n", botSettings.skill, botSettings.modifier("Fire"), options.bots);
 	} else if (!session.client) {
 		// A server without bots still runs the AI's multiplayer settings
 		// (BF2142.exe 0x004d3450 takes AIDefaultMultiplayer.ai in place of
@@ -5425,6 +5441,7 @@ int runGame(Options& options, Session& session)
 		// Start the round: spawners take their control points' teams and
 		// put their vehicles out on the first tick.
 		game::GameWorld round(templates, objects);
+		round.setSpawnSeed(game::botRandomSeed(options.simulate <= 0));
 		round.setGuidedCameraEase(&enhancedSettings.enabled, &enhancedSettings.guidedCameraEase);
 		round.setSoftLanding(&enhancedSettings.enabled, &enhancedSettings.softLanding);
 		round.setTitanKitFloors(&enhancedSettings.enabled, &enhancedSettings.titanKitFloors);
@@ -10339,11 +10356,9 @@ int runGame(Options& options, Session& session)
 				round.setKit(bot, kit.name, kit.soldier);
 			}
 			round.joinAiSquad(bot); // AIDLL 0x10089000
-			if (const float wait = countdownSpawnIn(); wait > 0) {
-				round.holdSpawn(bot, wait);
-			} else if (!round.spawnSoldier(bot)) {
-				std::fprintf(stderr, "no spawn point for bot %d (team %d)\n", i + 1, team);
-			}
+			// It spawns once its AI chose where (BotManager::chooseRespawn), or
+			// after the countdown.
+			round.holdSpawn(bot, countdownSpawnIn());
 		}
 		if (options.director && session.client) {
 			std::printf("director: only for a game of our own (not on a server): --spectate there\n");

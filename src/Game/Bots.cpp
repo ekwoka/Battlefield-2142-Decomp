@@ -1572,7 +1572,7 @@ std::vector<GameWorld::WeaponAmmo> BotManager::seatAmmo(const GameWorld::PlayerI
 // part (something to drive: not a stationary gun, not a Titan) and nobody driving: after 2 s it presses
 // the driver's seat's select key (as BBPChange does for a seat, 0x1006dac0); still there after 6 s (the
 // vehicle wrecked, the seat refused), it gets out, unless its aircraft is off the ground, and leaves the
-// vehicle alone for 30 s (seatValue's abandoned vehicle). A teammate bot on its way to the vehicle (its
+// vehicle alone for 30 s (seatValue's abandoned vehicle). A teammate bot on its way to the driver's seat (its
 // BBChange choice, +0x2c) is waited for up to 15 s more. True while it acts (its behaviour "LoneSeat").
 bool BotManager::loneSeat(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& input)
 {
@@ -1594,7 +1594,7 @@ bool BotManager::loneSeat(Bot& bot, const GameWorld::PlayerInfo& self, SoldierIn
 	bool coming = false;
 	for (const auto& [id, other] : m_bots) {
 		const GameWorld::PlayerInfo* mate = id == self.id ? nullptr : playerOf(id);
-		coming = coming || (mate && mate->alive && !mate->vehicle && other.vehicleTarget == own->object);
+		coming = coming || (mate && mate->alive && !mate->vehicle && other.vehicleTarget == own->object && other.seatTarget == 0);
 	}
 	if (bot.loneSince < 0) {
 		bot.loneSince = m_time;
@@ -1956,6 +1956,7 @@ void BotManager::update(float seconds)
 		if (bot.spawnedAt < 0) {
 			bot.spawnedAt = m_time;
 			m_respawn[self.id].chosen = false; // the spawn hook (0x1009fc90)
+			m_respawn[self.id].lived = true;
 			if (m_downBots.erase(self.id)) {
 				// Revived: the soldier's event 0x19 (BF2142.exe 0x00587b90)
 				// raises the game's event (3, 7) with the soldier and its
@@ -2118,6 +2119,7 @@ void BotManager::update(float seconds)
 			bot.titanRepair = 0;
 			bot.repairAbilityTarget = false;
 		}
+		m_world.setAiEntryTarget(self->id, 0, -1); // each step begins without a seat target (0x1009a4c0: +0xe8 = -1)
 		const float elapsed = bot.lastAct < 0 ? seconds : m_time - bot.lastAct;
 		bot.lastAct = m_time;
 		bot.sinceThink += elapsed;
@@ -3324,8 +3326,13 @@ bool BotManager::repickFlag(Bot& bot, const ai::BehaviourSetup& behaviour, float
 // starts afresh here:
 //   - BBPAvoidCollision* (0x10065360, 0x10065dd0, 0x10066440) build anew
 //     on every pick: a new spot to step to;
-//   - BBPChange / BBPChangeLandingCraft: the get-in plan's req_pickup is a
-//     radio statement of each new plan (0x1006ef2b: type 2, channel 6);
+//   - BBPChange / BBPChangeLandingCraft: the new plan reserves its seat
+//     (0x100d4a00) and, for a bot on foot at a vehicle with a Mobile part,
+//     holding no get_in or bail_out (0x1006ee1e..0x1006ee43), has a
+//     req_pickup (0x1006ef2b: type 2, channel 6) for the one in the root's
+//     seat or, with nobody there, the one who reserved it
+//     (0x1006ee64..0x1006ee89); with neither it has none, and a driver who
+//     comes later is not asked by this plan;
 //   - BBPRevive: a new crouch-then-fire (0x100dda20, its press not made);
 //   - BBPGotoWaypoint*: a new plan looks at the goal (the Turn,
 //     0x100d0fc0); its own running plan, on the order's changed mark
@@ -3344,6 +3351,21 @@ void BotManager::newPlan(Bot& bot, const GameWorld::PlayerInfo& self, const std:
 	} else if (p == "BBPChange" || p == "BBPChangeLandingCraft") {
 		if (!own || choice != bot.changePlanKey) {
 			bot.pickupAsked = false;
+			bot.endPlan();
+			bot.planVehicle = bot.vehicleTarget;
+			bot.planSeat = bot.seatTarget;
+			const world::Object* object = self.vehicle ? nullptr : m_world.objects().find(bot.planVehicle);
+			const bool called = std::any_of(bot.radio.begin(), bot.radio.end(),
+				[](const Bot::Radio& r) { return r.type == 0 || r.type == 1; });
+			if (object && object->objectTemplate() && !called
+				&& m_settings.plugin(aiTemplateOf(object->objectTemplate()->name()), "Mobile")) {
+				const std::vector<int> aboard = m_world.vehicleOccupants(bot.planVehicle);
+				const int driver = !aboard.empty() && aboard[0] >= 0 ? aboard[0] : seatHolder(bot.planVehicle, 0, self.id);
+				if (driver >= 0) {
+					bot.pickupRequest = true;
+					bot.pickupDriver = driver;
+				}
+			}
 		}
 		bot.changePlanKey = choice;
 	} else if (p == "BBPRevive") {
@@ -3371,6 +3393,19 @@ void BotManager::newPlan(Bot& bot, const GameWorld::PlayerInfo& self, const std:
 			}
 		}
 	}
+}
+
+int BotManager::seatHolder(uint32_t vehicle, int seat, int except) const
+{
+	for (const auto& [id, other] : m_bots) {
+		if (id == except || other.planVehicle != vehicle || (seat >= 0 && other.planSeat != seat)) {
+			continue;
+		}
+		if (const GameWorld::PlayerInfo* holder = playerOf(id); holder && holder->alive) {
+			return id;
+		}
+	}
+	return -1;
 }
 
 // Bot::think (0x10099280): the weights, the urgencies of the behaviours
@@ -3432,6 +3467,9 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 	if (bot.arbitration.picked && running >= 0) {
 		newPlan(bot, self, lastPattern, planDone, bot.arbitration.choice[static_cast<size_t>(running)]);
 	}
+	if (bot.pattern.rfind("BBPChange", 0) != 0) {
+		bot.endPlan(); // another behaviour's plan replaced it (0x100d4a90)
+	}
 	if (bot.pattern.rfind("BBPFire", 0) != 0) {
 		// The fire plan's end (AIDLL 0x100d4e20: vt+0x20c(0), vt+0x254(0)).
 		bot.lobHold = false;
@@ -3466,13 +3504,13 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 			bot.abandonedVehicle = bot.approachExitRequested;
 			bot.abandonedAt = m_time;
 		}
-		if (self.vehicle && self.vehicle == bot.vehicleTarget) {
+		if (self.vehicle && self.vehicle == bot.planVehicle && self.seat == bot.planSeat) {
 			// Seated where the get-in plan went (the statement's destructor
 			// 0x100d4a90): out of the root's seat with the driver's taken and
 			// no other seat reserved (0x100a8d80), "gogogo" (11); else, when
 			// someone aboard holds a get_in from the bot, "thankyou" (8):
 			// channel 7, 1 s.
-			bool driver = false, reserved = false, asked = false;
+			bool driver = false, asked = false;
 			for (const GameWorld::PlayerInfo& p : m_players) {
 				driver = driver || (p.alive && p.vehicle == self.vehicle && p.driving && p.id != self.id);
 				if (p.alive && p.vehicle == self.vehicle && p.id != self.id) {
@@ -3481,19 +3519,23 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 					}
 				}
 			}
-			for (const auto& [id, other] : m_bots) {
-				reserved = reserved || (id != self.id && other.vehicleTarget == self.vehicle && other.seatedVehicle != self.vehicle);
-			}
-			if (!self.driving && driver && !reserved) {
+			if (!self.driving && driver && seatHolder(self.vehicle, -1, self.id) < 0) {
 				queueRadio(bot, 11, 7, 1.0f);
 			} else if (asked) {
 				queueRadio(bot, 8, 7, 1.0f);
 			}
 		}
 		bot.pickupAsked = false;
+		if (bot.pattern.rfind("BBPChange", 0) == 0) {
+			bot.arbitration.replan = true; // seated or out: that plan is done
+		}
+		bot.endPlan();
 		bot.seatedVehicle = self.vehicle;
 		bot.seatedSeat = self.seat;
 		bot.seatedAt = m_time;
+	}
+	if (bot.pattern.rfind("BBPChange", 0) != 0) {
+		bot.endPlan(); // a new equipment's set: nothing planned
 	}
 	bot.approachExitRequested = 0; // a request that did not produce an exit is not abandonment
 	// Enhanced: the stuck driver (drive) stops and presses use until the game
@@ -3670,23 +3712,14 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 		} else if (self.vehicle) {
 			input.use = !bot.usedLast; // out
 		} else if (bot.vehicleTarget) {
-			// The get-in plan's request (0x1006dac0, its per-bot +0x14): the
-			// vehicle's root seat taken (0x100d4190 over 0x100a8e50) and no
-			// get_in held from anyone: req_pickup (2) to its driver, channel
-			// 6, at once, once.
-			if (!bot.pickupAsked) {
-				int driver = -1;
-				for (const GameWorld::PlayerInfo& p : m_players) {
-					driver = p.alive && p.vehicle == bot.vehicleTarget && p.driving ? p.id : driver;
-				}
-				bool getIn = false;
-				for (const Bot::Radio& r : bot.radio) {
-					getIn = getIn || r.type == 1;
-				}
-				if (driver >= 0 && driver != self.id && !getIn) {
-					queueRadio(bot, 2, 6, 0.0f, driver);
-					bot.pickupAsked = true;
-				}
+			// The get-in plan's request (newPlan): once the vehicle's root
+			// seat is taken (the If 0x100d29f0 on 0x100d4190 over 0x100a8e50),
+			// by whomever, req_pickup (2) to the one the plan was made with,
+			// channel 6, at once, once.
+			const std::vector<int> aboard = m_world.vehicleOccupants(bot.vehicleTarget);
+			if (bot.pickupRequest && !bot.pickupAsked && !aboard.empty() && aboard[0] >= 0) {
+				queueRadio(bot, 2, 6, 0.0f, bot.pickupDriver);
+				bot.pickupAsked = true;
 			}
 			// The plan's walk and press (0x1006dac0, a soldier at a seat of a
 			// vehicle with a Mobile part): While (0x100d19c0) the seat isn't
@@ -3703,15 +3736,23 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 			//    object to the bot's) is within the vehicle's radius (its
 			//    physical part's vt+0x28, the root's for a seat without one) +
 			//    the bot's + 1 m.
-			// The press goes to the game's use key (BF2142.exe 0x004bb570 ->
-			// the entry search 0x005a98e0: an EntryPoint within 3 m and its
-			// entryRadius), so the bot keeps walking and pressing until it
-			// stands within an entry point's reach.
-			// (The rewrite's choice on foot is the vehicle, any seat:
-			// its root's object and radius.)
+			// Beside them the plan's SetObjectToEnter (0x100d4d30, its step
+			// 0x100d4d60 every step) names the seat to the game (the bot's
+			// +0xe8, IAIPlayerCourier slot 4 0x1004de40), whose use key
+			// (BF2142.exe 0x004bb570 -> the entry search 0x005a98e0) then
+			// takes that seat or none (GameWorld::setAiEntryTarget).
+			// (The press's distance is taken from the root's object, not the
+			// seat's: which radius a seat's own physical part has isn't
+			// traced, and with the root's an APC's rear seat is out of reach
+			// of a bot standing at its nose.)
 			float reach = kSoldierRadius + 1 + 2.5f;
 			for (const GameWorld::VehicleInfo& vehicle : m_vehicles) {
 				reach = vehicle.object == bot.vehicleTarget ? vehicleBox(vehicle).radius + kSoldierRadius + 1 : reach;
+			}
+			const bool taken = bot.planSeat >= 0 && static_cast<size_t>(bot.planSeat) < aboard.size()
+				&& aboard[static_cast<size_t>(bot.planSeat)] >= 0;
+			if (taken) {
+				bot.arbitration.replan = true; // the While's end: the plan is done
 			}
 			// enhanced.botOffMesh: the walk to a vehicle standing on the terrain with its origin 3 m or more
 			// up (a walker: as_heavy_mech's 3.3 m) goes to the ground under it. The terrain grid takes no goal
@@ -3725,8 +3766,11 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 				}
 			}
 			steer(bot, self, walkTo, 200000 + static_cast<int>(bot.vehicleTarget), seconds, input, 0, bot.vehicleTarget);
-			if (physics::lengthSquared(at - self.position) < reach * reach) {
+			if (!taken && physics::lengthSquared(at - self.position) < reach * reach) {
 				input.use = !bot.usedLast && working; // a press
+				if (input.use) {
+					m_world.setAiEntryTarget(self.id, bot.planVehicle, bot.planSeat);
+				}
 			}
 		}
 	} else if (pattern == "BBPMedicAssist" || pattern == "BBPAmmoAssist") {
@@ -5008,9 +5052,10 @@ float BotManager::moveUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float
 }
 
 // BBIdle's urgency (0x10069f50): the weight; 0.5 for a passenger; a driver
-// with seats free (0x100d2730: a seat with nobody in it) waits for a teammate heading for them within 40 m (30,
-// 70 when it faces the vehicle within 0.85) for up to 10 s (0x10069af0;
-// teammates are the bots, whose choice is known). (BBIdle, vtable
+// with seats free (0x100d2730: a seat with nobody in it) waits for a teammate who asked it for a pickup, for up
+// to 10 s (0x10069af0): a bot at 30 whose request is live (0x10069b00), whose reserved seat is in this vehicle
+// (0x10069b5c) and whose request is for this driver (0x10069c6f: the comm's +0x70), within 40 m; a human at 30,
+// or 70 when he faces the vehicle within 0.85, within 50 m. (BBIdle, vtable
 // 0x10116760: constructor 0x100697e0, destructor 0x10069aa0, the per-bot
 // reset 0x10069970.)
 float BotManager::idleUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float weight,
@@ -5034,7 +5079,8 @@ float BotManager::idleUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float
 			// within 50 m may ask the driver to wait (0x10069d63: 2500),
 			// at 30/70 priority according to their facing (0x10069ea8).
 			const bool humanPickup = !mate.ai && heard(bot, 2, mate.id);
-			const bool botBoarding = it != m_bots.end() && it->second.vehicleTarget == self.vehicle;
+			const bool botBoarding = it != m_bots.end() && it->second.planVehicle == self.vehicle
+				&& it->second.pickupDriver == self.id && heard(bot, 2, mate.id);
 			if (mate.id == self.id || mate.team != self.team || !mate.alive || mate.vehicle || (!humanPickup && !botBoarding)) {
 				continue;
 			}
@@ -5045,7 +5091,7 @@ float BotManager::idleUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float
 			// answered (0x100a6210) and gets "negative" (7) on channel 6, 1 s;
 			// that ends the scan (0x10069af0 returns after the send), the wait so far kept.
 			if ((mate.ai && free <= 0) || flying
-				|| (humanPickup ? physics::lengthSquared(d) > 2500.0f : horizontal2(d) > 40.0f * 40.0f)) {
+				|| physics::lengthSquared(d) > (humanPickup ? 2500.0f : 1600.0f)) {
 				bool refused = false;
 				for (Bot::Radio& r : bot.radio) {
 					if (r.type == 2 && r.sender == mate.id && !r.answered && m_time - r.at < m_settings.radioLifeOf(2)) {
@@ -5061,7 +5107,7 @@ float BotManager::idleUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float
 				continue;
 			}
 			const float facing = std::cos(angleBetween(mate.yaw, headingTo(mate.position, self.position)) * kRadians);
-			const float w = facing >= 0.85f ? 70.0f : 30.0f;
+			const float w = !mate.ai && facing >= 0.85f ? 70.0f : 30.0f; // 0x10069e9c
 			if (w > wait) {
 				bot.idlePassenger = mate.id;
 			}
@@ -5226,7 +5272,7 @@ float BotManager::reviveUrgency(Bot& bot, const GameWorld::PlayerInfo& self, con
 
 // A seat's value (0x100d3e70): health x (k x weapons + move), k 2 for a
 // vehicle seat with an Armament plug-in, else 1.
-//   - 0 for a seat another bot heads for (its reservation, +0x2c/+0x30),
+//   - 0 for a seat another bot's get-in plan reserves (+0x2c/+0x30),
 //     one (when `other`) whose driver's seat is taken, or a vehicle with
 //     an enemy aboard; a vehicle below 0.3 of its health (0.09 the one
 //     the bot drives); the root's seat of a vehicle that isn't ITAir
@@ -5244,7 +5290,8 @@ float BotManager::reviveUrgency(Bot& bot, const GameWorld::PlayerInfo& self, con
 //   - move (0x100d39a0) x 0.3, when the root has a Mobile plug-in: its
 //     maxSpeed x 0.5 x 1.5 at the root's seat; at another seat x 5 behind
 //     a driver of the bot's squad, x 1 of its team, and 0 without a
-//     driver.
+//     driver; another bot that reserved the driver's seat counts as one
+//     (0x100d3ab5), the bot itself doesn't (0x100d3af5).
 //   - x 1.15 for the seat the bot reserved itself.
 // Transport (0x100d3730, 0x1005d840; orderClose): while the bot's order is
 // close, the move isn't counted, nor the weapons when the vehicle is
@@ -5268,15 +5315,9 @@ float BotManager::seatValue(const Bot& bot, const GameWorld::PlayerInfo& self, u
 		}
 		rootAi = seatAi = "";
 	} else {
-		// Reserved by another bot (its whole vehicle, or this seat): not the
-		// seat the bot sits in already (a passenger heading for the
-		// vehicle would otherwise turn its driver out).
-		const bool sitting = self.vehicle == vehicle && self.seat == seat;
-		for (const auto& [id, other] : m_bots) {
-			if (!sitting && id != self.id && other.vehicleTarget == vehicle
-				&& (other.seatTarget < 0 || other.seatTarget == seat)) {
-				return 0;
-			}
+		// Reserved by another bot: not the seat the bot sits in already.
+		if (!(self.vehicle == vehicle && self.seat == seat) && seatHolder(vehicle, seat, self.id) >= 0) {
+			return 0;
 		}
 		const world::Object* object = m_world.objects().find(vehicle);
 		rootAi = object && object->objectTemplate() ? aiTemplateOf(object->objectTemplate()->name()) : "";
@@ -5290,6 +5331,9 @@ float BotManager::seatValue(const Bot& bot, const GameWorld::PlayerInfo& self, u
 		}
 		driverTaken = !occupants.empty() && occupants[0] >= 0 && occupants[0] != self.id;
 		driverPlayer = driverTaken ? occupants[0] : -1;
+		if (seat != 0 && (occupants.empty() || occupants[0] < 0)) {
+			driverPlayer = seatHolder(vehicle, 0, self.id);
+		}
 		const bool seatTaken = static_cast<size_t>(seat) < occupants.size() && occupants[static_cast<size_t>(seat)] >= 0
 			&& occupants[static_cast<size_t>(seat)] != self.id;
 		if (other && (seat == 0 ? driverTaken : seatTaken)) {
@@ -5342,8 +5386,9 @@ float BotManager::seatValue(const Bot& bot, const GameWorld::PlayerInfo& self, u
 			// threat (vt+0x9c) and the seat has no Armament part (+0x34).
 			bool outside = false;
 			const auto& areas = m_settings.strategy.areas;
-			if (mobile && bot.goalOrder >= 0 && static_cast<size_t>(bot.goalOrder) < areas.size()) {
-				const ai::StrategicArea& area = areas[static_cast<size_t>(bot.goalOrder)];
+			const int order = orderArea(bot, self);
+			if (mobile && order >= 0 && static_cast<size_t>(order) < areas.size()) {
+				const ai::StrategicArea& area = areas[static_cast<size_t>(order)];
 				// The template's map by name (IAIPathfindingCourier slot 0x18
 				// 0x10055020 -> 0x10040570; the level's table 0x100442f0 / 0x100441e0).
 				const int map = lower(mobile->pathfindingMap) == "vehicle" ? 1 : 0;
@@ -5402,10 +5447,20 @@ float BotManager::seatValue(const Bot& bot, const GameWorld::PlayerInfo& self, u
 		move = mobile->maxSpeed * f * 0.5f * 0.3f;
 	}
 	float value = (armament ? 2.0f : 1.0f) * weapons + move;
-	if (!soldier && bot.vehicleTarget == vehicle && (bot.seatTarget < 0 || bot.seatTarget == seat)) {
+	if (!soldier && bot.planVehicle == vehicle && bot.planSeat == seat) {
 		value *= 1.15f;
 	}
 	return health * value;
+}
+
+// The area the transport test reads: the squad's (+0x28, 0x100d37af and
+// 0x100d4009; a dropped order leaves it, 0x100c0f00), so a member in the
+// formation still has it, which has no area as its own goal. A bot in no squad:
+// its goal's.
+int BotManager::orderArea(const Bot& bot, const GameWorld::PlayerInfo& self) const
+{
+	const Squad* own = self.squad ? squad(self.team, self.squad) : nullptr;
+	return own ? own->area : bot.goalOrder;
 }
 
 // 0x100d3730. For a ground or naval vehicle (not ITSoldier, ITAir or
@@ -5431,10 +5486,11 @@ bool BotManager::orderClose(const Bot& bot, const GameWorld::PlayerInfo& self, c
 		return false;
 	}
 	const auto& areas = m_settings.strategy.areas;
-	if (bot.goalOrder < 0 || static_cast<size_t>(bot.goalOrder) >= areas.size()) {
+	const int order = orderArea(bot, self);
+	if (order < 0 || static_cast<size_t>(order) >= areas.size()) {
 		return false;
 	}
-	const ai::StrategicArea& area = areas[static_cast<size_t>(bot.goalOrder)];
+	const ai::StrategicArea& area = areas[static_cast<size_t>(order)];
 	for (const GameWorld::ControlPointInfo& point : m_world.controlPointList()) {
 		if (point.id != area.controlPoint || !point.capturable || point.team == self.team) {
 			continue;
@@ -5538,7 +5594,8 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 	};
 	float current = 0, best = 0;
 	uint32_t chosen = 0;
-	int chosenSeat = -1; // -2: out
+	int chosenSeat = -1; // -2: out; -1: another vehicle's, otherSeat
+	int otherSeat = -1;
 	float chosenDistance = 0;
 	bool weighOthers = true;
 	physics::Vec3 from = self.position;
@@ -5702,6 +5759,7 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 				best = value;
 				chosen = vehicle.object;
 				chosenSeat = -1;
+				otherSeat = static_cast<int>(seat);
 				chosenDistance = std::sqrt(physics::lengthSquared(vehicle.position - from));
 			}
 		}
@@ -5719,10 +5777,11 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 			return 0;
 		}
 		if (chosenSeat >= 0) {
-			bot.vehicleTarget = self.vehicle; // the seat the bot heads for (reserved: +0x2c/+0x30)
+			bot.vehicleTarget = self.vehicle; // the seat the bot heads for
 			bot.seatTarget = chosenSeat;
 		} else if (chosenSeat == -1) {
 			bot.vehicleTarget = chosen; // another vehicle: out, then to it
+			bot.seatTarget = otherSeat;
 		}
 	} else {
 		// The get_in answers (on foot, with a get_in held whose first
@@ -5751,9 +5810,11 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 		}
 		if (best <= current || !chosen) {
 			bot.vehicleTarget = 0;
+			bot.seatTarget = -1;
 			return 0;
 		}
 		bot.vehicleTarget = chosen;
+		bot.seatTarget = otherSeat;
 	}
 	const float urgency = current < 0.001f ? best * weight : best / current * weight * 10;
 	return urgency / (1 + 14 * std::clamp((chosenDistance - 10) / 60, 0.0f, 1.0f));
@@ -9493,7 +9554,7 @@ void BotManager::updateStrategy(float seconds)
 			// 0x2c 0x100a9b20), empty vehicles and every seat
 			// included; the strengths count the manned units' battle
 			// strengths x certainty (friendly +0xc0, enemy +0xc8), and the
-			// required strength the enemies' strategic ones (round each,
+			// required strength the enemies' strategic ones (each cut to a whole number,
 			// index 1 in an owned area, 0 elsewhere).
 			float temperature = s.areas[i].temperature;
 			float enemyStrategic = 0;
@@ -9528,7 +9589,7 @@ void BotManager::updateStrategy(float seconds)
 					v.state.friendlyStrength += battle;
 				} else {
 					v.state.enemyStrength += battle;
-					enemyStrategic += std::round(strategic[owned ? 1 : 0]);
+					enemyStrategic += std::trunc(strategic[owned ? 1 : 0]); // 0x1005f692
 				}
 			}
 			for (const GameWorld::VehicleInfo& vehicle : vehicles) {
@@ -9671,7 +9732,7 @@ void BotManager::updateStrategy(float seconds)
 		}
 		const ai::Strategy& strategy = strategyIt->second;
 
-		// Squads: where they are and how strong (2 round(members + 0.5)).
+		// Squads: where they are and how strong.
 		// (AIDLL's squad: constructor 0x100c4080, destructor 0x100c38f0,
 		// members joining 0x100c3f10 and leaving 0x100c3630 / 0x100c36d0 /
 		// 0x100c1de0, the leader from the game's squad 0x100c34d0, its spot
@@ -9753,9 +9814,9 @@ void BotManager::updateStrategy(float seconds)
 		mine.attacks = static_cast<float>(side.attacks.size());
 		mine.defences = static_cast<float>(side.defences.size());
 
-		// Assignment: squads keep areas still chosen; an area releases a squad
-		// it can spare (assigned - its strength >= 1.1 required); an area
-		// short of its strength takes the nearest free squads (below).
+		// Assignment: squads keep areas still chosen, spare ones too: the 1.1
+		// rule (0x1005ece0) takes single bots off an area's own list, never a
+		// squad. Free squads go to the defences, then the attacks (below).
 		const int boss = m_world.commander(team);
 		GameWorld::PlayerInfo bossInfo;
 		if (boss >= 0 && m_world.playerInfo(boss, bossInfo) && !bossInfo.ai) {
@@ -9763,36 +9824,51 @@ void BotManager::updateStrategy(float seconds)
 		}
 		std::vector<int> chosen = side.attacks;
 		chosen.insert(chosen.end(), side.defences.begin(), side.defences.end());
+		// The strength an area has: its squads with an order under way there
+		// (0x10089a20: state 2 and its area), summed in the area pass
+		// (0x1005f26c), so before the releases below.
 		std::map<int, int> assigned;
-		for (auto it = side.squadArea.begin(); it != side.squadArea.end();) {
-			// An area counts only its squads with an order under way there
-			// (0x10089a20: state 2 and its area); a squad whose order dropped
-			// (state 0) is free again for the next pick (0x10089730 -> 0x100c0f70).
-			const auto own = m_squads.find({team, it->first});
-			const int state = own != m_squads.end() ? own->second.state : 0;
-			const bool keep = squads.count(it->first) && state != 0
-				&& std::find(chosen.begin(), chosen.end(), it->second) != chosen.end();
-			if (keep) {
-				if (state == 2 && own->second.area == it->second) {
-					assigned[it->second] += strengthFor(it->first, it->second);
-				}
-				++it;
-			} else {
-				releaseSquad(team, it->first, it->second); // 0x100893c0
-				it = side.squadArea.erase(it);
+		for (const auto& [id, squad] : squads) {
+			const auto own = m_squads.find({team, id});
+			if (own != m_squads.end() && own->second.state == 2 && own->second.area >= 0) {
+				assigned[own->second.area] += strengthFor(id, own->second.area);
 			}
 		}
-		for (int area : chosen) {
-			const int required = std::max(1, views[static_cast<size_t>(area)].state.required);
-			for (auto it = side.squadArea.begin(); it != side.squadArea.end();) {
-				if (it->second == area && static_cast<float>(assigned[area] - strengthFor(it->first, it->second)) / required >= 1.1f) {
-					assigned[area] -= strengthFor(it->first, it->second);
-					releaseSquad(team, it->first, it->second); // 0x100893c0
-					it = side.squadArea.erase(it);
-				} else {
-					++it;
+		// An area becoming the side's or ceasing to be (0x1005f7ec; one with no
+		// control point only between Owned and Hostile, 0x1005f85a) lets go of
+		// every area's squads (0x1009c7c0), to be shared out again.
+		bool crossed = false;
+		side.statusWas.resize(views.size(), ai::AreaStatus::Neutral);
+		side.attacked.resize(views.size(), 0);
+		for (size_t i = 0; i < views.size(); ++i) {
+			const ai::AreaStatus was = side.statusWas[i], now = views[i].state.status;
+			crossed |= (was == ai::AreaStatus::Owned) != (now == ai::AreaStatus::Owned)
+				&& (views[i].point || (was != ai::AreaStatus::Neutral && now != ai::AreaStatus::Neutral));
+			side.statusWas[i] = now;
+		}
+		if (crossed) {
+			for (const auto& [key, squad] : m_squads) {
+				if (key.first == team && squad.state != 0 && squad.area >= 0) {
+					releaseSquad(team, key.second, squad.area); // 0x100893c0
 				}
 			}
+		}
+		const auto stateOf = [&](int id) {
+			const auto own = m_squads.find({team, id});
+			return own != m_squads.end() ? own->second.state : 0;
+		};
+		for (auto it = side.squadArea.begin(); it != side.squadArea.end();) {
+			// A squad whose order dropped (state 0) is free again for the next
+			// pick (0x10089730 -> 0x100c0f70); one near its spot keeps it.
+			if (!squads.count(it->first) || stateOf(it->first) == 0
+				|| std::find(chosen.begin(), chosen.end(), it->second) == chosen.end()) {
+				releaseSquad(team, it->first, it->second); // 0x100893c0
+				if (stateOf(it->first) == 0) {
+					it = side.squadArea.erase(it);
+					continue;
+				}
+			}
+			++it;
 		}
 		// The order a squad is given for an area: defend an owned area that
 		// is not contested, attack otherwise.
@@ -9803,59 +9879,98 @@ void BotManager::updateStrategy(float seconds)
 			order.position = {v.order.x, m_world.terrainHeight(v.order.x, v.order.z), v.order.z};
 			return order;
 		};
-		// Each chosen area short of its required strength takes the nearest
-		// squads with no order (0x10062b80 -> 0x10089730, which skips a squad of
-		// strength 0) until it holds more than it requires.
-		for (int area : chosen) {
-			const int required = std::max(1, views[static_cast<size_t>(area)].state.required);
-			std::vector<std::pair<float, int>> free; // distance², squad, nearest first
+		const auto requiredFor = [&](int area) { return views[static_cast<size_t>(area)].state.required; };
+		// The squads an area can take, nearest first: with no order taken (state
+		// 0, so never one still on an order) and a strength (0x10089730).
+		const auto freeSquads = [&](int area) {
+			std::vector<std::pair<float, int>> free; // distance², squad
 			for (const auto& [id, squad] : squads) {
-				if (!side.squadArea.count(id) && strengthFor(id, area) > 0) {
+				if (!side.squadArea.count(id) && stateOf(id) == 0 && strengthFor(id, area) > 0) {
 					free.push_back({physics::lengthSquared(squad.at - views[static_cast<size_t>(area)].order), id});
 				}
 			}
 			std::stable_sort(free.begin(), free.end());
+			return free;
+		};
+		const auto give = [&](int id, int area) {
+			side.squadArea[id] = area;
+			assigned[area] += 2 * strengthFor(id, area);
+			// Each pick posts the order to the squad (0x10062b80 / 0x10062ce0 ->
+			// 0x100ccc70 / 0x100cccb0), the same spot again included, except when the
+			// squad already has this area (+0x50's +0xf0, 0x100c0f40) and its
+			// leader member has no bot (+0x14, 0x100bf510): a human leader
+			// is not asked for the same area twice. The squad itself takes the
+			// order again either way.
+			const auto own = m_squads.find({team, id});
+			if (own != m_squads.end()) {
+				own->second.seenType = GameWorld::OrderType::None;
+			}
+			const int leader = squads[id].leader;
+			GameWorld::PlayerInfo leaderInfo;
+			const bool humanLeader = leader >= 0 && m_world.playerInfo(leader, leaderInfo) && !leaderInfo.ai;
+			if (own != m_squads.end() && own->second.area == area && humanLeader) {
+				return;
+			}
+			// The retail post goes to the game's commander order for any
+			// squad, bot-led too (IBFCommander slot 0xc 0x008971c0 / 0x14
+			// 0x00897200 -> 0x00897120 -> squad manager slot 0x4c,
+			// 0x004c5530: stored on the squad, 2/0x1a to every member, 2/0x1b
+			// to the commander). No bot commander exists while a human
+			// commands (as 0x10089fa0 checks for the request answer), so
+			// nothing is posted then. The bot leaders still answer in the AI
+			// (the side's orders, squadOrder).
+			if (!humanCommands(team)) {
+				// Slot 0xc is the map attack (type 5), 0x14 the map defend (6).
+				const GameWorld::SquadOrder order = orderFor(area);
+				m_world.issueOrder(team, id,
+					order.type == GameWorld::OrderType::Defend ? GameWorld::OrderType::MapDefend : GameWorld::OrderType::MapAttack,
+					order.position.x, order.position.z);
+			}
+		};
+		// Every free squad, one at a time, to the area with the lowest assigned
+		// over required, whether it needs it or not (0x10062ce0); an area that
+		// finds no squad is out.
+		const auto shareOut = [&](const std::vector<int>& areas) {
+			std::vector<ai::AreaShare> heap;
+			for (int area : areas) {
+				ai::pushArea(heap, {ai::areaRatio(assigned[area], requiredFor(area)), area});
+			}
+			while (!heap.empty()) {
+				const int area = ai::popArea(heap).area;
+				const auto free = freeSquads(area);
+				if (!free.empty()) {
+					give(free.front().second, area);
+					ai::pushArea(heap, {ai::areaRatio(assigned[area], requiredFor(area)), area});
+				}
+			}
+		};
+		// The defences first (0x100a21a0, the best NumberOfDefences): they only share.
+		std::vector<int> serve = side.defences;
+		serve.resize(std::min(serve.size(), static_cast<size_t>(std::max(0, strategy.defences))));
+		for (int area : serve) {
+			side.attacked[static_cast<size_t>(area)] = 0;
+		}
+		shareOut(serve);
+		// Then the attacks (0x100a2630): NumberOfAttacks + 1 areas (0x100a2944,
+		// 0x100a2a37), those attacked already first. Each short of its required
+		// strength takes the nearest free squads until it holds more than it
+		// requires (0x10062b80), then they share what is left.
+		serve = side.attacks;
+		std::stable_partition(serve.begin(), serve.end(), [&](int area) { return side.attacked[static_cast<size_t>(area)] != 0; });
+		serve.resize(std::min(serve.size(), static_cast<size_t>(std::max(0, strategy.attacks)) + 1));
+		for (int area : serve) {
+			side.attacked[static_cast<size_t>(area)] = 1;
+			const auto free = freeSquads(area);
 			std::vector<int> strengths;
 			for (const auto& [d, id] : free) {
 				strengths.push_back(strengthFor(id, area));
 			}
-			const int picks = ai::squadsToPick(assigned[area], required, strengths);
+			const int picks = ai::squadsToPick(assigned[area], requiredFor(area), strengths);
 			for (int k = 0; k < picks; ++k) {
-				const int id = free[static_cast<size_t>(k)].second;
-				side.squadArea[id] = area;
-				assigned[area] += 2 * strengths[static_cast<size_t>(k)];
-				// Each pick posts the order to the squad (0x10062b80 -> 0x100ccc70 /
-				// 0x100cccb0), the same spot again included, except when the
-				// squad already has this area (+0x50's +0xf0, 0x100c0f40) and its
-				// leader member has no bot (+0x14, 0x100bf510): a human leader
-				// is not asked for the same area twice.
-				const auto own = m_squads.find({team, id});
-				const int leader = squads[id].leader;
-				GameWorld::PlayerInfo leaderInfo;
-				const bool humanLeader = leader >= 0 && m_world.playerInfo(leader, leaderInfo) && !leaderInfo.ai;
-				if (own != m_squads.end() && own->second.area == area && humanLeader) {
-					continue;
-				}
-				if (own != m_squads.end()) {
-					own->second.seenType = GameWorld::OrderType::None;
-				}
-				// The retail post goes to the game's commander order for any
-				// squad, bot-led too (IBFCommander slot 0xc 0x008971c0 / 0x14
-				// 0x00897200 -> 0x00897120 -> squad manager slot 0x4c,
-				// 0x004c5530: stored on the squad, 2/0x1a to every member, 2/0x1b
-				// to the commander). No bot commander exists while a human
-				// commands (as 0x10089fa0 checks for the request answer), so
-				// nothing is posted then. The bot leaders still answer in the AI
-				// (the side's orders, squadOrder).
-				if (!humanCommands(team)) {
-					// Slot 0xc is the map attack (type 5), 0x14 the map defend (6).
-					const GameWorld::SquadOrder order = orderFor(area);
-					m_world.issueOrder(team, id,
-						order.type == GameWorld::OrderType::Defend ? GameWorld::OrderType::MapDefend : GameWorld::OrderType::MapAttack,
-						order.position.x, order.position.z);
-				}
+				give(free[static_cast<size_t>(k)].second, area);
 			}
 		}
+		shareOut(serve);
 		// The orders: defend an owned area that is not contested, attack
 		// otherwise. (AIDLL's squad takes a new order, 0x100c1eb0 then
 		// 0x100c21b0 / 0x100c1fe0, its leader accepting it.) The squads take

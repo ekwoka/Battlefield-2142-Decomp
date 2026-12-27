@@ -160,6 +160,8 @@ struct GameSetup {
 	int bots = 16;               // GeneralSettings.setMaxBots
 	bool botsIncludeHumans = true; // the bots fill up to `bots` players
 	float botSkill = 0.5f;       // 0..1
+	// The command line's (LevelStart), which the AI scripts don't override.
+	bool botsGiven = false, botSkillGiven = false;
 	int ticketRatio = 100;       // percent
 	int spawnTime = 15;          // seconds
 	int timeLimit = 0;           // minutes, 0 for none

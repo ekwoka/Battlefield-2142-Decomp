@@ -1011,6 +1011,35 @@ TEST(GameWorld_SpawnChoice)
 	CHECK(info.alive && std::abs(info.position.z) < 0.5f); // EU's spawn point at the origin
 }
 
+// The point is drawn by the C library's rand(), of its own: srand(1)'s
+// first values, and the same seed gives the same points.
+TEST(GameWorld_SpawnPointRandom)
+{
+	game::CrtRandom crt(1);
+	CHECK(crt.next() == 41 && crt.next() == 18467 && crt.next() == 6334);
+	const auto places = [](uint32_t seed) {
+		Range range;
+		world::ObjectTemplate* spawn = range.templates.find("sp");
+		CHECK(spawn);
+		for (int i = 1; spawn && i < 8; ++i) {
+			range.objects.create(spawn, {5.0f * static_cast<float>(i), 0, 0})->setControlPointId(2);
+		}
+		range.world->startRound();
+		range.world->setSpawnSeed(seed);
+		std::vector<float> at;
+		for (int i = 0; i < 6; ++i) {
+			const int bot = range.world->addPlayer("Bot", 2, true);
+			CHECK(range.world->spawnSoldier(bot));
+			game::GameWorld::PlayerInfo info;
+			range.world->playerInfo(bot, info);
+			at.push_back(info.position.x);
+		}
+		return at;
+	};
+	CHECK(places(5) == places(5));
+	CHECK(places(5) != places(6));
+}
+
 TEST(GameWorld_KitsGiveTheirPrimaryWeapon)
 {
 	Range range;
