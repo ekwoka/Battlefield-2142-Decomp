@@ -7085,8 +7085,9 @@ AimGains BotManager::aimGainsOf(const GameWorld::PlayerInfo& self) const
 // "towards the target" sense: pitch u = bias + 7 e + 0.01 de + lead,
 // clamped to 4 and halved (at least 0.01); yaw likewise without bias and
 // halving, limited to 3 skill + 1 (4 sprinting; 1.5 with gain 3 when
-// there is nothing to aim at). lead = 0.4 x the aim point's angular speed,
-// halved when it turns the same way as the error. The bias pulls down when
+// there is nothing to aim at). lead = 0.4 x the aim direction's angular speed,
+// halved in yaw when it turns against the error, in pitch when it turns the
+// same way. The bias pulls down when
 // the target has been below on average over the last 10 errors
 // (min(0.75, 20 x the average)). A look at a point (MouseTurretLookAt
 // 0x1008e6a0 / 0x1008e6e0) runs the same controller on the point, its
@@ -7171,10 +7172,12 @@ void BotManager::aim(Bot& bot, const GameWorld::PlayerInfo& self, const physics:
 	bot.lastAimTarget = aimTarget;
 	float wy = 0, wp = 0;
 	if (!aimTargetChanged && seconds > 0 && physics::lengthSquared(bot.lastAimPoint) > 0) {
-		wy = angleBetween(yawOf(bot.lastAimPoint), wantYaw) * kRadians / seconds;
-		wp = (wantPitch - pitchOf(bot.lastAimPoint)) * kRadians / seconds;
+		// The way aimed along last time to this one (0x1008e940: 0x100d99e0's
+		// stored direction before the solve): the bot's own walk counts too.
+		wy = angleBetween(yawOf(eye + bot.lastAimPoint), wantYaw) * kRadians / seconds;
+		wp = (wantPitch - pitchOf(eye + bot.lastAimPoint)) * kRadians / seconds;
 	}
-	bot.lastAimPoint = want;
+	bot.lastAimPoint = want - eye; // from the eye, not a place in the world
 	bot.pitchErrors[static_cast<size_t>(bot.pitchErrorCount++ % 10)] = ep;
 	float average = 0;
 	const int n = std::min(bot.pitchErrorCount, 10);
@@ -7199,7 +7202,7 @@ void BotManager::aim(Bot& bot, const GameWorld::PlayerInfo& self, const physics:
 	const float gain = idleLook ? -3.0f : g.proportional;
 	const float limit = idleLook ? 1.5f : input.sprint ? 4.0f : 3 * m_settings.skill + 1;
 	float yawLead = g.angleSpeed * wy;
-	if ((ey > 0) == (wy > 0)) {
+	if ((ey > 0) != (wy > 0)) { // 0x100e5c15: the error comes negated (0x1008ec0f), the rate does not
 		yawLead *= 0.5f;
 	}
 	const float yawErrorDelta = aimTargetChanged ? 0.0f
@@ -7880,7 +7883,7 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	if (gunning) {
 		cur = hull.transform(cur);
 	}
-	const physics::Vec3 wantDir = (bot.lastAimPoint - eye) * (1 / std::max(std::sqrt(physics::lengthSquared(bot.lastAimPoint - eye)), 0.001f));
+	const physics::Vec3 wantDir = bot.lastAimPoint * (1 / std::max(std::sqrt(physics::lengthSquared(bot.lastAimPoint)), 0.001f));
 	// 0x100777a0's reach: the weapon's allowedDeviation, 1 m for a vehicle's
 	// explosive weapon at a soldier (the test: ai::aimOnTarget).
 	ai::AimGate gate;
