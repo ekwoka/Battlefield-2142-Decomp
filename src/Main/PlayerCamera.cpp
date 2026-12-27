@@ -1303,8 +1303,9 @@ void PlayerCamera::tick(float seconds)
 	}
 	std::vector<anim::FirstPersonRig::Event> events;
 	m_rig->update(input, seconds, &events);
-	if (!m_remote && firstPerson && !me.vehicle) {
-		// The local soldier seen in first person steps by these systems (0x005ef7f0, view 0).
+	if (m_subject < 0 && !m_remote && firstPerson && !me.vehicle) {
+		// The local soldier seen in first person steps by these systems (0x005ef7f0, view 0);
+		// a followed one keeps his third-person cycle (following only reads the round).
 		float length = -1, time = -1;
 		m_rig->walkCycle(length, time);
 		m_round.setFirstPersonWalkCycle(m_round.localPlayer(), length, time);
@@ -1783,9 +1784,10 @@ bool PlayerCamera::hides(uint32_t object) const
 		return false;
 	}
 	if (!m_remote) {
-		// current()'s handles, without its full PlayerInfo (asked per object per frame).
+		// current()'s handles (the followed player's while following), without its
+		// full PlayerInfo (asked per object per frame).
 		game::GameWorld::PlayerHandles me;
-		if (!m_round.playerHandles(m_round.localPlayer(), me) || !m_round.player() || !m_round.playerBody() || !me.alive) {
+		if (!m_round.playerHandles(self(), me) || !me.alive || !m_round.objects().find(me.soldier)) {
 			return false;
 		}
 		return object == me.soldier || object == me.weapon || object == me.kit;

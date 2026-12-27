@@ -22,12 +22,14 @@
 #include "Net/RemoteWorld.h"
 #include "Net/ServerSettings.h"
 #include "Physics/CollisionTemplateManager.h"
+#include "Physics/MaterialManager.h"
 #include "Render/RenderMath.h"
 #include "TestMain.h"
 #include "World/Object.h"
 #include "World/ObjectTemplateManager.h"
 #include "World/WorldConsole.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -101,14 +103,14 @@ struct Field {
 		objects.create(spawn, {0, 0, 20}, {90, 0, 0})->setControlPointId(1);
 		objects.create(spawn, {0, 0, 0}, {0, 0, 0})->setControlPointId(2);
 	}
-	void start()
+	void start(const physics::MaterialManager* materials = nullptr)
 	{
 		world = std::make_unique<game::GameWorld>(templates, objects);
 		world->enablePhysics(files, collisionTemplates,
 			{[](float, float) { return 0.0f; }, [](float, float, physics::Vec3& normal) {
 				 normal = {0, 1, 0};
 				 return 0.0f;
-			 }});
+			 }}, materials);
 		world->startRound();
 		logic.startRound();
 	}
@@ -184,6 +186,27 @@ struct FirstPersonData {
 	}
 	int rifleSlot() const { return static_cast<int>(std::atof(rifle->settings().at("itemIndex").c_str())); }
 };
+
+// A one-seat car with a camera of its own.
+world::ObjectTemplate* addJeep(Field& field)
+{
+	field.collisionTemplates.add("jeep_mesh", boxMesh(1));
+	field.templates.registerType(20, "PlayerControlObject");
+	field.templates.registerType(23, "Engine");
+	field.templates.registerType(24, "Camera");
+	field.templates.registerType(99, "EntryPoint");
+	field.templates.create("Engine", "jeep_engine")->settings()["engineType"] = "c_ETCar";
+	field.templates.create("EntryPoint", "jeep_entry")->settings()["entryRadius"] = "4";
+	field.templates.create("Camera", "jeep_cam")->settings()["insideFOV"] = "1.2";
+	world::ObjectTemplate* jeepTemplate = field.templates.create("PlayerControlObject", "jeep");
+	jeepTemplate->settings()["collisionMesh"] = "jeep_mesh";
+	jeepTemplate->settings()["hasMobilePhysics"] = "1";
+	jeepTemplate->settings()["physicsType"] = "Mesh";
+	jeepTemplate->children().push_back({"jeep_entry", {}, {}});
+	jeepTemplate->children().push_back({"jeep_engine", {}, {}});
+	jeepTemplate->children().push_back({"jeep_cam", {0, 1.5f, 0.5f}, {}});
+	return jeepTemplate;
+}
 
 bool hasModel(const std::vector<PlayerCamera::Model>& models, const std::string& geometry, bool skinned)
 {
@@ -295,27 +318,88 @@ TEST(FollowFirstPerson_LeavesTheRoundAlone)
 	CHECK(prints[0] == prints[1]);
 }
 
+// Both walk, the local player in first or third person: following the bot
+// changes neither one's footsteps (the follow camera's walk cycle is not
+// handed to the round, least of all as the local player's).
+TEST(FollowFirstPerson_LeavesTheFootstepsAlone)
+{
+	struct Step {
+		int tick;
+		bool local;
+		std::string sound;
+		bool operator==(const Step& o) const { return tick == o.tick && local == o.local && sound == o.sound; }
+	};
+	std::vector<Step> steps[2][2]; // the local view first person or not, followed or not
+	for (int first = 0; first < 2; ++first) {
+		for (int followed = 0; followed < 2; ++followed) {
+			Field field;
+			FirstPersonData data(field);
+			if (!data.load(field)) {
+				return;
+			}
+			const std::string common = "Objects/Soldiers/Common/Animations/";
+			world::ObjectTemplate* pac = field.templates.find("pac_light_soldier");
+			for (const char* key : {"skeleton1P", "animationSystem1P"}) {
+				pac->settings()[key] = data.soldier->settings()[key];
+			}
+			for (world::ObjectTemplate* soldier : {pac, data.soldier}) {
+				soldier->settings()["skeleton3P"] = common + "3p_setup.ske";
+				soldier->settings()["animationSystem3P"] = common + "AnimationSystem3p.inc";
+			}
+			field.templates.create("Kit", "Pac_Assault")->children().push_back({"unl_adv_sni", {}, {}});
+			physics::MaterialManager materials;
+			materials.createCell(5500, 0).soundTemplates = {"S_Walk", "S_Crouch", "S_Prone", "S_Sprint"};
+			field.start(&materials);
+			const PlayerCamera::Loader load = data.loader();
+			field.world->setAnimationSystems(data.systems.get(), load);
+			const int me = field.world->joinPlayer(1);
+			const int bot = field.world->addPlayer("Bot", 2, true);
+			CHECK(field.world->spawnSoldier(me) && field.world->spawnSoldier(bot));
+			game::GameWorld::PlayerInfo mine, his;
+			CHECK(field.world->playerInfo(me, mine) && field.world->playerInfo(bot, his));
+			PlayerCamera local(*field.world, *data.systems, load);
+			PlayerCamera follow(*field.world, *data.systems, load);
+			local.firstPerson = local.spawnFirstPerson = first != 0;
+			game::SoldierInput walk, crouch;
+			walk.throttle = crouch.throttle = 1;
+			walk.selectItem = crouch.selectItem = data.rifleSlot();
+			crouch.pose = game::SoldierPose::Crouch; // another cadence than the local player's
+			for (int i = 0; i < 180; ++i) {
+				field.world->setInput(me, walk);
+				field.world->setInput(bot, crouch);
+				field.world->tick(1 / 30.0f);
+				local.tick(1 / 30.0f);
+				if (followed) { // after the local camera, as main's stepFollow
+					follow.setSubject(bot);
+					follow.tick(1 / 30.0f);
+				}
+				for (const auto& s : field.world->takeSounds()) {
+					if (s.sound == "S_Walk" || s.sound == "S_Crouch") {
+						CHECK(s.object == mine.soldier || s.object == his.soldier);
+						steps[first][followed].push_back({i, s.object == mine.soldier, s.sound});
+					}
+				}
+			}
+		}
+		const auto count = [](const std::vector<Step>& list, bool local) {
+			return std::count_if(list.begin(), list.end(), [local](const Step& s) { return s.local == local; });
+		};
+		std::fprintf(stderr, "  local %s person, 6 s steps alone / followed: local %d / %d, bot %d / %d\n", first ? "first" : "third",
+			static_cast<int>(count(steps[first][0], true)), static_cast<int>(count(steps[first][1], true)),
+			static_cast<int>(count(steps[first][0], false)), static_cast<int>(count(steps[first][1], false)));
+		CHECK(count(steps[first][0], true) >= 5 && count(steps[first][0], false) >= 5);
+		CHECK(steps[first][0] == steps[first][1]);
+	}
+	CHECK(steps[0][0] != steps[1][0]); // the local camera still hands over its own cycle
+}
+
 // A bot in a vehicle seat: the seat's own camera (its inside view at the
 // camera's insideFOV) and the vehicle's cockpit, as the local player's in
 // that seat; the HUD's vehicle his.
 TEST(FollowFirstPerson_BotInASeatGetsTheSeatCamera)
 {
 	Field field;
-	field.collisionTemplates.add("jeep_mesh", boxMesh(1));
-	field.templates.registerType(20, "PlayerControlObject");
-	field.templates.registerType(23, "Engine");
-	field.templates.registerType(24, "Camera");
-	field.templates.registerType(99, "EntryPoint");
-	field.templates.create("Engine", "jeep_engine")->settings()["engineType"] = "c_ETCar";
-	field.templates.create("EntryPoint", "jeep_entry")->settings()["entryRadius"] = "4";
-	field.templates.create("Camera", "jeep_cam")->settings()["insideFOV"] = "1.2";
-	world::ObjectTemplate* jeepTemplate = field.templates.create("PlayerControlObject", "jeep");
-	jeepTemplate->settings()["collisionMesh"] = "jeep_mesh";
-	jeepTemplate->settings()["hasMobilePhysics"] = "1";
-	jeepTemplate->settings()["physicsType"] = "Mesh";
-	jeepTemplate->children().push_back({"jeep_entry", {}, {}});
-	jeepTemplate->children().push_back({"jeep_engine", {}, {}});
-	jeepTemplate->children().push_back({"jeep_cam", {0, 1.5f, 0.5f}, {}});
+	world::ObjectTemplate* jeepTemplate = addJeep(field);
 	const uint32_t jeep = field.objects.create(jeepTemplate, {0, 1, 3})->id();
 	field.start();
 	const int bot = field.world->addPlayer("Bot", 2, true);
@@ -357,6 +441,51 @@ TEST(FollowFirstPerson_BotInASeatGetsTheSeatCamera)
 	follow.setSubject(-1);
 	follow.tick(1 / 30.0f);
 	CHECK(!follow.view(eye, 4.0f / 3.0f) && follow.subject() == -1);
+}
+
+// The local player alive while another is followed: each camera leaves out its
+// own subject's soldier only, on foot and seated, and the follow camera the
+// local player's again once it stops following. (Needs no game data.)
+TEST(FollowFirstPerson_HidesTheFollowedSoldierNotTheLocalOne)
+{
+	Field field;
+	world::ObjectTemplate* jeepTemplate = addJeep(field);
+	const uint32_t jeep = field.objects.create(jeepTemplate, {0, 1, 3})->id();
+	field.start();
+	const int me = field.world->joinPlayer(1); // spawns 20 m from the jeep
+	const int bot = field.world->addPlayer("Bot", 2, true);
+	CHECK(field.world->spawnSoldier(me) && field.world->spawnSoldier(bot));
+	anim::AnimationSystems systems(nullptr);
+	PlayerCamera local(*field.world, systems, nullptr);
+	PlayerCamera follow(*field.world, systems, nullptr);
+	const auto step = [&](int subject) {
+		field.world->tick(1 / 30.0f);
+		local.tick(1 / 30.0f);
+		follow.setSubject(subject);
+		follow.tick(1 / 30.0f);
+	};
+	game::GameWorld::PlayerInfo mine, his;
+	const auto eachHidesItsOwn = [&] {
+		CHECK(field.world->playerInfo(me, mine) && mine.alive && mine.soldier != 0);
+		CHECK(field.world->playerInfo(bot, his) && his.alive && his.soldier != 0 && his.soldier != mine.soldier);
+		CHECK(local.insideView() && follow.insideView());
+		CHECK(follow.hides(his.soldier) && !follow.hides(mine.soldier));
+		CHECK(local.hides(mine.soldier) && !local.hides(his.soldier));
+		CHECK(!follow.hides(jeep) && !follow.hides(0));
+	};
+	step(bot);
+	eachHidesItsOwn();
+	CHECK(his.vehicle == 0);
+	game::SoldierInput use;
+	use.use = true;
+	field.world->setInput(bot, use);
+	step(bot);
+	field.world->setInput(bot, {});
+	step(bot);
+	eachHidesItsOwn();
+	CHECK(his.vehicle == jeep && mine.vehicle == 0);
+	step(-1);
+	CHECK(follow.hides(mine.soldier) && !follow.hides(his.soldier));
 }
 
 namespace {
