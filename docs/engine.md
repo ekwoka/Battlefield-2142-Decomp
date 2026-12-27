@@ -14751,8 +14751,23 @@ each slice to its count, as a machine on which no budget runs out would:
 - **Sensing** (0x100c9980): the two bots that executed this frame and
   waited longest. With 16 bots at 30 frames a second each looks about
   every 8 frames.
-- **Paths** (0x100c6ee0): the searches run time-sliced in the original;
-  here they finish at once.
+- **Follower refresh** (0x100c6cc0), after the moves and before thinking:
+  N / 16 + 1 bots a frame, round robin. A bot whose follower wasn't
+  steered in the last 3 s (0x10092400), or that has no path, moves the
+  cursor but doesn't count (0x100c6de9); a frame looks at each bot once at
+  most, so it ends with none due. The rewrite's soldiers take turns in
+  that queue, but look ahead at the pace it had when bots passed over
+  counted too: at the queue's own pace more of them stayed wedged for 20 s
+  and more on Camp Gibraltar (19 of 168 rounds against 5; why isn't
+  settled).
+- **Paths** (0x100c6ee0), after the refresh: fresh requests are started,
+  the searches run within a real-time budget, then every bot's result is
+  taken and its next search started. With budget to spare a path of 100 m
+  or less is there at the end of the frame that asked for it, the next
+  segment or a reroute a frame later, a longer path two frames later
+  (emulated, work/gib-eu-current/twopass.py). The rewrite runs that pass
+  for vehicles (`BotManager::searchFollowers`), every search to its end;
+  a soldier's searches finish at once in its move.
 - **Inside a think** (0x10099280): the behaviours are evaluated in the
   order of their priority values (a list per level, lower first). When
   the think's budget runs out, the rest move up a level for the next
@@ -15484,8 +15499,8 @@ changes (0x100966c0 → 0x10095fc0).
     from the last. The next segment waits while the path left (+0x14c,
     3-D, 0x10093e50) is 30 m or more and over ten waypoints are ahead,
     unless the current waypoint's cluster is the cursor's index or its
-    cluster (a mix-up kept). The rewrite searches a segment a tick (the
-    original's are time-sliced); a failed search fails the move.
+    cluster (a mix-up kept). The path left is the last refresh's or
+    search's. A failed search fails the move.
 - **String-pull** (0x10093610), twice, for waypoints 5 m or more from the
   bot (3-D, from the mover's own position, vslot 0x2c: a vehicle's origin
   above the mesh counts its height): where the line from the previous
@@ -15497,7 +15512,15 @@ changes (0x100966c0 → 0x10095fc0).
   mesh corner it pulls the path to within centimetres of the corner (the
   same in the original; the vehicles' room rays don't run on that mesh,
   see Space).
-- **Each tick** (0x10095720):
+- **Each tick** (0x10095720), in this order for a vehicle: refused while
+  stuck; the 3 s refresh stamp (+0x110, zero while a path is searched);
+  waiting (the driver brakes) for the cluster search, a reroute, or a
+  segment once the waypoints are used up; reached; the next segment asked
+  for; back onto the path; blocked. The look-ahead and the progress test
+  are the refresh's (0x10095ac0). The original runs the same code for
+  soldiers; the rewrite's soldiers still go back onto the path first and
+  test their progress with their moves (the order was checked against the
+  original's code for vehicles only).
   - **Off the path:** back onto the waypoint whose polygon the bot is on,
     up to 20 ahead (0x10093a20; the polygon of its record on the map,
     0x100a46c0, not a lookup where it stands).
@@ -15513,16 +15536,17 @@ changes (0x100966c0 → 0x10095fc0).
     no look-ahead. When none was skipped, the ray to the
     waypoint itself (1000 polygons) says whether it is blocked (+0xda,
     until planned again; the clock +0xb8 runs only while it is not
-    blocked, so in the original a ray clear again later doesn't hold the
-    reroute off; the rewrite restarts the clock on every clear look-ahead,
-    as a walker stepping exactly along a path pulled onto the mesh's edge
-    sees the ray from its spot leave the mesh at once now and then).
+    blocked, so a ray clear again later doesn't hold the reroute off).
     Blocked for 2 s (0.5 s) since last clear
     (0x10095470, `PathFollower::reroute`): with more than one cluster
     step left, the cursor goes to the bot's cluster on the path (all but
     the last step), else to the first one next to it (0x1003f7a0 →
     0x100b0810); the waypoints are cleared and a segment is planned from
-    the bot. Neither: the move fails (0x10095120).
+    the bot. Neither: the path is dropped (0x10095120). A vehicle steers
+    that tick for the old waypoint (without a way, the path's first one)
+    and asks again at its next step (0x100d13a6); the reroute doesn't
+    restart the clock (0x10095a55), so a path still blocked reroutes on
+    the next step. A soldier's move fails and waits a second.
   - **The mesh ray** (vslot 0x84 0x1003f930 → 0x1003ce50, the edge step
     0x100b82a0): from the bot's polygon, across the x/z plane from the
     bot's position each time, the edge each polygon is left by (not the
@@ -15547,8 +15571,13 @@ changes (0x100966c0 → 0x10095fc0).
     −1 polygons, stop class 6 and the climb, and read the last polygon's
     class (class 4: the diagonals ignore it, the sides get full reach).
   - **Progress** (0x10092bc0): a bot pushing its controls that doesn't get
-    2 m (4 m) further in 10 s (20 s) fails; the move ends and the behaviour
-    plans again. A soldier that hasn't moved for half a second, and hasn't
+    2 m (4 m) further in 10 s (20 s) is stuck (+0xd8); the move ends and
+    the behaviour plans again. A vehicle's flag clears in the refresh: no
+    input for over 0.5 s (its driver lets go, so soon after), 4 m moved,
+    or a segment found (0x1009664c). The same goal asked for again leaves
+    flag and clocks while the path stands; a new path to it clears the
+    flag but not the clocks (0x10096155); another goal, an arrival or the
+    end of a move starts them anew (0x100923a0). A soldier that hasn't moved for half a second, and hasn't
     jumped for 2 s, jumps: the stamp `+0xc0` goes to −666, the next tick
     (0x10095720) presses PIAction (input 9) and stamps the clock, and
     0x10092bc0 lets go once the stamp is 0.4 s old.
@@ -15654,8 +15683,9 @@ changes (0x100966c0 → 0x10095fc0).
   - **Stuck:** nothing in the machines or the follower gives a vehicle
     up. The progress test (0x10092bc0) measures distance from where the
     vehicle last was 4 m away, so a driver rocking 4 m and more between
-    states 0 and 9/11 never fails it; the 20 s failure only re-plans
-    (BBPGotoWaypoint2d plans again), and the stuck hook (0x100c91c0 →
+    states 0 and 9/11 never fails it; the 20 s flag only ends the
+    move (BBPGotoWaypoint2d plans again; the flag clears half a second after
+    the driver let go, and the same route is tried on), and the stuck hook (0x100c91c0 →
     BF2142.exe 0x0089e940 → the game logic's slot 0x58) does nothing.
     Passengers stay while their seats outweigh the way out (Change).
     Drivers that rocked between states 0 and 9/11 (Cerbere's FAVs,

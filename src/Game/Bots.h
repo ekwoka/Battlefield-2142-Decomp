@@ -1331,6 +1331,7 @@ private:
 		ai::MapSpot driveSpot;
 		ai::MapSpot traceSpot;
 		uint32_t driveObject = 0;
+		float drivenAt = 0; // when drive() last ran on the vehicle mesh
 		int followId = -1;           // what it follows (a goal id)
 		physics::Vec3 followTo;
 		float followAt = -100;
@@ -2148,7 +2149,12 @@ private:
 	bool titanGunTarget(int player) const { return m_titanGunners.count(player) != 0; }
 	int targetStrengthType(const GameWorld::PlayerInfo& target) const;
 	void refreshFollowers();
+	void searchFollowers();
+	physics::Vec3 moverPosition(const GameWorld::PlayerInfo& self) const;
+	const ai::NavMesh* traceMesh() const;
+	void updateDriveSpot(Bot& bot, const physics::Vec3& at, const ai::PathOptions& options);
 	size_t m_refreshCursor = 0; // the follower refresh's round robin (0x100c6cc0, +0xf4)
+	size_t m_soldierCursor = 0; // the soldiers' look-ahead's (refreshFollowers)
 	Side m_sides[3];
 	// Squad tasks (squad member +task, 0x100bf470): bot -> (type, target).
 	std::map<int, std::pair<int, int64_t>> m_tasks;

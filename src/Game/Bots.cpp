@@ -1792,24 +1792,29 @@ std::string BotManager::aiTemplateOf(const std::string& objectTemplate) const
 //     0x100c6240.)
 //   - the path followers' refresh (0x100c6cc0): N / 16 + 1 bots a frame,
 //     round robin, gather the objects within 50 m and, a path followed
-//     within the last 3 s, update it (0x10095ac0); here its look-ahead
-//     (refreshFollowers; the no-progress test stays with the moves).
+//     within the last 3 s, update it (0x10095ac0; refreshFollowers).
+//   - the path searches (0x100c6ee0): after the refresh, every search to its
+//     end (searchFollowers).
 // Rounds flying past are noticed every frame (0x1004ed30 is an event).
 // The follower refresh (0x100c6cc0), after the moves (0x100c91c0) and
-// before thinking: N / 16 + 1 bots a frame, round robin over all of them;
-// one steered within the last 3 s (0x10092400) looks ahead from where it
-// is now (its vehicle's position at the wheel, as drive() steers it).
+// before thinking: N / 16 + 1 bots a frame, round robin over all of them. A
+// bot whose follower wasn't steered within the last 3 s (0x10092400) is
+// passed over and doesn't count (0x100c6de9 follows the refresh); a frame
+// looks at each bot once at most, so with none due it ends after N. The
+// refresh looks ahead from where the bot is now (its vehicle's position at
+// the wheel, as drive() steers it, and the vehicle's spot there); a
+// vehicle's also tests its progress with the input held now (0x10092bc0).
 void BotManager::refreshFollowers()
 {
 	TP("refreshFollowers");
-	if (m_bots.empty()) {
-		return;
-	}
-	const size_t count = m_bots.size() / 16 + 1;
-	for (size_t k = 0; k < count; ++k) {
-		m_refreshCursor = (m_refreshCursor + 1) % m_bots.size();
-		auto it = std::next(m_bots.begin(), static_cast<std::ptrdiff_t>(m_refreshCursor));
-		if (!it->second.follower.refreshDue(m_time)) {
+	const size_t n = m_bots.size(), count = n / 16 + 1;
+	size_t done = 0;
+	for (size_t seen = 0; seen < n && done < count; ++seen) {
+		m_refreshCursor %= n; // a bot may have left
+		const auto it = std::next(m_bots.begin(), static_cast<std::ptrdiff_t>(m_refreshCursor));
+		m_refreshCursor = (m_refreshCursor + 1) % n;
+		Bot& bot = it->second;
+		if (!bot.follower.refreshDue(m_time)) {
 			continue;
 		}
 		const auto p = m_playerIndex.find(it->first);
@@ -1817,12 +1822,87 @@ void BotManager::refreshFollowers()
 			continue;
 		}
 		const GameWorld::PlayerInfo& self = m_players[p->second];
-		physics::Vec3 at = self.position;
-		for (const GameWorld::VehicleInfo& v : m_vehicles) {
-			at = self.vehicle && v.object == self.vehicle ? v.position : at;
+		if (bot.follower.soldier()) {
+			++done; // its turn; the look-ahead goes below
+			continue;
 		}
-		it->second.follower.refresh(toAi(at), m_time);
+		const physics::Vec3 at = moverPosition(self);
+		if (m_vehicleNavMesh && self.vehicle && bot.driveObject == self.vehicle) {
+			ai::PathOptions options;
+			options.profile = m_settings.costProfile(equipmentOf(self));
+			updateDriveSpot(bot, at, options);
+		}
+		const SoldierInput& held = bot.lastInput;
+		const float input = std::max({std::fabs(held.throttle), std::fabs(held.strafe), held.sprint ? 1.0f : 0.0f});
+		bot.follower.refresh(toAi(at), m_time, input, &bot.driveSpot);
+		++done;
 	}
+	// The original refreshes the soldiers in that queue too. Here they take
+	// their turns in it but look ahead at the old pace, N / 16 + 1 bots a
+	// frame, due or not: at the queue's they cut corners sooner and stayed
+	// wedged longer (20 s and more in 19 of 168 Camp Gibraltar rounds, 5 to 6
+	// at this pace), and the rest of a soldier's follower isn't checked
+	// against the original yet.
+	for (size_t k = 0; k < count && n > 0; ++k) {
+		m_soldierCursor = (m_soldierCursor + 1) % n;
+		const auto it = std::next(m_bots.begin(), static_cast<std::ptrdiff_t>(m_soldierCursor));
+		const auto p = m_playerIndex.find(it->first);
+		if (it->second.follower.soldier() && it->second.follower.refreshDue(m_time) && p != m_playerIndex.end()) {
+			it->second.follower.refresh(toAi(moverPosition(m_players[p->second])), m_time);
+		}
+	}
+}
+
+// The path search pass (0x100c6ee0), after the refresh.
+void BotManager::searchFollowers()
+{
+	TP("searchFollowers");
+	for (auto& [id, bot] : m_bots) {
+		if (!bot.follower.searching()) {
+			continue;
+		}
+		if (const auto p = m_playerIndex.find(id); p != m_playerIndex.end()) {
+			bot.follower.search(toAi(moverPosition(m_players[p->second])), m_time);
+		}
+	}
+}
+
+// Where a bot's follower is: its vehicle's position, or its own on foot.
+physics::Vec3 BotManager::moverPosition(const GameWorld::PlayerInfo& self) const
+{
+	for (const GameWorld::VehicleInfo& v : m_vehicles) {
+		if (self.vehicle && v.object == self.vehicle) {
+			return v.position;
+		}
+	}
+	return self.position;
+}
+
+// The courier (0x10055650) keeps the vehicle's records on both maps: first
+// the trace map's, then, only when the vehicle was found on it, the other
+// map's from the point at the trace mesh's height.
+void BotManager::updateDriveSpot(Bot& bot, const physics::Vec3& at, const ai::PathOptions& options)
+{
+	const ai::NavMesh* traceMesh = this->traceMesh();
+	physics::Vec3 courierAt = at;
+	if (traceMesh && traceMesh != m_vehicleNavMesh) {
+		if (!ai::updateMapSpot(*traceMesh, bot.traceSpot, toAi(at), options.heightTolerance, &options.profile)) {
+			return;
+		}
+		courierAt.y = bot.traceSpot.point.y;
+	}
+	ai::updateMapSpot(*m_vehicleNavMesh, bot.driveSpot, toAi(courierAt), options.heightTolerance, &options.profile);
+	if (traceMesh == m_vehicleNavMesh) {
+		bot.traceSpot = bot.driveSpot;
+	}
+}
+
+// The trace map (the pathfinder's +0x5c: Infantry, set by
+// AI/AIPathfinding.ai's aiPathfinding.traceMap) is the one drive()'s room
+// rays run on: map 0 is the infantry mesh, map 1 the vehicle mesh.
+const ai::NavMesh* BotManager::traceMesh() const
+{
+	return m_settings.traceMap == 0 ? m_navMesh : m_settings.traceMap == 1 ? m_vehicleNavMesh : nullptr;
 }
 
 void BotManager::update(float seconds)
@@ -1979,6 +2059,11 @@ void BotManager::update(float seconds)
 		}
 		// The soldier's spot on the infantry map (the courier, 0x10055650):
 		// where its paths start (BotManager::steer).
+		if (!self.vehicle && !bot.follower.soldier()) {
+			// Out of its vehicle: the route goes, or back at the wheel for the
+			// same goal its old progress clocks would flag it stuck at once.
+			bot.follower.reset();
+		}
 		if (m_navMesh && !self.vehicle) {
 			ai::PathOptions options;
 			options.profile = m_settings.costProfile("Infantery");
@@ -2365,6 +2450,7 @@ void BotManager::update(float seconds)
 		m_world.setInput(self->id, input);
 	}
 	refreshFollowers();
+	searchFollowers();
 	// Thinking.
 	std::vector<std::pair<int, int>> planned, unplanned; // (age, player)
 	for (const GameWorld::PlayerInfo* self : executed) {
@@ -3466,6 +3552,9 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 	}
 	if (bot.arbitration.picked && running >= 0) {
 		newPlan(bot, self, lastPattern, planDone, bot.arbitration.choice[static_cast<size_t>(running)]);
+		if (!bot.follower.soldier() && (bot.pattern == "BBPIdle2d" || bot.pattern == "BBPIdle3d")) {
+			bot.follower.restartClocks(m_time); // these plans' making (0x1006b898, 0x1006b15c)
+		}
 	}
 	if (bot.pattern.rfind("BBPChange", 0) != 0) {
 		bot.endPlan(); // another behaviour's plan replaced it (0x100d4a90)
@@ -8297,33 +8386,26 @@ bool BotManager::explosiveClear(Bot& bot, const GameWorld::PlayerInfo& self, con
 // condition AIDLL 0x100d0e60, its test 0x100d0e90, ends the move when its object leaves the radius;
 // the 2 m are the rewrite's), plans again. After a failure (no path, or no
 // progress) the next request waits a second (a think's delay in the
-// original, which plans the move anew).
+// original, which plans the move anew). A stuck vehicle's request leaves
+// flag and clocks while its route stands (PathFollower::requestFrom).
 bool BotManager::follow(Bot& bot, const ai::NavMesh& mesh, const ai::MapSpot& start, const physics::Vec3& to, int goalId,
 	const ai::FollowerSettings& settings, const physics::Vec3& position)
 {
 	const bool other = bot.followId != goalId;
 	const bool moved = horizontal2(bot.followTo - to) > 4 && m_time - bot.followAt >= 1;
-	if (!settings.soldier && bot.follower.stuck() && !other && physics::lengthSquared(bot.followTo - to) < 1e-6f) {
-		// A vehicle's no-progress flag (+0xd8, 0x10092bc0) survives a request
-		// for the same goal while the route stands: more than one waypoint,
-		// or the current one on the unit's polygon (0x10095fc0's early
-		// return, 0x100960a6..0x100960fe). Another goal resets it (0x100923a0),
-		// a full replan clears it (0x10096155).
-		const auto& route = bot.follower.waypoints();
-		const size_t at = bot.follower.current();
-		const bool stands = route.size() > 1 || (at < route.size() && route[at].polygon == mesh.findPolygon(start.point));
-		if (stands) {
-			return false;
-		}
-	}
-	if (bot.follower.failed() && m_time - bot.followAt < 1 && !other) {
+	// Not a vehicle's stuck flag (0x10092bc0; the refresh clears it) nor its
+	// lost route (0x100d13a6): those ask again on every step.
+	const bool failed = bot.follower.failed() && (settings.soldier || (!bot.follower.stuck() && !bot.follower.lost()));
+	if (failed && m_time - bot.followAt < 1 && !other) {
 		return false;
 	}
 	if (other) {
 		bot.sidestep = ai::SidestepState(); // a new move object (+0x64 = -1, 0x100ce620)
 	}
 	if (other || moved || !bot.follower.planned() || bot.follower.failed()) {
-		bot.follower.reset();
+		if (settings.soldier) {
+			bot.follower.reset();
+		}
 		const ai::Vec3 own = toAi(position); // the string-pull's (0x10093610: the mover's vslot 0x2c)
 		bot.follower.requestFrom(mesh, start, toAi(to), settings, m_time, &own);
 		bot.followId = goalId;
@@ -8799,6 +8881,7 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 	};
 	if (radius > 0 && horizontal2(to - at) <= 0.25f * radius * radius) {
 		brake(); // within half the goal's radius (0x10068980)
+		bot.follower.restartClocks(m_time); // 0x100d112c
 		return false;
 	}
 	physics::Vec3 point = to;
@@ -8836,6 +8919,12 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 			brake();
 			return true;
 		}
+		if (m_settings.stuckRecovery() && !bot.follower.stuck() && m_time - bot.drivenAt > 3) {
+			// enhanced.botRecovery: a halt this long isn't refreshed, and the
+			// clocks it leaves behind would put the crew out as it drives on.
+			bot.follower.restartClocks(m_time);
+		}
+		bot.drivenAt = m_time;
 		const bool wedged = bot.wedgedSince >= 0 && m_time - bot.wedgedSeen <= 0.5f && m_time - bot.wedgedSince >= 20;
 		if (m_settings.stuckRecovery() && ((bot.follower.stuck() && bot.followId == goalId) || wedged)) {
 			bot.wedgedSince = -1;
@@ -8844,8 +8933,8 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 			// it the bot asks for the same route again (follow) and a driver
 			// wedged against the mesh's edge stays put; here it gets out (act)
 			// and goes on foot, and the bots riding with it too, or they would
-			// sit in it with no driver. (What retail does with the stuck flag
-			// after 0x10092bc0 is not established.)
+			// sit in it with no driver. Retail's driver lets go, the flag
+			// clears after 0.5 s (0x10092dc6) and it tries the same route on.
 			bot.stuckExit = self.vehicle;
 			for (const GameWorld::PlayerInfo& p : m_players) {
 				if (const auto other = m_bots.find(p.id); other != m_bots.end() && p.alive && p.vehicle == self.vehicle) {
@@ -8858,36 +8947,15 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 			return true;
 		}
 		if (bot.driveObject != vehicle->object) {
+			if (bot.driveObject) {
+				bot.follower.reset(); // another vehicle's route
+			}
 			bot.driveObject = vehicle->object;
 			bot.driveSpot = ai::MapSpot();
 			bot.traceSpot = ai::MapSpot();
 		}
-		// The trace map (the pathfinder's +0x5c: Infantry, set by
-		// AI/AIPathfinding.ai's aiPathfinding.traceMap) is the one the room
-		// rays below run on: map 0 is the infantry mesh, map 1 the vehicle
-		// mesh.
-		const ai::NavMesh* traceMesh = m_settings.traceMap == 0 ? m_navMesh
-			: m_settings.traceMap == 1                     ? m_vehicleNavMesh
-														   : nullptr;
-		// The courier (0x10055650) keeps the vehicle's records on both maps:
-		// first the trace map's, then, only when the vehicle was found on
-		// it, the other map's from the point at the trace mesh's height.
-		physics::Vec3 courierAt = at;
-		bool courierFound = true;
-		if (traceMesh && traceMesh != m_vehicleNavMesh) {
-			courierFound = ai::updateMapSpot(*traceMesh, bot.traceSpot, toAi(at), follower.options.heightTolerance,
-				&follower.options.profile);
-			if (courierFound) {
-				courierAt.y = bot.traceSpot.point.y;
-			}
-		}
-		if (courierFound) {
-			ai::updateMapSpot(*m_vehicleNavMesh, bot.driveSpot, toAi(courierAt), follower.options.heightTolerance,
-				&follower.options.profile);
-		}
-		if (traceMesh == m_vehicleNavMesh) {
-			bot.traceSpot = bot.driveSpot;
-		}
+		const ai::NavMesh* traceMesh = this->traceMesh();
+		updateDriveSpot(bot, at, follower.options);
 		if (!follow(bot, *m_vehicleNavMesh, bot.driveSpot, to, goalId, follower, at)) {
 			brake();
 			if (bot.follower.stuck()) {
@@ -8899,11 +8967,10 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 				bot.moveFailed = true;
 				return false;
 			}
-			// No path. (No progress for 20 s, 0x10092bc0, sets the follower's
-			// +0xd8; follow then asks for the same route at once. The scheduler
-			// 0x100c91c0 hands such a bot to the game, IAIGameEffector vt+0x24
-			// -> 0x0089e940 -> GameLogic slot 0x58, 0x008924f0, a no-op; how
-			// retail's vehicle move ends after it is not established.)
+			// No path. (The scheduler 0x100c91c0 hands such a bot to the game,
+			// IAIGameEffector vt+0x24 -> 0x0089e940 -> GameLogic slot 0x58,
+			// 0x008924f0, a no-op; how retail's vehicle move ends after it is
+			// not established.)
 			return true;
 		}
 		const ai::PathFollower::Steer steer = bot.follower.steer(*m_vehicleNavMesh, toAi(at), m_time, &bot.driveSpot);
@@ -9010,7 +9077,6 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 		const ai::FloatingTankOutput out = ai::floatingTankControl(settings, sense, toAi(way), toAi(acceleration));
 		input.throttle = out.throttle;
 		input.strafe = out.strafe; // PIYaw: sideways on the hover tank
-		bot.follower.progress(toAi(at), std::max(std::fabs(out.throttle), std::fabs(out.strafe)), m_time);
 		return true;
 	}
 	const int stateBefore = bot.drive.state;
@@ -9083,10 +9149,9 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 	input.throttle = out.throttle;
 	input.strafe = out.turn;
 	input.sprint = input.sprint || out.sprint;
-	bot.follower.progress(toAi(at), std::max(std::fabs(out.throttle), std::fabs(out.turn)), m_time);
 	if (m_settings.stuckRecovery()) {
-		// enhanced.botRecovery (not retail): the follower's test above
-		// restarts with every route request, and a squad member standing
+		// enhanced.botRecovery (not retail): the follower's test restarts
+		// with every request for another spot, and a squad member standing
 		// still is given its goal again every 9 s (0x100c0bb0 with
 		// 0x100bf670's 0.1 m), a new spot and a new request, so a driver
 		// wedged on a wall never reaches 20 s there. This watch, the same

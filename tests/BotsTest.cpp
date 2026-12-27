@@ -129,6 +129,18 @@ struct BotManagerTestAccess {
 		auto& b = bot(manager, self.id);
 		SoldierInput input;
 		manager.drive(b, self, b.goal, b.followId, 1.0f / 30, input);
+		b.lastInput = input;
+	}
+	// The frame's follower refresh and search pass, for these players.
+	static size_t refresh(BotManager& manager, const std::vector<GameWorld::PlayerInfo>& players) {
+		manager.m_players = players;
+		manager.m_playerIndex.clear();
+		for (size_t i = 0; i < players.size(); ++i) {
+			manager.m_playerIndex[players[i].id] = i;
+		}
+		manager.refreshFollowers();
+		manager.searchFollowers();
+		return manager.m_refreshCursor;
 	}
 };
 }
@@ -636,6 +648,7 @@ TEST(Bots_EnhancedWedgedDriverGetsOutAcrossRequests)
 			}
 			game::BotManagerTestAccess::time(bots, tick / 30.0f);
 			game::BotManagerTestAccess::drive(bots, self); // the hull never moves
+			game::BotManagerTestAccess::refresh(bots, {self});
 			CHECK(!bot.follower.stuck());
 			if (bot.stuckExit == vehicle) {
 				exitAt = tick / 30.0f;
@@ -644,6 +657,136 @@ TEST(Bots_EnhancedWedgedDriverGetsOutAcrossRequests)
 		std::fprintf(stderr, "  botRecovery %d: exit at %.1f s\n", on, exitAt);
 		CHECK(on ? exitAt >= 20 && exitAt < 21 : exitAt < 0);
 	}
+}
+
+// The refresh's round robin (0x100c6cc0): a bot that isn't due moves the
+// cursor but doesn't count, and a frame looks at each bot once at most.
+TEST(Bots_FollowerRefreshCountsOnlyTheRefreshed)
+{
+	Field field;
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	CHECK(game::BotManagerTestAccess::refresh(bots, {}) == 0); // no bots
+	const auto mesh = goalTestMesh({{-40, -10, 40, 10}});
+	std::vector<game::GameWorld::PlayerInfo> players(32);
+	for (int i = 0; i < 32; ++i) {
+		players[static_cast<size_t>(i)].id = 100 + i;
+		game::BotManagerTestAccess::bot(bots, 100 + i);
+	}
+	// None due: every bot looked at, the cursor back where it was.
+	CHECK(game::BotManagerTestAccess::refresh(bots, players) == 0);
+	ai::FollowerSettings driver;
+	driver.soldier = false; driver.options.vehicle = true;
+	const auto route = [&](int id) {
+		auto& follower = game::BotManagerTestAccess::bot(bots, id).follower;
+		follower.request(mesh, {-30, 0, 0}, {30, 0, 0}, driver, 0);
+		follower.steer(mesh, {-30, 0, 0}, 0);
+	};
+	const auto refreshed = [&] { // whose progress clock ran out: stuck at 21 s, input held
+		int n = 0;
+		for (int i = 0; i < 32; ++i) {
+			n += game::BotManagerTestAccess::bot(bots, 100 + i).follower.stuck();
+		}
+		return n;
+	};
+	const auto wind = [&](int id) { // one refresh from being flagged
+		auto& bot = game::BotManagerTestAccess::bot(bots, id);
+		bot.follower.reset();
+		route(id);
+		bot.follower.progress({0, 0, 1}, 1, 0);
+		bot.follower.steer(mesh, {0, 0, 1}, 21);
+		bot.lastInput.throttle = 1;
+		players[static_cast<size_t>(id - 100)].position = {0, 0, 1};
+	};
+	game::BotManagerTestAccess::time(bots, 21);
+	wind(117); // one of 32 under way: refreshed at the next frame, wherever the cursor is
+	CHECK(refreshed() == 0);
+	game::BotManagerTestAccess::refresh(bots, players);
+	CHECK(refreshed() == 1);
+	// All 32 under way: 32 / 16 + 1 a frame, each once.
+	for (int i = 0; i < 32; ++i) {
+		wind(100 + i);
+	}
+	for (int frame = 1; frame <= 10; ++frame) {
+		game::BotManagerTestAccess::refresh(bots, players);
+		CHECK(refreshed() == 3 * frame);
+	}
+	// Soldiers under way take turns too: of 16 vehicles and 16 soldiers, in
+	// turn, a vehicle or two a frame, and all 16 after 32 / 3 frames.
+	for (int i = 0; i < 32; ++i) {
+		wind(100 + i);
+		if (i % 2) {
+			auto& soldier = game::BotManagerTestAccess::bot(bots, 100 + i).follower;
+			soldier.reset();
+			soldier.request(mesh, {-30, 0, 0}, {30, 0, 0}, ai::FollowerSettings(), 21);
+			soldier.steer(mesh, {-30, 0, 0}, 21);
+			CHECK(soldier.refreshDue(21));
+		}
+	}
+	for (int frame = 1; frame <= 11; ++frame) {
+		const int before = refreshed();
+		game::BotManagerTestAccess::refresh(bots, players);
+		CHECK(refreshed() - before <= 2);
+	}
+	CHECK(refreshed() == 16);
+	// A player gone from the game doesn't count either.
+	for (int i = 0; i < 32; ++i) {
+		wind(100 + i);
+	}
+	game::BotManagerTestAccess::refresh(bots, {players[5]});
+	CHECK(refreshed() == 1);
+}
+
+// enhanced.botRecovery and the progress clocks that now outlive a request:
+// a driver flagged stuck gets out before the refresh clears the flag; one
+// that halted 25 s for its goal and drives on isn't put out for it; one
+// back at the wheel for the same goal starts with a new clock.
+TEST(Bots_EnhancedRecoverySeesStuckOnce)
+{
+	Field field;
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	const int id = field.soldier(2, true, -30, 0);
+	auto* car = field.templates.create("PlayerControlObject", "clock_test_car");
+	car->settings()["seatInformation"] = "clock_test_car 0/0/0 0/0/0";
+	const uint32_t vehicle = field.objects.create(car, {-30, 0, 0})->id();
+	game::GameWorld::PlayerInfo self;
+	CHECK(field.world->playerInfo(id, self));
+	self.vehicle = vehicle; self.driving = true; self.seat = 0; self.position = {-30, 0, 0};
+	game::GameWorld::VehicleInfo v {};
+	v.object = vehicle; v.position = self.position; v.working = true; v.forward = {1, 0, 0};
+	v.boxMin = {-1, -1, -2}; v.boxMax = {1, 1, 2};
+	game::BotManagerTestAccess::vehicles(bots, {v});
+	auto vehicles = goalTestMesh({{-40, -10, 0, 10}});
+	bots.setVehicleNavMesh(&vehicles);
+	bool enhanced = true, recovery = true;
+	bots.liveSettings().enhanced = &enhanced;
+	bots.liveSettings().botRecovery = &recovery;
+	auto& bot = game::BotManagerTestAccess::bot(bots, id);
+	bot.goal = {-5, 0, 0};
+	bot.followId = 1000;
+	float now = 0;
+	const auto drive = [&](float seconds) { // on every other frame, as the bots run
+		for (const float end = now + seconds; now < end && bot.stuckExit == 0;) {
+			now += 2 / 30.0f;
+			game::BotManagerTestAccess::time(bots, now);
+			bot.wedgedSince = -1; // the other watch aside
+			game::BotManagerTestAccess::drive(bots, self);
+			game::BotManagerTestAccess::refresh(bots, {self});
+		}
+	};
+	drive(1);
+	now += 25; // halted
+	drive(5);
+	CHECK(bot.stuckExit == 0 && !bot.follower.stuck());
+	const float from = now;
+	drive(30);
+	CHECK(bot.stuckExit == vehicle);
+	CHECK(now - from > 14 && now - from < 21);
+	bot.stuckExit = 0; // out and in again, for the same goal
+	bot.followId = 1000;
+	drive(5);
+	CHECK(bot.stuckExit == 0 && !bot.follower.stuck());
 }
 
 // A vehicle move whose follower failed the no-progress test (0x10092bc0):
