@@ -1747,7 +1747,7 @@ void updateSecondaryWeapon(hud::HudManager& hud, const host::HudWorld& world, co
 	in.nrOfMags = gun.nrOfMags;
 	in.rounds = second.rounds;
 	in.mags = second.mags >= 0 ? second.mags : 0;
-	in.magsKnown = second.gun || second.mags >= 0;
+	in.magsKnown = second.gun || second.mags >= 0 || gun.nrOfMags < 0;
 	if (const game::FireArm* arm = second.gun) {
 		if (const float left = arm->reloadShareLeft(); left > 0) {
 			in.reload = 1 - left; // 0x007c296f: 1 - the firearm's slot 0x9c
@@ -2130,7 +2130,7 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		} else {
 			in.rounds = held.rounds;
 			in.mags = held.mags >= 0 ? held.mags : 0;
-			in.magsKnown = held.mags >= 0; // (a followed player's: not sent)
+			in.magsKnown = held.mags >= 0 || gun.nrOfMags < 0; // (a followed player's: not sent)
 		}
 		// The range finder's ray and the distance counter's airburst range
 		// (0x007c1470), only for the weapons with them (read once per

@@ -14807,9 +14807,8 @@ void GameWorld::applyAbility(const Ability& ability, const physics::Vec3& at, in
 			continue;
 		}
 		if (Body* vehicle = findBody(object)) {
-			if (!hurt(object)) {
-				continue;
-			}
+			// Chosen by its ammo level (hurt); the dose doesn't ask it again
+			// but goes to every gun with room (0x004cf871).
 			const float percent = std::min(100.0f, amountFor(object));
 			bool refilled = false;
 			for (size_t seat = 0; seat < vehicle->guns.size(); ++seat) {

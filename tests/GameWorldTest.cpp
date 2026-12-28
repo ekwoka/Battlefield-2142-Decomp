@@ -7427,7 +7427,7 @@ TEST(GameWorld_KitAbilityInAVehicleResuppliesAmmoOnce)
 
 TEST(GameWorld_KitAbilityInAVehicleRearmsOtherSeats)
 {
-	for (int mode = 0; mode < 9; ++mode) {
+	for (int mode = 0; mode < 11; ++mode) {
 		Range range;
 		range.collisionTemplates.add("jeep_mesh", boxMesh(1));
 		range.templates.registerType(6, "Kit");
@@ -7463,6 +7463,12 @@ TEST(GameWorld_KitAbilityInAVehicleRearmsOtherSeats)
 			weapon->settings()["fire.roundsPerMinute"] = "1800";
 			weapon->settings()["ammo.magSize"] = "100";
 			weapon->settings()["ammo.nrOfMags"] = "1";
+		}
+		if (mode >= 9) {
+			// Magazines without end: the level leaves the cannon out
+			// (0x005c8060), so alone it has no one rearm it (9); while the
+			// rockets are short it takes its part of the dose (10).
+			range.templates.find("seat_cannon")->settings()["ammo.nrOfMags"] = "-1";
 		}
 		range.templates.find("seat_rockets")->settings()["fire.fireInput"] = "PIAltFire";
 		range.templates.find("seat_rockets")->settings()["ammo.magSize"] = "1";
@@ -7557,8 +7563,10 @@ TEST(GameWorld_KitAbilityInAVehicleRearmsOtherSeats)
 			// The rocket's spare first: the reload input also refills the single-magazine cannon.
 			game::SoldierInput alternate;
 			alternate.altFire = true;
-			input(driver, alternate);
-			input(driver, reload, 10);
+			if (mode != 9) {
+				input(driver, alternate);
+				input(driver, reload, 10);
+			}
 			input(driver, fire, 80);
 		}
 		board(gunner, other, 1);
@@ -7581,13 +7589,17 @@ TEST(GameWorld_KitAbilityInAVehicleRearmsOtherSeats)
 		const int rootRounds = range.world->gun(other, 0)->roundsInMag();
 		const int childRounds = range.world->gun(other, 1)->roundsInMag();
 		// Whole strength 2 x seat modifier 0.5: 1% of the 100-round magazine a tick, 30 in a second.
-		CHECK(rootRounds == (mode == 7 ? 100 : rearmed ? 50 : 20));
-		CHECK(childRounds == (rearmed ? 50 : 20));
+		if (mode == 10) {
+			CHECK(rootRounds > 20 && rootRounds < 50 && childRounds == rootRounds);
+		} else {
+			CHECK(rootRounds == (mode == 7 ? 100 : rearmed ? 50 : 20));
+			CHECK(childRounds == (rearmed ? 50 : 20));
+		}
 		CHECK(range.world->gun(mine, 0)->roundsInMag() == 20);
 		CHECK(rifleReserve() == 0); // no extra kit dose through the vehicle
-		if (mode != 7) {
+		if (mode != 7 && mode != 9) {
 			const game::FireArm* rockets = range.world->seatFireArm(other, 0, 1);
-			CHECK(rockets && rockets->magsLeft() == (rearmed ? 9 : 8));
+			CHECK(rockets && rockets->magsLeft() == (rearmed || mode == 10 ? 9 : 8));
 		}
 		const game::FireArm* unlimited = range.world->seatFireArm(other, 0, 2);
 		CHECK(unlimited && unlimited->roundsInMag() == -1 && unlimited->magsLeft() == -1);
