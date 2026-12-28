@@ -10039,8 +10039,10 @@ tick's strength × the cell (`0x005d7a40`):
   piece. A wreck mended over 0 works again (`0x00654120`). Every heal
   goes this way: tools, hubs, crates and pads, the seated kit
   (`GameWorld::repairable`);
-- **RTAmmo** (slot `0x10c` → `0x004cf7b0`): min(100, it) per cent of a
-  magazine for each weapon (`0x005f5110`, the fraction kept a second):
+- **RTAmmo** (slot `0x10c` → `0x004cf7b0`): min(100, it) per cent of the
+  whole load (`nrOfMags` magazines, or the magazine's rounds with 1 or −1)
+  for each weapon (`0x005f5110`, the fraction kept a second and given once
+  above 1):
   every firearm of the soldier's kit (the player's item containers, slot
   `0x64`, each one's items, slot `0x74`, through interface `0x94c0` slot
   `0x88`), the ones put away as well as the one in hand (the rewrite
@@ -10462,9 +10464,14 @@ them. The ammo comps' getters, vtable slots 55 and 56 of each of them
 `+0x38` / `+0x34`, unless −1, plus the largest `+8` / `+4` of the
 entries in the holder's player's ability block (slot `0x2a0`, the list
 `+0x18`) naming the weapon's template (`0x0065b980`, without case; the
-largest, not the sum). The comp's constructor (`0x005f4c70`) makes that
-many magazines of that size, and every reader of the two goes through
-the slots. So `as_handgun 3 0 0` (Ability_Extra_Sidearm_Clip) makes the
+largest, not the sum). The comp's constructor (`0x005f4c70`) has no
+holder yet and makes the template's number; its attachment to the player
+(`0x005c3170` → `0x005f4e00`) fills up to the slots' counts, and every
+reader of the two goes through the slots. `nrOfMags` counts the loaded
+magazine (the list's first entry), so a weapon starts with one spare
+fewer; with `ammo.reloadAmount` each entry gives one round, by the same
+count (3 of 6 rounds: 8 shots). A `reloadTime` of 0 reloads at once:
+nothing tests for it. So `as_handgun 3 0 0` (Ability_Extra_Sidearm_Clip) makes the
 sidearm's magazine 15 rounds, `unl_grenade_frag 0 1 1` (Ability_Extra_
 Grenade) gives a third grenade, the support's `as_smg 10 0 0` and `as_smg
 0 1 0` a larger and an extra SMG magazine, the assault's booster `AS_AR_

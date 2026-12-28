@@ -541,7 +541,8 @@ FireArmSettings FireArmSettings::fromTemplate(const world::ObjectTemplate& t)
 }
 
 FireArm::FireArm(FireArmSettings settings)
-	: m_settings(std::move(settings)), m_rounds(m_settings.magSize), m_mags(m_settings.nrOfMags)
+	: m_settings(std::move(settings)), m_rounds(m_settings.magSize),
+	  m_mags(m_settings.spareMagazines())
 {
 	m_mode = m_settings.fireRates.empty() ? kFireAutomatic : m_settings.fireRates.front();
 }
@@ -622,7 +623,7 @@ void FireArm::beginReload()
 		if (m_settings.nrOfMags >= 0) {
 			m_reloadRoundsLeft = std::min(m_reloadRoundsLeft, m_mags);
 		}
-		const float reloadTime = static_cast<int>(m_settings.reloadTime * 30) / 30.0f;
+		const float reloadTime = reloadStageTicks() / 30.0f;
 		const float firstExtra = static_cast<int>(m_settings.firstShotExtraTime * 30) / 30.0f;
 		const float lastExtra = static_cast<int>(m_settings.lastShotExtraTime * 30) / 30.0f;
 		m_reloadStageLeft = reloadTime + firstExtra;
@@ -630,14 +631,14 @@ void FireArm::beginReload()
 		m_reloadSoundEvent = 4;
 	} else {
 		m_reloadStageLeft = 0;
-		m_reloadLeft = m_settings.reloadTime;
+		m_reloadLeft = m_settings.reloadSeconds();
 		m_reloadSoundEvent = 3;
 	}
 }
 
 void FireArm::shareMagazine(const FireArm& from, bool mags)
 {
-	if (mags && m_settings.nrOfMags >= 0 && from.m_mags <= m_settings.nrOfMags) {
+	if (mags && m_settings.nrOfMags >= 0 && from.m_mags >= 0 && from.m_mags + 1 <= m_settings.nrOfMags) {
 		m_mags = from.m_mags; // slot 0xac (0x005c4900): refused above its limit
 	}
 	m_rounds = m_settings.magSize >= 0 ? std::min(from.m_rounds, m_settings.magSize) : from.m_rounds; // slot 0x50
@@ -658,7 +659,7 @@ bool FireArm::startReload()
 	if (m_settings.autoReload || m_readyIn > 0 || m_reloadLeft > 0 || m_launchIn >= 0 || (m_settings.thrown && m_reloadIn > 0)
 		|| m_busyUntilRelease || m_shiftIn > 0 || m_settings.magSize < 0
 		|| (m_rounds >= m_settings.magSize && !m_settings.allowReloadWithFullMag)
-		|| (m_mags <= 0 && m_settings.nrOfMags >= 0) || m_settings.reloadTime <= 0 || !batteryAllowsReload()) {
+		|| (m_mags <= 0 && m_settings.nrOfMags >= 0) || !batteryAllowsReload()) {
 		return false;
 	}
 	beginReload();
@@ -859,27 +860,12 @@ std::vector<ProjectileRenderState> projectileRenderStates(const world::ObjectTem
 	return out;
 }
 
-bool FireArm::addMagazine()
-{
-	if (m_settings.magSize < 0 || m_mags >= m_settings.nrOfMags) {
-		return false;
-	}
-	++m_mags;
-	if (m_rounds <= 0 && m_reloadLeft <= 0) {
-		m_rounds = m_settings.reloadAmount > 0 ? 1 : m_settings.magSize;
-		--m_mags;
-	}
-	return true;
-}
-
 bool FireArm::resupply(float percent, uint32_t now)
 {
 	const int size = m_settings.magSize;
 	const int mags = m_settings.nrOfMags;
-	const bool rounds = mags == 1 || mags == -1; // the load is the magazine's rounds
-	// slot 0x9c (0x005f4520): magSize -1 takes nothing; the magazine not full,
-	// or a spare missing (native counts spares, not the loaded magazine).
-	if (size < 0 || (rounds ? m_rounds >= size : m_mags >= mags)) {
+	const bool rounds = roundsAreLoad();
+	if (!canReplenish()) {
 		return false;
 	}
 	if (m_resupplyTick + 30 < now) {
@@ -893,7 +879,7 @@ bool FireArm::resupply(float percent, uint32_t now)
 		if (rounds) {
 			m_rounds = std::min(size, m_rounds + n);
 		} else {
-			m_mags = std::min(mags, m_mags + n);
+			m_mags = std::min(spareLimit(), m_mags + n);
 		}
 	}
 	if (delta > 0) {
@@ -1045,7 +1031,7 @@ bool FireArm::fire(float seconds, bool trigger, bool soft)
 		if (m_settings.reloadAmount > 0) {
 			if (m_reloadStageLeft > 0) {
 				m_reloadStageLeft -= seconds;
-				const int reloadTicks = static_cast<int>(m_settings.reloadTime * 30);
+				const int reloadTicks = reloadStageTicks();
 				const float swapRemaining = (reloadTicks - static_cast<int>(reloadTicks * std::clamp(m_settings.changeMagAt, 0.0f, 1.0f))) / 30.0f;
 				if (!m_reloadFilled && m_reloadStageLeft <= swapRemaining + 1e-4f
 					&& m_rounds < m_settings.magSize && (m_mags > 0 || m_settings.nrOfMags < 0)) {
@@ -1113,7 +1099,7 @@ bool FireArm::fire(float seconds, bool trigger, bool soft)
 		// reload (0x005c0f40). A magazine given to an empty gun (a resupply)
 		// is so taken in.
 		if (m_settings.autoReload && m_cooldown <= 0 && m_reloadIn <= 0 && m_launchIn < 0 && (m_mags > 0 || m_settings.nrOfMags < 0)
-			&& m_settings.reloadTime > 0 && batteryAllowsReload()) {
+			&& batteryAllowsReload()) {
 			beginReload();
 			return false;
 		}

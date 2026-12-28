@@ -1553,11 +1553,10 @@ std::vector<GameWorld::WeaponAmmo> BotManager::seatAmmo(const GameWorld::PlayerI
 	for (const auto& [index, name] : weapons) {
 		if (const FireArm* gun = m_world.seatFireArm(self.vehicle, self.seat, index)) {
 			const FireArmSettings& settings = gun->settings();
-			list.push_back({name, gun->roundsInMag() + gun->magsLeft() * std::max(settings.magSize, 0), settings.magSize,
-				settings.nrOfMags, gun->roundsInMag()});
+			list.push_back({name, gun->roundsInAll(), settings.magSize, settings.nrOfMags, gun->roundsInMag(), gun->magsLeft()});
 		} else if (const world::ObjectTemplate* t = m_world.templates().find(name)) {
 			const FireArmSettings settings = FireArmSettings::fromTemplate(*t);
-			list.push_back({name, settings.magSize * (settings.nrOfMags + 1), settings.magSize, settings.nrOfMags, settings.magSize});
+			list.push_back({name, settings.roundsInAll(), settings.magSize, settings.nrOfMags, settings.magSize, settings.spareMagazines()});
 		}
 	}
 	return list;
@@ -5029,8 +5028,7 @@ void BotManager::pickWeapon(Bot& bot, const GameWorld::PlayerInfo& self, const s
 		o.firesThroughTransparent = w.firesThroughTransparent;
 		o.emp = w.emp;
 		if (const GameWorld::WeaponAmmo* a = ammoOf(ammo, name); a && a->magSize >= 0) {
-			// nrOfMags -1: the ammo component's one magazine (0x005f4c70).
-			o.rounds = a->magazines < 0 ? a->inMag : a->rounds;
+			o.rounds = a->rounds;
 			o.inMag = a->inMag;
 		}
 		o.reloadTime = std::max(settingNumber(t, "ammo.reloadTime", 2), settingNumber(t, "ammo.minimumTimeUntilReload", 0));

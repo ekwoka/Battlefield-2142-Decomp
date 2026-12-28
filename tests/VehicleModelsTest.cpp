@@ -6443,7 +6443,7 @@ TEST(Vehicles_HelipadRearmsAParkedGunshipByItsWholeLoad)
 			}
 			g.run(8); // the weapon's draw
 			// A magazine tapped out and reloaded, away from any pad.
-			for (int i = 0; i < 40 && gun->magsLeft() == 6; ++i) {
+			for (int i = 0; i < 40 && gun->magsLeft() == 5; ++i) {
 				game::SoldierInput tap;
 				tap.fire = true;
 				g.world->setPlayerInput(tap);
@@ -6453,7 +6453,7 @@ TEST(Vehicles_HelipadRearmsAParkedGunshipByItsWholeLoad)
 			}
 			g.run(2);
 			const int spent = gun->magsLeft();
-			CHECK(spent == 5);
+			CHECK(spent == 4); // of the 6, one loaded
 			const world::Vec3 at = g.objects.find(v)->position();
 			g.objects.create(g.templates.find("helipad_m"), {at.x, 0, at.z});
 			int ticks = 0;
@@ -6466,7 +6466,7 @@ TEST(Vehicles_HelipadRearmsAParkedGunshipByItsWholeLoad)
 			game::GameWorld::AbilityBarInfo bar;
 			CHECK(g.world->abilityBar(me, bar) && !bar.ammoFlag && bar.sinceAmmo >= 0 && bar.sinceAmmo < 6);
 			g.run(2);
-			CHECK(gun->magsLeft() == 6);
+			CHECK(gun->magsLeft() == 5);
 			++tested;
 		}
 	}
@@ -11259,7 +11259,7 @@ TEST(Vehicles_GunshipRearmedOnAPadReloadsWithItsSound)
 				}
 				g.world->setPlayerInput({});
 				std::fprintf(stderr, "    shots %d\n", shots);
-				CHECK(shots >= 60); // the 6 spare magazines and the loaded one
+				CHECK(shots == 60); // the 6 magazines, the loaded one with them
 				// Without a pad nothing reloads an empty gun with no magazine left.
 				g.run(3);
 				int reloads = 0;

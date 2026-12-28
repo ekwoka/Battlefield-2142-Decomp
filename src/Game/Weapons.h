@@ -5,7 +5,8 @@
 // input is held (SingleFireComp, defaults in 0x005f2ad0: 600 rounds per
 // minute), from a magazine of magSize rounds; an empty magazine is replaced
 // after reloadTime seconds while magazines last (DefaultAmmoComp, defaults
-// in 0x005f4340: 30 rounds, 5 magazines, 2 s; nrOfMags -1 never runs out). Projectiles leave at the
+// in 0x005f4340: 30 rounds, 5 magazines, 2 s; nrOfMags counts the loaded
+// magazine, -1 never runs out). Projectiles leave at the
 // firearm's velocity and fly with point physics (node type 1: no damping,
 // gravity times gravityModifier) until they hit something or their time to
 // live runs out. Their damage falls off linearly from
@@ -590,6 +591,12 @@ struct FireArmSettings {
 
 	static FireArmSettings fromTemplate(const world::ObjectTemplate& firearm);
 	int ticksBetweenShots() const { return roundsPerMinute > 0 ? 1800 / roundsPerMinute : 1; }
+	// What a reload takes: one of reloadTime 0 is through at the next tick.
+	float reloadSeconds() const { return std::max(reloadTime, 1 / 30.0f); }
+	// A full weapon's spare magazines and rounds in all, as FireArm's
+	// magsLeft and roundsInAll: one of nrOfMags is loaded (0x005f4c70).
+	int spareMagazines() const { return nrOfMags < 0 ? -1 : std::max(0, nrOfMags - 1); }
+	int roundsInAll() const { return magSize + std::max(spareMagazines(), 0) * std::max(magSize, 0); }
 };
 
 // The fire modes (the fire component's +0x28, FireArm::fireMode).
@@ -613,7 +620,16 @@ public:
 			| (m_animationFireHeld ? 1u : 0u)
 			| (m_settings.reloadAmount > 0 && m_reloadStageLeft > 0 ? 2u : 0u);
 	}
+	// The spare magazines (with reloadAmount, the spare rounds), without the
+	// loaded one; -1 without end.
 	int magsLeft() const { return m_mags; }
+	// The magazines with the loaded one, as the HUD (slot 0xb0) and the
+	// player's own state (0x00595e50) have them; -1 without end.
+	int magazines() const { return m_settings.nrOfMags < 0 ? -1 : m_mags + 1; }
+	// The rounds in all magazines, as the HUD's total (0x007c247e: slot 0xb0
+	// less 1, times slot 0xb8, a spare round of reloadAmount too); -1 without
+	// a magazine, the loaded one's with magazines without end (0x005f4c70).
+	int roundsInAll() const { return m_rounds + std::max(m_mags, 0) * std::max(m_settings.magSize, 0); }
 	bool reloading() const { return m_reloadLeft > 0; }
 	// A thrown round on its way out (ThrownFireComp states 2 and 3).
 	bool throwing() const { return m_settings.thrown && m_launchIn >= 0; }
@@ -639,15 +655,20 @@ public:
 	void enable(bool soldier);
 	bool readying() const { return m_readyIn > 0; }
 	// A placed round picked up again (the firearm's slot 0x84(1, ...), from
-	// 0x004bce30): one round back, into the magazine if there is room,
-	// else a magazine's worth on the spares.
+	// 0x004bce30; the ammo's slot 0xac, 0x005f50d0): nothing when full
+	// (canReplenish), else a round into the magazine with nrOfMags 1 or
+	// -1, a spare magazine with more.
 	void giveRoundBack()
 	{
-		if (m_settings.magSize >= 0 && m_rounds < m_settings.magSize) {
-			++m_rounds;
-		} else if (m_settings.nrOfMags >= 0) {
-			++m_mags;
+		if (canReplenish()) {
+			++(roundsAreLoad() ? m_rounds : m_mags);
 		}
+	}
+	// The ammo's slot 0x9c (0x005f4520): room for a refill. Never with
+	// magSize -1 or nrOfMags 0.
+	bool canReplenish() const
+	{
+		return m_settings.magSize >= 0 && (roundsAreLoad() ? m_rounds < m_settings.magSize : m_mags < spareLimit());
 	}
 	// toggleWhenNoAmmo's test (0x005f39c0): false with an empty magazine
 	// that can't be reloaded.
@@ -684,11 +705,8 @@ public:
 		return 0;
 	}
 	float heat() const { return std::min(m_heat, 1.0f); } // 0..1
-	// Resupply (ammo hubs): adds magazines up to the kit's number; false
-	// when full.
-	bool addMagazine();
-	// A SupplyObject's refill (the ammo's slot 0xa8, 0x005f5110): `percent`
-	// of the whole load at engine tick `now`. With nrOfMags 1 or -1 the load
+	// A refill by a SupplyObject or a soldier's hub (the ammo's slot 0xa8,
+	// 0x005f5110): `percent` of the whole load at engine tick `now`. With nrOfMags 1 or -1 the load
 	// is magSize rounds topped into the magazine (0x005f4ef0's first path),
 	// else nrOfMags magazines added as spares (no instant fill: autoReload
 	// takes one in). The fraction is kept on the weapon and dropped after 30
@@ -763,6 +781,13 @@ public:
 private:
 	bool fire(float seconds, bool trigger, bool soft = false); // tick's rounds
 	bool launch();
+	// nrOfMags 1 or -1: a refill tops up the magazine's rounds (0x005f4ef0).
+	bool roundsAreLoad() const { return m_settings.nrOfMags == 1 || m_settings.nrOfMags == -1; }
+	// The most spares: nrOfMags with the loaded magazine, an empty one not
+	// counted (0x005f4ef0).
+	int spareLimit() const { return std::max(0, m_settings.nrOfMags - (m_rounds == 0 ? 0 : 1)); }
+	// reloadAmount's ticks a round; a reloadTime of 0 still takes its turn.
+	int reloadStageTicks() const { return std::max(1, static_cast<int>(m_settings.reloadTime * 30)); }
 	FireArmSettings m_settings;
 	int m_rounds;
 	int m_mags;

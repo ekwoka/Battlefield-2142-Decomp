@@ -118,7 +118,7 @@ HudWorld::Weapon LocalHudWorld::heldWeapon() const
 	}
 	if (w.gun) {
 		w.rounds = w.gun->roundsInMag();
-		w.mags = w.gun->magsLeft() + 1;
+		w.mags = w.gun->magazines();
 	}
 	return w;
 }
@@ -140,7 +140,7 @@ HudWorld::Weapon LocalHudWorld::seatGroupWeapon(int group) const
 	w.gun = m_round.seatFireArm(me.vehicle, me.seat, index);
 	if (w.gun) {
 		w.rounds = w.gun->roundsInMag();
-		w.mags = w.gun->magsLeft() + 1;
+		w.mags = w.gun->magazines();
 	}
 	return w;
 }

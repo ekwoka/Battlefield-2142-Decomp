@@ -2118,7 +2118,7 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		in.nrOfMags = gun.nrOfMags;
 		if (heldGun) {
 			in.rounds = heldGun->roundsInMag();
-			in.mags = heldGun->magsLeft() + 1;
+			in.mags = heldGun->magazines();
 			if (const float left = heldGun->reloadShareLeft(); left > 0) {
 				in.reload = 1 - left; // 0x007c296f: 1 - the firearm's slot 0x9c
 			}

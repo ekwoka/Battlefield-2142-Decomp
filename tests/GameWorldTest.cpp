@@ -1683,7 +1683,7 @@ TEST(GameWorld_GadgetsHealAndResupply)
 	// unl_hub_medic: thrown out (slot 4), it heals the team round it, 3 per
 	// cent of their maximum a second within 4 m (0x005d8ac0 -> 0x00655a00);
 	// a second one replaces the first. An ammo hub hands out magazines,
-	// strength per cent of one a second (0x005f5110).
+	// strength per cent of the whole load a second (0x005f5110).
 	Range range;
 	range.templates.registerType(6, "Kit");
 	for (const char* name : {"unl_hub_medic", "unl_hub_ammo"}) {
@@ -1746,7 +1746,7 @@ TEST(GameWorld_GadgetsHealAndResupply)
 	CHECK(range.world->supplyObjects().size() == 1);
 
 	// Ammo: empty a magazine (into the air) and reload, then throw an ammo
-	// hub (20 strength: a fifth of a magazine a second) to get it back.
+	// hub (20 strength: a fifth of the five magazines a second) to get it back.
 	press(rifle);
 	const int magsBefore = range.world->playerWeapon()->magsLeft();
 	game::SoldierInput spray;
@@ -1770,11 +1770,11 @@ TEST(GameWorld_GadgetsHealAndResupply)
 	press(fire);
 	CHECK(range.world->supplyObjects().size() == 2); // the medic hub stays
 	press(rifle);
-	for (int i = 0; i < 30 * 4; ++i) {
+	for (int i = 0; i < 10; ++i) {
 		range.world->tick(1 / 30.0f);
 	}
-	CHECK(range.world->playerWeapon()->magsLeft() == magsBefore - 1); // 0.8 of it after 4 s
-	for (int i = 0; i < 30 * 2; ++i) {
+	CHECK(range.world->playerWeapon()->magsLeft() == magsBefore - 1); // not whole yet
+	for (int i = 0; i < 30; ++i) {
 		range.world->tick(1 / 30.0f);
 	}
 	CHECK(range.world->playerWeapon()->magsLeft() == magsBefore);
@@ -2082,8 +2082,10 @@ TEST(GameWorld_RearmedSoldierIsStampedAsReceiving)
 	press(take);
 	menu::AbilityBar bar;
 	CHECK(range.world->abilityBar(me, info) && info.active);
+	// 0x00588ba0: four of the rifle's five magazines, all of the hub's.
+	CHECK(info.targets.size() == 1 && std::fabs(info.targets[0] - 13 / 15.0f) < 1e-4f);
 	CHECK(bar.update(info, false).show && bar.out().bar < 1);
-	for (int i = 0; i < 45; ++i) {
+	for (int i = 0; i < 6; ++i) {
 		range.world->tick(1 / 30.0f);
 	}
 	CHECK(range.world->abilityBar(me, info) && !info.ammoFlag && info.sinceAmmo >= 0 && info.sinceAmmo < 15);
@@ -2306,6 +2308,7 @@ TEST(GameWorld_PlacedRoundsArePickedUp)
 	world::ObjectTemplate* c4 = nullptr;
 	giveGadget(range, "Unl_c4", c4);
 	range.templates.find("Unl_c4")->settings()["pickupEnabled"] = "1";
+	range.templates.find("Unl_c4")->settings()["ammo.nrOfMags"] = "1"; // its rounds come back one by one
 	CHECK(range.world->spawnPlayer(2) != nullptr);
 	throwGadget(range);
 	CHECK(range.world->projectilesInFlight() == 1);
@@ -2429,7 +2432,7 @@ TEST(GameWorld_EmptiedC4ComesBackAsDetonator)
 	world::ObjectTemplate* c4 = range.templates.find("unl_c4");
 	c4->components().push_back("ExplosivesFireComp");
 	c4->settings()["ammo.magSize"] = "1";
-	c4->settings()["ammo.nrOfMags"] = "0";
+	c4->settings()["ammo.nrOfMags"] = "1";
 	c4->settings()["ammo.toggleWhenNoAmmo"] = "1";
 	CHECK(range.world->spawnPlayer(2) != nullptr);
 	const auto held = [&range] {
@@ -2482,7 +2485,7 @@ TEST(GameWorld_HeldC4HasNoPhysicsBodyAndDetonatorScoped)
 	c4->settings()["hasCollisionPhysics"] = "1";
 	c4->settings()["physicsType"] = "Mesh";
 	c4->settings()["ammo.magSize"] = "1";
-	c4->settings()["ammo.nrOfMags"] = "0";
+	c4->settings()["ammo.nrOfMags"] = "1";
 	c4->settings()["ammo.toggleWhenNoAmmo"] = "1";
 	c4->settings()["fire.detonatorObject"] = det->name();
 	c4->children().push_back({det->name(), {}, {}});
@@ -3172,7 +3175,7 @@ TEST(GameWorld_IncrementalReloadEmitsEverySoundPhase)
 	auto* rifle = range.templates.find("eu_ar_rifle");
 	rifle->settings()["itemIndex"] = "3";
 	rifle->settings()["ammo.magSize"] = "3";
-	rifle->settings()["ammo.nrOfMags"] = "3";
+	rifle->settings()["ammo.nrOfMags"] = "4"; // three rounds to load
 	rifle->settings()["ammo.reloadAmount"] = "1";
 	rifle->settings()["ammo.reloadTime"] = "0.2";
 	rifle->settings()["ammo.lastShotExtraTime"] = "0.1";
@@ -3236,7 +3239,7 @@ TEST(GameWorld_AutoReload)
 			range.world->tick(1 / 30.0f);
 		}
 		CHECK(range.world->playerWeapon()->roundsInMag() == (autoReload ? 3 : 0));
-		CHECK(range.world->playerWeapon()->magsLeft() == (autoReload ? 3 : 4));
+		CHECK(range.world->playerWeapon()->magsLeft() == (autoReload ? 2 : 3));
 	}
 	// The guided launcher: one round, busy until the trigger is let go.
 	Range range;
@@ -3374,7 +3377,7 @@ TEST(GameWorld_AmmoRefillsPutAwayWeapons)
 	for (int i = 0; i < 60; ++i) {
 		range.world->setPlayerInput(spray);
 		range.world->tick(1 / 30.0f);
-		if (range.world->playerWeapon()->magsLeft() < 4 && range.world->playerWeapon()->roundsInMag() == 5) {
+		if (range.world->playerWeapon()->magsLeft() < 3 && range.world->playerWeapon()->roundsInMag() == 5) {
 			break;
 		}
 	}
@@ -3382,7 +3385,7 @@ TEST(GameWorld_AmmoRefillsPutAwayWeapons)
 		range.world->setPlayerInput({});
 		range.world->tick(1 / 30.0f);
 	}
-	CHECK(range.world->playerWeapon()->magsLeft() == 3);
+	CHECK(range.world->playerWeapon()->magsLeft() == 2);
 	game::SoldierInput take;
 	take.selectItem = 4;
 	press(take);
@@ -3397,7 +3400,161 @@ TEST(GameWorld_AmmoRefillsPutAwayWeapons)
 	}
 	take.selectItem = 3;
 	press(take);
-	CHECK(range.world->playerWeapon()->magsLeft() == 4);
+	CHECK(range.world->playerWeapon()->magsLeft() == 3);
+}
+
+// A weapon's ammunition is the same before its first draw and after it, by
+// nrOfMags (the loaded magazine counted) and with the unlocks' extra
+// magazines.
+TEST(GameWorld_AmmunitionBeforeTheFirstDraw)
+{
+	struct Case {
+		int magSize, nrOfMags, extra, rounds, magsLeft;
+	};
+	for (const Case& c : {Case {5, 0, 0, 5, 0}, Case {5, 1, 0, 5, 0}, Case {5, 2, 0, 10, 1}, Case {5, -1, 0, 5, -1},
+			 Case {-1, -1, 0, -1, -1}, Case {1, 1, 1, 2, 1}, Case {1, 0, 1, 1, 0}, Case {5, -1, 1, 5, -1}}) {
+		Range range;
+		range.templates.registerType(6, "Kit");
+		range.templates.registerType(7, "ItemContainer");
+		range.templates.find("eu_ar_rifle")->settings()["itemIndex"] = "3";
+		world::ObjectTemplate* sensor = range.templates.find("as_ar_rifle");
+		sensor->settings()["itemIndex"] = "2";
+		sensor->settings()["ammo.magSize"] = std::to_string(c.magSize);
+		sensor->settings()["ammo.nrOfMags"] = std::to_string(c.nrOfMags);
+		world::ObjectTemplate* unlock = range.templates.create("ItemContainer", "UnlockSensor");
+		unlock->settings()["ability.addExtraAmmoItem.list"] = "as_ar_rifle 0 " + std::to_string(c.extra) + " 0;";
+		world::ObjectTemplate* kit = range.templates.create("Kit", "EU_Assault");
+		for (const char* item : {"eu_ar_rifle", "as_ar_rifle", "UnlockSensor"}) {
+			kit->children().push_back({item, {}, {}});
+		}
+		const int player = range.world->addPlayer("Scout", 2, true);
+		range.world->setKit(player, "EU_Assault", "us_light_soldier");
+		range.world->setUnlocks(player, {"UnlockSensor"});
+		CHECK(range.world->spawnSoldier(player));
+		const auto check = [&](bool drawn) {
+			bool found = false;
+			for (const game::GameWorld::WeaponAmmo& ammo : range.world->weaponAmmo(player)) {
+				if (ammo.weapon == "as_ar_rifle") {
+					found = true;
+					CHECK(ammo.inHand == drawn && ammo.rounds == c.rounds && ammo.magsLeft == c.magsLeft);
+					CHECK(ammo.inMag == c.magSize && ammo.magazines == (c.nrOfMags < 0 ? -1 : c.nrOfMags + c.extra));
+				}
+			}
+			CHECK(found);
+		};
+		check(false);
+		game::SoldierInput draw;
+		draw.selectItem = 2;
+		range.world->setInput(player, draw);
+		range.world->tick(1 / 30.0f);
+		range.world->setInput(player, {});
+		range.world->tick(1 / 30.0f);
+		check(true);
+	}
+}
+
+// ammo.magLinkWeapon reaches the sibling before it was ever drawn: it isn't
+// full when it is.
+TEST(GameWorld_LinkedMagazineBeforeTheFirstDraw)
+{
+	Range range;
+	range.templates.registerType(6, "Kit");
+	const std::pair<const char*, const char*> items[] = {{"eu_ar_rifle", "3"}, {"as_ar_rifle", "2"}};
+	world::ObjectTemplate* kit = range.templates.create("Kit", "EU_Assault");
+	for (const auto& [name, slot] : items) {
+		world::ObjectTemplate* gun = range.templates.find(name);
+		gun->settings()["itemIndex"] = slot;
+		gun->settings()["ammo.magSize"] = "3";
+		gun->settings()["ammo.nrOfMags"] = "4";
+		gun->settings()["ammo.reloadTime"] = "0.2";
+		kit->children().push_back({name, {}, {}});
+	}
+	range.templates.find("eu_ar_rifle")->settings()["ammo.magLinkWeapon"] = "as_ar_rifle";
+	CHECK(range.world->spawnPlayer(2) != nullptr);
+	const auto sibling = [&] {
+		for (const game::GameWorld::WeaponAmmo& ammo : range.world->weaponAmmo(range.world->localPlayer())) {
+			if (ammo.weapon == "as_ar_rifle") {
+				return std::make_pair(ammo.inMag, ammo.magsLeft);
+			}
+		}
+		return std::make_pair(-9, -9);
+	};
+	CHECK(sibling() == std::make_pair(3, 3));
+	game::SoldierInput input;
+	input.fire = true;
+	input.aimPitch = 45;
+	for (int i = 0; i < 60 && range.world->playerWeapon()->roundsInMag() == 3; ++i) {
+		range.world->setPlayerInput(input);
+		range.world->tick(1 / 30.0f);
+	}
+	CHECK(sibling() == std::make_pair(2, 3));
+	input = {};
+	input.reload = true;
+	range.world->setPlayerInput(input);
+	for (int i = 0; i < 15; ++i) {
+		range.world->tick(1 / 30.0f);
+		range.world->setPlayerInput({});
+	}
+	CHECK(range.world->playerWeapon()->magsLeft() == 2 && sibling() == std::make_pair(3, 2));
+	input = {};
+	input.selectItem = 2;
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	CHECK(range.world->playerWeapon()->roundsInMag() == 3 && range.world->playerWeapon()->magsLeft() == 2);
+}
+
+// The Remaster's motion sensor (1 x 1, reloadTime 0, autoReload): one, none
+// left after it, and an ammo hub gives back that one and no more.
+TEST(GameWorld_SingleRoundWithoutReloadTimeIsRefilledOnce)
+{
+	Range range;
+	range.templates.registerType(6, "Kit");
+	world::ObjectTemplate* hub = range.templates.create("GenericFireArm", "unl_hub_ammo");
+	hub->settings()["itemIndex"] = "4";
+	hub->settings()["ammo.replenishingType"] = "RTAmmo";
+	hub->settings()["ammo.abilityRadius"] = "4";
+	hub->settings()["ammo.abilityStrength"] = "50";
+	hub->settings()["ammo.magSize"] = "1";
+	world::ObjectTemplate* sensor = range.templates.find("eu_ar_rifle");
+	sensor->settings()["itemIndex"] = "3";
+	sensor->settings()["ammo.magSize"] = "1";
+	sensor->settings()["ammo.nrOfMags"] = "1";
+	sensor->settings()["ammo.reloadTime"] = "0";
+	sensor->settings()["ammo.autoReload"] = "1";
+	world::ObjectTemplate* kit = range.templates.create("Kit", "EU_Assault");
+	kit->children().push_back({"eu_ar_rifle", {}, {}});
+	kit->children().push_back({"unl_hub_ammo", {}, {}});
+	CHECK(range.world->spawnPlayer(2) != nullptr);
+	const auto select = [&](int slot, int ticks) {
+		game::SoldierInput input;
+		input.selectItem = slot;
+		range.world->setPlayerInput(input);
+		range.world->tick(1 / 30.0f);
+		range.world->setPlayerInput({});
+		for (int i = 0; i < ticks; ++i) {
+			range.world->tick(1 / 30.0f);
+		}
+	};
+	const auto throws = [&] {
+		int shots = 0;
+		for (int i = 0; i < 90; ++i) {
+			game::SoldierInput input;
+			input.aimPitch = 45;
+			input.fire = i % 4 < 2;
+			const int before = range.world->playerWeapon()->roundsInAll();
+			range.world->setPlayerInput(input);
+			range.world->tick(1 / 30.0f);
+			shots += range.world->playerWeapon()->roundsInAll() < before ? 1 : 0;
+		}
+		range.world->setPlayerInput({});
+		return shots;
+	};
+	select(3, 30);
+	CHECK(throws() == 1 && range.world->playerWeapon()->roundsInAll() == 0);
+	select(4, 150); // the hub in hand: far more than one load
+	select(3, 30);
+	CHECK(range.world->playerWeapon()->roundsInAll() == 1 && range.world->playerWeapon()->magsLeft() == 0);
+	CHECK(throws() == 1 && range.world->playerWeapon()->roundsInAll() == 0);
 }
 
 TEST(GameWorld_PortableShield)
@@ -5775,6 +5932,10 @@ TEST(GameWorld_UnlockAbilityLists)
 		mags(armoured), magSize(plain), magSize(armoured));
 	CHECK(mags(plain) >= 0 && mags(armoured) == mags(plain) + 3);
 	CHECK(magSize(plain) > 0 && magSize(armoured) == magSize(plain) + 2);
+	for (const int player : {plain, armoured}) {
+		const auto ammo = range.world->weaponAmmo(player);
+		CHECK(!ammo.empty() && ammo.front().magsLeft == mags(player) - 1 && ammo.front().rounds == mags(player) * magSize(player));
+	}
 	// Owned but not chosen: the kit build's last pass (0x00570ab0) applies
 	// every owned container's Ability all the same.
 	const int owner = range.world->addPlayer("Owner", 2, true);
@@ -7196,7 +7357,7 @@ TEST(GameWorld_KitAbilityInAVehicleResuppliesAmmoOnce)
 	world::ObjectTemplate* kit = range.templates.create("Kit", "EU_Assault");
 	kit->children().push_back({"eu_ar_rifle", {}, {}});
 	kit->settings()["abilityInVehicleRadius"] = "7";
-	kit->settings()["abilityInVehicleStrength"] = "2";
+	kit->settings()["abilityInVehicleStrength"] = "0.2"; // of the ten magazines: 2 per cent of one
 	kit->settings()["ability.hasAmmoAbility"] = "1";
 	const uint32_t car = range.objects.create(jeep, {0, 1, 3})->id();
 	range.world->startRound();
@@ -7226,7 +7387,7 @@ TEST(GameWorld_KitAbilityInAVehicleResuppliesAmmoOnce)
 		}
 		return -1;
 	};
-	CHECK(reserve() == 9);
+	CHECK(reserve() == 8);
 
 	game::GameWorld::PlayerInfo info;
 	const auto takeSeat = [&](int id) {
@@ -7255,13 +7416,13 @@ TEST(GameWorld_KitAbilityInAVehicleResuppliesAmmoOnce)
 	for (int i = 0; i < 30; ++i) {
 		range.world->tick(1 / 30.0f);
 	}
-	CHECK(reserve() == 9); // one 60% pass must not replenish a whole magazine
-	// 2 per cent a tick, one dose (0x004bd5f0's first call only checks):
+	CHECK(reserve() == 8); // one 60% pass must not replenish a whole magazine
+	// 2 per cent of a magazine a tick, one dose (0x004bd5f0's first call only checks):
 	// the magazine is whole after 50 ticks, not 25.
 	for (int i = 0; i < 25; ++i) {
 		range.world->tick(1 / 30.0f);
 	}
-	CHECK(reserve() == 10);
+	CHECK(reserve() == 9);
 }
 
 TEST(GameWorld_KitAbilityInAVehicleRearmsOtherSeats)
@@ -7314,7 +7475,7 @@ TEST(GameWorld_KitAbilityInAVehicleRearmsOtherSeats)
 		world::ObjectTemplate* rifle = range.templates.find("eu_ar_rifle");
 		rifle->settings()["itemIndex"] = "3";
 		rifle->settings()["ammo.magSize"] = "1";
-		rifle->settings()["ammo.nrOfMags"] = "10";
+		rifle->settings()["ammo.nrOfMags"] = "2"; // a driver's own dose: 0.6 of a magazine in the second below
 		rifle->settings()["ammo.reloadTime"] = "0.1";
 		world::ObjectTemplate* kit = range.templates.create("Kit", "EU_Assault");
 		kit->children().push_back({"eu_ar_rifle", {}, {}});
@@ -7386,7 +7547,7 @@ TEST(GameWorld_KitAbilityInAVehicleRearmsOtherSeats)
 			}
 			return -1;
 		};
-		CHECK(rifleReserve() == 9);
+		CHECK(rifleReserve() == 0);
 		board(giver, mine, 0);
 		input(giver, fire, 80);
 		CHECK(range.world->gun(mine, 0) && range.world->gun(mine, 0)->roundsInMag() == 20);
@@ -7409,7 +7570,7 @@ TEST(GameWorld_KitAbilityInAVehicleRearmsOtherSeats)
 		}
 		if (mode == 2) range.objects.find(other)->setTeam(0);
 		if (mode == 3) range.objects.find(other)->setTeam(1);
-		CHECK(rifleReserve() == 9);
+		CHECK(rifleReserve() == 0);
 		board(giver, mine, 0);
 		kit->settings()["ability.hasAmmoAbility"] = "1";
 		const bool rearmed = mode <= 2 || mode == 8;
@@ -7423,10 +7584,10 @@ TEST(GameWorld_KitAbilityInAVehicleRearmsOtherSeats)
 		CHECK(rootRounds == (mode == 7 ? 100 : rearmed ? 50 : 20));
 		CHECK(childRounds == (rearmed ? 50 : 20));
 		CHECK(range.world->gun(mine, 0)->roundsInMag() == 20);
-		CHECK(rifleReserve() == 9); // no extra kit dose through the vehicle
+		CHECK(rifleReserve() == 0); // no extra kit dose through the vehicle
 		if (mode != 7) {
 			const game::FireArm* rockets = range.world->seatFireArm(other, 0, 1);
-			CHECK(rockets && rockets->magsLeft() == (rearmed ? 10 : 9));
+			CHECK(rockets && rockets->magsLeft() == (rearmed ? 9 : 8));
 		}
 		const game::FireArm* unlimited = range.world->seatFireArm(other, 0, 2);
 		CHECK(unlimited && unlimited->roundsInMag() == -1 && unlimited->magsLeft() == -1);
@@ -9427,7 +9588,7 @@ TEST(GameWorld_ToggleWhenNoAmmoFallsBackToThePrimary)
 		charge->settings()["itemIndex"] = index;
 		charge->settings()["projectileTemplate"] = "bullet";
 		charge->settings()["ammo.magSize"] = "1";
-		charge->settings()["ammo.nrOfMags"] = "0";
+		charge->settings()["ammo.nrOfMags"] = "1";
 		charge->settings()["ammo.toggleWhenNoAmmo"] = "1";
 		charge->settings()["fire.roundsPerMinute"] = "60";
 	}

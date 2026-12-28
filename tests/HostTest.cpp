@@ -2947,6 +2947,194 @@ TEST(NetHost_JoinedDuckingSeat)
 // GameWorld::removePlayer (the game server's destroyPlayer, 0x004acfb0):
 // the soldier dies and lies, the squad and the command are left, the id is
 // free for the next player.
+// The own state's rounds and magazines (0x00595e50: slot 0xb0, the loaded
+// one with them, -1 without end) against the host's own HUD, through a shot,
+// a reload and a change of weapon.
+TEST(NetHost_JoinedAmmunitionIsTheHosts)
+{
+	using namespace dice::hfe;
+	HostRange range;
+	game::GameWorld& round = *range.round;
+	range.templates.registerType(4, "GenericFireArm");
+	range.templates.registerType(6, "Kit");
+	world::ObjectTemplate* kit = range.templates.create("Kit", "test_kit");
+	const struct {
+		const char *name, *slot, *mags;
+	} guns[] = {{"test_rifle", "3", "4"}, {"test_pistol", "2", "1"}, {"test_endless", "4", "-1"}};
+	for (const auto& gun : guns) {
+		world::ObjectTemplate* t = range.templates.create("GenericFireArm", gun.name);
+		t->settings()["itemIndex"] = gun.slot;
+		t->settings()["ammo.magSize"] = "5";
+		t->settings()["ammo.nrOfMags"] = gun.mags;
+		t->settings()["ammo.reloadTime"] = "0.1";
+		kit->children().push_back({gun.name, {}, {}});
+	}
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+	net::GameClient client;
+	client.world().setGhostTemplates([&range](uint32_t id) {
+		const world::ObjectTemplate* t = range.templates.findById(id);
+		return t ? net::ghostTemplateFrom(range.templates, *t) : net::GhostTemplateNode {};
+	});
+	client.sendOnTicks = true;
+	net::GameClientOptions options;
+	options.playerName = "Rifleman";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	game::SoldierInput input;
+	const auto step = [&] {
+		client.setInput(net::playerInputFrom(input));
+		client.update();
+		client.simulatedTick();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int me = client.world().localPlayer();
+	round.setKit(me, "test_kit", "us_light_soldier");
+	CHECK(round.spawnSoldier(me));
+	host::LocalHudWorld local(round, range.logic);
+	local.viewedPlayer = me;
+	// The host's gun as expected, and the client told the same.
+	const auto agree = [&](const char* name, int rounds, int mags) {
+		const bool same = pumpUntil(step, [&] {
+			const host::HudWorld::Weapon held = local.heldWeapon();
+			const net::ControlState* state = client.world().lastRecordState();
+			return held.gun && !held.gun->reloading() && held.weapon && held.weapon->name() == name && held.rounds == rounds
+				&& held.mags == mags && state && state->hasOwn && state->own.weapons[0].active
+				&& state->own.weapons[0].ammo == rounds && state->own.weapons[0].magazines == mags;
+		}, 2000);
+		if (!same) {
+			const host::HudWorld::Weapon held = local.heldWeapon();
+			const net::ControlState* state = client.world().lastRecordState();
+			std::fprintf(stderr, "  %s: host %d x %d, client %d x %d, wanted %d x %d\n", name, held.rounds, held.mags,
+				state ? state->own.weapons[0].ammo : -9, state ? state->own.weapons[0].magazines : -9, rounds, mags);
+		}
+		return same;
+	};
+	const auto until = [&](auto done) {
+		CHECK(pumpUntil(step, done, 5000));
+		input = {};
+	};
+	CHECK(agree("test_rifle", 5, 4));
+	input.fire = true;
+	until([&] { return local.heldWeapon().rounds == 0; });
+	CHECK(agree("test_rifle", 0, 4));
+	input.reload = true;
+	until([&] { return local.heldWeapon().rounds == 5; });
+	CHECK(agree("test_rifle", 5, 3));
+	input.selectItem = 2;
+	until([&] { return local.heldWeapon().weapon == range.templates.find("test_pistol"); });
+	CHECK(agree("test_pistol", 5, 1));
+	input.selectItem = 4;
+	until([&] { return local.heldWeapon().weapon == range.templates.find("test_endless"); });
+	CHECK(agree("test_endless", 5, -1));
+	input.selectItem = 3;
+	until([&] { return local.heldWeapon().weapon == range.templates.find("test_rifle"); });
+	CHECK(agree("test_rifle", 5, 3));
+	client.disconnect();
+}
+
+// The same for a seat's weapon groups: the shipped gunship's pilot, his
+// cannon without end and his rockets (10 x 6).
+TEST(NetHost_JoinedSeatAmmunitionIsTheHosts)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		std::printf("  (BF2142_GAME_DIR not set: skipped)\n");
+		return;
+	}
+	HostGarage garage(gameDir, "us_ag", {0, 3, 6});
+	CHECK(garage.round != nullptr);
+	if (!garage.round) {
+		return;
+	}
+	dice::hfe::game::GameWorld& round = *garage.round;
+	host::HostSetup setup;
+	setup.level = "Garage";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, garage.logic, garage.templates, setup);
+	CHECK(hosted.start());
+	net::GameClient client;
+	client.world().setGhostTemplates([&garage](uint32_t id) {
+		const dice::hfe::world::ObjectTemplate* t = garage.templates.findById(id);
+		return t ? net::ghostTemplateFrom(garage.templates, *t) : net::GhostTemplateNode {};
+	});
+	client.sendOnTicks = true;
+	net::GameClientOptions options;
+	options.playerName = "Pilot";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	dice::hfe::game::SoldierInput input;
+	const auto step = [&] {
+		client.setInput(net::playerInputFrom(input));
+		client.update();
+		client.simulatedTick();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int me = client.world().localPlayer();
+	client.selectTeam(2);
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
+	client.selectSpawnGroup(-1);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }, 6000));
+	// Beside the gunship, then in, as in NetHost_VehiclePrediction.
+	int frame = 0;
+	for (int tries = 0; tries < 40 && !(round.playerInfo(me, info) && info.vehicle); ++tries) {
+		const float a = static_cast<float>(tries % 8) * 0.785398f, r = 2.0f + static_cast<float>(tries / 8);
+		const auto at = garage.objects.find(garage.vehicle)->position();
+		round.setSoldierPosition(info.soldier, {at.x + r * std::sin(a), 0, at.z + r * std::cos(a)});
+		for (int i = 0; i < 8; ++i) {
+			input.use = i < 4;
+			pumpUntil(step, [] { return true; });
+			std::this_thread::sleep_for(std::chrono::milliseconds(33));
+		}
+	}
+	input = {};
+	const auto agree = [&] {
+		int groups = 0;
+		const net::ControlState* state = client.world().lastRecordState();
+		for (int g = 0; state && state->hasOwn && g < 3; ++g) {
+			const int index = round.seatWeaponIndex(info.vehicle, info.seat, g);
+			const dice::hfe::game::FireArm* arm = index >= 0 ? round.seatFireArm(info.vehicle, info.seat, index) : nullptr;
+			if (!arm) {
+				continue;
+			}
+			const auto& own = state->own.weapons[g];
+			if (!own.active || own.ammo != arm->roundsInMag() || own.magazines != arm->magazines()) {
+				return 0;
+			}
+			++groups;
+		}
+		return groups;
+	};
+	CHECK(round.playerInfo(me, info) && info.seat == 0);
+	CHECK(pumpUntil(step, [&] { return agree() >= 2; }, 5000));
+	const dice::hfe::game::FireArm* rockets = nullptr;
+	for (int g = 0; g < 3; ++g) {
+		const int index = round.seatWeaponIndex(info.vehicle, info.seat, g);
+		const auto* arm = index >= 0 ? round.seatFireArm(info.vehicle, info.seat, index) : nullptr;
+		rockets = arm && arm->settings().magSize == 10 ? arm : rockets;
+	}
+	CHECK(rockets && rockets->magazines() == 6 && rockets->roundsInAll() == 60);
+	if (rockets) {
+		CHECK(pumpUntil(step, [&] {
+			input.fire = ++frame % 4 < 2;
+			return rockets->magazines() == 5;
+		}, 20000));
+		input = {};
+		CHECK(pumpUntil(step, [&] { return !rockets->reloading() && agree() >= 2; }, 5000));
+	}
+	client.disconnect();
+}
+
 TEST(GameWorld_RemovePlayerFreesItsSlot)
 {
 	HostRange range;
@@ -4105,6 +4293,17 @@ TEST(Host_RemoteSeatGunsFireFromTheFireState)
 	seat.rounds[1] = -1;
 	guns.step(round, {seat}, 1 / 30.0f);
 	CHECK(fires("tank_coax") == 1);
+	// A reloadTime of 0 reloads the main gun too: a round a press.
+	gun->settings()["ammo.reloadTime"] = "0";
+	client::RemoteSeatGuns quick;
+	seat.firing[1] = false;
+	rounds = 0;
+	for (int i = 0; i < 40 * 3; ++i) {
+		seat.firing[0] = i % 40 == 1;
+		quick.step(round, {seat}, 1 / 30.0f);
+		rounds += fires("tank_gun");
+	}
+	CHECK(rounds == 3);
 }
 
 // The commander's strike on a joined client: the server's 0x005a0e50 sends

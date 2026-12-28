@@ -4621,9 +4621,6 @@ private:
 	};
 	std::map<int, AbilityScan> m_abilityScans;
 	std::vector<Supply> m_supplies;
-	// Ammo owed to soldiers' weapons (fractions of a magazine), by soldier
-	// and kit slot (each firearm's ammo keeps its own, 0x005f5110's +0x30).
-	std::map<std::pair<uint32_t, int>, float> m_resupply;
 	// `holder`: the player whose battery pays and whose unlocks scale it
 	// (the gadget's holder, or the hub's owner); none: no battery.
 	static constexpr uint32_t kSoldierFootStepsMaterial = 5500; // 0x157c

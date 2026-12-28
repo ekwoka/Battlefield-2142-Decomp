@@ -3421,6 +3421,58 @@ TEST(RagDoll_OwnSoldierWeaponPredicted)
 	CHECK(game.world->remoteWeapon(id, run) && !run.reloading && run.rounds == arm.magSize);
 }
 
+// A joined client's copy of another soldier's weapon with reloadTime 0: the
+// server's reload (reloadRemoteSoldier), or its own with autoReload, is seen
+// once, heard once, and leaves it loaded.
+TEST(RagDoll_RemoteReloadWithoutTimeIsSeenOnce)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const char* reloadTime : {"0", "1"}) {
+		for (const bool automatic : {false, true}) {
+			Game game(gameDir);
+			world::ObjectTemplate* gun = game.templates.create("GenericFireArm", "sensor");
+			gun->settings()["projectileTemplate"] = "bullet";
+			gun->settings()["ammo.magSize"] = "1";
+			gun->settings()["ammo.nrOfMags"] = "3";
+			gun->settings()["ammo.reloadTime"] = reloadTime;
+			gun->settings()["ammo.autoReload"] = automatic ? "1" : "0";
+			game.start();
+			const uint32_t id = game.objects.create(game.templates.find("us_light_soldier"), {5, 0, 5})->id();
+			game::GameWorld::RemoteSoldierState state;
+			state.weapon = "sensor";
+			state.remoteFire = true;
+			state.firePresses = 0;
+			int sounds = 0;
+			const auto step = [&](int ticks) {
+				for (int i = 0; i < ticks; ++i) {
+					game.world->animateRemoteSoldier(id, state, 1 / 30.0f);
+					for (const auto& sound : game.world->takeWeaponSounds()) {
+						sounds += sound.kind == game::GameWorld::WeaponSoundEvent::Reload;
+					}
+				}
+			};
+			game::GameWorld::RemoteWeapon seen;
+			step(1);
+			CHECK(game.world->remoteWeapon(id, seen) && seen.rounds == 1 && seen.reloads == 0);
+			state.firing = true;
+			state.firePresses = 1;
+			step(1);
+			state.firing = false;
+			CHECK(game.world->remoteWeapon(id, seen) && seen.shots == 1 && seen.rounds == 0 && seen.reloading == automatic);
+			if (!automatic) {
+				game.world->reloadRemoteSoldier(id, 0);
+				CHECK(game.world->remoteWeapon(id, seen) && seen.reloading);
+			}
+			step(35);
+			CHECK(game.world->remoteWeapon(id, seen) && !seen.reloading && seen.rounds == 1 && seen.reloads == 1);
+			CHECK(sounds == 1);
+		}
+	}
+}
+
 // A joined client's rounds (GameWorld::fireRemoteRound): the remote
 // soldier's firearm makes its bullets here (a projectile template without a
 // networkable, 0x005f31d0), with tracers at the interval, which hit the

@@ -735,6 +735,13 @@ TEST(HudWeapon_AmmoClipsAndHeat)
 	CHECK(hud.number("PrimaryAmmoShow") == 1 && hud.number("PrimaryAmmoBarShow") == 1 && hud.number("PrimaryClipsShow") == 1);
 	CHECK(hud.string("PrimaryAmmoString") == "6" && hud.string("TotPrimaryAmmoString") == "/ 96");
 	CHECK(hud.string("PrimaryClipString") == "(3)" && hud.number("PrimaryClip3Show") == 1);
+	// Magazines without end (nrOfMags -1): the loaded one's rounds in all.
+	menu::WeaponHudInput endless = in;
+	endless.mags = endless.nrOfMags = -1;
+	weaponHud.update(hud, endless);
+	CHECK(hud.string("TotPrimaryAmmoString") == "/ 6" && hud.number("PrimaryEternalMagsShow") == 1);
+	CHECK(hud.number("PrimaryClips") == -1 && hud.number("PrimaryClipStringShow") == 0);
+	weaponHud.update(hud, in);
 	CHECK(hud.string("PrimaryClipPathString") == "Ingame/clip.tga" && hud.number("PrimaryAmmoIconShow") == 0);
 	CHECK(hud.number("PrimaryAmmoColorGreen") < 0.2f); // 6 / 30 is under 0.3: the low colour
 	CHECK(hud.string("FireRateIconPathString") == "Ingame/Weapons/Icons/Hud/firerate_2.tga" && hud.number("FireRateIconShow") == 1);

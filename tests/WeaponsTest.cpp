@@ -97,11 +97,11 @@ TEST(Weapons_IncrementalReloadConsumesOneReservePerRound)
 	for (int i = 0; i < 30; ++i) {
 		gun.tick(1 / 30.0f, false);
 	}
-	CHECK(gun.roundsInMag() == 1 && gun.magsLeft() == 2);
+	CHECK(gun.roundsInMag() == 1 && gun.magsLeft() == 1); // three with the loaded one
 	for (int i = 0; i < 100 && gun.reloading(); ++i) {
 		gun.tick(1 / 30.0f, false);
 	}
-	CHECK(!gun.reloading() && gun.roundsInMag() == 3 && gun.magsLeft() == 0);
+	CHECK(!gun.reloading() && gun.roundsInMag() == 2 && gun.magsLeft() == 0);
 	CHECK((gun.animationMessages() & 2) == 0);
 }
 
@@ -300,7 +300,7 @@ TEST(Weapons_FireRateAndReload)
 	for (int tick = 0; tick < 60; ++tick) {
 		shots += arm.tick(1 / 30.0f, true) ? 1 : 0;
 	}
-	CHECK(shots > 4 && arm.magsLeft() == 4);
+	CHECK(shots > 4 && arm.magsLeft() == 3);
 }
 
 // The active defence (ads_land / ads_air: 12 rounds per minute, one round,
@@ -333,7 +333,7 @@ TEST(Weapons_ActiveDefenceReloadsAfterTheShield)
 
 // A SupplyObject's refill (the ammo's slot 0xa8, 0x005f5110 -> 0x005f4ef0)
 // gives refillAmmoSpeed x 0.2 per cent of the whole load each 0.2 s update:
-// nrOfMags magazines as spares, or magSize rounds into the magazine with
+// nrOfMags magazines (the loaded one with them), or magSize rounds into the magazine with
 // nrOfMags 1 or -1. A whole one comes once the kept fraction is above 1;
 // the fraction is dropped after more than 30 ticks without a refill. The
 // values are the shipped gunships' (as_ag / us_ag in both mods: pilot
@@ -359,12 +359,12 @@ TEST(Weapons_ResupplyGivesAShareOfTheWholeLoad)
 	rockets.reloadTime = 0.1f;
 	game::FireArm pilot(rockets);
 	CHECK(!pilot.resupply(percent, 100)); // full: nothing taken
-	spend(pilot, 6);
+	spend(pilot, 5);
 	CHECK(pilot.magsLeft() == 0 && pilot.roundsInMag() == 10);
 	uint32_t now = 1000;
 	// 6 x 2.4 % = 0.144 of a magazine an update: the first after 7 updates
 	// (1.4 s; one magazine's 2.4 % would take 42, 8.3 s).
-	for (int update = 1; update <= 42; ++update) {
+	for (int update = 1; update <= 35; ++update) {
 		CHECK(pilot.resupply(percent, now += 6));
 		if (update == 6) {
 			CHECK(pilot.magsLeft() == 0);
@@ -372,7 +372,7 @@ TEST(Weapons_ResupplyGivesAShareOfTheWholeLoad)
 			CHECK(pilot.magsLeft() == 1);
 		}
 	}
-	CHECK(pilot.magsLeft() == 6 && pilot.roundsInMag() == 10);
+	CHECK(pilot.magsLeft() == 5 && pilot.roundsInMag() == 10);
 	CHECK(!pilot.resupply(percent, now += 6));
 
 	// The fraction lives 30 ticks: a gap of 30 keeps it, 31 drops it.
@@ -383,9 +383,9 @@ TEST(Weapons_ResupplyGivesAShareOfTheWholeLoad)
 		for (int update = 0; update < 6; ++update) {
 			again.resupply(percent, now += 6); // 0.864 kept
 		}
-		CHECK(again.magsLeft() == 5);
+		CHECK(again.magsLeft() == 4);
 		again.resupply(percent, now += gap);
-		CHECK(again.magsLeft() == (gap == 30 ? 6 : 5));
+		CHECK(again.magsLeft() == (gap == 30 ? 5 : 4));
 	}
 
 	// Guided missiles: 8 x 2.4 % = 0.192 a missile an update.
@@ -395,11 +395,11 @@ TEST(Weapons_ResupplyGivesAShareOfTheWholeLoad)
 	guided.reloadTime = 0.1f;
 	game::FireArm gunner(guided);
 	spend(gunner, 3);
-	CHECK(gunner.magsLeft() == 5);
+	CHECK(gunner.magsLeft() == 4);
 	now = 9000;
 	for (int update = 1; update <= 6; ++update) {
 		gunner.resupply(percent, now += 6);
-		CHECK(gunner.magsLeft() == (update < 6 ? 5 : 6));
+		CHECK(gunner.magsLeft() == (update < 6 ? 4 : 5));
 	}
 
 	// One magazine: rounds into it, a part-spent one included (10 x 2.4 %).
@@ -409,7 +409,7 @@ TEST(Weapons_ResupplyGivesAShareOfTheWholeLoad)
 	for (int i = 0; i < 300 && one.roundsInMag() > 6; ++i) {
 		one.tick(1 / 30.0f, i % 2 == 0);
 	}
-	CHECK(one.roundsInMag() == 6 && one.magsLeft() == 1);
+	CHECK(one.roundsInMag() == 6 && one.magsLeft() == 0);
 	now = 12000;
 	for (int update = 1; update <= 5; ++update) {
 		CHECK(one.resupply(percent, now += 6));
@@ -418,7 +418,7 @@ TEST(Weapons_ResupplyGivesAShareOfTheWholeLoad)
 	for (int update = 0; update < 20; ++update) {
 		one.resupply(percent, now += 6);
 	}
-	CHECK(one.roundsInMag() == 10 && one.magsLeft() == 1);
+	CHECK(one.roundsInMag() == 10 && one.magsLeft() == 0);
 	CHECK(!one.resupply(percent, now += 6));
 
 	// magSize -1 (the cannons): never takes ammo.
@@ -427,6 +427,102 @@ TEST(Weapons_ResupplyGivesAShareOfTheWholeLoad)
 	cannon.nrOfMags = -1;
 	game::FireArm unlimited(cannon);
 	CHECK(!unlimited.resupply(percent, 100));
+}
+
+// nrOfMags counts the loaded magazine (the ammo's list, 0x005f4c70): the
+// shots a gun has in all, reloading by itself or by hand, with a reload time
+// and with none (the Remaster's motion sensor: 1 x 1, reloadTime 0), a
+// magazine or a round (ammo.reloadAmount) at a time. The per-round counts
+// are the original component's, run: 3 x 6 gives 8, 16 x 4 gives 19.
+TEST(Weapons_MagazinesCountTheLoadedOne)
+{
+	const auto shotsOf = [](const game::FireArmSettings& settings, int ticks) {
+		game::FireArm gun(settings);
+		int shots = 0;
+		for (int i = 0; i < ticks; ++i) {
+			if (!settings.autoReload && gun.roundsInMag() == 0) {
+				gun.startReload();
+			}
+			shots += gun.tick(1 / 30.0f, i % 2 == 0) ? 1 : 0;
+		}
+		return shots;
+	};
+	for (const bool automatic : {false, true}) {
+		for (const float reloadTime : {0.0f, 0.2f}) {
+			game::FireArmSettings settings;
+			settings.roundsPerMinute = 1800;
+			settings.autoReload = automatic;
+			settings.reloadTime = reloadTime;
+			settings.magSize = 2;
+			for (const int mags : {0, 1, 2, 5}) {
+				settings.nrOfMags = mags;
+				CHECK(game::FireArm(settings).roundsInAll() == 2 * std::max(mags, 1));
+				CHECK(shotsOf(settings, 600) == 2 * std::max(mags, 1));
+			}
+			settings.nrOfMags = -1; // without end, a reload still between them
+			CHECK(game::FireArm(settings).magazines() == -1 && game::FireArm(settings).roundsInAll() == 2);
+			CHECK(shotsOf(settings, 600) > 50);
+			settings.magSize = -1; // no magazine
+			CHECK(shotsOf(settings, 600) == 300 && game::FireArm(settings).roundsInAll() == -1);
+			settings.reloadAmount = 1;
+			settings.magSize = 6;
+			settings.nrOfMags = 3;
+			CHECK(shotsOf(settings, 900) == 8);
+			settings.magSize = 4;
+			settings.nrOfMags = 16;
+			CHECK(shotsOf(settings, 900) == 19);
+		}
+	}
+}
+
+// What a refill and a round picked up give by nrOfMags (0x005f4ef0,
+// 0x005f50d0, asked by 0x005f4520): 1 or -1 rounds into the magazine, more
+// a spare, an empty loaded magazine not counted; 0 and magSize -1 nothing.
+TEST(Weapons_ReplenishByMagazineCount)
+{
+	const auto emptied = [](int magSize, int mags) {
+		game::FireArmSettings settings;
+		settings.roundsPerMinute = 1800;
+		settings.magSize = magSize;
+		settings.nrOfMags = mags;
+		game::FireArm gun(settings);
+		for (int i = 0; i < 40 && gun.roundsInMag() > 0; ++i) {
+			gun.tick(1 / 30.0f, i % 2 == 0);
+		}
+		return gun;
+	};
+	for (const int mags : {1, -1}) {
+		game::FireArm refilled = emptied(3, mags), returned = emptied(3, mags);
+		CHECK(refilled.canReplenish() && refilled.resupply(100, 100));
+		CHECK(refilled.roundsInMag() == 3 && refilled.magazines() == mags && !refilled.canReplenish());
+		for (int i = 1; i <= 5; ++i) {
+			returned.giveRoundBack();
+			CHECK(returned.roundsInMag() == std::min(i, 3) && returned.magazines() == mags);
+		}
+	}
+	// The credit has to pass 1: one round of a 1 x 1 weapon takes more than
+	// one whole load (the original's too).
+	game::FireArm sensor = emptied(1, 1);
+	CHECK(sensor.resupply(100, 100) && sensor.roundsInMag() == 0);
+	CHECK(sensor.resupply(1, 101) && sensor.roundsInMag() == 1);
+	CHECK(!sensor.resupply(100, 102) && sensor.roundsInAll() == 1);
+
+	game::FireArm two = emptied(1, 2);
+	CHECK(two.magsLeft() == 1 && two.canReplenish());
+	two.giveRoundBack();
+	two.giveRoundBack();
+	CHECK(two.magsLeft() == 2 && two.roundsInMag() == 0 && !two.resupply(100, 100));
+	game::FireArmSettings full;
+	full.nrOfMags = 2;
+	game::FireArm loaded(full);
+	loaded.giveRoundBack();
+	CHECK(loaded.magsLeft() == 1 && !loaded.canReplenish());
+
+	for (game::FireArm gun : {emptied(1, 0), emptied(-1, -1), emptied(-1, 3)}) {
+		const int rounds = gun.roundsInMag(), spares = gun.magsLeft();
+		gun.giveRoundBack();
+		CHECK(!gun.canReplenish() && !gun.resupply(100, 100) && gun.roundsInMag() == rounds && gun.magsLeft() == spares);
+	}
 }
 
 // Without ammo.autoReload (the rifles, handguns and launchers) an empty
@@ -445,7 +541,7 @@ TEST(Weapons_ManualReloadOnly)
 	for (int i = 0; i < 90; ++i) {
 		rounds += gun.tick(1 / 30.0f, true) ? 1 : 0;
 	}
-	CHECK(rounds == 3 && gun.roundsInMag() == 0 && !gun.reloading() && gun.magsLeft() == 2);
+	CHECK(rounds == 3 && gun.roundsInMag() == 0 && !gun.reloading() && gun.magsLeft() == 1);
 	CHECK(!gun.takeClick()); // held since before it ran dry: no new press
 	gun.tick(1 / 30.0f, false);
 	CHECK(!gun.tick(1 / 30.0f, true) && gun.takeClick() && !gun.takeClick());
@@ -453,7 +549,7 @@ TEST(Weapons_ManualReloadOnly)
 	for (int i = 0; i < 31; ++i) {
 		gun.tick(1 / 30.0f, false);
 	}
-	CHECK(!gun.reloading() && gun.roundsInMag() == 3 && gun.magsLeft() == 1);
+	CHECK(!gun.reloading() && gun.roundsInMag() == 3 && gun.magsLeft() == 0);
 	// With autoReload the same gun reloads as it runs dry.
 	settings.autoReload = true;
 	game::FireArm automatic(settings);
@@ -1086,7 +1182,7 @@ TEST(Weapons_ManualReload)
 {
 	game::FireArmSettings settings;
 	settings.magSize = 5;
-	settings.nrOfMags = 2;
+	settings.nrOfMags = 3;
 	settings.reloadTime = 1;
 	settings.roundsPerMinute = 1800;
 	game::FireArm arm(settings);
@@ -1131,7 +1227,7 @@ TEST(Weapons_AutoReloadRefusesAReloadByHand)
 	for (int i = 0; i < 60; ++i) {
 		arm.tick(1 / 30.0f, false);
 	}
-	CHECK(arm.roundsInMag() == 10 && arm.magsLeft() == 5);
+	CHECK(arm.roundsInMag() == 10 && arm.magsLeft() == 4);
 }
 
 // The gunship's TV missile (rpm 60, magSize 1, minimumTimeUntilReload 3,
@@ -1497,7 +1593,7 @@ TEST(Weapons_RemasterIncrementalWeaponTemplates)
 			++elapsed;
 		}
 		CHECK(elapsed == (shotgun ? 184 : 140));
-		CHECK(gun.roundsInMag() == settings.magSize && gun.magsLeft() == settings.nrOfMags - settings.magSize);
+		CHECK(gun.roundsInMag() == settings.magSize && gun.magsLeft() == settings.nrOfMags - 1 - settings.magSize);
 	}
 }
 
@@ -1951,11 +2047,11 @@ TEST(Weapons_DrawDelayMagazineSwapAndToggle)
 	}
 	CHECK(swapAt >= 41 && swapAt <= 43);
 	CHECK(readyAt >= 59 && readyAt <= 61);
-	CHECK(a.magsLeft() == 2);
+	CHECK(a.magsLeft() == 1);
 
 	game::FireArmSettings c4;
 	c4.magSize = 1;
-	c4.nrOfMags = 1;
+	c4.nrOfMags = 2;
 	c4.reloadTime = 1;
 	c4.autoReload = true;
 	c4.instantReloadOnEnable = true;
@@ -2099,7 +2195,7 @@ TEST(Weapons_ThrownWeaponHiddenUntilShown)
 	CHECK(!arm.hidden() && ticks >= 6 && ticks <= 9 && arm.reloading());
 	// The last one thrown with nothing to reload: it stays away.
 	game::FireArmSettings last = settings;
-	last.nrOfMags = 0;
+	last.nrOfMags = 1;
 	game::FireArm lastArm(last);
 	CHECK(lastArm.tick(1 / 30.0f, true));
 	for (int i = 0; i < 60; ++i) {
@@ -2129,14 +2225,14 @@ TEST(Weapons_FullMagReloadAndMagazineLink)
 	game::FireArm shotgun(gun), rocket(gun);
 	CHECK(shotgun.tick(1 / 30.0f, true) && shotgun.roundsInMag() == 3);
 	rocket.shareMagazine(shotgun, false);
-	CHECK(rocket.roundsInMag() == 3 && rocket.magsLeft() == 3);
+	CHECK(rocket.roundsInMag() == 3 && rocket.magsLeft() == 2);
 	CHECK(shotgun.startReload());
 	for (int i = 0; i < 90; ++i) {
 		shotgun.tick(1 / 30.0f, false);
 	}
-	CHECK(shotgun.magsLeft() == 2 && shotgun.roundsInMag() == 4);
+	CHECK(shotgun.magsLeft() == 1 && shotgun.roundsInMag() == 4);
 	rocket.shareMagazine(shotgun, true);
-	CHECK(rocket.magsLeft() == 2 && rocket.roundsInMag() == 4);
+	CHECK(rocket.magsLeft() == 1 && rocket.roundsInMag() == 4);
 }
 
 // The radius trigger's shape (0x005e8aa0): with triggerAngle 0 the point

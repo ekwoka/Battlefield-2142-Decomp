@@ -1223,8 +1223,10 @@ void GameWorld::setHitPoints(uint32_t object, float value)
 // and nrOfMags (+0x34), each unless -1, plus the most any entry of the
 // holder's player's ability block (slot 0x2a0, the list +0x18) naming the
 // weapon's template (0x0065b980, without case) gives: +8 to the magazine,
-// +4 to the magazines. The comp's constructor (0x005f4c70) makes that
-// many magazines of that size, and every reader of the two counts (the
+// +4 to the magazines. The comp's constructor (0x005f4c70) makes the
+// template's number (it has no holder yet) and its attachment to the player
+// (0x005c3170 -> 0x005f4e00) fills up to these counts, before a round can be
+// fired; here the settings carry them from the start. Every reader of the two counts (the
 // reloads, the refills, the ammunition's level) goes through the slots.
 // So "as_handgun 3 0 0" is a larger sidearm magazine, "unl_grenade_frag
 // 0 1 1" one grenade more, "as_smg 10 0 0" and "as_smg 0 1 0" the larger
@@ -2493,14 +2495,14 @@ std::vector<GameWorld::WeaponAmmo> GameWorld::weaponAmmo(int id) const
 			const world::ObjectTemplate* t = m_templates.find(c.name);
 			if (t) {
 				const FireArmSettings settings = withExtraAmmo(*player, *t);
-				list.push_back({c.name, settings.magSize * (settings.nrOfMags + 1), settings.magSize, settings.nrOfMags,
-					settings.magSize, settings.nrOfMags, static_cast<int>(i) == player->inHand});
+				list.push_back({c.name, settings.roundsInAll(), settings.magSize, settings.nrOfMags, settings.magSize,
+					settings.spareMagazines(), static_cast<int>(i) == player->inHand});
 			}
 			continue;
 		}
 		const FireArmSettings& settings = weapon->settings();
-		list.push_back({c.name, weapon->roundsInMag() + weapon->magsLeft() * std::max(settings.magSize, 0), settings.magSize,
-			settings.nrOfMags, weapon->roundsInMag(), weapon->magsLeft(), static_cast<int>(i) == player->inHand});
+		list.push_back({c.name, weapon->roundsInAll(), settings.magSize, settings.nrOfMags, weapon->roundsInMag(),
+			weapon->magsLeft(), static_cast<int>(i) == player->inHand});
 	}
 	return list;
 }
@@ -11465,7 +11467,8 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 	if (state.fired) {
 		input.pulses |= 1;
 	}
-	bool reloadingNow = state.reloading;
+	// One begun since the last step may be through within this one.
+	bool reloadingNow = state.reloading || (remote.reloadLeft > 0 && !remote.reloadingWas);
 	// The look: the muzzle's point and turn (as startEffectsOn's), lower
 	// crouched and prone.
 	const float eye = state.pose == SoldierPose::Prone ? 0.35f : state.pose == SoldierPose::Crouch ? 1.1f : 1.6f;
@@ -11558,7 +11561,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			// Only ammo.autoReload reloads by itself (0x005f45e0 / 0x005f4a40);
 			// the others wait for the server's reload (reloadRemoteSoldier).
 			if (remote.rounds == 0 && arm.magSize > 0 && arm.autoReload) {
-				remote.reloadLeft = arm.reloadTime;
+				remote.reloadLeft = arm.reloadSeconds();
 				round(WeaponSoundEvent::Reload);
 			}
 		}
@@ -11881,10 +11884,10 @@ void GameWorld::reloadRemoteSoldier(uint32_t object, int serverRounds, int playe
 	if (serverRounds >= 0 && remote.reloadLeft <= 0) {
 		remote.rounds = serverRounds;
 	}
-	if (remote.reloadLeft > 0 || arm.magSize <= 0 || arm.reloadTime <= 0 || (remote.rounds >= arm.magSize && remote.rounds >= 0)) {
+	if (remote.reloadLeft > 0 || arm.magSize <= 0 || (remote.rounds >= arm.magSize && remote.rounds >= 0)) {
 		return;
 	}
-	remote.reloadLeft = arm.reloadTime;
+	remote.reloadLeft = arm.reloadSeconds();
 	remote.burstLeft = 0;
 	const world::Object* soldier = m_objects.find(object);
 	const physics::Vec3 at = soldier ? physics::Vec3 {soldier->position().x, soldier->position().y, soldier->position().z}
@@ -13024,9 +13027,17 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 		&& (player.weapon->roundsInMag() != roundsBefore || player.weapon->magsLeft() != magsBefore)) {
 		// ammo.magLinkWeapon (0x005f45e0, 0x005f46f0): the linked sibling
 		// takes this magazine (the rounds, and the magazines on a reload).
-		for (Player::Carried& other : player.carried) {
-			if (other.weapon && other.weapon.get() != player.weapon.get()
+		for (size_t i = 0; i < player.carried.size(); ++i) {
+			Player::Carried& other = player.carried[i];
+			if (static_cast<int>(i) != player.inHand
 				&& sameName(other.name, player.weapon->settings().magLinkWeapon)) {
+				const world::ObjectTemplate* sibling = other.weapon ? nullptr : m_templates.find(other.name);
+				if (sibling) { // not drawn yet: retail's kit has it from the start
+					other.weapon = std::make_unique<FireArm>(withExtraAmmo(player, *sibling));
+				}
+				if (!other.weapon) {
+					continue;
+				}
 				other.weapon->shareMagazine(*player.weapon, player.weapon->magsLeft() != magsBefore);
 			}
 		}
@@ -14291,24 +14302,26 @@ int GameWorld::soldierAmmoLevel(const Player& player) const
 {
 	float level = 1;
 	bool first = true;
-	const auto weigh = [&](const std::string& name, const FireArm* weapon) {
-		const world::ObjectTemplate* t = name.empty() ? nullptr : m_templates.find(name);
-		if (!weapon || (t && integer(*t, "ammo.allowReplenish", 1) == 0)) {
+	const auto weigh = [&](const world::ObjectTemplate* t, const FireArmSettings& settings, int count) {
+		// Slot 0xb8 -1 (no magazines), or none to measure by.
+		if ((t && integer(*t, "ammo.allowReplenish", 1) == 0) || settings.nrOfMags <= 0 || settings.magSize < 0) {
 			return;
 		}
-		const FireArmSettings& settings = weapon->settings();
-		if (settings.nrOfMags <= 0 || settings.magSize < 0) {
-			return; // slot 0xb8 -1 (no magazines), or none to measure by
-		}
-		// Infantry resupply restores spare magazines. Counting the loaded
-		// magazine here can make a soldier missing one spare look full.
-		const float share = std::clamp(static_cast<float>(weapon->magsLeft()) / settings.nrOfMags, 0.0f, 1.0f);
+		const float share = static_cast<float>(count) / static_cast<float>(settings.nrOfMags);
 		level = first ? share : (share + level) * 0.5f;
 		first = false;
 	};
-	weigh(player.weaponTemplate, player.weapon.get());
-	for (const Player::Carried& carried : player.carried) {
-		weigh(carried.name, carried.weapon.get());
+	// In the kit's order, drawn or not.
+	for (size_t i = 0; i < player.carried.size(); ++i) {
+		const Player::Carried& c = player.carried[i];
+		const world::ObjectTemplate* t = m_templates.find(c.name);
+		const FireArm* weapon = c.weapon ? c.weapon.get() : static_cast<int>(i) == player.inHand ? player.weapon.get() : nullptr;
+		if (weapon) {
+			weigh(t, weapon->settings(), weapon->magazines() - (weapon->roundsInMag() == 0 ? 1 : 0));
+		} else if (t) {
+			const FireArmSettings settings = withExtraAmmo(player, *t);
+			weigh(t, settings, settings.nrOfMags);
+		}
 	}
 	return static_cast<int>(std::floor(std::clamp(level * 15.0f, 0.0f, 15.0f)));
 }
@@ -14323,9 +14336,12 @@ float GameWorld::vehicleAmmoShare(const Body& body) const
 			return 1.0f;
 		}
 		const FireArmSettings& settings = weapon->settings();
-		const bool rounds = settings.nrOfMags == 1 || settings.nrOfMags == -1;
+		if (settings.nrOfMags < 0 || !weapon->canReplenish()) {
+			return 1.0f; // 0x005c8060: without end left out, one that takes nothing full
+		}
+		const bool rounds = settings.nrOfMags == 1;
 		const int capacity = rounds ? settings.magSize : settings.nrOfMags;
-		const int count = rounds ? weapon->roundsInMag() : weapon->magsLeft();
+		const int count = rounds ? weapon->roundsInMag() : weapon->magazines();
 		return capacity > 0 ? std::clamp(static_cast<float>(count) / capacity, 0.0f, 1.0f) : 1.0f;
 	};
 	const Body::Gun& root = body.guns.front();
@@ -14864,23 +14880,8 @@ void GameWorld::applyAbility(const Ability& ability, const physics::Vec3& at, in
 			continue;
 		}
 		const float percent = std::min(100.0f, amountFor(object));
-		const auto refill = [&](FireArm* weapon, int slot) {
-			if (!weapon) {
-				return false;
-			}
-			if (weapon->magsLeft() >= weapon->settings().nrOfMags || weapon->settings().magSize < 0) {
-				m_resupply[{object, slot}] = 0;
-				return false; // full: nothing builds up
-			}
-			float& owed = m_resupply[{object, slot}];
-			owed += percent / 100.0f;
-			while (owed >= 1) {
-				owed -= 1;
-				if (!weapon->addMagazine()) {
-					owed = 0;
-				}
-			}
-			return true;
+		const auto refill = [&](FireArm* weapon) {
+			return weapon && percent > 0 && weapon->resupply(percent, m_ticks);
 		};
 		// Every firearm of the soldier's kit (0x004cf7b0: the player's
 		// item containers, slot 0x64, each one's items, slot 0x74, through
@@ -14889,10 +14890,10 @@ void GameWorld::applyAbility(const Ability& ability, const physics::Vec3& at, in
 		bool refilled = false;
 		for (size_t i = 0; i < target->carried.size(); ++i) {
 			FireArm* weapon = static_cast<int>(i) == target->inHand ? target->weapon.get() : target->carried[i].weapon.get();
-			refilled = refill(weapon, target->carried[i].slot) || refilled;
+			refilled = refill(weapon) || refilled;
 		}
 		if (target->inHand < 0 || static_cast<size_t>(target->inHand) >= target->carried.size()) {
-			refilled = refill(target->weapon.get(), 0) || refilled;
+			refilled = refill(target->weapon.get()) || refilled;
 		}
 		if (refilled) {
 			draw();

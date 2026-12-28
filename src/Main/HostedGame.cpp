@@ -3353,7 +3353,7 @@ net::PlayerOwnState HostedGame::ownState(int player, net::PlayerOwnStateHints* h
 			for (const game::GameWorld::WeaponAmmo& ammo : m_round->weaponAmmo(player)) {
 				if (ammo.weapon == info.carried[i].second) {
 					w.ammo = ammo.inMag >= 0 ? ammo.inMag : ammo.rounds;
-					w.magazines = ammo.magazines;
+					w.magazines = ammo.magazines < 0 ? -1 : ammo.magsLeft + 1; // with the loaded one (0x00595e50)
 				}
 			}
 			break;
@@ -3381,7 +3381,7 @@ net::PlayerOwnState HostedGame::ownState(int player, net::PlayerOwnStateHints* h
 				}
 				if (const game::FireArm* arm = m_round->seatFireArm(info.vehicle, info.seat, active)) {
 					w.ammo = arm->roundsInMag();
-					w.magazines = arm->magsLeft();
+					w.magazines = arm->magazines();
 				}
 			}
 		}

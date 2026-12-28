@@ -114,7 +114,7 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 			}
 			// Only ammo.autoReload reloads by itself (0x005f45e0 / 0x005f4a40).
 			if (gun.rounds == 0 && arm.magSize > 0 && arm.autoReload) {
-				gun.reloadLeft = arm.reloadTime;
+				gun.reloadLeft = arm.reloadSeconds();
 			}
 		}
 	}
