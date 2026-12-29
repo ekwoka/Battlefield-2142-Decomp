@@ -13,6 +13,7 @@
 #include "World/ObjectTemplateManager.h"
 #include "World/WorldConsole.h"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <cstdio>
@@ -518,6 +519,63 @@ TEST(Vehicle_TyreForceActsWhereTheSpringMovedTheWheel)
 			car.body.frictionTorque.z, expected, contact.x * force.y - contact.y * force.x);
 		CHECK(std::fabs(car.body.frictionTorque.z - expected) < 0.01f);
 	}
+}
+
+// The grip of the contact a tyre stands on: the last terrain vertex accepted
+// (0x006ba66c) with its own material and the ground's under it, the deeper
+// object's instead, the wreck's vertices once wrecked, and the vehicle's grip
+// without a material table.
+TEST(Vehicle_TyreGripFollowsTheContactItUses)
+{
+	physics::CollisionLod lod;
+	lod.collisionType = 1;
+	lod.vertices = {{-0.1f, -0.50f, 0}, {0, -0.55f, 0}, {0.1f, -0.52f, 0}}; // the second is the last to deepen
+	lod.vertexMaterials = {5, 6, 7};
+	lod.boundsMin = {-0.1f, -0.55f, 0};
+	lod.boundsMax = {0.1f, -0.5f, 0};
+	physics::CollisionLod wreck = lod;
+	wreck.vertexMaterials = {8, 9, 8};
+	physics::CollisionMeshFile mesh;
+	mesh.version = 10;
+	mesh.geometries = {{{{{lod}}, {{wreck}}}}};
+
+	using Pairs = std::vector<std::pair<uint32_t, uint32_t>>;
+	Pairs asked;
+	const auto grip = [&](bool table, float objectDepth, size_t state) {
+		Car car;
+		car.templates.find("car_wheel")->settings()["collisionPart"] = "0";
+		car.vehicle = game::Vehicle::fromTemplate(*car.templates.find("car"), car.templates, &mesh);
+		CHECK(car.vehicle && car.vehicle->wheels().size() == 4);
+		car.vehicle->setWheelCollisionState(mesh, state);
+		const auto& wheel = car.vehicle->wheels()[2];
+		const float side = wheel.mount.x;
+		car.body.position = {0, 0.55f - wheel.mount.y - 0.1f, 0};
+		car.ground.material = [side](float x, float) { return x < side - 0.05f ? 2u : 4u; }; // between the first two vertices
+		asked.clear();
+		if (table) {
+			car.vehicle->setTyreFriction([&asked](uint32_t own, uint32_t ground) {
+				asked.emplace_back(own, ground);
+				return 0.01f * static_cast<float>(own) + 0.1f * static_cast<float>(ground);
+			});
+		}
+		if (objectDepth > 0) {
+			car.vehicle->touchObject(2, {0, objectDepth, 0}, {}, {0, 1, 0}, {}, 0.6f);
+		}
+		car.vehicle->tick(car.body, car.ground, 1 / 30.0f, 0.8f);
+		CHECK(wheel.contact);
+		return wheel.grip;
+	};
+	const auto was = [&asked](uint32_t own, uint32_t ground) {
+		return std::find(asked.begin(), asked.end(), std::make_pair(own, ground)) != asked.end();
+	};
+	CHECK(std::fabs(grip(true, 0, 0) - 0.46f) < 1e-5f); // vertex 6 on ground 4
+	CHECK(was(5, 2) && was(6, 4) && !was(7, 4));         // the third is shallower
+	CHECK(std::fabs(grip(true, 0, 1) - 0.49f) < 1e-5f);
+	CHECK(was(8, 2) && was(9, 4));
+	CHECK(grip(true, 0.2f, 0) == 0.6f);                   // a deeper object
+	CHECK(std::fabs(grip(true, 0.05f, 0) - 0.46f) < 1e-5f); // a shallower one
+	CHECK(grip(false, 0, 0) == 0.8f);
+	CHECK(grip(false, 0.2f, 0) == 0.6f);
 }
 
 // The shipped FAVs' wheels and their collision parts. A Spring's

@@ -200,6 +200,7 @@ public:
 		float radius = 0.5f;     // how far its vehicle-LOD vertices lie below the centre (the probes' h)
 		int collisionPart = -1;  // its geometry in the vehicle's collision mesh (the template's collisionPart, +0x74: 0x0063ccc0 -> 0x006d8180 picks the geometry; the instance's +0x14 is the state, sub-geometry 0)
 		std::optional<std::array<Vec3, 3>> terrainVertices; // the Spring's vehicle collision triangle
+		std::array<uint16_t, 3> terrainMaterials {}; // their materials in the mesh, before the template's mapMaterial
 		float spinRadius = 0.5f; // the engine's (0x006cad60): its LOD 0 box's height, at least 0.1
 		float strength = 0;  // Spring template 0x2b4
 		float damping = 0;   // 0x2b0
@@ -246,6 +247,7 @@ public:
 		// Its part's material (the vehicle LOD's, through the template's
 		// mapMaterial) and the grip against the ground under it this tick
 		// (the material pair's friction, -1: the vehicle's), set by the world.
+		// A newCar2 wheel's grip is the one its tyre used last tick.
 		uint32_t material = 0;
 		float grip = -1;
 	};
@@ -595,6 +597,8 @@ public:
 			m_wheels[index].material = material;
 		}
 	}
+	// The friction of a wheel vertex's material (terrainMaterials) against the terrain's.
+	void setTyreFriction(std::function<float(uint32_t own, uint32_t ground)> friction) { m_tyreFriction = std::move(friction); }
 	void setWheelGrip(size_t index, float grip)
 	{
 		if (index < m_wheels.size()) {
@@ -671,6 +675,7 @@ private:
 	std::vector<std::array<bool, 2>> m_triggers;
 	float m_objectRadius = 1;
 	float m_sprintFactor = 2.5f; // the PCO template's (+0x464; the constructor's 2.5)
+	std::function<float(uint32_t own, uint32_t ground)> m_tyreFriction; // empty: tick's grip
 	SprintStamina m_sprint;
 	bool m_sprintHeld = false;
 	bool boosting() const { return m_sprint.sprinting(); }

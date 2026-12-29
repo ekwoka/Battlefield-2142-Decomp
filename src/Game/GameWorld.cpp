@@ -17182,7 +17182,10 @@ bool GameWorld::buildBody(const world::ObjectTemplate& tRef, uint32_t id, const 
 		// whose cells against the decks' and the terrain's materials have
 		// damageMod 0.
 		const auto& wheels = body.vehicle->wheels();
-		const auto mapped = [&materials](uint32_t index) { return index < materials.size() ? materials[index] : index; };
+		const auto mapped = [materials](uint32_t index) { return index < materials.size() ? materials[index] : index; };
+		body.vehicle->setTyreFriction([this, mapped](uint32_t own, uint32_t ground) {
+			return m_materials ? m_materials->friction(mapped(own), ground) : 0.8f;
+		});
 		for (size_t w = 0; w < wheels.size(); ++w) {
 			const Vehicle::Wheel& wheel = wheels[w];
 			float radius = std::fabs(wheel.radius);
@@ -17759,6 +17762,7 @@ bool GameWorld::stepBody(Body& b, float seconds)
 		// The terrain's material under the vehicle (the level's material
 		// map) against material 0; the other models' wheels against their
 		// parts' materials (the hover tanks' air cushions, 4351, multiply).
+		// A newCar2 wheel asks for its own at each contact (setTyreFriction).
 		const uint32_t ground = m_ground.material ? m_ground.material(body.position.x, body.position.z) : 0;
 		const float grip = m_materials ? m_materials->friction(0, ground) : 0.8f;
 		const auto& wheels = b.vehicle->wheels();

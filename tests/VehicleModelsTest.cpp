@@ -10949,6 +10949,139 @@ TEST(Vehicles_FavDrivesAlongADeckUnhurt)
 	}
 }
 
+// A newCar2 wheel's grip is its own vertices' material, through the template's
+// mapMaterial, against the terrain's under them (0x006b95fa..0x006b9814), not
+// the vehicle's material 0 against the ground under its centre.
+namespace {
+// What the wheel's vertices map to, read from the shipped mesh and template.
+uint32_t tyreMaterial(Garage& g, const char* car, int part)
+{
+	const auto& settings = g.templates.find(car)->settings();
+	const physics::CollisionMeshFile* mesh = g.collisionTemplates.mesh(settings.at("collisionMesh"), g.files);
+	const auto* sub = mesh ? physics::collisionPart(*mesh, static_cast<size_t>(part)) : nullptr;
+	const auto* lod = sub ? physics::collisionLodFor(*mesh, *sub, 1) : nullptr;
+	CHECK(lod && lod->vertexMaterials.size() == 3);
+	if (!lod || lod->vertexMaterials.size() != 3) {
+		return 0;
+	}
+	CHECK(lod->vertexMaterials[0] == lod->vertexMaterials[1] && lod->vertexMaterials[0] == lod->vertexMaterials[2]);
+	return static_cast<uint32_t>(std::stoul(settings.at("mapMaterial." + std::to_string(lod->vertexMaterials[0]))));
+}
+
+physics::Ground flatWithMaterial(std::function<uint32_t(float, float)> material)
+{
+	return {[](float, float) { return 0.0f; },
+		[](float, float, physics::Vec3& normal) {
+			normal = {0, 1, 0};
+			return 0.0f;
+		},
+		std::move(material)};
+}
+
+constexpr const char* kNewCar2[] = {"eu_fav", "as_fav", "eu_apc", "as_apc"};
+}
+
+TEST(Vehicles_TyresGripWithTheirOwnMaterial)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!std::filesystem::exists(std::filesystem::path(gameDir()) / mod)) {
+			continue;
+		}
+		for (const char* car : kNewCar2) {
+			// Sand, tarmac, an id without a material (0's friction), no material map.
+			for (const int ground : {2, 4, 999, -1}) {
+				Garage g(gameDir(), mod);
+				g.terrain = flatWithMaterial(ground < 0 ? std::function<uint32_t(float, float)> {}
+					: [ground](float, float) { return static_cast<uint32_t>(ground); });
+				const uint32_t id = g.start(car, {0, 2, 6});
+				const game::Vehicle* v = g.world->vehicle(id);
+				CHECK(v && v->hasNewCar2());
+				if (!v) {
+					return;
+				}
+				const uint32_t under = ground < 0 ? 0 : static_cast<uint32_t>(ground);
+				int touching = 0;
+				for (const auto& wheel : v->wheels()) {
+					if (!wheel.contact) {
+						continue;
+					}
+					++touching;
+					CHECK(wheel.grip == g.materials.friction(tyreMaterial(g, car, wheel.collisionPart), under));
+					CHECK(wheel.grip != g.materials.friction(0, under));
+				}
+				CHECK(touching >= 4);
+			}
+		}
+	}
+}
+
+// Where two materials meet, each wheel takes the ground under itself.
+TEST(Vehicles_TyresGripTheGroundUnderEachWheel)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* car : kNewCar2) {
+		for (const bool across : {false, true}) {
+			Garage g(gameDir());
+			// The seam runs under the centre, along the vehicle or across it.
+			g.terrain = flatWithMaterial([across](float x, float z) { return (across ? z - 6 : x) < 0 ? 2u : 4u; });
+			const uint32_t id = g.start(car, {0, 2, 6});
+			const game::Vehicle* v = g.world->vehicle(id);
+			CHECK(v != nullptr);
+			if (!v) {
+				return;
+			}
+			int sand = 0, tarmac = 0;
+			for (const auto& wheel : v->wheels()) {
+				const float side = across ? wheel.mount.z : wheel.mount.x;
+				if (!wheel.contact || std::fabs(side) < 0.6f) {
+					continue; // a middle axle may straddle the seam
+				}
+				++(side < 0 ? sand : tarmac);
+				CHECK(wheel.grip == g.materials.friction(tyreMaterial(g, car, wheel.collisionPart), side < 0 ? 2 : 4));
+			}
+			CHECK(sand >= 2 && tarmac >= 2);
+		}
+	}
+}
+
+// On a bridge the deck's material counts, whatever the terrain's below.
+TEST(Vehicles_TyresGripTheDeckTheyStandOn)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* car : kNewCar2) {
+		Garage g(gameDir());
+		if (!g.loaded || !g.templates.find("bc_big_bridge_a")) {
+			return;
+		}
+		g.terrain = flatWithMaterial([](float, float) { return 4u; });
+		g.objects.create(g.templates.find("bc_big_bridge_a"), {0, 20, 0}, {90, 0, 0});
+		const uint32_t id = g.start(car, {0, 23, 0});
+		const game::Vehicle* v = g.world->vehicle(id);
+		CHECK(v && g.position(id).y > 15);
+		if (!v) {
+			return;
+		}
+		int touching = 0;
+		for (const auto& wheel : v->wheels()) {
+			if (!wheel.contact) {
+				continue;
+			}
+			++touching;
+			const uint32_t own = tyreMaterial(g, car, wheel.collisionPart);
+			CHECK(wheel.grip == g.materials.friction(own, 21) || wheel.grip == g.materials.friction(own, 78));
+			CHECK(wheel.grip != g.materials.friction(own, 4));
+		}
+		CHECK(touching >= 4);
+	}
+}
+
 // Suez_Canal's industrial bridge (-512/47/-36): a walker stands on its deck
 // on the legs' sphere alone, its hull's vehicle LOD box (1.9 m under its
 // origin) above the deck's box. The legs object is a mover of its own with

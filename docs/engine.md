@@ -160,9 +160,11 @@ slot `0x8c`) pass it on: ragdoll particles (`0x008ac200`, material 1 no
 hit), Point projectiles (`0x006c0560`) and RotationalPoint ones
 (`0x006c0f90`, grenades) store it at `+0x80`. Rewritten in
 `terrain::Heightmap::materialAt` / `HeightmapCluster::materialAt` and
-`physics::Ground::material`; vehicles take the material under their
-centre for their tyres' grip (the engine's per-wheel material isn't
-traced).
+`physics::Ground::material`; a newCar2
+wheel's grip pairs each touching vertex's own material (the mesh's index
+through mapMaterial, `0x006de710`) with the terrain's under that vertex,
+the last contact's staying (`0x006b95fa`..`0x006b9814` → `0x006ba66c`).
+The other engines' wheels still take the ground under the vehicle's centre.
 
 ## Undergrowth (RendDX9 `UndergrowthSystem`)
 

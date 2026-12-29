@@ -88,6 +88,15 @@ std::optional<std::array<Vec3, 3>> wheelTriangle(const physics::CollisionLod* lo
 	return triangle;
 }
 
+std::array<uint16_t, 3> wheelTriangleMaterials(const physics::CollisionLod* lod)
+{
+	std::array<uint16_t, 3> materials {};
+	for (size_t i = 0; lod && i < std::min(materials.size(), lod->vertexMaterials.size()); ++i) {
+		materials[i] = lod->vertexMaterials[i];
+	}
+	return materials;
+}
+
 // The radius the engine turns the wheel with (the Spring node's
 // 0x006cad60): the height (max y - min y, the box's +0x28 from 0x006aeda0)
 // of the wheel object's collision box at LOD 0 (projectiles'), plus the
@@ -495,7 +504,9 @@ std::unique_ptr<Vehicle> Vehicle::fromTemplate(const world::ObjectTemplate& root
 				wheel.spinRadius = wheelSpinRadius(mesh, wheel.collisionPart);
 				if (mesh && wheel.collisionPart >= 0) {
 					if (const auto* part = physics::collisionPart(*mesh, static_cast<size_t>(wheel.collisionPart))) {
-						wheel.terrainVertices = wheelTriangle(physics::collisionLodFor(*mesh, *part, 1));
+						const auto* lod = physics::collisionLodFor(*mesh, *part, 1);
+						wheel.terrainVertices = wheelTriangle(lod);
+						wheel.terrainMaterials = wheelTriangleMaterials(lod);
 					}
 				}
 				wheel.strength = number(t, "strength", 0);
@@ -701,6 +712,7 @@ void Vehicle::setWheelCollisionState(const physics::CollisionMeshFile& mesh, siz
 			const auto* lod = physics::collisionLodFor(mesh, *sub, 1);
 			wheel.contactEnabled = lod && !lod->vertices.empty();
 			wheel.terrainVertices = wheelTriangle(lod);
+			wheel.terrainMaterials = wheelTriangleMaterials(lod);
 			if (wheel.contactEnabled) {
 				wheel.radius = std::max(0.0f, -lod->boundsMin[1]);
 			}
@@ -822,6 +834,7 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 	Vec3 point = bottom;
 	Vec3 normal {0, 1, 0};
 	float compression = 0;
+	wheel.grip = grip;
 	const bool useTriangle = wheel.contactEnabled && wheel.terrainVertices.has_value();
 	if (useTriangle) {
 		// The ground pass tests the Spring's posed vehicle-LOD vertices
@@ -830,8 +843,8 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 		// mean point and normal (0x006ba4c0, 0x006b7910).
 		Vec3 pointSum, normalSum, push;
 		int contacts = 0;
-		for (const Vec3& vertex : *wheel.terrainVertices) {
-			const Vec3 probe = centre + wheelRotation.transform(vertex);
+		for (size_t i = 0; i < wheel.terrainVertices->size(); ++i) {
+			const Vec3 probe = centre + wheelRotation.transform((*wheel.terrainVertices)[i]);
 			Vec3 surfaceNormal {0, 1, 0};
 			const float height = ground.heightAndNormal(probe.x, probe.z, surfaceNormal);
 			const float depth = height - probe.y;
@@ -840,6 +853,11 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 				pointSum += Vec3 {probe.x, height, probe.z};
 				normalSum += surfaceNormal;
 				++contacts;
+				// Each accepted contact sets the grip anew: its vertex's own material
+				// (0x006b95fa) and the terrain's under it (0x006b961f), 0x006ba66c.
+				if (m_tyreFriction) {
+					wheel.grip = m_tyreFriction(wheel.terrainMaterials[i], ground.material ? ground.material(probe.x, probe.z) : 0);
+				}
 			}
 		}
 		if (contacts) {
@@ -875,7 +893,7 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 		point = {bottom.x, bottom.y + pushed, bottom.z};
 		normal = objectNormal;
 		surfaceVelocity = wheel.objectGround.velocity;
-		grip = wheel.objectGround.grip;
+		wheel.grip = wheel.objectGround.grip;
 	}
 	wheel.objectGround = {};
 	wheel.contact = compression > 0;
@@ -917,7 +935,7 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 			contactNormal = normal;
 		}
 		TyreContact contact;
-		contact.grip = grip;
+		contact.grip = wheel.grip;
 		contact.normalY = contactNormal.y;
 		const Vec3 engine = body.position + body.rotation.transform(m_engineOffset);
 		contact.drive = physics::dot(point - engine, body.rotation.rows[2]) < 0;
