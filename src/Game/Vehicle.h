@@ -224,8 +224,9 @@ public:
 		// slot 0x90 -> slot 0x8c), the mean normal, the mean velocity of
 		// what it touched and that surface's grip. The Spring's solve
 		// (0x006ba7d0, class 0x9481) moves the wheel out by
-		// (push - root push) . normal, within 0..1 m; the spring and the
-		// tyre read that as the ground when it is deeper than the terrain.
+		// (push - root push) . normal, within 0..1 m. The terrain's
+		// contacts join the same response (updateWheel); an old wheel still
+		// takes the deeper of the two.
 		struct ObjectGround {
 			int count = 0;
 			Vec3 push;
@@ -233,6 +234,8 @@ public:
 			Vec3 normal;
 			Vec3 velocity;
 			float grip = 0.8f;
+			Vec3 offset; // the mean contact point from the hub (+0xd0)
+			Vec3 slip;   // the mean of mass share x the vehicle's velocity over what it touched (+0xc4)
 		};
 		ObjectGround objectGround;
 		// The other engines' wheels (0x006b8230's old path): driven by a
@@ -581,9 +584,10 @@ public:
 	}
 	// A probe of wheel `index` met an object's face, pushing the wheel by
 	// `push` while the root's push-out stood at `rootPush` (see
-	// Wheel::objectGround); taken by the next tick.
+	// Wheel::objectGround); taken by the next tick. `offset` and `slip`
+	// matter where the ground joins it.
 	void touchObject(size_t index, const Vec3& push, const Vec3& rootPush, const Vec3& normal, const Vec3& velocity,
-		float grip);
+		float grip, const Vec3& offset = {}, const Vec3& slip = {});
 	// The Spring solve's displacement from the wheel's object contacts
 	// (0..1 m along their mean normal) and that normal; -1 without any.
 	float objectCompression(const Wheel& wheel, Vec3& normal) const;

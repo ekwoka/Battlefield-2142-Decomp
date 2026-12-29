@@ -760,6 +760,39 @@ TEST(Vehicle_SteeringLeavesTheWheelsContactsInPlace)
 	steered.check(ticks[1]);
 }
 
+// A wheel on an object and the ground at once: the object pass and the ground pass fill one response (0x006ba4c0), so
+// the push combines per axis, the point, normal and velocity are means over both and the last contact's grip counts.
+TEST(Vehicle_ObjectAndGroundContactsShareTheWheelsResponse)
+{
+	const std::vector<WheelTick> ticks {
+		{"the ground deeper", {0.286039f, 0.953463f, 0.0953463f}, {{{0.0434783f, -0.413043f, 0}, 0.09534626f}, {{0.00434783f, -0.391304f, -0.1f}, 0.009534626f}}, 1, {0, 0, 0}, {-0.19518f, 0.9759f, -0.09759f}, -0.89f, 0.1546095f, {-1.08077f, -0.814149f, -1.40018f}, {-10.6512f, 0, -36.8298f}},
+		{"opposing slopes", {0.668965f, 0.743294f, 0}, {{{0.0517241f, -0.396552f, 0}, 0.1114941f}, {{0.0172414f, -0.365517f, 0.1f}, 0.03716471f}, {{0.0172414f, -0.365517f, -0.1f}, 0.03716471f}}, 1, {0, 0, 0}, {-0.565916f, 0.808452f, 0.16169f}, -0.64f, 0.1993522f, {-1.08083f, -0.715917f, -1.37938f}, {-10.1856f, 0, -35.8936f}},
+		{"both a metre deep", {0.0995037f, 0.995037f, 0}, {{{0.452381f, 0.404762f, 0}, 0.9452853f}, {{0.404762f, 0.409524f, 0.1f}, 0.8457816f}, {{0.404762f, 0.409524f, -0.1f}, 0.8457816f}}, 1, {0, 0, 0}, {-0.0995037f, 0.995037f, 0}, 0.31f, 1, {-0.797623f, 1.00256f, -1.38f}, {-12.2689f, 0, -36.9794f}},
+		{"a free object moving away", {0, 0.957826f, 0.287348f}, {{{0.05f, -0.4f, 0}, 0.09578263f}, {{0.015f, -0.37f, -0.1f}, 0.02873479f}}, 0.4f, {3, 0.5f, -1}, {0, 0.995037f, -0.0995037f}, -0.91f, 0.1863783f, {-1.08375f, -0.754478f, -1.38215f}, {-2.34618f, 0, -38.758f}},
+	};
+	const auto touch = [](WheelBench& bench, const WheelTick& tick) {
+		const physics::RigidBody& body = bench.body;
+		for (const WheelTick::Hit& hit : tick.hits) {
+			const Vec3 point = bench.vehicle->wheels()[bench.index].mount + hit.at;
+			const Vec3 slip = (body.velocity + physics::cross(body.angularVelocity, point) - tick.faceVelocity) * tick.share;
+			bench.vehicle->touchObject(bench.index, tick.face * (hit.depth * tick.share), {}, tick.face,
+				tick.faceVelocity, 0.6f, hit.at, slip);
+		}
+	};
+	for (const WheelTick& tick : ticks) {
+		WheelBench bench(2, tick);
+		touch(bench, tick);
+		bench.check(tick);
+	}
+	// Ground no deeper than the object's push is refused (0x006b965b): the object holds the wheel alone.
+	const WheelTick refused {"the object deeper", {0, 0.980581f, 0.196116f}, {{{0.15f, -0.2f, 0}, 0.2941742f}, {{0.09f, -0.22f, 0.1f}, 0.1765045f}, {{0.11f, -0.18f, -0.1f}, 0.2157277f}}, 1, {0, 0, 0}, {0.0995037f, 0.995037f, 0}, -0.99f, 0.2941742f, {-0.833333f, -0.501539f, -1.34231f}, {-5.97382f, 0, -20.6815f}};
+	WheelBench bench(2, refused);
+	touch(bench, refused);
+	bench.vehicle->tick(bench.body, bench.ground, 1 / 30.0f, 0.8f);
+	CHECK(near(bench.vehicle->wheels()[2].compression, refused.moved, 1e-5f));
+	CHECK(bench.vehicle->wheels()[2].grip == 0.6f);
+}
+
 // The shipped FAVs' wheels and their collision parts. A Spring's
 // collisionPart is a geometry of the vehicle's collision mesh (0x0063ccc0
 // hands the template's +0x74 to the collision manager's slot 0x28,

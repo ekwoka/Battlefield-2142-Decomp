@@ -670,7 +670,7 @@ void Vehicle::updateEngine(const physics::RigidBody& body, float seconds)
 }
 
 void Vehicle::touchObject(size_t index, const Vec3& push, const Vec3& rootPush, const Vec3& normal,
-	const Vec3& velocity, float grip)
+	const Vec3& velocity, float grip, const Vec3& offset, const Vec3& slip)
 {
 	if (index >= m_wheels.size() || !m_wheels[index].contactEnabled) {
 		return;
@@ -682,6 +682,8 @@ void Vehicle::touchObject(size_t index, const Vec3& push, const Vec3& rootPush, 
 	g.rootPush = rootPush;
 	g.normal = (g.normal * n + normal) * mean;
 	g.velocity = (g.velocity * n + velocity) * mean;
+	g.offset = (g.offset * n + offset) * mean;
+	g.slip = (g.slip * n + slip) * mean;
 	g.grip = grip;
 	++g.count;
 }
@@ -837,12 +839,17 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 	float compression = 0;
 	wheel.grip = grip;
 	const bool useTriangle = wheel.contactEnabled && wheel.terrainVertices.has_value();
+	bool joined = false; // object and ground contacts in one response
+	Vec3 joinedVelocity;
 	if (useTriangle) {
 		// The ground pass tests the Spring's posed vehicle-LOD vertices
 		// (0x006b9260). For this three-vertex part, a contact must deepen
 		// the recorded vertical push. The tyre uses the accepted contacts'
-		// mean point and normal (0x006ba4c0, 0x006b7910).
-		Vec3 pointSum, normalSum, push;
+		// mean point and normal (0x006ba4c0, 0x006b7910). The object pass
+		// ran just before into the same response (0x006dd3f3, 0x006dd3fd):
+		// its push is there already, its contacts count in the means.
+		const Wheel::ObjectGround& object = wheel.objectGround;
+		Vec3 pointSum, normalSum, push = object.push;
 		int contacts = 0;
 		for (size_t i = 0; i < wheel.terrainVertices->size(); ++i) {
 			// 0x006b94b6: a Spring's vertices turn with the root, not with its own steering.
@@ -850,7 +857,7 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 			Vec3 surfaceNormal {0, 1, 0};
 			const float height = ground.heightAndNormal(probe.x, probe.z, surfaceNormal);
 			const float depth = height - probe.y;
-			if (depth > push.y) {
+			if (depth >= 0 && depth > push.y) { // 0x006b965b..0x006b968e
 				push = physics::combineAxes(push, surfaceNormal * depth);
 				pointSum += Vec3 {probe.x, height, probe.z};
 				normalSum += surfaceNormal;
@@ -864,7 +871,17 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 		}
 		if (contacts) {
 			point = pointSum * (1.0f / contacts);
-			normal = normalized(normalSum);
+			if (object.count) {
+				joined = true;
+				const float objects = static_cast<float>(object.count), grounds = static_cast<float>(contacts);
+				const float mean = 1.0f / (objects + grounds);
+				joinedVelocity = (object.slip * objects
+									 + (body.velocity + physics::cross(body.angularVelocity, point - body.position)) * grounds)
+					* mean;
+				point = centre + (object.offset * objects + (point - centre) * grounds) * mean;
+				normalSum += object.normal * objects;
+			}
+			normal = physics::lengthSquared(normalSum) > 1e-12f ? normalized(normalSum) : Vec3 {0, 1, 0};
 			// The Spring's solve (0x006ba7d0, class 0x9481): (push - root
 			// push) . n within 0..1 m, n the contacts' mean normal (+0xb8;
 			// the root's up only with *0x00a8420c other than its 1,
@@ -885,10 +902,10 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 		point.y += compression;
 	}
 
-	// Prefer the object's contact when it pushes the spring farther.
+	// The object alone: no ground, or none past the push it left.
 	Vec3 surfaceVelocity;
 	Vec3 objectNormal;
-	const float pushed = wheel.contactEnabled ? objectCompression(wheel, objectNormal) : -1.0f;
+	const float pushed = wheel.contactEnabled && !joined ? objectCompression(wheel, objectNormal) : -1.0f;
 	const bool onObject = pushed > compression;
 	if (onObject) {
 		compression = pushed;
@@ -898,7 +915,7 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 		wheel.grip = wheel.objectGround.grip;
 	}
 	wheel.objectGround = {};
-	wheel.contact = compression > 0;
+	wheel.contact = compression > 0 || joined; // the drive asks for no compression (0x006b7910)
 
 	// The spring pushes the body by how far, and how fast, the ground
 	// pushed the wheel.
@@ -932,7 +949,8 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 		if (wheel.contact) {
 			// Terrain contacts read the root node's origin-relative point
 			// velocity (0x006b96e2 -> 0x006c7540).
-			Vec3 velocity = useTriangle && !onObject
+			Vec3 velocity = joined ? joinedVelocity
+				: useTriangle && !onObject
 				? body.velocity + physics::cross(body.angularVelocity, point - body.position)
 				: body.pointVelocity(point) - surfaceVelocity;
 			velocity.y += gravity * kTick;

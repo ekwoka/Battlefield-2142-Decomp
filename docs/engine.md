@@ -577,6 +577,22 @@ A car is a tree of physics nodes under its body: an `Engine` node and
 at template `0x760`-`0x7b0` (`newCar2.minRpm` ... `newCar2.wheelLatScale`,
 plus `friLatBrakeMod` at `0x79c`; defaults in `0x006291d0`). Per tick:
 
+- Contacts: a wheel's object pass (`0x006bb050`) and ground pass
+  (`0x006b9260`) follow each other (`0x006dd3f3`, `0x006dd3fd`) into one
+  response, which the solve (`0x006ba7d0`) and the drive then read. The
+  recorder (`0x006ba4c0`) combines the pushes per axis (`+0x94`) and keeps
+  the means of the normal (`+0xb8`), of the root's velocity over the
+  surface times its mass share (`+0xc4`; about the root's origin,
+  `0x006c7540`) and of the point (`+0xd0`), and the last contact's friction
+  (`+0xe0`). A ground vertex of a three-vertex part counts when it isn't
+  above the ground and lies deeper than the upward push so far
+  (`0x006b965b`..`0x006b968e`), so one under an object's push is refused.
+  The solve moves the wheel by push · mean normal, 0..1 m. The drive clears
+  the record (`0x006b81df`). Rewritten in `Vehicle::updateWheel`; the
+  objects' half comes from `GameWorld::wheelProbes` a tick earlier, at the
+  same place. Not carried over: a tick with the object alone keeps the point
+  under the hub, and the other engines' wheels (`updateOldWheel`) take the
+  deeper of the two.
 - Spring (`0x006caef0`): the wheel collides as an object of its own. How
   far the ground pushed it from its rest place, and how fast, pushes the
   parent back by `disp * strength * Physics.gravity * -0.101833 + speed *
@@ -1227,10 +1243,10 @@ them; the contact's depth is how far the end lies behind that face,
     helipad_m 0.29 m over the flattened terrain, bounced at +2, +4, −6
     m/s, never slept, lost hit points parked and was beaten to pieces
     with throttle; tanks, FAVs, APCs and transports crept and lost hit
-    points on bridges and Titan decks. The terrain and the mesh were
-    never added up: the wheel takes the higher of the two, as the
-    response's push out keeps the larger of one sign per axis,
-    `0x006b6bd0`.
+    points on bridges and Titan decks. The terrain and the mesh are
+    never added up along an axis: the response's push out keeps the
+    larger of one sign, `0x006b6bd0`; how a wheel on both is held is under
+    Vehicles' newCar2 model.
     `Vehicles_GunshipRestsOnAHelipad`.)
 - **Pass 1, the edges** (A a PlayerControlObject root, B's root static,
   `*0x00a84214` = 1): the edges of A's LOD-1 faces no steeper than 30° off

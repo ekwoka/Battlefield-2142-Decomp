@@ -1254,7 +1254,13 @@ void GameWorld::wheelProbes(Body& body, MeshActor& b, float seconds)
 				// root's as it stands now (contacts added later aren't in it);
 				// the Spring's solve takes the difference (0x006ba7d0).
 				const physics::Vec3 push = hit.normal * (-hit.depth * shares.depthA);
-				body.vehicle->touchObject(w, push, body.response.pushOut(), hit.normal, b.pointVelocity(hit.point), grip);
+				// The recorded velocity turns about each root's origin (0x006c7540), not its centre of mass.
+				const auto velocityAt = [&hit](const physics::RigidBody& root) {
+					return root.velocity + physics::cross(root.angularVelocity, hit.point - root.position);
+				};
+				const physics::Vec3 slip = (velocityAt(body.body) - (b.body ? velocityAt(b.body->body) : Vec3 {})) * shares.velocityA;
+				body.vehicle->touchObject(w, push, body.response.pushOut(), hit.normal, b.pointVelocity(hit.point), grip,
+					hit.point - p0, slip);
 			}
 		}
 	}

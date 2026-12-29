@@ -1431,6 +1431,9 @@ TEST(Hull_SteeringLeavesTheWheelsProbesInPlace)
 	game.run(1.5f);
 	front(turned, steer);
 	const auto& at = game.objects.find(car)->position();
+	for (const auto& wheel : game.world->vehicle(car)->wheels()) { // level: the hubs' height is the car's and the mount's
+		CHECK(std::fabs(at.y + wheel.mount.y + wheel.objectGround.offset.y - 0.5f) < 0.02f);
+	}
 	std::fprintf(stderr, "  steered %.0f: the front wheels' probes meet the deck %d times, straight %d (the car at z %.3f)\n", steer, turned, straight, at.z);
 	CHECK(std::fabs(steer) == 60);
 	CHECK(straight == 4);
