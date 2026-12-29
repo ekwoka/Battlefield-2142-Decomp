@@ -3237,6 +3237,12 @@ bool GameWorld::ridingPod(int player) const
 	return std::any_of(m_pods.begin(), m_pods.end(), [player](const Pod& pod) { return pod.player == player; });
 }
 
+bool GameWorld::podExitReady(int id) const
+{
+	const Player* player = findPlayer(id);
+	return player && player->vehicle && m_time - player->seatedAt > 1.0;
+}
+
 float GameWorld::podSteerLead(float above, float vy, float gravity)
 {
 	const float g = -gravity;

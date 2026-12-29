@@ -345,6 +345,90 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 TEST(Titan_BotsFlyDeckAircraftFromTitan_Gunship) { botsFlyDeckAircraftFromTitan(true); }
 TEST(Titan_BotsFlyDeckAircraftFromTitan_TransportAndPods) { botsFlyDeckAircraftFromTitan(false); }
 
+// A bot that takes a seat over the drop silo less than a second before its next exit press waits for the pod
+// (0x004bda00 fires it only after a second in the seat), else it would leave on foot and sit back in for good.
+TEST(Titan_BotRiderWaitsForItsPod)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		TitanLevel level(gameDir, "Bridge_at_Remagen", 48, true, mod);
+		CHECK(level.loaded);
+		if (!level.loaded) continue;
+		game::BotSettings settings;
+		loadAircraftAi(level, settings);
+		const bool enhanced = true;
+		settings.enhanced = &enhanced;
+		settings.botTitan = &enhanced;
+		game::BotManager bots(*level.world, settings);
+		const auto board = [&](const std::string& name, int team, uint32_t transport) {
+			const int id = level.world->addPlayer(name, team, true);
+			level.world->setSpawnVehicle(id, transport);
+			game::GameWorld::PlayerInfo info;
+			CHECK(level.world->spawnSoldier(id) && level.world->playerInfo(id, info) && info.vehicle == transport);
+			return id;
+		};
+		struct Flight { uint32_t transport = 0; int pilot = -1, first = -1, rider = -1; float satAt = 0, outAt = -1; bool pod = false; };
+		std::map<int, Flight> flights;
+		for (int team : {1, 2}) {
+			const auto* titan = level.titan(team);
+			CHECK(titan != nullptr);
+			if (!titan) continue;
+			Flight& flight = flights[team];
+			for (const auto& v : level.world->vehicleList()) {
+				world::Object* object = level.objects.find(v.object);
+				if (!object || !object->objectTemplate()) continue;
+				const std::string& name = object->objectTemplate()->name();
+				const physics::Vec3 local = level.world->titanToLocal(titan->object, v.position);
+				if ((name == "as_at_spawn" || name == "eu_at_spawn") && std::abs(local.x) < 40
+					&& std::abs(local.z) < 100 && std::abs(local.y) < 30) {
+					flight.transport = v.object;
+					object->setTeam(team);
+					break;
+				}
+			}
+			CHECK(flight.transport != 0);
+			if (!flight.transport) continue;
+			flight.pilot = board("Pilot" + std::to_string(team), team, flight.transport);
+			for (const char* gunner : {"Left", "Right"}) {
+				board(gunner + std::to_string(team), team, flight.transport); // the gunners stay in
+			}
+			flight.first = board("First" + std::to_string(team), team, flight.transport);
+		}
+		float now = 0; // the bots' clock: they press exit in its seconds' first tenth
+		level.afterTick = [&] {
+			bots.update(1 / 30.0f);
+			now += 1 / 30.0f;
+			for (auto& [team, flight] : flights) {
+				game::GameWorld::PlayerInfo info;
+				// The first rider's drop shows the transport is over its silo; the other one sits down 0.5 s before a press.
+				if (flight.rider < 0 && level.world->ridingPod(flight.first)) {
+					flight.first = -1;
+				}
+				if (flight.rider < 0 && flight.first < 0 && std::abs(std::fmod(now, 1.0f) - 0.5f) < 0.02f) {
+					flight.rider = board("Rider" + std::to_string(team), team, flight.transport);
+					flight.satAt = now;
+				} else if (flight.rider >= 0 && flight.outAt < 0 && level.world->playerInfo(flight.rider, info)
+					&& info.vehicle != flight.transport) {
+					flight.outAt = now;
+					flight.pod = level.world->ridingPod(flight.rider);
+				}
+			}
+		};
+		level.runUntil(60, [&] {
+			return std::all_of(flights.begin(), flights.end(), [](const auto& f) { return f.second.outAt >= 0; });
+		});
+		CHECK(flights.size() == 2);
+		for (const auto& [team, flight] : flights) {
+			std::fprintf(stderr, "  %s team %d: sat %.2f s, out after %.2f s, in a pod %d\n", mod, team, flight.satAt, flight.outAt - flight.satAt, flight.pod);
+			CHECK(flight.outAt >= 0);
+			CHECK(flight.outAt - flight.satAt > 1);
+			CHECK(flight.pod);
+		}
+	}
+}
+
 // Air transports away from the deck, even near a Titan, are not deck sorties.
 TEST(Titan_BotsLeaveOtherTransportsToOrdinaryAi)
 {

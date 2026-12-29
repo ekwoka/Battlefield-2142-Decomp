@@ -1915,7 +1915,8 @@ bool BotManager::titanSortie(Bot& bot, const GameWorld::PlayerInfo& self, Soldie
 				&& self.position.y - m_world.terrainHeight(self.position.x, self.position.z) > 12);
 		}
 		bot.behaviour = "TitanSortie";
-		input.use = over && std::fmod(m_time, 1.0f) < 0.1f;
+		// Pressed before the pod is ready, it would leave on foot, sit back in and press again as early.
+		input.use = over && m_world.podExitReady(self.id) && std::fmod(m_time, 1.0f) < 0.1f;
 		if (input.use) {
 			// The pod it leaves in is steered to walkable ground, as one from the
 			// Titan's array (podLanding): dropped straight down over the silo it

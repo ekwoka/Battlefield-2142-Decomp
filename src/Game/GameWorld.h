@@ -3160,6 +3160,9 @@ public:
 	// did). False when that is not known: everything may have changed.
 	bool titanMeshChange(uint32_t titan, uint32_t since, physics::Vec3& low, physics::Vec3& high, bool& changed) const;
 	bool ridingPod(int player) const;
+	// Whether the exit key would try the seat's pod launcher: only more than a second after entering
+	// (0x004bda00, 0x90dd98).
+	bool podExitReady(int player) const;
 	// enhanced.botTitan: how far ahead (seconds) a bot riding a pod down to `spot` counts its drift
 	// (BotManager::steerPod): podSteerLead's for that pod; 1.5 without one. Not retail.
 	float podLead(int player, const physics::Vec3& spot) const;

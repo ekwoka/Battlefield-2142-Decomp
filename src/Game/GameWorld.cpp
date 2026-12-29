@@ -15341,7 +15341,7 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 		if (body && leaving) {
 			const world::ObjectTemplate* seatTemplate = m_templates.find(leaving->name);
 			// 0x004bda00: only more than a second after entering (0x90dd98).
-			if (seatTemplate && number(*seatTemplate, "exitThroughPodLauncher", 0) != 0 && m_time - player.seatedAt > 1.0) {
+			if (seatTemplate && number(*seatTemplate, "exitThroughPodLauncher", 0) != 0 && podExitReady(player.id)) {
 				// The room in front of the launcher (3 m along its firing
 				// direction, the middle ray and four at +-1) is checked in launchPod.
 				if (launchPod(player.id, true, true)) {
