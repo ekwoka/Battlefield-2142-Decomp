@@ -979,7 +979,9 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 		m_wheelRpmSum += rpm;
 		++m_wheelRpmCount;
 		if (wheel.contact) {
-			body.addFriction(point, force * kTicksPerSecond);
+			// 0x006b8129: the contact's offset from the wheel at rest, put on the
+			// wheel as the solve (0x006ba7d0) has moved it out along the normal.
+			body.addFriction(point + normal * compression, force * kTicksPerSecond);
 		}
 	}
 	// 0x006cace0: the wheel's turn, kept within +-pi.

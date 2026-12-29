@@ -470,6 +470,44 @@ TEST(Vehicle_ObjectContactCompressesTheSpringByThePushLessTheRoots)
 	CHECK(car.vehicle->objectCompression(car.vehicle->wheels()[2], normal) == 0.0f);
 }
 
+// The tyre's force acts at the contact's offset put on the wheel the solve has
+// moved out (0x006b8129..0x006b8187): the contact point plus the compression
+// along the normal, on the ground and on an object alike.
+TEST(Vehicle_TyreForceActsWhereTheSpringMovedTheWheel)
+{
+	for (const bool object : {false, true}) {
+		Car car;
+		if (!car.vehicle) {
+			return;
+		}
+		const float depth = 0.2f;
+		const auto& wheel = car.vehicle->wheels()[2];
+		car.body.position = {0, wheel.radius - wheel.mount.y - depth, 0}; // every wheel at one height
+		Vec3 normal {0, 1, 0};
+		if (object) {
+			car.ground.height = [](float, float) { return -100.0f; };
+			car.ground.heightAndNormal = [](float, float, Vec3& n) {
+				n = {0, 1, 0};
+				return -100.0f;
+			};
+			normal = {0.28f, 0.96f, 0}; // a sloping face: the wheel moves aside too
+			car.vehicle->touchObject(2, normal * depth, {}, normal, {}, 0.8f);
+		}
+		car.body.velocity = {3, 0, 0}; // sliding sideways
+		car.vehicle->tick(car.body, car.ground, 1 / 30.0f, 0.8f);
+		CHECK(std::fabs(wheel.compression - depth) < 1e-4f);
+		const Vec3 force = car.body.frictionAcceleration;
+		CHECK(force.x < -1);
+		// The mean moment about the length: x * fy - y * fx, the wheels' x cancelling on the ground.
+		const Vec3 contact {object ? wheel.mount.x : 0.0f, wheel.mount.y - wheel.radius + depth, 0};
+		const Vec3 arm = contact + normal * depth;
+		const float expected = arm.x * force.y - arm.y * force.x;
+		std::fprintf(stderr, "  %s: roll moment %.3f, at the moved wheel %.3f, at the contact %.3f\n", object ? "object" : "ground",
+			car.body.frictionTorque.z, expected, contact.x * force.y - contact.y * force.x);
+		CHECK(std::fabs(car.body.frictionTorque.z - expected) < 0.01f);
+	}
+}
+
 // The shipped FAVs' wheels and their collision parts. A Spring's
 // collisionPart is a geometry of the vehicle's collision mesh (0x0063ccc0
 // hands the template's +0x74 to the collision manager's slot 0x28,

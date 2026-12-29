@@ -605,7 +605,10 @@ plus `friLatBrakeMod` at `0x79c`; defaults in `0x006291d0`). Per tick:
     engineFeedbackMod * mass / 4 * -30`). The spin is limited to `maxRpm`
     (rpm = spin * gear ratio * differential * 3.5 * 9.549). The rpm is
     summed for the engine, and the force times 30 goes to the body's mean
-    (slot `0xa8`).
+    (slot `0xa8`), at the contact's offset (`+0xd0`, from the wheel at rest)
+    put on the wheel's moved place (slot `0x40`, `0x006b8152`; the solve,
+    slot `0x30`, runs just before): the ground point plus the compression
+    along the normal, not the ground point.
 - Engine (`0x0064e920`): the wheels' mean rpm, between `minRpm` and
   `maxRpm`, is the engine's normalised rpm. When it is nearly zero, the
   engine changes between first and reverse (gear 0, 1.2 times first's
