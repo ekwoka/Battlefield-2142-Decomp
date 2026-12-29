@@ -3542,6 +3542,7 @@ private:
 		// slot 0x1b8): the radius trigger's radiusDetonateWithAirVehicles.
 		bool inAir = false;
 		bool rootSolvedBeforeWheels = false;
+		bool groundPending = false; // stepped, its ground pass still to come (groundPass)
 		float mass = 1;
 		bool majorActor = false;
 		bool controlObject = false;
@@ -3970,6 +3971,7 @@ private:
 	bool raycastBody(const Body& body, const physics::Vec3& localFrom, const physics::Vec3& localTo,
 		physics::CollisionWorld::Hit& hit, int* part = nullptr, bool frontOnly = false) const;
 	bool stepBody(Body& body, float seconds);
+	void groundPass(Body& body); // after the body's object pass
 	// Each seat's PlayerControlObject takes its player's fire and alternate
 	// fire this tick (Vehicle::setTriggers); an empty seat's are off.
 	void setSeatTriggers(Body& b);
@@ -4124,8 +4126,8 @@ private:
 	enum class CollisionPass { Root, Wheels, Part };
 	bool collideCandidates(Body& mover, size_t index, MeshActor& m, CollisionPass pass, float seconds);
 	// The parts as movers of their own, after their root (the dispatch's
-	// chain, 0x006dd1b0): each mover part's ground pass (0x006b9260) and
-	// broad phase (0x006dc7b0); their responses are solved onto the root
+	// chain, 0x006dd1b0): each mover part's broad phase (0x006dc7b0) and
+	// ground pass (0x006b9260); their responses are solved onto the root
 	// after its own (solveParts).
 	void partsMove(Body& mover, size_t index, float seconds);
 	void solveParts(Body& body);

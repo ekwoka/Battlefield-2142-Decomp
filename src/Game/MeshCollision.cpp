@@ -309,13 +309,16 @@ void GameWorld::collideBodies(float seconds)
 void GameWorld::collideMover(Body& mover, size_t index, float seconds)
 {
 	if (!mover.vehicleMesh || mover.points.empty()) {
+		groundPass(mover);
 		return;
 	}
 	if (walker(mover)) {
 		legsAgainstObjects(mover, seconds);
 	}
 	MeshActor m = actorOf(mover);
-	if (!collideCandidates(mover, index, m, CollisionPass::Root, seconds)) {
+	const bool alive = collideCandidates(mover, index, m, CollisionPass::Root, seconds);
+	groundPass(mover);
+	if (!alive) {
 		return;
 	}
 	if (mover.vehicle && !mover.vehicle->wheels().empty()) {
@@ -615,7 +618,10 @@ void GameWorld::partsMove(Body& mover, size_t index, float seconds)
 			continue;
 		}
 		Body::PartMesh& part = mover.partMeshes[static_cast<size_t>(m.partMesh)];
-		// The ground pass (collisionGroups bit 0: none).
+		if (!collideCandidates(mover, index, m, CollisionPass::Part, seconds)) {
+			return;
+		}
+		// The ground pass after the objects (0x006dd1b0; collisionGroups bit 0: none).
 		if (!(part.collisionGroups & 1)) {
 			Body& self = mover;
 			const std::vector<uint32_t>& materials = *m.pointMaterials;
@@ -633,9 +639,6 @@ void GameWorld::partsMove(Body& mover, size_t index, float seconds)
 			};
 			physics::collidePartWithGround(mover.body, part.response, *m.points, m.rotation, m.position, m_ground, {},
 				touched, groundMaterial(materials));
-		}
-		if (!collideCandidates(mover, index, m, CollisionPass::Part, seconds)) {
-			return;
 		}
 	}
 }

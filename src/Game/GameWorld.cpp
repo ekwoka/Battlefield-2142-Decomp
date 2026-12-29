@@ -17701,9 +17701,6 @@ std::vector<std::string> GameWorld::objectAnimation(uint32_t object) const
 	return {};
 }
 
-// One body's own step in stepPhysics (before the bodies meet): the sleep
-// test, its engines and wheels, the drag, the integration, a walker's
-// legs, the ground and the water. False while it sleeps.
 void GameWorld::setSeatTriggers(Body& b)
 {
 	const world::Object* object = m_objects.find(b.object);
@@ -17727,8 +17724,13 @@ void GameWorld::setSeatTriggers(Body& b)
 	}
 }
 
+// One body's own step in stepPhysics (before the bodies meet): the sleep
+// test, its engines and wheels, the drag, the integration, a walker's
+// legs. The ground and the water wait for groundPass, after its objects.
+// False while it sleeps.
 bool GameWorld::stepBody(Body& b, float seconds)
 {
+	b.groundPending = false;
 	physics::RigidBody& body = b.body;
 	if (b.vehicle && asleep(b)) {
 		// The engine wakes its node (0x0064e920): a throttle or the
@@ -17804,44 +17806,56 @@ bool GameWorld::stepBody(Body& b, float seconds)
 	// not the ground pass (0x006b9260 never calls it): walkers and
 	// collisionGroups bit 0 bodies free their contact sound slots too.
 	coolContactEffects(b, seconds);
-	// collisionGroups bit 0: no ground (0x006b9260's start).
-	if (!(b.collisionGroups & 1) && !legs) {
-		// Each contact (0x006b9260): the collision event while |v|^2 is
-		// over handleCollisionSpeed (compared unsquared, as the original
-		// does) and the contact effect from handleCollisionSpeed^2 on,
-		// with the point's material against the terrain's.
-		Body& self = b;
-		const auto touched = [this, &self](size_t index, const physics::Vec3& point, const physics::Vec3& velocity,
-								 const physics::Vec3& normal) {
-			const uint32_t own = index < self.pointMaterials.size() ? self.pointMaterials[index] : 0;
-			const uint32_t terrain = m_ground.material ? m_ground.material(point.x, point.z) : 0;
-			const float speed = physics::lengthSquared(velocity);
-			if (self.handleCollisionSpeed < speed) {
-				collisionEvent(self.object, 0, velocity, normal, point, own, terrain);
-			}
-			if (self.handleCollisionSpeed * self.handleCollisionSpeed <= speed) {
-				recordContactEffect(self, own, terrain, velocity, point, normal);
-			}
-		};
-		physics::collideWithGround(body, b.response, b.points, m_ground, {}, touched, groundMaterial(b.pointMaterials));
-		// Buoyancy, after the ground's points (0x006b9260).
-		if (m_ground.waterLevel) {
-			const float level = m_ground.waterLevel(body.position.x, body.position.z);
-			bool entered = false;
-			b.submerged = physics::applyBuoyancy(body, b.boxMin, b.boxMax, b.points, level, b.floaterMod,
-				physics::tuning::kGravity, b.submerged, true, &entered);
-			// Going under (0x006b98a5): the collision event with no other,
-			// straight up, at the surface over it, the first point's material
-			// against the terrain material 1 (Water_deep, hasWaterPhysics):
-			// a parachute or pod lands on the water (0x005cf750).
-			if (entered) {
-				const uint32_t own = b.pointMaterials.empty() ? 0 : b.pointMaterials[0];
-				collisionEvent(b.object, 0, body.velocity, {0, 1, 0}, {body.position.x, level, body.position.z}, own,
-					kWaterDeepMaterial);
-			}
+	// The ground pass waits for the object pass (groundPass); collisionGroups
+	// bit 0: none (0x006b9260's start).
+	b.groundPending = !(b.collisionGroups & 1) && !legs;
+	return true;
+}
+
+// A body's ground pass (slot 0x28, 0x006b9260). The dispatch (0x006dd1b0)
+// runs it after the object pass (0x006dc7b0) and before the solve: a push
+// up combines with one down by the order they come in (0x006b6b60).
+void GameWorld::groundPass(Body& b)
+{
+	const bool pending = b.groundPending;
+	b.groundPending = false;
+	if (!pending || b.fixed) {
+		return; // a round its object pass stuck keeps the place it got (0x005e81a0)
+	}
+	// Each contact (0x006b9260): the collision event while |v|^2 is
+	// over handleCollisionSpeed (compared unsquared, as the original
+	// does) and the contact effect from handleCollisionSpeed^2 on,
+	// with the point's material against the terrain's.
+	Body& self = b;
+	const auto touched = [this, &self](size_t index, const physics::Vec3& point, const physics::Vec3& velocity,
+							 const physics::Vec3& normal) {
+		const uint32_t own = index < self.pointMaterials.size() ? self.pointMaterials[index] : 0;
+		const uint32_t terrain = m_ground.material ? m_ground.material(point.x, point.z) : 0;
+		const float speed = physics::lengthSquared(velocity);
+		if (self.handleCollisionSpeed < speed) {
+			collisionEvent(self.object, 0, velocity, normal, point, own, terrain);
+		}
+		if (self.handleCollisionSpeed * self.handleCollisionSpeed <= speed) {
+			recordContactEffect(self, own, terrain, velocity, point, normal);
+		}
+	};
+	physics::collideWithGround(b.body, b.response, b.points, m_ground, {}, touched, groundMaterial(b.pointMaterials));
+	// Buoyancy, after the ground's points (0x006b9260).
+	if (m_ground.waterLevel) {
+		const float level = m_ground.waterLevel(b.body.position.x, b.body.position.z);
+		bool entered = false;
+		b.submerged = physics::applyBuoyancy(b.body, b.boxMin, b.boxMax, b.points, level, b.floaterMod,
+			physics::tuning::kGravity, b.submerged, true, &entered);
+		// Going under (0x006b98a5): the collision event with no other,
+		// straight up, at the surface over it, the first point's material
+		// against the terrain material 1 (Water_deep, hasWaterPhysics):
+		// a parachute or pod lands on the water (0x005cf750).
+		if (entered) {
+			const uint32_t own = b.pointMaterials.empty() ? 0 : b.pointMaterials[0];
+			collisionEvent(b.object, 0, b.body.velocity, {0, 1, 0}, {b.body.position.x, level, b.body.position.z}, own,
+				kWaterDeepMaterial);
 		}
 	}
-	return true;
 }
 
 void GameWorld::stepPhysics(float seconds)
@@ -17852,8 +17866,8 @@ void GameWorld::stepPhysics(float seconds)
 
 void GameWorld::stepPhysicsMove(float seconds)
 {
-	// Each body's step and ground contact, then the mobile mesh physics
-	// between the objects (MeshCollision.cpp), then each response.
+	// Each body's step, then the mobile mesh physics between the objects and
+	// each mover's ground contact (MeshCollision.cpp), then each response.
 	m_spinners.erase(std::remove_if(m_spinners.begin(), m_spinners.end(),
 						 [this](const Spinner& s) { return !m_objects.find(s.object); }),
 		m_spinners.end());

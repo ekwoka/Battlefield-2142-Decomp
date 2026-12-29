@@ -401,9 +401,9 @@ manager) and a mobile response (`0x005f6a60`, on from its constructor:
 Rewritten: `Body::PartMesh::ownResponse` / `mover` / `response`,
 `MeshActor::partMesh`; `GameWorld::partsMove` after each mover
 (`collideBodies`, and the client's `stepLoneVehicle`): each mover part's
-ground pass (`physics::collidePartWithGround`) and broad phase
-(`collideCandidates` with the part as mover: no wheel probes, no small-
-object pre-trace, no trunk pass of the candidate into it); `solveParts`
+broad phase (`collideCandidates` with the part as mover: no wheel probes,
+no small-object pre-trace, no trunk pass of the candidate into it) and
+ground pass (`physics::collidePartWithGround`); `solveParts`
 after the root's and the legs' solves. Springs keep their contacts in the
 Vehicle's wheels (`wheelProbes`, the wheel model), and a Titan's parts
 none (its sync moves it). Which parts it moves: a scan of every
@@ -416,8 +416,8 @@ console base; the turrets, the walkers' bone parts and the rest have none,
 so for them nothing changes. Not followed: the ground pass lifting a part
 whose origin is under the heightmap onto it (the part's slot `0x64`), and
 the part node's water depth (slots `0x140` / `0x144`). The rewrite's
-order is its own as before (every body's ground pass, then the movers,
-then the solves), where the original solves each tree before the next
+order is its own (every mover's broad phase and ground pass, then the
+solves; a wheeled root is solved before its wheels), where the original solves each tree before the next
 tree's broad phase. Tests: `Vehicles_PartsMeetTheGroundAsMovers` (eu_ifv
 over a 1 m bump between its road wheels stands at 2.23 m on its tracks,
 against 1.94 on flat ground; before, the bump passed through the tracks),

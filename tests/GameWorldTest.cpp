@@ -4812,6 +4812,90 @@ TEST(GameWorld_StaticInheritedCollisionPartCarriesBodies)
 	}
 }
 
+// A mover's pass is its objects, then the ground, then the solve
+// (0x006dd1b0: 0x006dc7b0, slot 0x28, slot 0x30). A crate 1 m each way
+// stands 0.8 m in the ground, its middle under a slab whose underside is
+// 0.7 m below its top: the slab pushes it down 0.7 m first, then the four
+// bottom corners bring it up by 0.8 m (0x006b6b60: opposite signs add, one
+// sign keeps the larger), onto the ground. The other way round the slab's
+// four contacts come last and press it under. The same for a mobile part
+// whose root touches nothing.
+TEST(GameWorld_GroundAfterObjectsBringsAPinnedBodyUp)
+{
+	for (const bool part : {false, true}) {
+		Range range;
+		physics::CollisionMeshFile crateMesh = solidBoxMesh(part ? 0.1f : 1.0f);
+		crateMesh.geometries.push_back(solidBoxMesh(1).geometries[0]);
+		range.collisionTemplates.add("crate_mesh", crateMesh);
+		range.collisionTemplates.add("slab_mesh", solidBoxMesh(3));
+		range.templates.registerType(6, "SimpleObject");
+		range.templates.registerType(7, "PlayerControlObject");
+		world::ObjectTemplate* slab = range.templates.create("SimpleObject", "slab");
+		slab->settings()["collisionMesh"] = "slab_mesh";
+		range.objects.create(slab, {0, 3.5f, 30}); // its underside at 0.5
+		world::ObjectTemplate* crate = range.templates.create("PlayerControlObject", "crate");
+		makeMobile(*crate, "crate_mesh");
+		crate->settings()["mass"] = "50";
+		if (part) {
+			world::ObjectTemplate* child = range.templates.create("SimpleObject", "crate_part");
+			child->settings()["collisionPart"] = "1";
+			child->settings()["hasCollisionPhysics"] = "1";
+			child->settings()["hasMobilePhysics"] = "1";
+			child->settings()["physicsType"] = "Mesh";
+			crate->children().push_back({"crate_part", {}, {}});
+		}
+		const uint32_t id = range.objects.create(crate, {0, 0.2f, 30})->id();
+		range.world->tick(1 / 30.0f);
+		const float y = range.objects.find(id)->position().y;
+		std::fprintf(stderr, "  pinned %s: middle at %.4f\n", part ? "part" : "hull", y);
+		CHECK(std::fabs(y - 1.0f) < 0.001f);
+	}
+}
+
+// A sticky round falling on a static face just under the terrain meets both
+// in one tick. The face, met first, sets it down there (0x005e83d0); the
+// ground pass then leaves it: its body and its object stay together.
+TEST(GameWorld_RoundStuckUnderTheGroundKeepsItsPlace)
+{
+	Range range;
+	physics::CollisionMeshFile hubMesh = boxMesh(0.2f); // its origin at its bottom
+	for (physics::CollisionLod& lod : hubMesh.geometries[0].subGeometries[0].lods) {
+		for (auto& vertex : lod.vertices) {
+			vertex[1] += 0.2f;
+		}
+		lod.boundsMin[1] += 0.2f;
+		lod.boundsMax[1] += 0.2f;
+	}
+	range.collisionTemplates.add("hub_mesh", hubMesh);
+	range.collisionTemplates.add("slab_mesh",
+		panelMesh({{-10, -0.02f, -10}, {10, -0.02f, -10}, {10, -0.02f, 10}, {-10, -0.02f, 10}}, {{{0, 1, 2}, 0}, {{0, 2, 3}, 0}}));
+	range.templates.registerType(7, "SimpleObject");
+	world::ObjectTemplate* slab = range.templates.create("SimpleObject", "slab");
+	slab->settings()["collisionMesh"] = "slab_mesh";
+	range.objects.create(slab, {0, 0, 30});
+	auto* hub = range.templates.create("GenericProjectile", "unl_hub_medic_stationary");
+	makeMobile(*hub, "hub_mesh");
+	hub->settings()["mass"] = "50";
+	hub->settings()["collision.maxStickAngle"] = "45";
+	hub->components().push_back("StickyCollisionComp");
+	int onFace = 0;
+	for (int drop = 0; drop < 8; ++drop) { // where a tick ends over the ground differs by height
+		const uint32_t id = range.objects.create(hub, {static_cast<float>(drop) - 4, 1 + 0.05f * static_cast<float>(drop), 30}, {30, 210, 160})->id();
+		for (int tick = 0; tick < 60; ++tick) {
+			range.world->tick(1 / 30.0f);
+		}
+		const world::Object* object = range.objects.find(id);
+		physics::Vec3 position, velocity;
+		CHECK(object && range.world->bodyMotion(id, position, velocity));
+		if (object) {
+			std::fprintf(stderr, "  stuck: object at %.4f, body at %.4f\n", object->position().y, position.y);
+			CHECK(std::fabs(position.y - object->position().y) < 0.0001f);
+			onFace += std::fabs(object->position().y + 0.02f) < 0.001f;
+		}
+	}
+	CHECK(onFace > 0);
+}
+
 // A walker's spawn (0x006f28e0): a template with MechLegs, once one has
 // a body, keeps its object's box bottom (0x005cd4f0: the root's geometry
 // and its legs' child, geometry 1 at its offset), and the spot's test also
