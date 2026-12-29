@@ -712,18 +712,24 @@ void Vehicle::setWheelCollisionState(const physics::CollisionMeshFile& mesh, siz
 	}
 }
 
-void Vehicle::tick(physics::RigidBody& body, const physics::Ground& ground, float seconds, float grip, float gravity)
+// The sprint key's events, then the PCO's update (0x005c8e70) with the
+// tick's time.
+void Vehicle::stepSprint(float seconds)
 {
-	++m_tick;
-	// The sprint key's events, then the PCO's update (0x005c8e70) with the
-	// tick's time.
-	if (m_occupied && m_input.sprint) {
+	const bool wanted = m_occupied && m_input.boost;
+	if (wanted) {
 		m_sprint.request(m_sprintHeld);
 	}
-	m_sprintHeld = m_occupied && m_input.sprint;
+	m_sprintHeld = wanted;
 	if (m_sprintFactor > 0) {
 		m_sprint.update(false, 0, seconds);
 	}
+}
+
+void Vehicle::tick(physics::RigidBody& body, const physics::Ground& ground, float seconds, float grip, float gravity)
+{
+	++m_tick;
+	stepSprint(seconds);
 	regulateInput(body, gravity, seconds);
 	for (GearPart& gear : m_gears) {
 		updateGear(gear, body, ground, seconds);

@@ -9400,13 +9400,16 @@ showBatteryIconInHud +0x127), and their textures through slot 0x4c.
   boost): entering (`0x005cdd60`, `0x005ce600`) configures it
   (`0x00645790` with sprintDissipationTime `+0x45c`, sprintRecoverTime
   `+0x458`, sprintLimit `+0x460`, 1, 1) and clears its flags
-  (`0x00645780`; the stamina stays); the driver's sprint key's events
-  (0x29 held, 0x2a pressed: `0x005cacf0` → `0x00645760`) ask for it, and
-  the PCO's update (`0x005c8e70`) steps it (`0x006457f0` with no block, no
+  (`0x00645780`; the stamina stays); the driver's sprint events (0x29
+  held, 0x2a new: `0x005cacf0` → `0x00645760`) ask for it, sent by the same
+  gate as the infantry's (`0x004ce000`: the player's own throttle over 0,
+  before the PCO's EMP scale, with a sprint trigger; the speed isn't
+  asked), and the PCO's update (`0x005c8e70`, the object's slot `0xa8`: it
+  runs over a sleeping node too) steps it (`0x006457f0` with no block, no
   recovery delay and the tick's time) while sprintFactor (`+0x464`, slot
   `0x114`, 2.5 by the constructor) is over 0. Without a dissipation time
-  it never starts, so only the FAVs boost (eu_fav / as_fav.tweak: 5 s, 15
-  s, limit 0.2, factor 2.25). While it sprints a newCar2's driven wheels
+  it never starts, so only the FAVs and as_hov_light boost (5 s, 15 s,
+  limit 0.2, factor 2.25). While it sprints a newCar2's driven wheels
   (`0x006b7910`: the first parent with interface 0xc4c5) and an Engine's
   thrust (`0x0064df20`) are times sprintFactor; the walkers' 1.3 is the
   raw key's (`0x00650b20`, input 13). The rewrite: `Vehicle::sprint`

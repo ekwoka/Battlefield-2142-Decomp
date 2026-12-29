@@ -2550,6 +2550,7 @@ VehicleInput GameWorld::driverInput(const SoldierInput& input, float scale, floa
 		* scale;
 	driven.crouch = input.pose == SoldierPose::Crouch ? 1.0f : 0.0f;
 	driven.sprint = input.sprint;
+	driven.boost = input.wantsSprint(); // the player's own throttle: the scale is the PCO's (0x005ca2e0)
 	return driven;
 }
 

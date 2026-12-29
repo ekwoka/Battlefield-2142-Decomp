@@ -183,10 +183,9 @@ void SoldierControl::update(const SoldierInput& input, physics::SoldierBody& bod
 		m_minProne = stance::kMinProneTime;
 	}
 	m_lastPose = input.pose;
-	// Retail's player input gate (0x004ce000) requires positive forward
-	// throttle before issuing sprint events. Track the gated input so holding
-	// Shift and then pressing forward sends a new request.
-	const bool sprintInput = input.sprint && input.throttle > 0 && !m_zoomed;
+	// Track the gated input so holding Shift and then pressing forward sends
+	// a new request.
+	const bool sprintInput = input.wantsSprint() && !m_zoomed;
 	if (sprintInput) {
 		m_stamina.request(m_sprintHeld);
 	}

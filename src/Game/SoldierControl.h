@@ -83,6 +83,10 @@ struct SoldierInput {
 	// A driver's c_PIPitch and c_PIRoll from keys, joysticks and gamepads
 	// (-1..1), added to what the mouse gives (aimPitch's change, turn).
 	float pitchAxis = 0, rollAxis = 0;
+
+	// The player's sprint gate (0x004ce000), on foot and driving alike: the
+	// sprint key with forward throttle, before any scale of the input.
+	bool wantsSprint() const { return sprint && throttle > 0; }
 };
 
 // The sprint's stamina (the Soldier's +0x360; set up by 0x00645790 from

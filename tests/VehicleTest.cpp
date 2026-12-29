@@ -1,6 +1,7 @@
 // Ground vehicles: the newCar2 tyre and spin functions, and a car on flat
 // ground settling on its springs, driving, turning and braking.
 #include "Console/Console.h"
+#include "Game/GameWorld.h"
 #include "Game/Vehicle.h"
 #include "IO/File/FileManager.h"
 #include "Physics/CollisionMeshFile.h"
@@ -307,7 +308,7 @@ TEST(Vehicle_SprintBoost)
 		car.run(60);
 		game::VehicleInput input;
 		input.throttle = 1;
-		input.sprint = true;
+		input.boost = true;
 		car.run(60, input); // two seconds, sprinting held
 		speeds[boost] = car.forwardSpeed();
 		const game::SprintStamina& sprint = car.vehicle->sprint();
@@ -327,11 +328,11 @@ TEST(Vehicle_SprintBoost)
 		std::fprintf(stderr, "  the boost ran out after %.2f s\n", ticks / 30.0f);
 		CHECK(ticks >= 148 && ticks <= 156); // empty after 5 s: no more boost
 		CHECK(!sprint.sprinting() && sprint.stamina() < 0.005f);
-		input.sprint = false;
+		input.boost = false;
 		car.run(30, input); // a second's recovery: 1/15
 		CHECK(std::fabs(sprint.stamina() - 1.0f / 15) < 0.01f);
 		// Not again until past sprintLimit (0.2).
-		input.sprint = true;
+		input.boost = true;
 		car.run(1, input);
 		CHECK(!sprint.sprinting());
 	}
@@ -352,10 +353,57 @@ TEST(Vehicle_SprintNeedsASprintFactor)
 	car.vehicle->setOccupied(true);
 	game::VehicleInput input;
 	input.throttle = 1;
-	input.sprint = true;
+	input.boost = true;
 	car.run(60, input);
 	CHECK(!car.vehicle->sprint().sprinting());
 	CHECK(car.vehicle->sprint().stamina() == 1);
+}
+
+// The boost's request is the infantry's gate (0x004ce000): the sprint key
+// with the player's own forward throttle, a new one each time the two come
+// together, whatever the speed.
+TEST(Vehicle_SprintNeedsForwardThrottle)
+{
+	Car car(true);
+	CHECK(car.vehicle != nullptr);
+	if (!car.vehicle) {
+		return;
+	}
+	car.vehicle->setOccupied(true);
+	car.run(60);
+	const game::SprintStamina& sprint = car.vehicle->sprint();
+	const auto keys = [&car](float throttle, bool shift, int ticks, float scale = 1) {
+		game::SoldierInput input;
+		input.throttle = throttle;
+		input.sprint = shift;
+		car.run(ticks, game::GameWorld::driverInput(input, scale, 0));
+	};
+	keys(0, true, 60); // standing
+	CHECK(!sprint.sprinting() && sprint.stamina() == 1);
+	keys(-1, true, 60); // backwards
+	CHECK(!sprint.sprinting() && sprint.stamina() == 1);
+	keys(1, true, 1); // forward with the key already down, still rolling back
+	CHECK(car.forwardSpeed() < 0);
+	CHECK(sprint.sprinting() && sprint.stamina() == 1); // the first tick drains nothing
+	keys(1, true, 30);
+	const float drained = sprint.stamina();
+	CHECK(near(drained, 1 - 1.0f / 5, 1e-3f));
+	keys(0, true, 1); // the throttle let go: ends the same tick, its drain the last
+	CHECK(!sprint.sprinting() && near(sprint.stamina(), drained - 1.0f / 150, 1e-3f));
+	keys(0, true, 30);
+	CHECK(!sprint.sprinting() && near(sprint.stamina(), drained - 1.0f / 150 + 1.0f / 15, 1e-3f));
+	keys(1, true, 1); // again, the key never let go
+	CHECK(sprint.sprinting());
+	keys(1, true, 160); // empty: holding both doesn't bring it back past the limit
+	CHECK(!sprint.sprinting());
+	keys(1, true, 150);
+	CHECK(!sprint.sprinting() && sprint.stamina() > 0.2f);
+	keys(0, true, 1);
+	keys(1, true, 1);
+	CHECK(sprint.sprinting());
+	keys(0, false, 1);
+	keys(1, true, 1, 0); // the EMP's scale comes after the gate
+	CHECK(car.vehicle->input().throttle == 0 && sprint.sprinting());
 }
 
 // Off the ground the driven wheel still runs (0x006b8230 -> 0x006b7910

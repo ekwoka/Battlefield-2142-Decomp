@@ -6847,6 +6847,40 @@ TEST(PlayerCamera_GunshipBankingInsideAndOutside)
 	}
 }
 
+// The PCO's update steps the boost over a sleeping node too: a parked FAV
+// recovers, and a boost asked for under a full EMP ends with the key.
+TEST(Vehicles_FavBoostStepsWhileParked)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		Garage g(gameDir(), mod);
+		CHECK(g.loaded);
+		if (!g.loaded) continue;
+		const uint32_t id = g.start("eu_fav", {0, 2, 6});
+		CHECK(g.enter(id));
+		const game::Vehicle* v = g.world->vehicle(id);
+		CHECK(v != nullptr);
+		if (!v) continue;
+		game::SoldierInput input;
+		input.sprint = true;
+		g.drive(input, 5); // the key alone, from the seat taken into the node's sleep
+		CHECK(!v->sprint().sprinting() && v->sprint().stamina() == 1);
+		input.throttle = 1;
+		g.drive(input, 2);
+		CHECK(v->sprint().sprinting() && v->sprint().stamina() < 0.65f);
+		g.drive({}, 25); // rolls out and sleeps
+		CHECK(!v->sprint().sprinting() && v->sprint().stamina() == 1);
+		for (int i = 0; i < 4 && g.world->empLevel(id) <= 2; ++i) {
+			g.world->detonate("static_aa_missile_projectile", g.position(id));
+		}
+		CHECK(g.world->empLevel(id) > 2);
+		g.drive(input, 0.5f);
+		CHECK(v->input().throttle == 0 && v->sprint().sprinting());
+		g.drive({}, 0.1f);
+		CHECK(!v->sprint().sprinting());
+	}
+}
 
 // The PAC FAV authors its centre of mass 0.5 m above its origin. With tyre
 // friction torque taken about that centre it rolled to 87 degrees and was

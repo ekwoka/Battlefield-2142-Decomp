@@ -173,7 +173,8 @@ struct VehicleInput {
 	float pitch = 0;     // PIPitch (the mouse's y in the land and air control maps)
 	float roll = 0;      // PIRoll (the mouse's x)
 	float crouch = 0;    // PICrouch (a walker's)
-	bool sprint = false; // PISprint
+	bool sprint = false; // PISprint, the raw key (a walker's pace)
+	bool boost = false;  // SoldierInput::wantsSprint
 };
 
 // The player inputs a template names (inputToYaw PIThrottle, ...): an index
@@ -531,7 +532,8 @@ public:
 	}
 	// The PlayerControlObject's sprint, the vehicle's boost (its +0x2d4, the
 	// soldier's SprintStamina; slots 0x108 the stamina, 0x100 sprinting):
-	// the driver's sprint key asks for it (events 0x29 / 0x2a, 0x005cacf0 ->
+	// the driver's sprint key with forward throttle (VehicleInput::boost)
+	// asks for it (events 0x29 / 0x2a, 0x005cacf0 ->
 	// 0x00645760) and the PCO's update (0x005c8e70) steps it with no block
 	// and no recovery delay while sprintFactor (+0x464, 2.5 by the
 	// constructor) is over 0. While sprinting a newCar2's driven wheels
@@ -603,14 +605,17 @@ public:
 	// One tick: suspension and tyre forces on `body`; call before it steps.
 	void tick(physics::RigidBody& body, const physics::Ground& ground, float seconds, float grip,
 		float gravity = physics::tuning::kGravity);
-	// Only the bundles' turn on the driver's input: a parked (sleeping) node's bundles still turn.
+	// What goes on over a parked (sleeping) node: the bundles' turn on the driver's input and the
+	// PCO's sprint, object updates (slot 0xa8) that never ask the node's sleep.
 	void tickParts(const physics::RigidBody& body, float seconds, float gravity = physics::tuning::kGravity)
 	{
+		stepSprint(seconds);
 		regulateInput(body, gravity, seconds);
 		updateParts(seconds);
 	}
 
 private:
+	void stepSprint(float seconds);
 	void updateParts(float seconds);
 	void updateOldEngine(OldEngine& engine, physics::RigidBody& body, const physics::Ground& ground, float seconds,
 		float gravity);
