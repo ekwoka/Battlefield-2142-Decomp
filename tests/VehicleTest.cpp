@@ -672,6 +672,94 @@ TEST(Vehicle_TyreGripFollowsTheContactItUses)
 	CHECK(grip(false, 0.2f, 0) == 0.6f);
 }
 
+// One wheel's contacts of a tick, and what BF2142.exe 1.51's passes, solve
+// and drive (0x006bb050, 0x006b9260, 0x006ba7d0, 0x006b7910) make of them on
+// the Car above, level at the origin. `at` is from the hub.
+struct WheelTick {
+	struct Hit {
+		Vec3 at;
+		float depth;
+	};
+	const char* name;
+	Vec3 face; // the object's normal
+	std::vector<Hit> hits;
+	float share; // the mass share of the vehicle's velocity
+	Vec3 faceVelocity;
+	Vec3 slope;        // the ground's normal,
+	float height;      // and its height under the hub
+	float moved;       // the exe's: how far the solve moved the wheel,
+	Vec3 point, force; // where the tyre pushes and how hard
+};
+
+// Car with only wheel `index` over that ground, moving and turning; three-vertex wheels to one side of their hubs.
+struct WheelBench : Car {
+	size_t index;
+
+	WheelBench(size_t wheel, const WheelTick& tick) : index(wheel)
+	{
+		physics::CollisionLod lod;
+		lod.collisionType = 1;
+		lod.vertices = {{-0.35f, -0.5f, 0}, {-0.25f, -0.5f, 0.1f}, {-0.35f, -0.5f, -0.1f}};
+		lod.boundsMin = {-0.35f, -0.5f, -0.1f};
+		lod.boundsMax = {-0.25f, 0.5f, 0.1f};
+		physics::CollisionMeshFile mesh;
+		mesh.version = 10;
+		mesh.geometries = {{{{{lod}}}}};
+		templates.find("car_wheel")->settings()["collisionPart"] = "0";
+		vehicle = game::Vehicle::fromTemplate(*templates.find("car"), templates, &mesh);
+		vehicle->setTyreFriction([](uint32_t, uint32_t) { return 1.0f; });
+		body.position = {};
+		body.velocity = {2, -0.5f, 6};
+		body.angularVelocity = {0.1f, 0.4f, -0.2f};
+		const Vec3 hub = vehicle->wheels()[index].mount, slope = tick.slope;
+		const float height = tick.height;
+		ground.heightAndNormal = [hub, slope, height](float x, float z, Vec3& normal) {
+			normal = {0, 1, 0};
+			if (x * hub.x < 0 || z * hub.z < 0) {
+				return -100.0f;
+			}
+			normal = slope;
+			return height - (slope.x * (x - hub.x) + slope.z * (z - hub.z)) / slope.y;
+		};
+	}
+	void check(const WheelTick& tick)
+	{
+		vehicle->tick(body, ground, 1 / 30.0f, 0.8f);
+		const auto length = [](const Vec3& v) { return std::sqrt(physics::lengthSquared(v)); };
+		const float moved = vehicle->wheels()[index].compression;
+		const Vec3 torque = physics::cross(tick.point, tick.force);
+		const float force = length(body.frictionAcceleration - tick.force), turn = length(body.frictionTorque - torque);
+		std::fprintf(stderr, "  %s: moved %.4f (%.4f), force off by %.4f of %.1f, torque by %.4f of %.1f\n", tick.name, moved,
+			tick.moved, force, length(tick.force), turn, length(torque));
+		CHECK(near(moved, tick.moved, 1e-5f));
+		CHECK(vehicle->wheels()[index].contact);
+		CHECK(force < 1e-3f && turn < 2e-3f);
+	}
+};
+
+// A Spring's vertices turn with the root, whatever its own steering (0x006b94b6): a wheel steered on a slope stands
+// where a straight one does, and only its tyre's directions turn.
+TEST(Vehicle_SteeringLeavesTheWheelsContactsInPlace)
+{
+	const std::vector<WheelTick> ticks {
+		{"the ground alone", {}, {}, 1, {0, 0, 0}, {0.19518f, 0.9759f, 0.09759f}, -0.89f, 0.2799999f, {-1.24535f, -0.541748f, -1.42267f}, {-9.12834f, 0, -33.4571f}},
+		{"steered on a slope", {}, {}, 1, {0, 0, 0}, {0.357771f, 0.894427f, 0.268328f}, -0.89f, 0.3699999f, {-1.16762f, -0.404062f, 1.64928f}, {-3.22123f, 0, -16.8409f}},
+	};
+	WheelBench straight(2, ticks[0]);
+	straight.check(ticks[0]);
+	WheelBench steered(0, ticks[1]);
+	game::VehicleInput input;
+	input.steer = 1;
+	steered.vehicle->setInput(input);
+	steered.body.position.y = 100;
+	for (int i = 0; i < 60; ++i) {
+		steered.vehicle->tick(steered.body, steered.ground, 1 / 30.0f, 0.8f);
+	}
+	CHECK(steered.vehicle->wheels()[0].steer == 32);
+	steered.body.position = {};
+	steered.check(ticks[1]);
+}
+
 // The shipped FAVs' wheels and their collision parts. A Spring's
 // collisionPart is a geometry of the vehicle's collision mesh (0x0063ccc0
 // hands the template's +0x74 to the collision manager's slot 0x28,

@@ -1214,8 +1214,10 @@ them; the contact's depth is how far the end lies behind that face,
     inwards and ends where it would have; `d` is zeroed. A static part of
     under 4 vertices then has no way at all. Rewritten for
     `Vehicle::Wheel`s as movers of their own (`GameWorld::wheelProbes`:
-    h is the wheel's `radius`, the part at its rest place, turned by its
-    steer; its radius its geometry's LOD radius). The part is at rest
+    h is the wheel's `radius`, the part at its rest place, in the root's
+    rotation: a Spring's own steering turns neither this pass
+    (`0x006bb234`) nor its ground pass (`0x006b94b6`); its radius its
+    geometry's LOD radius). The part is at rest
     when the probe runs: the Spring's step (`0x006caef0`) reads how far
     the last solve pushed it from its rest place (`+0x260`) and puts it
     back there (slot `0xe8`) before the collision passes. (The rewrite

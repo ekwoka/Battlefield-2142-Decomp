@@ -845,7 +845,8 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 		Vec3 pointSum, normalSum, push;
 		int contacts = 0;
 		for (size_t i = 0; i < wheel.terrainVertices->size(); ++i) {
-			const Vec3 probe = centre + wheelRotation.transform((*wheel.terrainVertices)[i]);
+			// 0x006b94b6: a Spring's vertices turn with the root, not with its own steering.
+			const Vec3 probe = centre + body.rotation.transform((*wheel.terrainVertices)[i]);
 			Vec3 surfaceNormal {0, 1, 0};
 			const float height = ground.heightAndNormal(probe.x, probe.z, surfaceNormal);
 			const float depth = height - probe.y;

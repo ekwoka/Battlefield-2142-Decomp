@@ -1219,12 +1219,10 @@ void GameWorld::wheelProbes(Body& body, MeshActor& b, float seconds)
 		if (b.fixed && b.radius > 0 && partRadius / b.radius > 4.0f) {
 			continue;
 		}
-		// The part's forward turns with its steering (about its up axis).
-		const float steer = wheel.steer * 3.14159265f / 180.0f;
-		const Vec3 fwd = forward * std::cos(steer) + right * std::sin(steer);
 		const float side = physics::dot(p0 - body.body.position, right);
 		for (int i = 0; i < 3; ++i) {
-			Vec3 start = i == 0 ? p0 + up * h : p0 + up * (h + 0.1f) + fwd * (i == 1 ? 0.1f : -0.1f);
+			// 0x006bb234: the root's rotation, whatever the wheel's own steering.
+			Vec3 start = i == 0 ? p0 + up * h : p0 + up * (h + 0.1f) + forward * (i == 1 ? 0.1f : -0.1f);
 			Vec3 along = up * (-2 * h);
 			if (side <= -0.5f) {
 				start = start + right * 0.5f;

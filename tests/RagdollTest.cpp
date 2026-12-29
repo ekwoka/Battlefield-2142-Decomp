@@ -1379,6 +1379,64 @@ TEST(Hull_VertexWaysFromTheCentreOfMass)
 	CHECK(z < 1.2f - 1.5f);
 }
 
+// A steered wheel's probes stay where a straight one's are (0x006bb234 takes the root's rotation): the front wheels'
+// forward one, 0.1 m ahead of the hub, falls into a slot in the deck that begins 0.075 m ahead, straight or turned by
+// 60 degrees, which would bring it back to 0.05 m.
+TEST(Hull_SteeringLeavesTheWheelsProbesInPlace)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Game game(gameDir);
+	const uint32_t car = makeCar(game, {3, 1.6f, 0});
+	game.templates.registerType(12, "RotationalBundle");
+	world::ObjectTemplate* steering = game.templates.create("RotationalBundle", "car_nav");
+	for (const auto& [name, value] : {std::pair {"inputToYaw", "PIYaw"}, {"maxRotation", "60/0/0"}, {"minRotation", "-60/0/0"},
+			 {"maxSpeed", "1/0/0"}, {"acceleration", "100/0/0"}, {"automaticReset", "1"}}) {
+		steering->settings()[name] = value;
+	}
+	steering->children().push_back({"car_wheel", {0, 0, 0}, {}});
+	game.templates.find("car_wheel")->settings()["strength"] = "10"; // sunk past 0.1 m, where the raised probes reach
+	for (auto& child : game.templates.find("car_engine")->children()) {
+		if (child.position.z > 0) {
+			child.name = "car_nav";
+		}
+	}
+	addStatic(game, "deck", {boxedLod(1, {{-2, 0, -10}, {2, 0, -10}, {2, 0, 1.675f}, {-2, 0, 1.675f}, {-2, 0, 1.9f}, {2, 0, 1.9f}, {2, 0, 10}, {-2, 0, 10}},
+		{{{0, 1, 2}, 0}, {{0, 2, 3}, 0}, {{0, 2, 1}, 0}, {{0, 3, 2}, 0}, {{4, 5, 6}, 0}, {{4, 6, 7}, 0}, {{4, 6, 5}, 0}, {{4, 7, 6}, 0}})}, {3, 0.5f, 0});
+	game.start();
+	CHECK(game.world->spawnPlayer(2) != nullptr);
+	const auto front = [&](int& contacts, float& steer) {
+		contacts = 0;
+		for (const auto& wheel : game.world->vehicle(car)->wheels()) {
+			if (wheel.mount.z > 0) {
+				contacts += wheel.objectGround.count;
+				steer = wheel.steer;
+			}
+		}
+	};
+	game.run(1);
+	driveCar(game, car, 0);
+	game::SoldierInput input;
+	input.throttle = 0.01f; // keeps the node awake, turns no wheel
+	game.world->setPlayerInput(input);
+	game.run(0.5f);
+	int straight = 0, turned = 0;
+	float steer = 0;
+	front(straight, steer);
+	CHECK(steer == 0);
+	input.strafe = 1;
+	game.world->setPlayerInput(input);
+	game.run(1.5f);
+	front(turned, steer);
+	const auto& at = game.objects.find(car)->position();
+	std::fprintf(stderr, "  steered %.0f: the front wheels' probes meet the deck %d times, straight %d (the car at z %.3f)\n", steer, turned, straight, at.z);
+	CHECK(std::fabs(steer) == 60);
+	CHECK(straight == 4);
+	CHECK(turned == 4);
+}
+
 // A static with treeCollisionDiameter and a vehicle LOD but no type-4 LOD
 // gets a trunk line up its vehicle LOD's box (0x006bb050's third pass:
 // one face (cx, min y, 0), (cx, max y, 0), (cx + 0.05, min y, 0); the
