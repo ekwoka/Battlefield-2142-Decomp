@@ -521,6 +521,63 @@ TEST(Vehicle_TyreForceActsWhereTheSpringMovedTheWheel)
 	}
 }
 
+// The Spring's solve (0x006ba7d0) moves an old-path wheel out by at most a metre, however deep the ground has
+// it. The depths about a metre, and the force of as_tank's Spring (14 / 5) with the hull pushed out of the
+// 2.08 m Test_range's stands in: the exe's step (0x006caef0) gives -5.46 a wheel, unlimited -167.84.
+TEST(Vehicle_GroundMovesAnOldWheelAtMostAMetre)
+{
+	world::ObjectTemplateManager templates;
+	templates.registerType(1, "PlayerControlObject");
+	templates.registerType(4, "Spring");
+	world::ObjectTemplate* root = templates.create("PlayerControlObject", "hover");
+	root->settings()["mass"] = "6000";
+	world::ObjectTemplate* spring = templates.create("Spring", "hover_pad");
+	spring->settings()["strength"] = "14";
+	spring->settings()["damping"] = "5";
+	root->children().push_back({"hover_pad", {0, 0, 0}, {}});
+	float surface = 0;
+	physics::Ground ground;
+	ground.height = [&](float, float) { return surface; };
+	ground.heightAndNormal = [&](float, float, Vec3& normal) {
+		normal = {0, 1, 0};
+		return surface;
+	};
+	struct Case { float depth, moved; };
+	for (const Case c : {Case {-0.1f, 0}, {0.4f, 0.4f}, {0.999f, 0.999f}, {1.0f, 1.0f}, {1.001f, 1.0f}, {2.0825f, 1.0f}}) {
+		const auto vehicle = game::Vehicle::fromTemplate(*root, templates, nullptr, game::Vehicle::Accept::Seats);
+		CHECK(vehicle && vehicle->wheels().size() == 1);
+		if (!vehicle || vehicle->wheels().size() != 1) return;
+		const auto& wheel = vehicle->wheels()[0];
+		CHECK(!wheel.newCar2);
+		physics::RigidBody body;
+		const auto tick = [&](float depth) {
+			surface = depth - wheel.radius;
+			body.acceleration = {};
+			vehicle->tick(body, ground, 1 / 30.0f, 0.8f);
+			return body.acceleration.y;
+		};
+		const float still = tick(c.depth);
+		CHECK(near(wheel.compression, c.moved, 1e-5f) && wheel.contact == (c.depth > 0));
+		CHECK(near(still, c.moved * 14 * 1.5f, 0.01f)); // the first step's rate is 0
+		if (c.depth > 2) {
+			const float out = tick(0.8452873f);
+			std::fprintf(stderr, "  moved %.4f of %.4f m, then the hull comes out: %.2f\n", c.moved, c.depth, out);
+			CHECK(near(out, -5.46f, 0.02f));
+		}
+	}
+	// A moving object under the wheel too, its push past a metre: at the limit both the ground keeps the wheel, as without one.
+	for (const float depth : {0.9f, 1.0f, 2.0825f}) {
+		const auto vehicle = game::Vehicle::fromTemplate(*root, templates, nullptr, game::Vehicle::Accept::Seats);
+		physics::RigidBody body;
+		surface = depth - vehicle->wheels()[0].radius;
+		vehicle->touchObject(0, {0, 1.5f, 0}, {}, {0, 1, 0}, {3, 0, 0}, 0.8f);
+		vehicle->tick(body, ground, 1 / 30.0f, 0.8f);
+		body.step(1 / 30.0f);
+		CHECK(vehicle->wheels()[0].compression == 1);
+		CHECK(depth < 1 ? body.velocity.x > 0.1f : body.velocity.x == 0);
+	}
+}
+
 // The grip of the contact a tyre stands on: the last terrain vertex accepted
 // (0x006ba66c) with its own material and the ground's under it, the deeper
 // object's instead, the wreck's vertices once wrecked, and the vehicle's grip
@@ -1048,6 +1105,77 @@ HoverRun driveHoverTank(titantest::TitanLevel& level, float x, float z, float su
 }
 
 } // namespace
+
+// Remaster's Test_range holds an as_tank (holdObject) 2.08 m in the ground. Let go by its driver, its hull
+// comes out in a tick while its Springs count a metre at most (0x006ba7d0). Their damping still throws
+// it back down, at 5.35 m/s; for the whole move out it was 19 m/s.
+TEST(Vehicles_TankHeldInTheGroundIsLetGoGently)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	const char* mod = "mods/Project_Remaster_v17_Final";
+	if (!gameDir || !test::runs(mod)) {
+		return;
+	}
+	titantest::TitanLevel level(gameDir, "Test_range", 1, false, mod, true, nullptr, "gpm_cq");
+	CHECK(level.loaded);
+	if (!level.loaded) {
+		return;
+	}
+	level.world->startRound();
+	level.run(3);
+	const game::ObjectSpawner* spawner = nullptr;
+	for (const auto& s : level.world->spawners()) {
+		const world::Object* object = level.objects.find(s->lastSpawned());
+		if (object && s->holding() && object->objectTemplate()->name() == "as_tank") {
+			spawner = s.get();
+		}
+	}
+	CHECK(spawner != nullptr);
+	if (!spawner) {
+		return;
+	}
+	const uint32_t id = spawner->lastSpawned();
+	const world::Vec3 at = level.objects.find(id)->position();
+	const int driver = level.world->addPlayer("Driver", level.objects.find(id)->team() == 1 ? 1 : 2, false);
+	CHECK(level.world->spawnSoldier(driver));
+	game::GameWorld::PlayerInfo info;
+	game::SoldierInput use;
+	use.use = true;
+	for (int k = 0; k < 64 && info.vehicle != id; ++k) {
+		level.world->playerInfo(driver, info);
+		level.world->setSoldierPosition(info.soldier, {at.x + (k / 8) * std::sin(k * 0.785f), at.y, at.z + (k / 8) * std::cos(k * 0.785f)});
+		level.world->setInput(driver, use);
+		level.run(1 / 30.0f);
+		level.world->setInput(driver, {});
+		level.run(1 / 30.0f);
+		level.world->playerInfo(driver, info);
+	}
+	CHECK(info.vehicle == id && spawner->holding());
+	const float hp = level.world->hitPoints(id);
+	float deepest = 0, down = 0, hpLow = hp;
+	int out = 0;
+	game::SoldierInput drive;
+	drive.throttle = 0.5f;
+	level.world->setInput(driver, drive);
+	for (int tick = 0; tick < 200 && out < 60; ++tick) {
+		level.run(1 / 30.0f);
+		for (const auto& wheel : level.world->vehicle(id)->wheels()) {
+			deepest = std::max(deepest, wheel.compression);
+		}
+		if (!spawner->holding()) {
+			++out;
+			physics::Vec3 position, velocity;
+			level.world->bodyMotion(id, position, velocity);
+			down = std::min(down, velocity.y);
+			hpLow = std::min(hpLow, level.world->hitPoints(id));
+		}
+	}
+	std::fprintf(stderr, "  wheels moved out %.4f m, let go: down %.2f m/s, hp %.1f of %.1f\n", deepest, down, hpLow, hp);
+	CHECK(out == 60);
+	CHECK(deepest <= 1);
+	CHECK(down > -8);      // the springs' damping of an unlimited move: -19
+	CHECK(hp - hpLow < 15); // thrown out by it: 27
+}
 
 // The hover tank over a bridge deck (a static mesh) floats and drives as it
 // does over the heightmap. Its antigravs are Springs whose vehicle LODs probe

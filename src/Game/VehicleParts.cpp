@@ -998,7 +998,7 @@ void Vehicle::updateOldWheel(Wheel& wheel, physics::RigidBody& body, const physi
 	Vec3 normal {0, 1, 0};
 	float groundHeight = wheel.contactEnabled ? ground.heightAndNormal(bottom.x, bottom.z, normal) : bottom.y;
 	Vec3 surfaceVelocity;
-	float compression = std::max(0.0f, groundHeight - bottom.y);
+	float compression = std::clamp(groundHeight - bottom.y, 0.0f, 1.0f); // 0x006ba7d0, as objectCompression
 	Vec3 objectNormal;
 	const float pushed = wheel.contactEnabled ? objectCompression(wheel, objectNormal) : -1.0f;
 	if (wheel.objectGround.count > 0 && pushed > compression) {

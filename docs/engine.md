@@ -771,7 +771,9 @@ and the musclecar in the install's Levels do (`Vehicle::regulateInput`,
 `Vehicle_RotationalRegulators`).
 
 **The old wheel path** (`0x006b8230` for Springs under no newCar2 engine;
-hover tanks' antigravs under none): the spring as newCar2's; touching,
+hover tanks' antigravs under none): the spring as newCar2's, the wheel
+moved out by 0 to 1 m on the ground as on an object (`0x006ba7d0`);
+touching,
 the slip's tangential part is taken out within a friction circle (0.491 ×
 friction × n.y a tick, static up to 0.7365), the friction the wheel part's
 material against the ground's (as_tank's Air_cushion 4351 multiplies:
