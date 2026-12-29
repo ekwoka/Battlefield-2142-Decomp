@@ -2970,6 +2970,10 @@ void MenuBindings::bindControls()
 			}
 			for (const auto& [name, bindings] : *map) {
 				for (const input::Binding& b : bindings) {
+					// A key's double tap shares it with another input (0x00683a26).
+					if (b.doubleTap && b.device == "IDFKeyboard") {
+						continue;
+					}
 					if (b.device == pending.device && b.control == pending.control && pending.duplicateInput.empty()
 						&& !(name == input && other == pending.map && (axis || b.sign == side))) {
 						pending.duplicateMap = other;

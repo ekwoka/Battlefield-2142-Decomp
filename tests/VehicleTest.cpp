@@ -362,6 +362,18 @@ TEST(Vehicle_SprintNeedsASprintFactor)
 // The boost's request is the infantry's gate (0x004ce000): the sprint key
 // with the player's own forward throttle, a new one each time the two come
 // together, whatever the speed.
+TEST(Vehicle_AltSprintBoosts)
+{
+	game::SoldierInput input;
+	input.altSprint = true;
+	for (const float throttle : {0.0f, -1.0f, 1.0f}) {
+		input.throttle = throttle;
+		const game::VehicleInput driven = game::GameWorld::driverInput(input, 1, 0);
+		CHECK(driven.boost == (throttle > 0));
+		CHECK(!driven.sprint); // the parts that read PISprint itself
+	}
+}
+
 TEST(Vehicle_SprintNeedsForwardThrottle)
 {
 	Car car(true);

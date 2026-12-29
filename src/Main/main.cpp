@@ -4740,7 +4740,7 @@ int runGame(Options& options, Session& session)
 			};
 			viewer.wantsQuit = over;
 			viewer.menuCursor = [&session] { return session.menuBindings->waitCursor(); };
-			viewer.onTicks = [&sounds](int ticks) { sounds.update(ticks); };
+			viewer.onTicks = [&sounds](int ticks, bool) { sounds.update(ticks); };
 			if (!session.window) {
 				session.window = Window::open(viewer.width, viewer.height);
 				if (session.window) {
@@ -12612,6 +12612,7 @@ int runGame(Options& options, Session& session)
 				input.pitchAxis = in.pitch;
 				input.rollAxis = in.roll;
 				input.sprint = in.sprint;
+				input.altSprint = in.altSprint;
 				input.turn = in.turnDegrees;
 				input.aimPitch = in.aimPitchDegrees;
 				input.fire = in.fire;
@@ -12739,6 +12740,7 @@ int runGame(Options& options, Session& session)
 				input.pitchAxis = in.pitch;
 				input.rollAxis = in.roll;
 				input.sprint = in.sprint;
+				input.altSprint = in.altSprint;
 				input.turn = in.turnDegrees;
 				input.aimPitch = in.aimPitchDegrees;
 				input.fire = in.fire;
@@ -13323,13 +13325,13 @@ int runGame(Options& options, Session& session)
 			};
 		}
 		std::array<int, 3> remoteTicketState {-1, -1, -1}; // a joined game's last seen team +0x8c
-		viewer.onTicks = [&](int ticks) {
+		viewer.onTicks = [&](int ticks, bool altSprintEnds) {
 			sounds.setMuted(2, joinPending); // 0x0040c1ed: muted while the loading screen is up
 			if (joinPending) {
 				sounds.update(ticks); // the mute's fade (0x007f9f50) runs while the world waits
 				return; // the loaded level waits on JOIN GAME: nothing runs yet
 			}
-			for (int i = 0; i < ticks; ++i) {
+			runFrameTicks(ticks, altSprintEnds, [&] {
 				step(); // its sounds too (stepSounds)
 				// A server's bots going down call for a revive (0x37, ReviveCalls):
 				// the Spotted event to their team (the host's own map and tags
@@ -13358,7 +13360,13 @@ int runGame(Options& options, Session& session)
 					sinceEnd += 1.0f / 30.0f;
 					showEndOfRound();
 				}
-			}
+			}, [&] {
+				if (session.client) {
+					session.client->endAltSprint();
+				} else {
+					round.endAltSprint();
+				}
+			});
 			if (session.client && g_remoteHud) {
 				// The server's ticket state, sent with the tickets, announced
 				// as it changes (0x0044b7e8 -> 0x00449070); not the first seen.

@@ -55,7 +55,8 @@ struct SoldierInput {
 	float throttle = 0; // PIThrottle: forward positive
 	float strafe = 0;   // PIYaw on foot: right positive
 	float turn = 0;     // degrees this tick (mouse look)
-	bool sprint = false;
+	bool sprint = false;    // PISprint
+	bool altSprint = false; // PIAltSprint (a double tap forward)
 	SoldierPose pose = SoldierPose::Stand;
 	bool fire = false;  // PIFire
 	bool altFire = false; // PIAltFire: sets off the soldier's C4
@@ -85,8 +86,9 @@ struct SoldierInput {
 	float pitchAxis = 0, rollAxis = 0;
 
 	// The player's sprint gate (0x004ce000), on foot and driving alike: the
-	// sprint key with forward throttle, before any scale of the input.
-	bool wantsSprint() const { return sprint && throttle > 0; }
+	// sprint key or the alternate sprint with forward throttle, before any
+	// scale of the input.
+	bool wantsSprint() const { return (sprint || altSprint) && throttle > 0; }
 };
 
 // The sprint's stamina (the Soldier's +0x360; set up by 0x00645790 from

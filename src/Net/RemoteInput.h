@@ -39,6 +39,7 @@ inline PlayerInput playerInputFrom(const game::SoldierInput& in, float previousA
 	out.set(kPIMouseLookX, in.turn / kDegreesPerMouseLookUnit / lookScale);
 	out.set(kPIMouseLookY, -(in.aimPitch - previousAimPitch) / kDegreesPerMouseLookUnit / lookScale);
 	out.set(kPISprint, in.sprint ? 1.0f : 0.0f);
+	out.set(kPIAltSprint, in.altSprint ? 1.0f : 0.0f);
 	// The raw keys, as retail sends them: the server toggles prone from the lie key (0x005889d0).
 	out.set(kPICrouch, in.pose == game::SoldierPose::Crouch ? 1.0f : 0.0f);
 	out.set(kPILie, in.lieKey ? 1.0f : 0.0f);
@@ -132,6 +133,7 @@ inline game::SoldierInput soldierInputFromMove(const PlayerMove& move, MoveInput
 	state.pitch = std::clamp(state.pitch - move.axis(kPIMouseLookY) * kDegreesPerMouseLookUnit * state.lookScale, -limit, limit);
 	input.aimPitch = state.pitch;
 	input.sprint = move.trigger(kPISprint);
+	input.altSprint = move.trigger(kPIAltSprint);
 	input.fire = move.trigger(kPIFire);
 	input.altFire = move.trigger(kPIAltFire);
 	input.flareFire = move.trigger(kPIFlareFire);

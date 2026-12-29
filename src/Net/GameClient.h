@@ -151,6 +151,8 @@ public:
 	// (x 100, truncated) leaves goes with the next, so the server's turns
 	// add up to the camera's.
 	void setInput(const PlayerInput& input);
+	// The moves to come have no PIAltSprint; the look waiting for them stays.
+	void endAltSprint();
 
 	// Requests (queued reliable events).
 	void sendEvent(const GameEvent& event) { m_events.queue(event); }

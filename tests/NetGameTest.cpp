@@ -491,6 +491,32 @@ TEST(NetGame_SoldierInputMapping)
 	}
 }
 
+// PISprint (13) and PIAltSprint (12) in a move's trigger bits, there and
+// back over the wire, each its own.
+TEST(NetGame_SprintInputsRoundTrip)
+{
+	for (int keys = 0; keys < 4; ++keys) {
+		dice::hfe::game::SoldierInput soldier;
+		soldier.throttle = 1;
+		soldier.sprint = (keys & 1) != 0;
+		soldier.altSprint = (keys & 2) != 0;
+		net::InputBlock block;
+		block.present = true;
+		block.moves = {net::playerInputFrom(soldier).toMove(7)};
+		CHECK(block.moves[0].triggersLow == ((keys & 1 ? 1u << 5 : 0u) | (keys & 2 ? 1u << 4 : 0u)));
+		net::BitWriter out;
+		net::writeInputBlock(out, block);
+		net::BitReader in(out.data().data(), out.data().size());
+		net::InputBlock read;
+		CHECK(net::readInputBlock(in, read) && read.moves.size() == 1);
+		if (read.moves.size() != 1) continue;
+		net::MoveInputState state;
+		const auto seen = net::soldierInputFromMove(read.moves[0], state);
+		CHECK(seen.sprint == soldier.sprint && seen.altSprint == soldier.altSprint);
+		CHECK(seen.wantsSprint() == (keys != 0));
+	}
+}
+
 // A move carries the raw lie key and the server toggles prone from it
 // (0x005889d0): a press goes down, the release stays, a press gets up; the
 // held key is the soldier's lieKey; the jump key from prone gets up (no jump).

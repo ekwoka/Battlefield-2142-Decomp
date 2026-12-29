@@ -12979,7 +12979,14 @@ sprinting drains it by the time over the dissipation time and ends when it
 is out, not asked for, crouching, prone or seated; otherwise it recovers by
 the time over the recovery time (none while `+0x408` runs). The player
 input gate (`0x004ce000`) requires positive forward throttle and either
-sprint trigger over 0.5. The transition into eligible input sends event
+sprint trigger over 0.5: `c_PISprint`, or `c_PIAltSprint`, which
+Controls.con puts on the forward key with a delay of 1000. That delay is a
+double tap (`0x006803f0`): a press within 0.2 s of the one before (0.1 s on
+other devices than the keyboard), counted in ticks of 1/30 s, turns the
+trigger on until the key is let go. Rebinding a player map's primary forward
+to a key moves it along (`0x00693bc3`), taking the key off forward clears it
+(`0x00693a7e`), and the controls page's duplicate search passes double taps
+over (`0x00683a26`). See `input::ControlMaps::tick`. The transition into eligible input sends event
 0x2a to request a sprint at or above the limit, and continuing eligible
 input sends event 0x29 to maintain it (`0x00645760`). Losing eligibility
 stops the sprint after the current tick's drain. See `game::SoldierControl`
@@ -17523,7 +17530,8 @@ ask whether it's done.
   `Sea…`, `defaultPlayerInputControlMap` (player inputs common to all) and
   `defaultGameControlMap` (menu, map, scoreboard, chat; `c_GILeader`, Caps
   Lock, opens the commander's screen). Its trigger mappings end with a
-  repeat delay (10000 once per press, 0 while held) and the binding's slot
+  repeat delay (10000 once per press, 1000 a double tap, 0 while held) and
+  the binding's slot
   (0 primary, 1 secondary) where BF2's profiles wrote `c_CMPushAndHold`.
   The input names are engine constants: 0x00669baf registers the player
   inputs `c_PI…` and the game inputs `c_GI…`, each counted from 0

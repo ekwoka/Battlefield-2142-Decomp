@@ -72,13 +72,14 @@ TEST(SoldierPhysics_RunsAtThePoseSpeed)
 	CHECK(std::fabs(body.velocity.z) < 0.2f);
 }
 
-TEST(SoldierControl_SprintRequiresForwardInput)
+// The gate (0x004ce000) for either input, PISprint or PIAltSprint.
+static void checkSprintRequiresForwardInput(bool game::SoldierInput::*key)
 {
 	physics::SoldierBody body;
 	game::SoldierControl control;
 	control.stamina().configure(12, 17, 0.1f);
 	game::SoldierInput input;
-	input.sprint = true;
+	input.*key = true;
 
 	const auto checkNoSprint = [&](float throttle, float strafe) {
 		input.throttle = throttle;
@@ -112,6 +113,36 @@ TEST(SoldierControl_SprintRequiresForwardInput)
 	input.throttle = 1;
 	control.update(input, body);
 	CHECK(control.stamina().sprinting());
+	input.*key = false;
+	control.update(input, body);
+	CHECK(!control.stamina().sprinting());
+}
+
+TEST(SoldierControl_SprintRequiresForwardInput)
+{
+	checkSprintRequiresForwardInput(&game::SoldierInput::sprint);
+	checkSprintRequiresForwardInput(&game::SoldierInput::altSprint);
+}
+
+// The alternate sprint for one tick (a delay of 10000 on forward's key):
+// the sprint ends with the next, the forward key still held.
+TEST(SoldierControl_AltSprintPulseDoesNotLast)
+{
+	physics::SoldierBody body;
+	game::SoldierControl control;
+	control.stamina().configure(12, 17, 0.1f);
+	game::SoldierInput input;
+	input.throttle = 1;
+	input.altSprint = true;
+	control.update(input, body);
+	CHECK(control.stamina().sprinting());
+	input.altSprint = false;
+	control.update(input, body);
+	CHECK(!control.stamina().sprinting() && control.stamina().stamina() > 0.99f);
+	for (int tick = 0; tick < 5; ++tick) {
+		control.update(input, body);
+	}
+	CHECK(!control.stamina().sprinting() && control.stamina().stamina() == 1);
 }
 
 TEST(SoldierPhysics_ADSAndSprintAreMutuallyExclusiveAcrossTransitions)

@@ -2721,6 +2721,7 @@ public:
 	const Vehicle* vehicle(uint32_t object) const;
 	// The input for the next ticks.
 	void setPlayerInput(const SoldierInput& input) { const float pendingTurn = m_playerInput.turn; m_playerInput = input; m_playerInput.turn += pendingTurn; }
+	void endAltSprint() { m_playerInput.altSprint = false; } // the ticks to come have none
 	// The local player's look given since the last tick, which the next one
 	// takes (degrees): the turn and the pitch's change. Retail shows it at
 	// once: each frame adds the mouse's move to the soldier's +0x27c / +0x274

@@ -1690,6 +1690,64 @@ TEST(MenuBindings_Controls)
 	CHECK(menu::MenuBindings::controlHeader(input::ControlMaps::kGame, "c_GIShowScoreboard", false) == "HEADER_scoreboard");
 }
 
+// The alternate sprint on forward's key (1000, a double tap): never the
+// duplicate the page asks about (0x00683a26), gone when forward loses the
+// key (0x00693a7e), back when forward gets one (0x00693bc3).
+TEST(MenuBindings_ForwardAndAltSprint)
+{
+	Fake fake;
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, fake.services());
+	input::ControlMaps controls;
+	const std::string infantry = input::ControlMaps::kInfantry;
+	input::ControlMaps::Map& map = controls.create(infantry);
+	map["c_PIThrottle"] = {{input::Binding::Kind::Key, "IDFKeyboard", "IDKey_W", 1},
+		{input::Binding::Kind::Key, "IDFKeyboard", "IDKey_S", -1}};
+	map["c_PIAltSprint"] = {{input::Binding::Kind::Key, "IDFKeyboard", "IDKey_W", 1, false}};
+	map["c_PIAltSprint"][0].doubleTap = true;
+	map["c_PIFire"] = {{input::Binding::Kind::Button, "IDFMouse", "IDButton_0"}};
+	bindings.setControls(&controls);
+	natives.setLocalizer([](const std::string& key) { return key; });
+	avm1::Interpreter vm;
+	call(vm, natives, "dice.bf2.ControlSettings", "setActiveControlMap", {avm1::Value("0")});
+	const double throttle = input::inputNumber("c_PIThrottle"), fire = input::inputNumber("c_PIFire");
+	const auto mapInput = [&](double id, bool negative, const char* key) {
+		bindings.setLastInput(key);
+		return vm.toNumber(call(vm, natives, "dice.bf2.ControlSettings", "mapInput",
+			{avm1::Value(id), avm1::Value(false), avm1::Value(negative), avm1::Value(false)}));
+	};
+	const auto force = [&] { call(vm, natives, "dice.bf2.ControlSettings", "forceSetLastInput"); };
+	const auto alt = [&] { return controls.binding(infantry, "c_PIAltSprint", 0, 1); };
+	// W again: no question.
+	CHECK(mapInput(throttle, false, "IDKey_W") == 0);
+	CHECK(alt() && alt()->control == "IDKey_W" && alt()->doubleTap);
+	// Fire on W: the question names forward, and both lose the key.
+	CHECK(mapInput(fire, false, "IDKey_W") == 1);
+	CHECK(vm.toString(call(vm, natives, "dice.bf2.ControlSettings", "getLastDuplicateInput")) == "HEADER_forward");
+	CHECK(alt() != nullptr);
+	force();
+	CHECK(!controls.binding(infantry, "c_PIThrottle", 0, 1) && !alt());
+	// Forward on another key brings it back there.
+	CHECK(mapInput(throttle, false, "IDKey_T") == 0);
+	CHECK(alt() && alt()->control == "IDKey_T" && alt()->doubleTap);
+	// Backward's key taken leaves it alone.
+	CHECK(mapInput(fire, false, "IDKey_S") == 1);
+	force();
+	CHECK(alt() && alt()->control == "IDKey_T");
+	// A profile with 10000 on forward's key: binding forward to
+	// its own key asks once, then the double tap is back.
+	map["c_PIThrottle"][0].control = "IDKey_W";
+	map["c_PIAltSprint"] = {{input::Binding::Kind::Key, "IDFKeyboard", "IDKey_W", 1, false}};
+	CHECK(mapInput(throttle, false, "IDKey_W") == 1);
+	force();
+	CHECK(alt() && alt()->control == "IDKey_W" && alt()->doubleTap);
+	CHECK(controls.script().find("c_PIAltSprint IDFKeyboard IDKey_W 1000 0") != std::string::npos);
+	// By way of a free key it doesn't ask.
+	map["c_PIAltSprint"][0].doubleTap = false;
+	CHECK(mapInput(throttle, false, "IDKey_Up") == 0 && mapInput(throttle, false, "IDKey_W") == 0);
+	CHECK(alt() && alt()->control == "IDKey_W" && alt()->doubleTap);
+}
+
 // The audio page's radios (0x100108c0, 0x100109c0): the provider and the
 // sound quality by name, what the page set coming back.
 TEST(MenuBindings_AudioRadios)

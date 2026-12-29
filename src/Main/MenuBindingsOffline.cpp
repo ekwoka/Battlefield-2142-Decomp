@@ -1596,6 +1596,17 @@ void MenuBindings::bindPendingInput()
 		input::ControlMaps::Map& map = m_controls->create(p.duplicateMap);
 		if (const auto it = map.find(p.duplicateInput); it != map.end()) {
 			auto& bindings = it->second;
+			// The primary forward's key takes the alternate sprint's with it (0x00693a7e).
+			if (p.duplicateInput == "c_PIThrottle" && p.duplicateMap != input::ControlMaps::kGame
+				&& std::any_of(bindings.begin(), bindings.end(), [&](const input::Binding& b) {
+					   return b.slot == 0 && b.sign > 0 && b.device == p.device && b.control == p.control;
+				   })) {
+				if (const auto alt = map.find("c_PIAltSprint"); alt != map.end()) {
+					alt->second.erase(std::remove_if(alt->second.begin(), alt->second.end(),
+										  [](const input::Binding& b) { return b.slot == 0; }),
+						alt->second.end());
+				}
+			}
 			bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
 							   [&](const input::Binding& b) { return b.device == p.device && b.control == p.control; }),
 				bindings.end());

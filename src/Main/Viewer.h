@@ -2,6 +2,8 @@
 // saved as a PNG (for checking the renderer without a display).
 #pragma once
 
+#include "Input/ControlMap.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -33,7 +35,8 @@ struct ViewerOptions {
 	std::string camera;
 	// Called each frame with the number of simulation ticks (30 per second)
 	// that passed, as the engine's frame function advances the world.
-	std::function<void(int ticks)> onTicks;
+	// `altSprintEnds`: PlayerInput's altSprint is for the first of them alone.
+	std::function<void(int ticks, bool altSprintEnds)> onTicks;
 
 	// Playing: the keyboard and mouse drive the player's soldier instead of
 	// the free camera, which follows it.
@@ -46,6 +49,7 @@ struct ViewerOptions {
 		float pitch = 0, roll = 0;
 		float aimPitchDegrees = 0;
 		bool sprint = false;
+		bool altSprint = false; // c_PIAltSprint at the frame's first tick
 		bool fire = false;
 		bool leftMouse = false, rightMouse = false; // raw buttons for the downed-player HUD
 		// The mouse wheel this frame: c_PINextItem (+1) or c_PIPrevItem (-1),
@@ -197,6 +201,35 @@ struct ViewerOptions {
 	// its end (the controls page's "press the input", 0x006aadf0).
 	std::function<void(const std::string& device, const std::string& control, float direction)> onControllerInput;
 };
+
+// c_PIAltSprint over the ticks a frame runs, each a step of the triggers
+// with the frame's keys: `altSprint` as the first tick has it. Answers
+// whether it is over by the last (a delay of 10000 is on for one tick).
+inline bool tickAltSprint(const input::ControlMaps& controls, const std::string& map, const input::ControlMaps::Source& source,
+	int ticks, bool& altSprint)
+{
+	if (ticks > 0) {
+		controls.tick(source);
+	}
+	altSprint = controls.triggered(map, "c_PIAltSprint", source);
+	for (int i = 1; i < ticks; ++i) {
+		controls.tick(source);
+	}
+	return altSprint && !controls.triggered(map, "c_PIAltSprint", source);
+}
+
+// onTicks' loop: the frame's game ticks, all on the one onPlayerInput but
+// for an alternate sprint that ends after the first.
+template <typename Tick, typename EndAltSprint>
+void runFrameTicks(int ticks, bool altSprintEnds, const Tick& tick, const EndAltSprint& endAltSprint)
+{
+	for (int i = 0; i < ticks; ++i) {
+		tick();
+		if (i == 0 && altSprintEnds) {
+			endAltSprint();
+		}
+	}
+}
 
 // The game's window: one SDL window and GPU device from the menu through
 // every map, so that changing levels does not close it.

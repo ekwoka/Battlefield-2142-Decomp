@@ -1995,16 +1995,8 @@ TEST(Physics_CarFloats)
 	CHECK(ends[1] < 1.5f);
 }
 
-// Ladders (0x0059fd40, 0x0059f6b0, 0x0059e820): a soldier walking at a
-// ladder looking up gets on, climbs 1.35 m/s by the throttle and is put
-// off over the top.
-TEST(Physics_SoldierClimbsALadder)
+static void addLadder(Game& game)
 {
-	const char* gameDir = std::getenv("BF2142_GAME_DIR");
-	if (!gameDir) {
-		return;
-	}
-	Game game(gameDir);
 	game.templates.registerType(12, "Ladder");
 	{
 		// A ladder 6 m tall: its soldier LOD a quad across x at z 0.
@@ -2022,6 +2014,19 @@ TEST(Physics_SoldierClimbsALadder)
 		ladder->settings()["collisionMesh"] = "ladder_mesh";
 		game.objects.create(ladder, {0, 0, 4}, {0, 0, 0});
 	}
+}
+
+// Ladders (0x0059fd40, 0x0059f6b0, 0x0059e820): a soldier walking at a
+// ladder looking up gets on, climbs 1.35 m/s by the throttle and is put
+// off over the top.
+TEST(Physics_SoldierClimbsALadder)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Game game(gameDir);
+	addLadder(game);
 	game.start();
 	CHECK(game.world->spawnPlayer(2) != nullptr);
 	game.run(1);
@@ -2041,6 +2046,43 @@ TEST(Physics_SoldierClimbsALadder)
 	CHECK(climbed);
 	CHECK(highest > 5.5f);
 	CHECK(!game.world->onLadder(game.world->localPlayer()));
+}
+
+// 0x0059f1f0: going down with either sprint input is a skid.
+TEST(Physics_LadderSkidsOnEitherSprint)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	float fell[3] = {};
+	for (int key = 0; key < 3; ++key) {
+		Game game(gameDir);
+		addLadder(game);
+		game.start();
+		CHECK(game.world->spawnPlayer(2) != nullptr);
+		game.run(1);
+		game::SoldierInput input;
+		input.throttle = 1;
+		input.aimPitch = 30;
+		game.world->setPlayerInput(input);
+		for (int i = 0; i < 300 && !(game.world->onLadder(game.world->localPlayer()) && game.world->player()->position().y > 4); ++i) {
+			game.world->tick(1 / 30.0f);
+		}
+		CHECK(game.world->onLadder(game.world->localPlayer()));
+		const float from = game.world->player()->position().y;
+		input.aimPitch = -60; // forward now goes down
+		input.sprint = key == 1;
+		input.altSprint = key == 2;
+		game.world->setPlayerInput(input);
+		for (int i = 0; i < 10; ++i) {
+			game.world->tick(1 / 30.0f);
+		}
+		fell[key] = from - game.world->player()->position().y;
+	}
+	std::fprintf(stderr, "  down in 10 ticks: %.2f, sprint %.2f, alternate %.2f\n", fell[0], fell[1], fell[2]);
+	CHECK(fell[0] > 0.2f && fell[1] > fell[0] * 2);
+	CHECK(std::fabs(fell[1] - fell[2]) < 1e-4f);
 }
 
 // The landing's sound (0x005ef250 -> 0x007fdcd0): the footstep set's

@@ -416,7 +416,7 @@ int screenshot(const render::LevelSources& sources, const ViewerOptions& options
 				options.onPlayerInput(input);
 			}
 			if (options.onTicks) {
-				options.onTicks(1);
+				options.onTicks(1, false);
 			}
 			if (options.camera.empty() && options.playerView && options.playerView(view) && (view.firstPerson || view.external)) {
 				camera.position = {view.eye[0], view.eye[1], view.eye[2]};
@@ -777,6 +777,15 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			// The engine clamps frame time to 1/15 s (and at least 10 us).
 			const float dt = std::fmax(1e-5f, std::fmin(static_cast<float>(now - last) / 1e9f, 1.0f / 15.0f));
 			last = now;
+			// Before the controls: their double taps count the ticks this frame runs.
+			const double seconds = static_cast<double>(now - start) / 1e9;
+			const double sinceTick = seconds - ticks.lastTickTime();
+			const int elapsedTicks = ticks.advance(seconds);
+			if (elapsedTicks > 0 && ticks.lastTickTime() == seconds) {
+				// The clock jumped to now (a frame over 10 ticks): a host's joined players' moves for the rest wait.
+				std::fprintf(stderr, "tick clock: resynced %.0f ms after the last tick, %d ticks dropped\n", sinceTick * 1000,
+					static_cast<int>(sinceTick / ticks.tickLength()) - elapsedTicks);
+			}
 			const bool* keys = shown.keyboard();
 			const auto pressed = [keys](SDL_Scancode code) { return keys[code] ? 1.0f : 0.0f; };
 			if (menuUp && options.gameControllers && options.onControllerInput) {
@@ -784,6 +793,7 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 					options.onControllerInput(last->device, last->control, last->direction);
 				}
 			}
+			bool altSprintEnds = false;
 			if (playing && options.onPlayerInput && options.controls) {
 				// The control maps (0x004b141a): on foot the infantry map, in a
 				// vehicle the map of its category.
@@ -847,6 +857,10 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				input.throttle = c.value(map, "c_PIThrottle", down);
 				input.strafe = c.value(map, "c_PIYaw", down);
 				input.sprint = c.pressed(map, "c_PISprint", down);
+				if (typing) {
+					c.resetTriggers(); // the keys are a menu's or the chat's
+				}
+				altSprintEnds = tickAltSprint(c, map, down, typing ? 0 : elapsedTicks, input.altSprint);
 				if (driving) {
 					input.pitch = c.value(map, "c_PIPitch", down);
 					input.roll = c.value(map, "c_PIRoll", down);
@@ -982,20 +996,12 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				options.onPlayerInput(input);
 				turn = 0;
 			}
-			const double seconds = static_cast<double>(now - start) / 1e9;
-			const double sinceTick = seconds - ticks.lastTickTime();
-			const int elapsedTicks = ticks.advance(seconds);
-			if (elapsedTicks > 0 && ticks.lastTickTime() == seconds) {
-				// The clock jumped to now (a frame over 10 ticks): a host's joined players' moves for the rest wait.
-				std::fprintf(stderr, "tick clock: resynced %.0f ms after the last tick, %d ticks dropped\n", sinceTick * 1000,
-					static_cast<int>(sinceTick / ticks.tickLength()) - elapsedTicks);
-			}
 			if (eventsStart) {
 				stats.add(Stats::Events, Stats::now() - eventsStart); // events, input and the controls
 			}
 			if (elapsedTicks > 0 && options.onTicks) {
 				Stats::Scope timed(Stats::Ticks);
-				options.onTicks(elapsedTicks);
+				options.onTicks(elapsedTicks, altSprintEnds);
 			}
 			if (elapsedTicks > 0) {
 				blendTicks = elapsedTicks;
@@ -1616,7 +1622,8 @@ void runKeyScript(const std::string& script, const ViewerOptions& viewer, const 
 			{"c_GIVoipPushToTalk", &ViewerOptions::PlayerInput::voipPushToTalk},
 			{"c_PIFire", &ViewerOptions::PlayerInput::fire}, {"c_PIAltFire", &ViewerOptions::PlayerInput::altFire},
 			{"c_PIUse", &ViewerOptions::PlayerInput::use}, {"c_PIReload", &ViewerOptions::PlayerInput::reload},
-			{"c_PISprint", &ViewerOptions::PlayerInput::sprint}, {"c_PICrouch", &ViewerOptions::PlayerInput::crouch},
+			{"c_PISprint", &ViewerOptions::PlayerInput::sprint},
+			{"c_PIAltSprint", &ViewerOptions::PlayerInput::altSprint}, {"c_PICrouch", &ViewerOptions::PlayerInput::crouch},
 			{"c_PILie", &ViewerOptions::PlayerInput::lie}, {"c_PIAction", &ViewerOptions::PlayerInput::jump},
 			{"c_PIFlareFire", &ViewerOptions::PlayerInput::flareFire},
 			{"c_PIToggleWeapon", &ViewerOptions::PlayerInput::toggleWeapon},
@@ -1710,7 +1717,7 @@ void runKeyScript(const std::string& script, const ViewerOptions& viewer, const 
 			viewer.onPlayerInput(in);
 		}
 		if (viewer.onTicks) {
-			viewer.onTicks(1);
+			viewer.onTicks(1, false);
 		}
 		if (viewer.onFrame) {
 			viewer.onFrame(1.0f / 30.0f, 1); // one frame a tick, at the tick (the particles move by it)

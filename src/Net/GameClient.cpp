@@ -522,6 +522,13 @@ void GameClient::setInput(const PlayerInput& input)
 	m_look[1] += input.get(kPIMouseLookY);
 }
 
+void GameClient::endAltSprint()
+{
+	PlayerInput input = m_world.input();
+	input.set(kPIAltSprint, 0);
+	m_world.setInput(input);
+}
+
 void GameClient::replayMoves(const std::vector<uint8_t>& datagram)
 {
 	const std::vector<uint8_t> payload = dataPayload(datagram);

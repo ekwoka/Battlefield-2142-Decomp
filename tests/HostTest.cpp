@@ -9,13 +9,16 @@
 #include "Game/CombatAreas.h"
 #include "Game/GameLogic.h"
 #include "Game/GameWorld.h"
+#include "Game/TickTimer.h"
 #include "IO/File/FileManager.h"
+#include "Input/ControlMap.h"
 #include "Main/HostedGame.h"
 #include "Main/HudMenusComm.h"
 #include "Main/HudWorld.h"
 #include "Main/Prediction.h"
 #include "Main/RemoteGuns.h"
 #include "Main/SpawnGroupMarkers.h"
+#include "Main/Viewer.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "Physics/MaterialManager.h"
 #include "Net/BitStream.h"
@@ -934,6 +937,117 @@ float distance(const net::Vec3f& a, const dice::hfe::physics::Vec3& b)
 }
 
 } // namespace
+
+// Frames of 1 to 5 ticks, from the clock through the control map to the
+// host's own soldier and to a joined client's moves (input 12): a delay of
+// 10000 is one tick of c_PIAltSprint however many the frame runs, 1000
+// every tick from the second tap until the key is let go.
+TEST(NetHost_AltSprintOverFramesOfSeveralTicks)
+{
+	namespace hfe = dice::hfe;
+	HostRange range;
+	hfe::game::GameWorld& round = *range.round;
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+	CHECK(round.spawnPlayer(2) != nullptr);
+	net::GameClient client;
+	client.sendOnTicks = true;
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), {}));
+	const auto pump = [&] {
+		client.update();
+		hosted.tick();
+		round.tick(1.0f / 30);
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	};
+	CHECK(pumpUntil(pump, [&] { return client.world().localPlayer() >= 0; }, 6000));
+
+	std::string wire, sprint;
+	std::vector<int16_t> look;
+	client.onMoveSent = [&](const net::PlayerMove& move) {
+		wire += move.trigger(net::kPIAltSprint) ? '1' : '0';
+		look.push_back(move.axes[net::kPIMouseLookX]);
+		CHECK(!move.trigger(net::kPISprint));
+	};
+	hfe::ViewerOptions viewer;
+	viewer.onPlayerInput = [&](const hfe::ViewerOptions::PlayerInput& in) {
+		hfe::game::SoldierInput input;
+		input.throttle = in.throttle;
+		input.altSprint = in.altSprint;
+		round.setPlayerInput(input);
+		input.turn = in.turnDegrees;
+		client.setInput(net::playerInputFrom(input));
+	};
+	int frames = 0; // what onTicks does once a frame, after its ticks
+	viewer.onTicks = [&](int ticks, bool altSprintEnds) {
+		hfe::runFrameTicks(ticks, altSprintEnds, [&] {
+			client.simulatedTick();
+			round.tick(1.0f / 30);
+			sprint += round.soldierControl(round.localPlayer())->stamina().sprinting() ? '1' : '0';
+		}, [&] {
+			round.endAltSprint();
+			client.endAltSprint();
+		});
+		++frames;
+	};
+	const std::string infantry = hfe::input::ControlMaps::kInfantry;
+	for (const bool doubleTap : {false, true}) {
+		for (int n = 1; n <= 5; ++n) {
+			hfe::input::ControlMaps maps;
+			maps.bind(infantry, "c_PIThrottle", "IDKey_W", 0, 1);
+			maps.create(infantry)["c_PIAltSprint"][0].doubleTap = doubleTap;
+			hfe::TickTimer timer(10, 30.0f);
+			timer.advance(0);
+			int due = 0;
+			wire.clear();
+			sprint.clear();
+			look.clear();
+			const auto frame = [&](bool w, int ticks) {
+				due += ticks;
+				const int elapsed = timer.advance((due + 0.5) / 30);
+				CHECK(elapsed == ticks);
+				hfe::input::ControlMaps::Source keys;
+				keys.down = [w](const hfe::input::Binding& b) { return w && b.control == "IDKey_W"; };
+				hfe::ViewerOptions::PlayerInput in;
+				in.throttle = maps.value(infantry, "c_PIThrottle", keys);
+				in.turnDegrees = 5;
+				const bool ends = hfe::tickAltSprint(maps, infantry, keys, elapsed, in.altSprint);
+				viewer.onPlayerInput(in);
+				if (elapsed > 0) {
+					const int before = frames;
+					viewer.onTicks(elapsed, ends);
+					CHECK(frames == before + 1);
+				}
+			};
+			for (int i = 0; i < 6; ++i) {
+				frame(false, 1);
+			}
+			frame(true, 1);
+			frame(false, 1);
+			frame(true, n);
+			frame(true, 0); // drawn between ticks
+			frame(true, n);
+			frame(false, n);
+			const std::string rest(static_cast<size_t>(n), '0');
+			const std::string expected = doubleTap ? "00000000" + std::string(static_cast<size_t>(2 * n), '1') + rest
+												   : "000000101" + rest.substr(1) + rest + rest;
+			if (wire != expected || sprint != expected) {
+				std::fprintf(stderr, "  %s, %d ticks: moves %s, soldier %s, not %s\n", doubleTap ? "1000" : "10000", n,
+					wire.c_str(), sprint.c_str(), expected.c_str());
+			}
+			CHECK(wire == expected);
+			CHECK(sprint == expected);
+			// Each frame's turn still goes once, on its first tick.
+			int turned = 0;
+			for (const int16_t x : look) turned += x;
+			CHECK(turned == 12 * 100);
+		}
+	}
+}
 
 // CP groups use compact spawn-manager ids on the wire (the 6/6 key), while
 // using the group's own networkable position even when no carrying CP ghost is present.

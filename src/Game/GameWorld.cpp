@@ -10497,7 +10497,7 @@ void GameWorld::playMovementSound(const Player& player)
 {
 	if (!m_materials) return;
 	const bool sprinting = player.control.stamina().configured() ? player.control.stamina().sprinting()
-		: player.input.sprint && !player.zoomed;
+		: player.input.wantsSprint() && !player.zoomed;
 	const size_t index = player.input.pose == SoldierPose::Prone ? 2
 		: player.input.pose == SoldierPose::Crouch ? 1 : sprinting ? 3 : 0;
 	const bool logStep = footstepTrace() && player.id == localPlayer();
