@@ -2323,6 +2323,157 @@ TEST(Titan_HeldGunshipReleasesIntactRemaster)
 	heldGunshipReleasesIntact("mods/Project_Remaster_v17_Final");
 }
 
+// The hold and the letting go keep the Springs' state (0x006caef0): the compression (+0x26c) the deck gave
+// the wheels and the spent first step (+0x284) stay, and gravity waits in the acceleration (0x006c614b).
+// Every aircraft the two Titans' spawners hold, let go by its pilot's engine, then destroyed and the next one.
+static void heldWheelsKeepTheirCompression(bool moving)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	TitanLevel level(gameDir, "Suez_Canal", 48, false);
+	if (!level.loaded) {
+		return;
+	}
+	struct Craft {
+		std::string name;
+		std::vector<float> deck;                                     // each wheel's compression at the first contact
+		int ticks = 0, held = 0, out = 0, fresh = 0, lost = 0;       // lost: held ticks on which a wheel's state changed
+		bool kept = false, firstStepKept = false, touched = false;   // at the first step let go, and the contact after it
+		float up = 0, hp = 0, hpLow = 0, deckSpeed = 0;
+	};
+	std::map<uint32_t, Craft> crafts;
+	level.afterTick = [&] {
+		for (const auto& spawner : level.world->spawners()) {
+			const uint32_t id = spawner->lastSpawned();
+			const world::Object* object = level.objects.find(id);
+			const game::Vehicle* vehicle = object ? level.world->vehicle(id) : nullptr;
+			if (!spawner->settings().holdObject || !vehicle || object->destroyed()) {
+				continue;
+			}
+			Craft& c = crafts[id];
+			const auto& wheels = vehicle->wheels();
+			const auto all = [&](const auto& test) {
+				for (size_t i = 0; i < wheels.size(); ++i) {
+					if (!test(wheels[i], c.deck.empty() ? 0.0f : c.deck[i])) {
+						return false;
+					}
+				}
+				return true;
+			};
+			if (c.ticks++ == 0) {
+				c.name = object->objectTemplate()->name();
+				c.hp = c.hpLow = level.world->hitPoints(id);
+				c.fresh = !wheels.empty() && all([](const auto& w, float) { return w.compression == 0 && w.firstStep; });
+				continue;
+			}
+			const bool same = all([](const auto& w, float deck) { return w.compression == deck; });
+			const bool spent = all([](const auto& w, float deck) { return deck == 0 || !w.firstStep; });
+			if (spawner->holding()) {
+				if (!c.deck.empty()) {
+					++c.held;
+					c.lost += !same || !spent;
+				} else if (std::any_of(wheels.begin(), wheels.end(), [](const auto& w) { return w.contact; })) {
+					for (const auto& w : wheels) {
+						c.deck.push_back(w.compression);
+					}
+				}
+				continue;
+			}
+			physics::Vec3 position, velocity;
+			level.world->bodyMotion(id, position, velocity);
+			if (++c.out == 1) {
+				c.kept = !c.deck.empty() && same;
+				c.firstStepKept = !c.deck.empty() && spent;
+				c.deckSpeed = std::hypot(velocity.x, velocity.z);
+			} else if (c.out == 2) {
+				c.touched = !c.deck.empty()
+					&& all([](const auto& w, float deck) { return w.contact == (deck > 0) && std::fabs(w.compression - deck) < 0.01f; });
+			}
+			if (c.out <= 60) {
+				c.up = std::max(c.up, velocity.y);
+				c.hpLow = std::min(c.hpLow, level.world->hitPoints(id));
+			}
+		}
+	};
+	level.world->startRound();
+	level.run(0.5f);
+	if (moving) {
+		CHECK(level.world->moveTitan(1, -300, 200) == game::GameWorld::TitanMove::Accepted);
+		CHECK(level.world->moveTitan(2, 300, -200) == game::GameWorld::TitanMove::Accepted);
+	}
+	std::set<uint32_t> before;
+	for (int round = 1; round <= 2; ++round) {
+		std::vector<std::pair<uint32_t, int>> held; // the object and its Titan's team
+		level.runUntil(200, [&] {
+			held.clear();
+			for (const auto& s : level.world->spawners()) {
+				const world::Object* o = level.objects.find(s->lastSpawned());
+				if (o && s->holding() && !before.count(o->id()) && crafts.count(o->id())) {
+					const auto away = [&](int team) {
+						const auto t = level.titan(team)->position;
+						return std::hypot(o->position().x - t.x, o->position().z - t.z);
+					};
+					held.push_back({o->id(), away(1) < away(2) ? 1 : 2});
+				}
+			}
+			return held.size() == 4;
+		});
+		CHECK(held.size() == 4); // a gunship and a transport on each Titan
+		level.run(3);
+		for (const auto& [id, team] : held) {
+			before.insert(id);
+			const int pilot = level.world->addPlayer("Pilot", team, false);
+			level.world->setSpawnTitan(pilot, level.titan(team)->object);
+			CHECK(level.world->spawnSoldier(pilot));
+			game::GameWorld::PlayerInfo info;
+			game::SoldierInput use;
+			use.use = true;
+			for (int k = 0; k < 64 && info.vehicle != id; ++k) {
+				const world::Vec3 at = level.objects.find(id)->position();
+				level.world->playerInfo(pilot, info);
+				level.world->setSoldierPosition(info.soldier,
+					{at.x + (k / 8) * std::sin(k * 0.785f), at.y - 1, at.z + (k / 8) * std::cos(k * 0.785f)});
+				level.world->setInput(pilot, use);
+				level.run(1 / 30.0f);
+				level.world->setInput(pilot, {});
+				level.run(1 / 30.0f);
+				level.world->playerInfo(pilot, info);
+			}
+			CHECK(info.vehicle == id);
+		}
+		level.runUntil(10, [&] {
+			return std::all_of(held.begin(), held.end(), [&](const auto& h) { return crafts[h.first].out >= 60; });
+		}, 1 / 30.0f);
+		for (const auto& [id, team] : held) {
+			const Craft& c = crafts[id];
+			std::fprintf(stderr,
+				"  round %d team %d %s: deck %.2f m/s, compression %.4f, held %d ticks, changed on %d, let go: kept %d, first step kept %d, "
+				"touched %d, up %.3f m/s, hp %.0f of %.0f\n",
+				round, team, c.name.c_str(), c.deckSpeed, c.deck.empty() ? 0 : *std::max_element(c.deck.begin(), c.deck.end()), c.held, c.lost,
+				c.kept, c.firstStepKept, c.touched, c.up, c.hpLow, c.hp);
+			CHECK(c.fresh); // a new node each time: nothing of the one before it
+			CHECK(c.held > 60 && c.lost == 0);
+			CHECK(c.kept && c.firstStepKept && c.touched);
+			CHECK(c.out >= 60 && c.up < 0.4f); // without gravity waiting they hop at 0.75 to 1.02
+			CHECK(c.hpLow == c.hp);
+			CHECK((c.deckSpeed > 0.3f) == moving);
+			level.world->applyDamage(id, 1e6f);
+		}
+	}
+}
+
+TEST(Titan_HeldWheelsKeepTheirCompression_Standing)
+{
+	heldWheelsKeepTheirCompression(false);
+}
+
+TEST(Titan_HeldWheelsKeepTheirCompression_Moving)
+{
+	heldWheelsKeepTheirCompression(true);
+}
+
 // A walker crossing a Suez canal bridge. The legs' contacts with the deck are
 // the legs' own record, solved without friction like the ground's (0x006ce740;
 // the response's generic slot 0x2c is a bare return): through the generic

@@ -550,13 +550,9 @@ public:
 		float gravity = physics::tuning::kGravity);
 	const std::vector<Wheel>& wheels() const { return m_wheels; }
 	void setWheelCollisionState(const physics::CollisionMeshFile& mesh, size_t state);
-	// Each Spring's first step that finds it moving takes its rate as 0 again (a node let go of a hold).
-	void restartWheels()
-	{
-		for (Wheel& w : m_wheels) {
-			w.firstStep = true;
-		}
-	}
+	// The next tick's wheels have had no collision pass (their node was held): each Spring stays as far
+	// pushed as it was (its sleep, 0x006cade0, leaves the wheel there), so its rate is 0.
+	void keepWheels() { m_keepWheels = true; }
 	float mass() const { return m_mass; }
 	int gear() const { return m_gear; }
 	// normalised: 0 at minRpm, 1 at maxRpm; the first old engine's for the others
@@ -680,6 +676,7 @@ private:
 	bool m_sprintHeld = false;
 	bool boosting() const { return m_sprint.sprinting(); }
 	int m_tick = 0;
+	bool m_keepWheels = false;
 	VehicleInput m_regulated; // the inputs after the PCO's regulator
 };
 

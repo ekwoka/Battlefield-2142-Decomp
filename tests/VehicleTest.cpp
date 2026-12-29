@@ -483,6 +483,43 @@ TEST(Vehicle_ObjectContactCompressesTheSpringByThePushLessTheRoots)
 	CHECK(car.vehicle->objectCompression(car.vehicle->wheels()[2], normal) == 0.0f);
 }
 
+// A wheel no collision pass probed because its node was held stays as far pushed as it was and pushes the
+// body by that alone; without the hold a wheel nothing touches is back at rest.
+TEST(Vehicle_HeldWheelKeepsItsCompression)
+{
+	float speed[2] = {};
+	for (const bool held : {false, true}) {
+		Car car;
+		if (!car.vehicle) {
+			return;
+		}
+		car.ground.height = [](float, float) { return -100.0f; };
+		car.ground.heightAndNormal = [](float, float, Vec3& normal) {
+			normal = {0, 1, 0};
+			return -100.0f;
+		};
+		car.body.gravityModifier = 0;
+		const auto touch = [&] { car.vehicle->touchObject(2, {0, 0.3f, 0}, {}, {0, 1, 0}, {}, 0.8f); };
+		const auto& wheel = car.vehicle->wheels()[2];
+		touch();
+		car.run(1);
+		CHECK(std::fabs(wheel.compression - 0.3f) < 1e-5f && !wheel.firstStep);
+		const float before = car.body.velocity.y;
+		if (held) {
+			car.vehicle->keepWheels();
+		} else {
+			touch();
+		}
+		car.run(1);
+		CHECK(std::fabs(wheel.compression - 0.3f) < 1e-5f && !wheel.firstStep && wheel.contact == !held);
+		speed[held] = car.body.velocity.y - before;
+		car.run(1); // for one tick alone
+		CHECK(wheel.compression == 0 && !wheel.contact);
+	}
+	std::fprintf(stderr, "  the kept wheel pushes by %.4f m/s, a touched one by %.4f\n", speed[1], speed[0]);
+	CHECK(speed[1] > 0.01f && std::fabs(speed[1] - speed[0]) < 0.001f);
+}
+
 // The tyre's force acts at the contact's offset put on the wheel the solve has
 // moved out (0x006b8129..0x006b8187): the contact point plus the compression
 // along the normal, on the ground and on an object alike.

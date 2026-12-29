@@ -1600,12 +1600,12 @@ void GameWorld::holdSpawned(ObjectSpawner& spawner)
 		spawner.stopHolding();
 		if (body) {
 			body->held = false;
-			// Held, nothing probed what is under its wheels: they find the deck at once, and
-			// their damping would take that for a 13 m/s compression and throw it up.
 			if (body->vehicle) {
-				body->vehicle->restartWheels();
+				body->vehicle->keepWheels(); // the last collision pass still left it out
 			}
 			sleep(*body);
+			// Each held tick's slot 0x148(0) left gravity waiting (0x006c614b); slot 0x154 doesn't clear it.
+			body->body.acceleration.y = physics::tuning::kGravity * body->body.gravityModifier;
 			if (body->collisionWrecked) {
 				wake(*body); // release must not pin the replacement wreck above its supports
 			}
@@ -1637,6 +1637,9 @@ void GameWorld::holdSpawned(ObjectSpawner& spawner)
 		// Its node's motion stopped (slot 0x148): no step and no mover until
 		// it is let go; its engines still run (stepPhysics).
 		body->held = true;
+		if (body->vehicle) {
+			body->vehicle->keepWheels(); // no collision pass while held
+		}
 		body->response = physics::ContactResponse {}; // no contact outlives the hold
 		body->lastPosition = body->body.position; // the step it is let go in sweeps from here
 	}

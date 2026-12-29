@@ -772,6 +772,7 @@ void Vehicle::tick(physics::RigidBody& body, const physics::Ground& ground, floa
 			updateOldWheel(wheel, body, ground, seconds, grip, gravity);
 		}
 	}
+	m_keepWheels = false;
 }
 
 void rotationAxisStep(const RotationAxis& axis, float input, float seconds, float& angle, float& speed)
@@ -900,6 +901,9 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 
 	// The spring pushes the body by how far, and how fast, the ground
 	// pushed the wheel.
+	if (m_keepWheels) {
+		compression = std::max(compression, wheel.compression);
+	}
 	// The Spring node's first step that finds it moving (0x006caef0's
 	// +0x284, set by 0x006caae0) takes its displacement's rate as 0, so a
 	// vehicle spawned with its wheels in the ground isn't kicked out.
@@ -909,7 +913,7 @@ void Vehicle::updateWheel(Wheel& wheel, physics::RigidBody& body, const physics:
 		compressionSpeed = 0;
 	}
 	wheel.compression = compression;
-	if (wheel.contact || compressionSpeed != 0) {
+	if (compression > 0 || compressionSpeed != 0) {
 		const float push = compression * wheel.strength * (gravity * kSpringScale) + compressionSpeed * wheel.damping;
 		body.addForce(centre - body.position, {0, push, 0});
 	}

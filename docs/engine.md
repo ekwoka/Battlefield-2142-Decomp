@@ -10739,6 +10739,10 @@ Vehicles take damage through their armour settings:
   `spawnOffset`; the node's motion stopped, slot `0x148`) until its first
   Engine (`0x005ad420`) turns at 0.1 or more (`+0x25c`); without an Engine
   or wrecked it lets go at once; letting go puts the node to sleep.
+  Neither touches the Springs: their compression (`+0x26c`) and spent first
+  step (`+0x284`) stay, and the stopped root keeps gravity waiting in its
+  acceleration (`0x006c614b`). Held bodies get no collision pass here, so
+  `Vehicle::keepWheels` carries the compression over.
 - **The spawn spot's test** (`0x005aeb80`'s first half): the template's
   collision mesh (`0x005ad4d0`: the collision manager's, slot `0x28`, by
   the template's slot `0x90` name) at the spawner's matrix moved by
