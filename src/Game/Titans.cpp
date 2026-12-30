@@ -3027,6 +3027,7 @@ bool GameWorld::launchPod(int id, bool exitKey, bool checkRoom)
 	if (static_cast<size_t>(player->seat) < body->occupants.size()) {
 		body->occupants[static_cast<size_t>(player->seat)] = -1;
 	}
+	body->dontClearTeam = seat.dontClearTeamOnExit; // the pod's entry takes its rider out as any exit (0x005f364c, 0x004b0cae, 0x005c97af)
 	raise("ExitVehicle", {ScriptValue::player(player->id), ScriptValue::object(body->object)});
 	// Straight into another vehicle (GameServer 0x004b0b90): the seat's
 	// maintainCameraOnExitToOtherVehicle stands in for maintainCameraOnExit

@@ -2332,7 +2332,9 @@ after: the soldier riding the pod faces the seat camera's way
 (`launchPod`). dontClearTeamOnExit (`+0x34f`): after an exit the server
 (`0x005c95b0`) gives the root's control objects the team of the players
 still aboard, none the default team (`+0x254`), except that with the left
-seat's flag and nobody aboard the team stays (`stepVehicleTeams`).
+seat's flag and nobody aboard the team stays (`stepVehicleTeams`). A drop
+pod's launch is such an exit too (`0x005f364c` -> `0x004b0b90` ->
+`0x004b0cae` -> `0x004a96a0`).
 `exitThroughPodLauncher` (`+0x490`, slots `0x158` / `0x154`; the air
 transports' (eu_at, as_at) hull and seats, the pod arrays): the exit key (player input
 `0x004bda00`, mask `0x400`) fires the seat's pod launcher (its weapon with
