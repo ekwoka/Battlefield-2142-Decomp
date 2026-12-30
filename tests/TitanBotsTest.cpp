@@ -2279,6 +2279,378 @@ TEST(Titan_RemasterAAAutoControllerWithoutBots)
 }
 namespace {
 
+// Highway_Tampa's Titans under Project Remaster with their auto controllers running and no player yet.
+struct AutoGunLevel {
+	TitanLevel level;
+	game::BotSettings settings;
+	std::optional<game::BotManager> bots;
+	explicit AutoGunLevel(const char* gameDir, float skill = -1, const std::function<void(game::GameWorld::AutoControl&)>& change = {})
+		: level(gameDir, "Highway_Tampa", 48, false, "mods/Project_Remaster_v17_Final")
+	{
+		CHECK(level.loaded);
+		if (!level.loaded) return;
+		loadAircraftAi(level, settings);
+		if (skill >= 0) settings.skill = skill;
+		bots.emplace(*level.world, settings); // before the spawn: the manager takes the hubs then
+		if (change) {
+			level.world->autoControllerTemplate = [given = level.world->autoControllerTemplate, change](const std::string& name, const std::string& seat, game::GameWorld::AutoControl& out) {
+				const bool known = given(name, seat, out);
+				change(out);
+				return known;
+			};
+		}
+		level.world->startRound();
+		level.run(0.5f);
+	}
+	int seat(int team, const std::string& name)
+	{
+		const auto seats = level.world->vehicleSeats(level.world->titanOf(team));
+		for (size_t i = 0; i < seats.size(); ++i) {
+			if (seats[i].name == name) return static_cast<int>(i);
+		}
+		return -1;
+	}
+	// The seat's camera at rest points this way in the hull (degrees).
+	float centre(int team, int gun)
+	{
+		const auto seats = level.world->vehicleSeats(level.world->titanOf(team));
+		CHECK(!seats[static_cast<size_t>(gun)].cameras.empty());
+		const physics::Vec3 f = seats[static_cast<size_t>(gun)].cameras.front().turn.transform({0, 0, 1});
+		return std::atan2(f.x, f.z) * 57.29578f;
+	}
+	// An enemy on the ground `away` m from the gun, `bearing` degrees round the hull.
+	int infantry = -1;
+	void soldierAt(int team, int gun, float bearing, float away = 200)
+	{
+		if (infantry < 0) {
+			infantry = level.world->addPlayer("Infantry", 3 - team, false);
+			CHECK(level.world->spawnSoldier(infantry));
+		}
+		physics::Vec3 eye;
+		physics::Mat3 hull;
+		CHECK(level.world->gunFrame(level.world->titanOf(team), gun, eye, hull));
+		const float a = bearing * 0.017453292f;
+		const physics::Vec3 out = hull.transform({std::sin(a), 0, std::cos(a)});
+		const float across = std::sqrt(out.x * out.x + out.z * out.z);
+		const float x = eye.x + out.x / across * away, z = eye.z + out.z / across * away;
+		game::GameWorld::PlayerInfo info;
+		CHECK(level.world->playerInfo(infantry, info));
+		level.world->setHitPoints(info.soldier, 1e9f);
+		CHECK(level.world->setSoldierPosition(info.soldier, {x, level.world->terrainHeight(x, z) + 0.1f, z}));
+	}
+	// A crewed enemy transport; `hold`, after every tick, flies it to `at` and keeps it there.
+	uint32_t transport = 0;
+	int pilot = -1;
+	physics::Vec3 at;
+	void addTransport(int team, const physics::Vec3& where)
+	{
+		at = where;
+		world::Object* object = level.objects.create(level.templates.find(team == 1 ? "as_at" : "eu_at"), {at.x, at.y, at.z});
+		CHECK(object != nullptr);
+		if (!object) return;
+		object->setTeam(team);
+		transport = object->id();
+		level.run(2 / 30.0f);
+		level.world->setHitPoints(transport, 1e9f);
+		pilot = level.world->addPlayer("Pilot", team, false);
+		CHECK(level.world->spawnSoldier(pilot));
+		physics::Vec3 entry;
+		CHECK(level.world->entryPoint(transport, entry));
+		game::GameWorld::PlayerInfo info;
+		level.world->playerInfo(pilot, info);
+		level.world->setSoldierPosition(info.soldier, {entry.x, entry.y - 1.0f, entry.z});
+		game::SoldierInput use;
+		use.use = true;
+		level.world->setInput(pilot, use);
+		level.run(1 / 30.0f);
+		level.world->setInput(pilot, {});
+		CHECK(level.world->playerInfo(pilot, info) && info.vehicle == transport);
+	}
+	void hold()
+	{
+		const world::Object* object = level.objects.find(transport);
+		if (!object) return;
+		const physics::Vec3 way = at - physics::Vec3 {object->position().x, object->position().y, object->position().z};
+		const float left = std::sqrt(physics::lengthSquared(way));
+		level.world->setBodyVelocity(transport, way * std::min(3.0f, 50 / std::max(left, 1e-3f)));
+	}
+};
+
+} // namespace
+
+// The gun's AI template limits what its auto controller takes (AIDLL
+// 0x10075fb0 -> 0x100cf780, BF2142.exe 0x008a28d0: ControlInfo's
+// setCameraRelativeMin/MaxRotationDeg against the resting camera). Project
+// Remaster's as_aacannon_00 (25 degrees up) takes a transport 15 degrees up,
+// drops it 35 degrees up and takes it again; as_aacannon_01 (50 up) and the
+// EU's eu_aacannon (89 up) fire at it at both.
+TEST(Titan_AutoControllerKeepsToItsCameraLimits)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	struct Case { int team; const char* gun; float highest; };
+	for (const Case& c : {Case {1, "as_aacannon_00_hub", 25}, Case {1, "as_aacannon_01_hub", 50}, Case {2, "eu_aacannon_hub", 89}}) {
+		AutoGunLevel guns(gameDir);
+		if (!guns.level.loaded) return;
+		TitanLevel& level = guns.level;
+		const uint32_t titan = level.world->titanOf(c.team);
+		const int gun = guns.seat(c.team, c.gun);
+		CHECK(gun >= 0);
+		if (gun < 0) return;
+		physics::Vec3 eye;
+		physics::Mat3 hull;
+		float yaw = 0, pitch = 0;
+		CHECK(level.world->gunFrame(titan, gun, eye, hull) && level.world->gunAim(titan, gun, yaw, pitch));
+		const float round = (yaw + 20) * 3.14159265f / 180;
+		const auto up = [&](float degrees) {
+			const float a = degrees * 3.14159265f / 180;
+			return eye + hull.transform({std::sin(round) * std::cos(a), std::sin(a), std::cos(round) * std::cos(a)}) * 250.0f;
+		};
+		guns.addTransport(3 - c.team, up(15));
+		std::set<uint32_t> counted;
+		int fired = 0;
+		level.afterTick = [&] {
+			guns.hold();
+			physics::Vec3 from;
+			physics::Mat3 frame;
+			level.world->gunFrame(titan, gun, from, frame);
+			for (const auto& p : level.world->projectiles()) {
+				if (p.shooter == titan && p.player == -1 && physics::lengthSquared(p.origin - from) < 8.0f * 8.0f && counted.insert(p.serial).second) ++fired;
+			}
+		};
+		const auto rounds = [&](float degrees) {
+			guns.at = up(degrees);
+			level.run(5); // the flight there, the turn, the reaction and the next choice
+			fired = 0;
+			level.run(4);
+			return fired;
+		};
+		const int low = rounds(15), high = rounds(35), again = rounds(15);
+		std::fprintf(stderr, "  %s: %d rounds 15 degrees up, %d at 35, %d back at 15\n", c.gun, low, high, again);
+		CHECK(low > 0);
+		CHECK(c.highest < 35 ? high == 0 : high > 0);
+		CHECK(again > 0);
+	}
+}
+
+// The yaws turn with the gun: the EU's eu_groundcanone3_03, a quarter turn
+// round the hull, fires at a soldier 80 degrees off its own rest and not at
+// one 150 off (its AI template: 110 to either side).
+TEST(Titan_AutoControllerCameraLimitsTurnWithTheGun)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	AutoGunLevel guns(gameDir);
+	if (!guns.level.loaded) return;
+	TitanLevel& level = guns.level;
+	const uint32_t titan = level.world->titanOf(2);
+	const int gun = guns.seat(2, "eu_groundcanone3_03_Hub");
+	CHECK(gun >= 0);
+	if (gun < 0) return;
+	const float centre = guns.centre(2, gun);
+	CHECK(std::fabs(centre - 90) < 1);
+	int fired[2] {}, pass = 0;
+	std::set<uint32_t> counted;
+	level.afterTick = [&] {
+		physics::Vec3 from;
+		physics::Mat3 frame;
+		level.world->gunFrame(titan, gun, from, frame);
+		for (const auto& p : level.world->projectiles()) {
+			if (p.shooter == titan && p.player == -1 && physics::lengthSquared(p.origin - from) < 8.0f * 8.0f && counted.insert(p.serial).second) ++fired[pass];
+		}
+	};
+	guns.soldierAt(2, gun, centre + 80);
+	level.run(8);
+	pass = 1; // a turn of 70 degrees on from there
+	guns.soldierAt(2, gun, centre + 150);
+	level.run(8);
+	std::fprintf(stderr, "  eu_groundcanone3_03: %d rounds 80 degrees off, %d at 150\n", fired[0], fired[1]);
+	CHECK(fired[0] > 0);
+	CHECK(fired[1] == 0);
+}
+
+// The choice asks the limits of its current target wherever that is now, in
+// sight or not (0x10075fb0 puts the sensed point through the target's pose):
+// a soldier who goes out of the 110 degrees of the EU's eu_groundcanone3_03
+// and behind the ground at once is let go at the next choice (0.5 s) however long the gun
+// would remember him; another in reach is taken instead, and the first again
+// once he is back. One free of the limits (0x10075fb0's exemptions) fires
+// there too.
+TEST(Titan_AutoControllerDropsAHiddenTargetOutsideItsLimits)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	for (const bool free : {false, true}) {
+		AutoGunLevel guns(gameDir, -1, [free](game::GameWorld::AutoControl& c) {
+			c.targetLostTimeout = 6;
+			c.freeAim = free;
+		});
+		if (!guns.level.loaded) return;
+		TitanLevel& level = guns.level;
+		const uint32_t titan = level.world->titanOf(2);
+		const int gun = guns.seat(2, "eu_groundcanone3_03_Hub");
+		CHECK(gun >= 0);
+		if (gun < 0) return;
+		const float centre = guns.centre(2, gun);
+		std::set<uint32_t> counted;
+		int fired = 0;
+		level.afterTick = [&] {
+			physics::Vec3 from;
+			physics::Mat3 frame;
+			level.world->gunFrame(titan, gun, from, frame);
+			for (const auto& p : level.world->projectiles()) {
+				if (p.shooter == titan && p.player == -1 && physics::lengthSquared(p.origin - from) < 8.0f * 8.0f && counted.insert(p.serial).second) ++fired;
+			}
+		};
+		guns.soldierAt(2, gun, centre + 80);
+		level.run(8);
+		const int inside = fired;
+		CHECK(inside > 0);
+		if (free) {
+			guns.soldierAt(2, gun, centre + 150);
+			fired = 0;
+			level.run(10);
+			std::fprintf(stderr, "  free of the limits: %d rounds at 150 degrees off\n", fired);
+			CHECK(fired > 0);
+			continue;
+		}
+		// Out of the sector, in sight or where the ground hides him. The gun follows him while it has him, stands
+		// towards where it last saw him, and turns on at 2.4 degrees a second once it has let him go.
+		physics::Vec3 eye;
+		physics::Mat3 hull;
+		CHECK(level.world->gunFrame(titan, gun, eye, hull));
+		const auto sees = [&] {
+			game::GameWorld::PlayerInfo info;
+			CHECK(level.world->playerInfo(guns.infantry, info));
+			return level.world->lineOfSight(eye, {info.position.x, info.position.y + 1.3f, info.position.z}, titan, info.soldier);
+		};
+		float bearing = 125, away = 200;
+		for (; bearing <= 235; bearing += 5) {
+			for (away = 200; away <= 650; away += 50) {
+				guns.soldierAt(2, gun, centre + bearing, away);
+				if (!sees()) break;
+			}
+			if (away <= 650) break;
+		}
+		CHECK(bearing <= 235);
+		for (const bool hidden : {true, false}) {
+			int least = 1000, most = 0;
+			for (int phase = 0; phase < 8; ++phase) {
+				guns.soldierAt(2, gun, centre + 80);
+				level.run(3 + 2 * phase / 30.0f); // through the choice's half second
+				float yaw = 0, before = 0, pitch = 0;
+				level.world->gunAim(titan, gun, before, pitch);
+				CHECK(std::fabs(std::remainder(before - centre - 80, 360.0f)) < 5);
+				if (hidden) guns.soldierAt(2, gun, centre + bearing, away);
+				else guns.soldierAt(2, gun, centre + 115);
+				CHECK(sees() != hidden);
+				int kept = 0;
+				for (int i = 0; i < 150; ++i) {
+					level.run(1 / 30.0f);
+					level.world->gunAim(titan, gun, yaw, pitch);
+					const float step = std::fabs(std::remainder(yaw - before, 360.0f));
+					before = yaw;
+					if (step < 0.05f || step > 0.11f) kept = i + 1;
+				}
+				least = std::min(least, kept);
+				most = std::max(most, kept);
+			}
+			std::fprintf(stderr, "  %s out of the sector: let go in %.2f to %.2f s\n", hidden ? "hidden" : "in sight", least / 30.0f, most / 30.0f);
+			CHECK(most <= 17); // the choice's 0.5 s, its tick and one more
+		}
+		// Another soldier inside the limits.
+		const int first = guns.infantry;
+		guns.infantry = -1;
+		guns.soldierAt(2, gun, centre + 60);
+		fired = 0;
+		level.run(8);
+		const int other = fired;
+		level.world->removePlayer(guns.infantry);
+		level.run(1);
+		guns.infantry = first;
+		guns.soldierAt(2, gun, centre + 80);
+		fired = 0;
+		level.run(8);
+		std::fprintf(stderr, "  %d rounds at another, %d at the first back in place\n", other, fired);
+		CHECK(other > 0);
+		CHECK(fired > 0);
+	}
+}
+
+// 0x008a28d0's limits by themselves: down positive, a pair of zeros free,
+// the yaws in the resting camera's frame (the EU's ground guns, 1..90 down
+// and 110 to either side).
+TEST(Titan_AutoControllerCameraLimits)
+{
+	const auto way = [](float yaw, float up) {
+		const float y = yaw * 0.017453292f, p = up * 0.017453292f;
+		return physics::Vec3 {std::sin(y) * std::cos(p), std::sin(p), std::cos(y) * std::cos(p)} * 100.0f;
+	};
+	game::GameWorld::AutoControl gun;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(170, 80)));
+	gun.cameraMinYaw = -110 * 0.017453292f;
+	gun.cameraMaxYaw = 110 * 0.017453292f;
+	gun.cameraMinPitch = 1 * 0.017453292f;
+	gun.cameraMaxPitch = 90 * 0.017453292f;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(100, -10)) && game::GameWorld::seatAimAllowed(gun, way(-100, -10)));
+	// 0x008a49f0 leaves the ground parts unnormalised: the steeper the way, the nearer to 90 the 110 ends.
+	CHECK(!game::GameWorld::seatAimAllowed(gun, way(100, -20)) && !game::GameWorld::seatAimAllowed(gun, way(-100, -20)));
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(89, -60)) && !game::GameWorld::seatAimAllowed(gun, way(91, -60)));
+	// Straight behind (a side of 0) and a hair to either side is 180 degrees; straight down is ahead.
+	for (const float hair : {0.0f, 1e-9f, -1e-9f, 1e-6f, -1e-6f}) {
+		CHECK(!game::GameWorld::seatAimAllowed(gun, {hair, -0.1f, -1}));
+	}
+	CHECK(game::GameWorld::seatAimAllowed(gun, {0, -1, 0}) && game::GameWorld::seatAimAllowed(gun, {0, -0.1f, 1}));
+	// The ground is the world's, not the camera's: with its nose 15 down, 95 degrees round and 15 down is 112.
+	const physics::Mat3 down {{physics::Vec3 {1, 0, 0}, physics::Vec3 {0, 0.9659258f, 0.2588190f}, physics::Vec3 {0, -0.2588190f, 0.9659258f}}};
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(80, -15), down) && !game::GameWorld::seatAimAllowed(gun, way(95, -15), down));
+	CHECK(!game::GameWorld::seatAimAllowed(gun, way(120, -20)) && !game::GameWorld::seatAimAllowed(gun, way(-120, -20)));
+	CHECK(!game::GameWorld::seatAimAllowed(gun, way(0, 5)));
+	gun.cameraMinYaw = gun.cameraMaxYaw = 0;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(180, -20)) && !game::GameWorld::seatAimAllowed(gun, way(180, 5)));
+	gun.cameraMinPitch = gun.cameraMaxPitch = 0;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(180, 5)));
+	// The DOF offset turns the sector: -20..60 round to 70..150; by half a turn, across the back.
+	gun.cameraMinYaw = -20 * 0.017453292f;
+	gun.cameraMaxYaw = 60 * 0.017453292f;
+	gun.dofRotationOffset = 90 * 0.017453292f;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(75, 0)) && game::GameWorld::seatAimAllowed(gun, way(145, 0)));
+	CHECK(!game::GameWorld::seatAimAllowed(gun, way(65, 0)) && !game::GameWorld::seatAimAllowed(gun, way(155, 0)) && !game::GameWorld::seatAimAllowed(gun, way(0, 0)));
+	gun.dofRotationOffset = 180 * 0.017453292f;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(165, 0)) && game::GameWorld::seatAimAllowed(gun, way(-125, 0)) && !game::GameWorld::seatAimAllowed(gun, way(-115, 0)));
+	gun.freeAim = true; // a Mobile's, or an ITAir object's that is no ITHelicopter
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(0, 0)));
+	// Project Remaster's data as the bots' manager hands it to the gun.
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	AutoGunLevel guns(gameDir);
+	if (!guns.level.loaded) return;
+	const auto highest = [&](const char* name, const char* seat) {
+		game::GameWorld::AutoControl out;
+		CHECK(guns.level.world->autoControllerTemplate(name, seat, out) && !out.freeAim);
+		std::fprintf(stderr, "  %s %s: yaw %.0f..%.0f, up %.0f, down %.0f, scan %.2f\n", seat, name, out.cameraMinYaw * 57.29578f,
+			out.cameraMaxYaw * 57.29578f, out.cameraMinPitch * -57.29578f, out.cameraMaxPitch * 57.29578f, out.scanningSpeed);
+		return out.cameraMinPitch * -57.29578f;
+	};
+	CHECK(std::fabs(highest("SentryGunAApac", "as_aacannon_00_hub") - 25) < 0.01f);
+	CHECK(std::fabs(highest("SentryGunAApac", "as_aacannon_01_hub") - 50) < 0.01f);
+	CHECK(std::fabs(highest("SentryGunAA", "eu_aacannon_hub") - 89) < 0.01f);
+	CHECK(std::fabs(highest("Co_Auto", "eu_groundcanone3_03_Hub") + 1) < 0.01f);
+	// No limits in a seat's AI template, or no such template: every way is open.
+	game::GameWorld::AutoControl none;
+	CHECK(guns.level.world->autoControllerTemplate("SentryGunAA", "no_such_seat", none) && game::GameWorld::seatAimAllowed(none, way(170, 80)));
+	// The exemptions from the templates themselves: a Mobile (the transport's root), an ITAir seat that is no
+	// ITHelicopter (the gunship's second); its side gunners, ITHelicopter too, are held.
+	const auto exempt = [&](const char* seat) {
+		game::GameWorld::AutoControl out;
+		return guns.level.world->autoControllerTemplate("Co_Auto", seat, out) && out.freeAim;
+	};
+	CHECK(exempt("eu_at") && exempt("AS_SecondPosition"));
+	CHECK(!exempt("EU_AT_L_Gunner") && !exempt("eu_sentrygun"));
+}
+
+namespace {
+
 // Suez_Canal in gpm_ti with the bots' scripts and both meshes, as main loads them.
 struct SuezBots {
 	TitanLevel level;

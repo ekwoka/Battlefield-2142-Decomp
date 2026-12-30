@@ -19341,7 +19341,7 @@ void GameWorld::registerSeatControllers(const world::Object& vehicle)
 		const bool held = std::any_of(m_seatControllers.begin(), m_seatControllers.end(),
 			[&](const SeatController& c) { return c.vehicle == vehicle.id() && c.seat == static_cast<int>(seat); });
 		SeatController c;
-		if (held || !autoControllerTemplate(name->second, c.control) || !c.control.operatesAlone) {
+		if (held || !autoControllerTemplate(name->second, pco->name(), c.control) || !c.control.operatesAlone) {
 			continue;
 		}
 		c.vehicle = vehicle.id();
@@ -19355,6 +19355,45 @@ void GameWorld::registerSeatControllers(const world::Object& vehicle)
 	}
 }
 
+// The target choice's limit (AIDLL 0x10075fb0 -> 0x100cf780, the
+// ControlInfo's slot 0x78 -> 0x74): the way to the target against the up and
+// the forward of the seat's camera at rest (ControlInfo +0x7c, 0x00892140:
+// the camera in its PlayerControlObject as the first one is made), within
+// the camera-relative pitches (down positive), then yaws; a pair of zeros
+// lets every way through. The choice asks it of no gun with a Mobile plug-in,
+// nor of one whose AI object is ITAir and not ITHelicopter (freeAim).
+bool GameWorld::seatAimAllowed(const AutoControl& control, const physics::Vec3& way, const physics::Mat3& rest)
+{
+	if (control.freeAim) {
+		return true;
+	}
+	const float length = std::sqrt(physics::lengthSquared(way));
+	if (length * length < 1.1920929e-7f) { // 0x004481a0 makes no unit of it
+		return false;
+	}
+	if (control.cameraMinPitch != 0 || control.cameraMaxPitch != 0) {
+		const float pitch = -std::asin(std::clamp(rest.untransform(way).y / length, -1.0f, 1.0f));
+		if (pitch < control.cameraMinPitch || pitch > control.cameraMaxPitch) {
+			return false;
+		}
+	}
+	if (control.cameraMinYaw == 0 && control.cameraMaxYaw == 0) {
+		return true;
+	}
+	// 0x008a49f0 takes the arc of the world's ground parts of two 3D unit vectors as they are, so a steep way
+	// reads wider behind the gun: 100 degrees round and 20 down is 112. Its half turn (0x009d742c) is a float,
+	// 4e-8 over acos(0): straight behind reads 180, not 0.
+	const float c = std::cos(control.dofRotationOffset), s = std::sin(control.dofRotationOffset);
+	const physics::Vec3 f = rest.transform({0, 0, 1});
+	const float ax = c * f.x + s * f.z, az = c * f.z - s * f.x;
+	const double side = (static_cast<double>(az) * way.x - static_cast<double>(ax) * way.z) / length;
+	double yaw = 1.5707964f - std::acos(std::clamp(side, -1.0, 1.0));
+	if (static_cast<double>(ax) * way.x + static_cast<double>(az) * way.z < 0) {
+		yaw = (yaw > 0 ? 3.1415927f : -3.1415927f) - yaw;
+	}
+	return yaw >= control.cameraMinYaw && yaw <= control.cameraMaxYaw;
+}
+
 // A seat's auto controller (an AIDLL bot, 0x100c8d20 with its +0x264 set)
 // drives the seat's inputs through the seat's own update (stepGunner):
 //   - sensing (0x100ed700): enemy players within viewDistance of the gun
@@ -19365,7 +19404,10 @@ void GameWorld::registerSeatControllers(const world::Object& vehicle)
 //   - the target (BBFire, 0x10075fb0): the weapon's strength against the
 //     target's type x max(0, 1 - d / (1.2 maxRange)), the best one,
 //     another taking over at 1.2 times the current's; one out of sight for
-//     targetLostTimeout (+0x1c) is dropped;
+//     targetLostTimeout (+0x1c) is dropped, and so, at the next choice, is
+//     one outside the gun's camera-relative limits (seatAimAllowed): the
+//     choice asks them of where a target is now (its pose, slot 0x38, on the
+//     sensed point), in sight or not, the current one's too;
 //   - the aim (0x100e5820): yaw and pitch, each input at most
 //     maxTrackingInput (+0x24) while tracking, the yaw's scanningInputScale
 //     (+0x34) while scanning (0x100f9a90 / 0x100f9cf0: the point moves on
@@ -19447,11 +19489,12 @@ void GameWorld::stepSeatControllers(float seconds)
 		};
 		const AutoControl& control = c.control;
 		const float half = control.fov * 0.5f;
-		const auto visible = [&](const Player& p, physics::Vec3& at, physics::Vec3& velocity, bool inView) {
+		// Where an enemy is now, and the object that is it.
+		const auto locate = [&](const Player& p, physics::Vec3& at, physics::Vec3& velocity, uint32_t& ignore) {
 			if (!p.present || !p.alive || p.manDown || p.spectator || p.team == self.team) {
 				return false;
 			}
-			uint32_t ignore = p.object;
+			ignore = p.object;
 			if (const Body* carrier = p.vehicle ? findBody(p.vehicle) : nullptr) {
 				at = carrier->body.worldCenterOfMass();
 				velocity = carrier->body.velocity;
@@ -19460,6 +19503,13 @@ void GameWorld::stepSeatControllers(float seconds)
 				at = {soldier->position().x, soldier->position().y + 1.3f, soldier->position().z};
 				velocity = {};
 			} else {
+				return false;
+			}
+			return true;
+		};
+		const auto visible = [&](const Player& p, physics::Vec3& at, physics::Vec3& velocity, bool inView) {
+			uint32_t ignore = 0;
+			if (!locate(p, at, velocity, ignore)) {
 				return false;
 			}
 			const float distance2 = physics::lengthSquared(at - eye);
@@ -19478,6 +19528,12 @@ void GameWorld::stepSeatControllers(float seconds)
 			}
 			return lineOfSight(eye, at, c.vehicle, ignore);
 		};
+		// The seat's camera at rest: the frame of the ControlInfo's limits (a
+		// seat without a camera has none to hold it to).
+		const SeatLayout::SeatCamera* camera = place.cameras.empty() ? nullptr : &place.cameras.front();
+		const physics::Mat3 rest = camera ? camera->turn * body->body.rotation : hull;
+		const physics::Vec3 restEye = camera ? body->body.position + body->body.rotation.transform(camera->at) : eye;
+		const auto inLimits = [&](const physics::Vec3& at) { return !camera || seatAimAllowed(control, at - restEye, rest); };
 		const SeatWeapon& primary = gun.active[0] >= 0 && static_cast<size_t>(gun.active[0]) < place.weapons.size()
 			? place.weapons[static_cast<size_t>(gun.active[0])]
 			: static_cast<const SeatWeapon&>(place);
@@ -19496,11 +19552,16 @@ void GameWorld::stepSeatControllers(float seconds)
 			const Player* best = nullptr;
 			float bestScore = 0, current = 0;
 			physics::Vec3 bestAt, bestVelocity;
+			uint32_t ignore = 0;
+			if (const Player* held = c.target >= 0 ? findPlayer(c.target) : nullptr;
+				held && locate(*held, bestAt, bestVelocity, ignore) && !inLimits(bestAt)) {
+				c.target = -1;
+			}
 			for (const auto& p : m_players) {
 				float range = 0;
 				const float strength = p->team != self.team ? autoControllerStrength(primary.weapon, p->id, range) : 0.0f;
 				physics::Vec3 at, velocity;
-				if (strength <= 0 || range <= 0 || !visible(*p, at, velocity, p->id != c.target)) {
+				if (strength <= 0 || range <= 0 || !visible(*p, at, velocity, p->id != c.target) || !inLimits(at)) {
 					continue;
 				}
 				const float score = strength * std::max(0.0f, 1 - std::sqrt(physics::lengthSquared(at - eye)) / (1.2f * range));

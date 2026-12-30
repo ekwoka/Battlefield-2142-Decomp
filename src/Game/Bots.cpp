@@ -937,7 +937,7 @@ BotManager::BotManager(GameWorld& world, BotSettings settings) : m_world(world),
 	}
 	// The seats' auto controllers (GameWorld::stepSeatControllers) are AIDLL
 	// bots: their templates and their weapons' strengths are the AI's.
-	m_world.autoControllerTemplate = [this](const std::string& name, GameWorld::AutoControl& out) {
+	m_world.autoControllerTemplate = [this](const std::string& name, const std::string& seat, GameWorld::AutoControl& out) {
 		const BotSettings::AutoControllerTemplate* t = m_settings.autoController(name);
 		if (!t) {
 			return false;
@@ -957,6 +957,15 @@ BotManager::BotManager(GameWorld& world, BotSettings settings) : m_world(world),
 		out.maxTrackingInput = t->maxTrackingInput;
 		out.scanningInputScale = t->scanningInputScale;
 		out.operatesAlone = t->operatesAlone;
+		const std::string ai = aiTemplateOf(seat);
+		if (const AiPlugin* c = m_settings.plugin(ai, "ControlInfo")) {
+			out.cameraMinYaw = c->cameraMin[0];
+			out.cameraMaxYaw = c->cameraMax[0];
+			out.cameraMinPitch = c->cameraMin[1];
+			out.cameraMaxPitch = c->cameraMax[1];
+			out.dofRotationOffset = c->dofRotationOffset;
+		}
+		out.freeAim = m_settings.plugin(ai, "Mobile") || (m_settings.typeFlags(ai) & (kITAir | kITHelicopter)) == kITAir;
 		return true;
 	};
 	m_world.autoControllerStrength = [this](const std::string& weapon, int player, float& maxRange) {

@@ -4863,12 +4863,24 @@ public:
 		float maxTrackingInput = 4;                       // +0x24
 		float scanningInputScale = 1;                     // +0x34
 		bool operatesAlone = false;                       // +1
+		// The seat's ControlInfo plug-in (its PlayerControlObject's AI template):
+		// setCameraRelativeMin/MaxRotationDeg x (yaw) and y (pitch, down
+		// positive) and the DOF offset, radians; and whether the gun is free of
+		// them (seatAimAllowed).
+		float cameraMinYaw = -3.1415927f, cameraMaxYaw = 3.1415927f;
+		float cameraMinPitch = -3.1415927f, cameraMaxPitch = 3.1415927f;
+		float dofRotationOffset = 0;
+		bool freeAim = false;
 	};
+	// Whether an auto controller may take a target that way in the world, its
+	// seat's camera at rest facing `rest`: BF2142.exe 0x008a27f0 -> 0x008a28d0.
+	static bool seatAimAllowed(const AutoControl& control, const physics::Vec3& way, const physics::Mat3& rest = physics::Mat3 {});
 	// The AI's side of the seats' auto controllers, set by the BotManager:
-	// a template of AI/AutoControllers.ai by name, and a weapon's strength
+	// a template of AI/AutoControllers.ai by name for a seat (its
+	// PlayerControlObject's template), and a weapon's strength
 	// (its weaponTemplate's, by the player's combat strength type) against
 	// a player, with the weapon's maxRange.
-	std::function<bool(const std::string& name, AutoControl& out)> autoControllerTemplate;
+	std::function<bool(const std::string& name, const std::string& seat, AutoControl& out)> autoControllerTemplate;
 	std::function<float(const std::string& weapon, int player, float& maxRange)> autoControllerStrength;
 	// The round a weapon fires as the AI models it (BotManager::roundModel),
 	// with weaponTemplate.indirect (the high arc) and its explosion radius.
