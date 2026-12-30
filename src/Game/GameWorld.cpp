@@ -12540,8 +12540,10 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 						occupant->seat = -1; // out of the wanted seat without clearing it (seatPlayer)
 					}
 					seatPlayer(player, *body, key.wanted);
+					player.seatedAt = 0; // 0x004be36e, 0x004be420: a seat change waits no second
 					if (outcome == SeatKey::Swap) {
 						seatPlayer(*occupant, *body, old); // the bot gets the old seat (0x004be451)
+						occupant->seatedAt = 0; // 0x004be457
 					}
 				}
 			}

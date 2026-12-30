@@ -5014,6 +5014,138 @@ TEST(Titan_AirTransportSeatsLaunchPods)
 	}
 }
 
+// The pod's second (0x004bda00: more than 1.0 s since the stamp, player +0xf8) runs from getting in; a
+// position key that moves the player zeroes the stamp (0x004be36e; both players of a swap with a bot,
+// 0x004be420 / 0x004be457), so the exit key fires the new seat's pod at once. A refused key leaves it.
+static void seatChangeWaitsNoPodSecond(const char* gameDir, const char* mod, const char* name, int team)
+{
+	TitanLevel level(gameDir, "Minsk", 48, true, mod);
+	CHECK(level.loaded && level.templates.find(name));
+	if (!level.loaded || !level.templates.find(name)) {
+		return;
+	}
+	level.run(1.5f); // the stamp 0 is more than a second ago
+	game::GameWorld& world = *level.world;
+	const auto transport = [&](float x, float height) {
+		world::Object* at = level.objects.create(level.templates.find(name), {x, world.terrainHeight(x, 0) + height, 0});
+		at->setTeam(team);
+		level.run(2 / 30.0f);
+		return at->id();
+	};
+	const auto info = [&](int player) {
+		game::GameWorld::PlayerInfo i;
+		CHECK(world.playerInfo(player, i));
+		return i;
+	};
+	const auto press = [&](int player, bool use, int seat = -1) {
+		game::SoldierInput input;
+		input.use = use;
+		input.switchSeat = seat + 1;
+		world.setInput(player, input);
+		level.run(1 / 30.0f);
+		world.setInput(player, {});
+		level.run(1 / 30.0f);
+	};
+	const auto board = [&](int player, uint32_t at) {
+		physics::Vec3 entry;
+		CHECK(world.entryPoint(at, entry));
+		world.setSoldierPosition(info(player).soldier, {entry.x, entry.y - 1.0f, entry.z});
+		press(player, true);
+		CHECK(info(player).vehicle == at && !world.podExitReady(player)); // the second runs from here
+	};
+	const auto soldier = [&](const char* called, bool ai) {
+		const int player = world.addPlayer(called, team, ai);
+		CHECK(world.spawnSoldier(player));
+		return player;
+	};
+	const auto passengerSeat = [&](uint32_t at) {
+		const auto seats = world.vehicleSeats(at);
+		for (size_t i = 1; i < seats.size(); ++i) {
+			std::string seat = seats[i].name;
+			std::transform(seat.begin(), seat.end(), seat.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (seat.find("passenger") != std::string::npos) {
+				return static_cast<int>(i);
+			}
+		}
+		CHECK(false);
+		return 1;
+	};
+	{ // the second itself, without a seat change
+		const int me = soldier("Waiter", false);
+		board(me, transport(180, 150)); // two ticks, the first of them the entry's
+		level.run(28 / 30.0f);
+		CHECK(!world.podExitReady(me)); // 0.97 s
+		level.run(2 / 30.0f);
+		CHECK(world.podExitReady(me)); // 1.03 s
+	}
+	{ // a free seat; first the key of the seat already held, which is refused
+		const uint32_t at = transport(0, 150);
+		const int me = soldier("Mover", false);
+		board(me, at);
+		press(me, false, info(me).seat);
+		CHECK(!world.podExitReady(me));
+		const int seat = passengerSeat(at);
+		press(me, false, seat);
+		CHECK(info(me).vehicle == at && info(me).seat == seat && world.podExitReady(me));
+		press(me, true);
+		CHECK(info(me).vehicle != at && world.ridingPod(me));
+	}
+	{ // a swap with a bot: both
+		const uint32_t at = transport(60, 150);
+		const int me = soldier("Swapper", false), bot = soldier("SwapBot", true);
+		board(me, at);
+		board(bot, at);
+		const int mine = info(me).seat, his = info(bot).seat;
+		press(me, false, his);
+		CHECK(info(me).seat == his && info(bot).seat == mine);
+		CHECK(world.podExitReady(me) && world.podExitReady(bot));
+		press(bot, true);
+		CHECK(info(bot).vehicle != at && world.ridingPod(bot));
+	}
+	{ // getting in again starts a second again
+		const uint32_t at = transport(120, 3);
+		level.run(1.1f); // down on the ground
+		const int me = soldier("Returner", false);
+		board(me, at);
+		press(me, false, passengerSeat(at));
+		press(me, true); // parked: out on foot
+		CHECK(info(me).vehicle == 0 && !world.ridingPod(me));
+		level.run(1.1f);
+		board(me, at);
+	}
+	{ // put out by a death or the wreck right after the change: no pod
+		for (const bool wreck : {false, true}) {
+			const uint32_t at = transport(wreck ? -60.0f : -120.0f, 150);
+			const int me = soldier(wreck ? "Wrecked" : "Killed", false);
+			board(me, at);
+			press(me, false, passengerSeat(at));
+			CHECK(world.podExitReady(me));
+			if (wreck) {
+				world.applyDamage(at, 100000);
+			} else {
+				world.suicide(info(me).soldier);
+			}
+			level.run(2 / 30.0f);
+			CHECK(!info(me).alive && info(me).vehicle == 0 && !world.ridingPod(me));
+		}
+	}
+}
+
+TEST(Titan_SeatChangeWaitsNoPodSecond)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) {
+			continue;
+		}
+		seatChangeWaitsNoPodSecond(gameDir, mod, "eu_at", 2);
+		seatChangeWaitsNoPodSecond(gameDir, mod, "as_at", 1);
+	}
+}
+
 TEST(Titan_CommanderCrateDropsFromAboveDeck)
 {
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");

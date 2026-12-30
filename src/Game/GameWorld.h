@@ -4370,7 +4370,7 @@ private:
 		int roundsFired = 0;      // since the scripts last cleared them
 		int roundsHit = 0;
 		bool useHeld = false;
-		double seatedAt = -1000; // roundTime when the soldier took the seat (the exe's +0xf8; the pod exit waits 1 s)
+		double seatedAt = -1000; // roundTime when the soldier took the seat (the exe's +0xf8; the pod exit waits 1 s); 0 after a seat change
 		// Animation: the soldier's system and the weapon's over it.
 		std::unique_ptr<anim::AnimationState> bodyAnimation;
 		std::unique_ptr<anim::AnimationState> weaponAnimation;

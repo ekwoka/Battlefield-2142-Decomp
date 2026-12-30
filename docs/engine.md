@@ -2345,7 +2345,10 @@ that launcher gives the fire to the soldier's own weapon instead,
 `GameWorld::passengerWeapon`) when a ray up the frame (3 m past it) and four
 at the (±1, ±1) corners meet nothing and more than a second has passed,
 then player slot `0x238(8)` and event 6; else the usual exit
-(`enterOrLeaveVehicle`, without the second). `allowTogglePosition`
+(`enterOrLeaveVehicle`, without the second). A seat change by a position key
+zeroes the second's stamp (player `+0xf8`: `0x004be36e`; both players of a swap
+with a bot, `0x004be420` / `0x004be457`), so the pod is ready at once after it.
+`allowTogglePosition`
 (`+0x491`, slots `0x160` / `0x15c`, 1 by default; the Titans' and the pod
 arrays' 0): the position keys (actions `0x1a`..`0x1e`) do nothing from a seat
 without it and are refused for a free seat without it (see "The position
