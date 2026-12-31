@@ -921,6 +921,7 @@ struct Projectile {
 	const ProjectileSettings* settings = nullptr;
 	uint32_t shooter = 0;
 	int player = -1; // who fired it (-1 for none)
+	bool autoController = false; // fired by one: unowned, retail's service player's (0x004c1110)
 	bool resting = false; // a grenade lying still
 	// Stuck (StickyCollisionComp's +0x14, 0x005e83d0): it lies where it
 	// met the face, its up along the face's normal (stuckNormal). On a

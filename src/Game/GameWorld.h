@@ -3477,6 +3477,13 @@ private:
 		// armour's constructor zeroes all three (0x00655e11, 0x00655eb3).
 		float criticalTime = 0, upsideDownTimer = 0;
 		bool uprightLastTest = false;
+		// The last shooter (+0x24, -1: nobody or an unowned auto controller),
+		// the seconds left of him (+0x3c) and his weapon (+0x28): keepShooter.
+		struct LastShooter {
+			int player = -1;
+			float left = 0;
+			std::string weapon;
+		} lastShooter;
 		// The armour's effects (ArmorEffects, stepArmorEffects): the hit
 		// points last seen (+0x254), the level started (+0x184), the last
 		// damage's spectacular flag (+0x250) and whether some follow it.
@@ -4687,7 +4694,11 @@ private:
 	void damage(uint32_t object, float amount, uint32_t projectileMaterial, uint32_t surfaceMaterial,
 		int attacker = -1, bool splash = false, // the attacking player; an explosion's splash
 		const physics::Vec3* source = nullptr); // where the hit came from (the hit direction)
+	// The armour's last shooter from a hit it took (0x005b7713): a burn is his.
+	void keepShooter(uint32_t object, int attacker);
 	std::string m_damageWeapon; // the weapon template of the round being stepped
+	bool m_damageAuto = false; // and its Projectile::autoController
+	bool m_burning = false; // a burn's loss is being taken (stepVehicleDamage), not a hit's
 	std::vector<std::unique_ptr<Player>> m_players; // by id
 	std::map<int, SpawnGroupInfo> m_spawnGroups;
 	std::map<std::pair<int, uint32_t>, int> m_spawnGroupIds;

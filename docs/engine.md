@@ -10729,7 +10729,22 @@ Vehicles take damage through their armour settings:
   have no aiTemplate).
 - **Critical damage:** at or below `armor.criticalDamage` a vehicle burns
   down at `hpLostWhileCriticalDamage` a second, taken once a second as one
-  hit (`0x00654de9`; FAV: 18 at or below 151).
+  hit (`0x00654de9`; FAV: 18 at or below 151). It has no shooter: the
+  damage routine takes the armour's last one (`0x004c106f`, armour
+  `+0x24`), kept 2 s after his hit (`+0x3c`, `0x005b7713`, expiry
+  `0x006551fe`), and a burn he takes starts the 2 s again. A direct hit of
+  0.1 or more before the friendly fire records him, a blast of 0.1 or
+  more after it (`0x005a8a48`). An unowned auto controller's service player
+  takes the place too, so the burn is no one's (`GameWorld::keepShooter`).
+  What a burn takes is in the armour's damage lists as his, unless he sits
+  in the vehicle (`0x005b8473`). The blast of a vehicle that burnt down is
+  no one's here. 1.51 sends every wreck's with the armour's giver
+  (`0x0065431b`) and team −1 (`0x00654342`), so friendly fire takes nothing
+  of it by his team; the damage routine then puts the wreck's own team in
+  (`0x004c0fdf`: the spawner's with `teamOnVehicle`, the crew being out by
+  then, `0x005c95b0`) and drops a giver of another (`0x005b76e4`). A vehicle
+  shot down still gives its blast to the shooter, with his team's friendly
+  fire: not done yet.
 - **Water:** the signed `armor.waterLevel` and `armor.deepWaterLevel` are
   added to the vehicle's position (`0x006527a3`): it is in water when
   `position.y + waterLevel` is under the water's height. The shipped -0.3

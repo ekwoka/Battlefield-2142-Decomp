@@ -1688,7 +1688,9 @@ void GameWorld::objectCollisionDamage(uint32_t attacker, uint32_t victim, const 
 	const float mod = m_materials ? m_materials->damageMod(attackerMaterial, victimMaterial) : 1.0f;
 	const float amount = mod * collisionMassFactor(attacker, victim) * over * over * angle * angle;
 	if (amount >= 0.1f) {
-		loseHitPoints(victim, amount, collisionCredit(attacker, victim, velocity));
+		const int credit = collisionCredit(attacker, victim, velocity);
+		keepShooter(victim, credit);
+		loseHitPoints(victim, amount, credit);
 	}
 }
 

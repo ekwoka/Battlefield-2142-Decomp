@@ -8697,6 +8697,361 @@ TEST(GameWorld_CriticalBurnOnceASecond)
 	CHECK(seen[1] < 32.5f && seen[1] > 31.5f); // 18 x ~1 s
 }
 
+namespace {
+
+// A burning vehicle and who is credited with it: a car with two aboard (team
+// 2), A and B against them, Mate with them. It burns at half its armour, 18 a
+// second; its hit points are set by hand, every hit is a real one.
+struct BurnRange : Range {
+	std::vector<int64_t> wrecked; // each VehicleDestroyed's attacker (-1 nobody)
+	std::vector<std::pair<int64_t, int64_t>> killed; // each PlayerKilled's victim and attacker
+	std::vector<int64_t> teamDamage; // each PlayerTeamDamagePoint's attacker
+	uint32_t car = 0;
+	int driver = -1, passenger = -1, a = -1, b = -1, mate = -1;
+
+	BurnRange()
+	{
+		templates.registerType(20, "PlayerControlObject");
+		templates.registerType(23, "Engine");
+		templates.create("Engine", "jeep_engine")->settings()["engineType"] = "c_ETCar";
+		collisionTemplates.add("jeep_mesh", boxMesh(1));
+		world::ObjectTemplate* jeep = templates.create("PlayerControlObject", "jeep");
+		addEntry(*jeep);
+		makeMobile(*jeep, "jeep_mesh");
+		jeep->settings()["seatInformation"] = "driver 0/0/0 0/0/0";
+		jeep->settings()["armor.maxHitPoints"] = "100";
+		jeep->settings()["armor.criticalDamage"] = "50";
+		jeep->settings()["armor.hpLostWhileCriticalDamage"] = "18";
+		templates.create("PlayerControlObject", "jeep_passenger")->settings()["seatInformation"] = "passenger 0/0/0 0/0/0";
+		jeep->children().push_back({"jeep_passenger", {}, {}});
+		jeep->children().push_back({"jeep_engine", {}, {}});
+		world::ObjectTemplate* blast = templates.create("GenericProjectile", "blast");
+		blast->components().push_back("DefaultDetonationComp");
+		blast->settings()["detonation.explosionDamage"] = "10";
+		blast->settings()["detonation.explosionRadius"] = "5";
+		blast->settings()["detonation.explosionMaterial"] = "69";
+		templates.find("bullet")->settings()["gravityModifier"] = "0";
+		world->setEventSink([this](const std::string& event, const game::ScriptArgs& args) {
+			const auto player = [&](size_t i) { return args[i].kind == game::ScriptValue::Kind::Player ? args[i].i : -1; };
+			if (event == "VehicleDestroyed") wrecked.push_back(player(1));
+			if (event == "PlayerKilled") killed.push_back({player(0), player(1)});
+			if (event == "PlayerTeamDamagePoint") teamDamage.push_back(player(0));
+		});
+		a = world->addPlayer("A", 1, false);
+		b = world->addPlayer("B", 1, false);
+		mate = world->addPlayer("Mate", 2, false);
+		driver = world->addPlayer("Driver", 2, false);
+		passenger = world->addPlayer("Passenger", 2, false);
+		car = park({0, 1, 40}, 2, {driver, passenger});
+	}
+	game::GameWorld::PlayerInfo info(int id) const
+	{
+		game::GameWorld::PlayerInfo p;
+		CHECK(world->playerInfo(id, p));
+		return p;
+	}
+	uint32_t park(const world::Vec3& at, int team, const std::vector<int>& crew)
+	{
+		world::Object* o = objects.create(templates.find("jeep"), at);
+		o->setTeam(team);
+		run(1);
+		for (const int id : crew) {
+			CHECK(world->spawnSoldier(id));
+			world->setSoldierPosition(info(id).soldier, {at.x + 2, 0, at.z});
+			game::SoldierInput use;
+			use.use = true;
+			world->setInput(id, use);
+			run(1);
+			world->setInput(id, {});
+			run(1);
+			CHECK(info(id).vehicle == o->id());
+		}
+		return o->id();
+	}
+	void run(int ticks)
+	{
+		for (int i = 0; i < ticks; ++i) world->tick(1 / 30.0f);
+	}
+	physics::Vec3 at() const
+	{
+		const world::Vec3 p = objects.find(car)->position();
+		return {p.x, p.y, p.z};
+	}
+	void blast(int by)
+	{
+		const float before = world->hitPoints(car);
+		CHECK(world->detonate("blast", at() + physics::Vec3 {0, 0, -2}, by));
+		std::fprintf(stderr, "  a blast by %d: %.1f -> %.1f\n", by, before, world->hitPoints(car));
+	}
+	void shoot(int by)
+	{
+		const float before = world->hitPoints(car);
+		const size_t impacts = world->impacts().size();
+		CHECK(world->launchProjectile("bullet", at() + physics::Vec3 {0, 0, -5}, {0, 0, 300}, by));
+		run(1);
+		CHECK(world->impacts().size() > impacts && world->impacts().back().object == car);
+		std::fprintf(stderr, "  a round by %d: %.1f -> %.1f\n", by, before, world->hitPoints(car));
+	}
+	// Left with `hitPoints` it burns down; the ticks that took.
+	int burn(float hitPoints)
+	{
+		CHECK(wrecked.empty() && world->hitPoints(car) > 0);
+		world->takeAiHits();
+		world->setHitPoints(car, hitPoints);
+		int ticks = 0;
+		while (wrecked.empty() && ticks < 300) {
+			run(1);
+			++ticks;
+		}
+		CHECK(wrecked.size() == 1);
+		CHECK(world->takeAiHits().empty()); // 0x0089f8d0 hears rounds, not a burn
+		const auto da = info(a), db = info(b), dm = info(mate);
+		std::fprintf(stderr, "  burnt down in %d ticks: destroyed by %lld; kills/team kills A %d/%d, B %d/%d, Mate %d/%d\n", ticks,
+			wrecked.empty() ? -2LL : static_cast<long long>(wrecked[0]), da.kills, da.teamKills, db.kills, db.teamKills, dm.kills, dm.teamKills);
+		return ticks;
+	}
+	// The car and both aboard are `by`'s, each once; no one else has anything.
+	void credited(int by)
+	{
+		CHECK(wrecked == std::vector<int64_t> {by});
+		CHECK(killed.size() == 2);
+		for (const auto& [victim, attacker] : killed) CHECK((victim == driver || victim == passenger) && attacker == by);
+		for (const int id : {driver, passenger}) CHECK(!info(id).alive && info(id).deaths == 1 && info(id).killer == by);
+		for (const int id : {a, b, mate}) {
+			const auto p = info(id);
+			CHECK(p.kills == (id == by && p.team == 1 ? 2 : 0) && p.teamKills == (id == by && p.team == 2 ? 2 : 0));
+		}
+	}
+};
+
+} // namespace
+
+// A burn has no shooter: 0x004c0e40 takes the armour's last one (0x004c106f,
+// +0x24), kept two seconds after his hit (+0x3c, 0x005b7713, 0x006551fe).
+TEST(GameWorld_BurnCreditsTheLastShooter)
+{
+	BurnRange range;
+	range.blast(range.a);
+	CHECK(range.burn(10) <= 31);
+	range.credited(range.a);
+}
+
+// A burn he takes starts his two seconds again: 50 hit points last three.
+TEST(GameWorld_BurnRenewsTheLastShooter)
+{
+	BurnRange range;
+	range.blast(range.a);
+	CHECK(range.burn(50) > 62);
+	range.credited(range.a);
+}
+
+// Two seconds and no more: over criticalDamage nothing renews them.
+TEST(GameWorld_BurnForgetsTheLastShooterAfterTwoSeconds)
+{
+	int inTime = 0, late = 0;
+	for (int phase = 0; phase < 30; ++phase) { // of the burn's own second
+		BurnRange range;
+		range.run(phase);
+		range.blast(range.a);
+		range.world->setHitPoints(range.car, 80);
+		range.run(40);
+		const int ticks = 40 + range.burn(10);
+		if (ticks <= 60) {
+			++inTime;
+			range.credited(range.a);
+		} else if (ticks >= 63) { // the burn comes before the timer's step, and 1/30 s adds up inexactly
+			++late;
+			range.credited(-1);
+		}
+	}
+	CHECK(inTime > 0 && late > 0);
+}
+
+TEST(GameWorld_BurnGoesToTheLaterShooter)
+{
+	{
+		BurnRange range;
+		range.blast(range.a);
+		range.run(10);
+		range.shoot(range.b);
+		range.burn(10);
+		range.credited(range.b);
+	}
+	// A ram is its driver's (0x005a4db5).
+	{
+		BurnRange range;
+		const uint32_t ram = range.park({0, 1, 30}, 1, {range.b});
+		range.blast(range.a);
+		const float before = range.world->hitPoints(range.car);
+		for (int i = 0; i < 40 && range.world->hitPoints(range.car) == before; ++i) {
+			range.world->setBodyVelocity(ram, {0, 0, 14});
+			range.run(1);
+		}
+		std::fprintf(stderr, "  rammed: %.1f -> %.1f\n", before, range.world->hitPoints(range.car));
+		CHECK(range.world->hitPoints(range.car) < before && range.world->hitPoints(range.car) > 0);
+		range.burn(5);
+		range.credited(range.b);
+	}
+}
+
+// A teammate's hit counts as any (a burn's team is -1 with 0x004c0e40's +0x50
+// set, so friendly fire takes nothing of it and both aboard are team kills).
+// At 0 % his round still takes the armour over (0x004c0e79 comes before
+// 0x005b7290), his blast is never sent (0x005a8a5b).
+TEST(GameWorld_BurnAfterFriendlyFire)
+{
+	for (const bool round : {true, false}) {
+		BurnRange range;
+		range.world->setFriendlyFire({0, 0, 0, 0});
+		range.blast(range.a);
+		range.run(5);
+		const float before = range.world->hitPoints(range.car);
+		if (round) {
+			range.shoot(range.mate);
+		} else {
+			range.blast(range.mate);
+		}
+		CHECK(range.world->hitPoints(range.car) == before);
+		// What the burn takes is his too, listed against his team at a quarter
+		// of the armour (0x006557a0): his round took nothing itself.
+		CHECK(range.teamDamage.empty());
+		range.burn(50);
+		range.credited(round ? range.mate : range.a);
+		CHECK(range.teamDamage == (round ? std::vector<int64_t> {range.mate} : std::vector<int64_t> {}));
+	}
+	// The driver's own blast: his passenger is his team kill, he is nobody's.
+	BurnRange range;
+	range.blast(range.a);
+	range.blast(range.driver);
+	range.burn(50);
+	CHECK(range.wrecked == std::vector<int64_t> {range.driver});
+	CHECK(range.teamDamage.empty()); // his own vehicle's burn isn't listed as his (0x005b8473)
+	CHECK(range.info(range.driver).killer == -1 && range.info(range.driver).kills == 0 && range.info(range.driver).teamKills == 1);
+	CHECK(range.info(range.passenger).killer == range.driver && range.info(range.a).kills == 0);
+}
+
+// Who left is nobody (his handle is emptied, 0x006fa49d), also as a round's
+// owner (0x005b4810); the id goes to the next player, who did nothing.
+TEST(GameWorld_BurnAfterTheShooterLeft)
+{
+	for (const bool inFlight : {false, true}) {
+		BurnRange range;
+		if (inFlight) {
+			CHECK(range.world->launchProjectile("bullet", range.at() + physics::Vec3 {0, 0, -8}, {0, 0, 60}, range.a));
+		} else {
+			range.blast(range.a);
+		}
+		CHECK(range.world->removePlayer(range.a));
+		CHECK(range.world->addPlayer("Newcomer", 1, false) == range.a);
+		const float before = range.world->hitPoints(range.car);
+		range.run(10);
+		CHECK((range.world->hitPoints(range.car) < before) == inFlight);
+		range.burn(10);
+		range.credited(-1);
+	}
+	// A new car knows nothing of the one before it.
+	BurnRange range;
+	range.blast(range.a);
+	range.objects.remove(range.car);
+	range.run(1);
+	range.car = range.park({0, 1, 40}, 2, {});
+	range.burn(10);
+	CHECK(range.wrecked == std::vector<int64_t> {-1} && range.info(range.a).kills == 0);
+}
+
+// The burnt car's own blast stays no one's and whole, whoever hit it last: its
+// giver has no team (0x00654342), so friendly fire takes nothing of it, and the
+// wreck's own team (0x004c0fdf) drops one of another (0x005b76e4). Its victims
+// aren't told to the AI (0x005a523c: a round's direct hits), what it had heard
+// before stays.
+TEST(GameWorld_BurntWrecksBlastIsNoOnes)
+{
+	for (const float percent : {100.0f, 0.0f}) {
+		float taken[2] {};
+		for (const bool hit : {false, true}) {
+			BurnRange range;
+			range.world->setFriendlyFire({percent, percent, percent, percent});
+			world::ObjectTemplate* jeep = range.templates.find("jeep");
+			jeep->settings()["armor.explosionDamage"] = "60";
+			jeep->settings()["armor.explosionRadius"] = "12";
+			jeep->settings()["armor.explosionMaterial"] = "69";
+			const uint32_t near = range.park({6, 1, 40}, 1, {}); // of A's team
+			for (const int id : {range.b, range.mate}) { // one of each team, a scratch from death
+				CHECK(range.world->spawnSoldier(id));
+				range.world->setSoldierPosition(range.info(id).soldier, {id == range.b ? -4.0f : -5.0f, 0, 40});
+			}
+			range.world->setHitPoints(range.car, 60);
+			range.run(5);
+			range.world->takeAiHits();
+			size_t heard = 0;
+			if (hit) {
+				range.blast(range.a);
+				heard = range.world->takeAiHits().size();
+				CHECK(heard >= 2); // both aboard
+				range.world->setHitPoints(range.car, 40);
+				range.run(31); // a burn he takes, then a hit is heard as before it
+				range.blast(range.a);
+			}
+			for (const int id : {range.b, range.mate}) range.world->setHitPoints(range.info(id).soldier, 5);
+			range.world->setHitPoints(range.car, 5);
+			const float before = range.world->hitPoints(near);
+			for (int i = 0; i < 40 && range.wrecked.empty(); ++i) range.run(1);
+			taken[hit] = before - range.world->hitPoints(near);
+			const int64_t by = hit ? range.a : -1;
+			std::fprintf(stderr, "  friendly fire %g %%, %s: car by %lld, its blast took %.1f of the one near it, killed", percent,
+				hit ? "hit by A" : "not hit", range.wrecked.empty() ? -2LL : static_cast<long long>(range.wrecked[0]), taken[hit]);
+			for (const auto& [victim, attacker] : range.killed) std::fprintf(stderr, " %lld by %lld", static_cast<long long>(victim), static_cast<long long>(attacker));
+			std::fprintf(stderr, "\n");
+			CHECK(range.wrecked == std::vector<int64_t> {by});
+			CHECK(range.killed.size() == 4);
+			for (const auto& [victim, attacker] : range.killed) {
+				CHECK(attacker == (victim == range.driver || victim == range.passenger ? by : -1));
+			}
+			CHECK(range.info(range.a).kills == (hit ? 2 : 0) && range.info(range.a).teamKills == 0);
+			CHECK(range.world->takeAiHits().size() == heard);
+			// Nor is he the last to have hit the one near it.
+			range.wrecked.clear();
+			range.world->setHitPoints(near, 5);
+			for (int i = 0; i < 40 && range.wrecked.empty(); ++i) range.run(1);
+			CHECK(range.wrecked == std::vector<int64_t> {-1});
+		}
+		CHECK(taken[0] > 1 && std::fabs(taken[0] - taken[1]) < 0.5f); // his hits had moved the car a little
+	}
+}
+
+// What isn't a burn stays as it was, whoever hit last: this says nothing of
+// 1.51, where a cause without a shooter may take him too.
+TEST(GameWorld_OnlyABurnTakesTheLastShooter)
+{
+	for (const char* cause : {"nameless", "water", "upside down", "fall"}) {
+		BurnRange range;
+		const std::string what = cause;
+		world::ObjectTemplate* jeep = range.templates.find("jeep");
+		jeep->settings()["armor.criticalDamage"] = "0"; // no fire
+		jeep->settings()["armor.waterLevel"] = "-0.3";
+		jeep->settings()["armor.deepWaterLevel"] = "-0.7";
+		jeep->settings()["armor.hpLostWhileInDeepWater"] = what == "water" ? "1000" : "0";
+		jeep->settings()["armor.deepWaterDamageDelay"] = "0";
+		jeep->settings()["armor.hpLostWhileUpSideDown"] = what == "upside down" ? "60" : "0"; // the second time
+		if (what == "upside down" || what == "fall") {
+			range.objects.remove(range.car);
+			world::Object* o = range.objects.create(jeep, {0, what == "fall" ? 30.0f : 1.0f, 40}, {0, 0, what == "fall" ? 0.0f : 180.0f});
+			o->setTeam(2);
+			range.car = o->id();
+			range.run(1);
+		}
+		range.blast(range.a);
+		if (what == "nameless") range.world->applyDamage(range.car, 1000);
+		if (what == "water") range.world->setWaterLevel(range.at().y + 5);
+		if (what == "fall") range.world->setBodyVelocity(range.car, {0, -60, 0});
+		int ticks = 0;
+		for (; range.wrecked.empty() && ticks < 55; ++ticks) range.run(1);
+		std::fprintf(stderr, "  %s: %zu destroyed in %d ticks by %lld\n", cause, range.wrecked.size(), ticks,
+			range.wrecked.empty() ? -2LL : static_cast<long long>(range.wrecked[0]));
+		CHECK(range.wrecked == std::vector<int64_t> {-1} && range.info(range.a).kills == 0);
+	}
+}
+
 // fire.useDistanceCounter (0x005d5440, 0x005d4d80, 0x005b3e60): zoomed
 // in, the launcher's range is the view's (999 m with nothing in the way),
 // stepped by distanceStep and never under minimumDistance; its round goes

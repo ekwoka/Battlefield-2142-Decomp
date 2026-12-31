@@ -2,6 +2,7 @@
 // tickets from their armour (VehicleSpawn), each hit takes them down
 // (VehicleDamage: ceil(100 x hit points / maxHitPoints)), and a Titan's
 // destruction (VehicleDestroyed) ends the round for the other team.
+#include "Game/Bots.h"
 #include "Game/GameLogic.h"
 #include "Game/ScriptBridge.h"
 #include "Main/HudMenus.h"
@@ -411,4 +412,174 @@ TEST(ScriptHost_ShuhiaCountdownJoinCaptures)
 	CHECK(cp->team == 2);
 	CHECK(errors.empty());
 	if (!errors.empty()) std::fprintf(stderr, "%s", errors.c_str());
+}
+
+// A gunship burnt down after a Titan's AA gun hit it (Project Remaster, needs
+// --remaster): the gunner's, two kills for him and the scripts' score, over two
+// seconds after his last round too (each burn starts them again); no one's once
+// the gun's auto controller has hit it since, though his own two seconds still
+// run (1.51 keeps its service player there, 0x004c1110). The gunship hangs
+// still, the other guns are shot out and its hit points are set for the burn;
+// the rounds are the gun's own.
+TEST(Titan_RemasterBurnAfterTheAaGun)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	constexpr const char* mod = "mods/Project_Remaster_v17_Final";
+	for (const bool byAuto : {false, true}) {
+		titantest::TitanLevel level(gameDir, "Bridge_at_Remagen", 48, false, mod);
+		CHECK(level.loaded);
+		if (!level.loaded) return;
+		game::BotSettings bots;
+		game::registerBotConsoleMethods(level.console, bots);
+		std::string out, errors;
+		for (const std::string& script : world::templateScripts(level.files, "Objects/", true)) {
+			if (script.size() > 3 && script.compare(script.size() - 3, 3, ".ai") == 0) level.console.run(script, {}, out);
+		}
+		CHECK(level.console.run("AI/AIBehaviours.ai", {}, out) && level.console.run("AI/AIDefault.ai", {}, out));
+		game::BotManager autoControllers(*level.world, bots);
+		game::GameLogic logic;
+		logic.mapSize = 48;
+		game::ServerSettings settings;
+		settings.gameMode = "gpm_ti";
+		settings.mapName = "Bridge_at_Remagen";
+		game::ScriptBridge bridge(*level.world, logic, settings, mod);
+		script::ScriptHost host(bridge, {std::string(gameDir) + "/python", std::string(gameDir) + "/" + mod + "/python"},
+			[&errors](const std::string& line) {
+				if (line.compare(0, 7, "stderr:") == 0) errors += line + "\n";
+			});
+		level.sink = [&host](const std::string& event, const game::ScriptArgs& args) { host.raise(event, args); };
+		logic.setEventSink(level.sink);
+		bridge.events = level.sink;
+		uint32_t craft = 0;
+		int shooter = -1, ticks = 0, hitAt = 0; // the gunner's last hit
+		size_t seen = 0;
+		const auto left = [&] { return craft && level.objects.find(craft) ? level.world->hitPoints(craft) : 0.0f; };
+		const auto airborne = [&](int player) {
+			return std::count_if(level.world->projectiles().begin(), level.world->projectiles().end(),
+				[&](const game::Projectile& p) { return p.alive && p.player == player; });
+		};
+		level.afterTick = [&] {
+			++ticks;
+			logic.tick(1.0f / 30);
+			host.update();
+			if (left() > 0) level.world->setBodyVelocity(craft, {});
+		};
+		level.world->startRound();
+		logic.startRound();
+		CHECK(host.startGameMode("gpm_ti"));
+		host.setGameStatus(game::GameStatus::PreGame);
+		host.setGameStatus(game::GameStatus::Playing);
+		level.run(0.5f);
+		const auto info = [&](int id) {
+			game::GameWorld::PlayerInfo p;
+			CHECK(level.world->playerInfo(id, p));
+			return p;
+		};
+		const uint32_t titan = level.world->titanOf(1);
+		const auto seats = level.world->vehicleSeats(titan);
+		const auto aa = std::find_if(seats.begin(), seats.end(), [](const auto& s) { return s.name.find("aacannon") != std::string::npos; });
+		CHECK(aa != seats.end());
+		if (aa == seats.end()) return;
+		const int seat = static_cast<int>(aa - seats.begin());
+		const auto silence = [&](int team, int keep) {
+			for (const auto& part : level.world->titanParts(team)) {
+				if (part.kind == game::GameWorld::TitanPartInfo::Gun && part.seat != keep) level.world->applyDamage(part.id, 1e6f);
+			}
+		};
+		silence(1, seat), silence(2, -1);
+		// At the console, then in the AA gun's seat.
+		shooter = level.world->addPlayer("TitanGunner", 1, false);
+		CHECK(level.world->spawnSoldier(shooter));
+		CHECK(level.world->setSoldierPosition(info(shooter).soldier, level.titan(1)->position + physics::Vec3 {0, 11, -30}));
+		physics::Vec3 entry, eye;
+		float radius = 0, yaw = 0, pitch = 0;
+		int first = -1;
+		CHECK(level.world->titanGunEntry(shooter, entry, radius, first));
+		CHECK(level.world->setSoldierPosition(info(shooter).soldier, entry - physics::Vec3 {0, 1, 0}));
+		game::SoldierInput use, change;
+		use.use = true;
+		change.switchSeat = seat + 1;
+		for (const auto& in : {use, change, game::SoldierInput {}}) {
+			level.world->setInput(shooter, in);
+			level.run(0.1f);
+		}
+		CHECK(info(shooter).vehicle == titan && info(shooter).seat == seat);
+		// The gunship 130 m out over the gun's arc, both seats taken.
+		physics::Mat3 hull;
+		CHECK(level.world->gunFrame(titan, seat, eye, hull) && level.world->gunAim(titan, seat, yaw, pitch));
+		const float side = (std::isfinite(aa->minYaw) ? aa->frameYaw + (aa->minYaw + aa->maxYaw) / 2 + 10 : yaw + 40) / 57.29578f;
+		const float up = 15 / 57.29578f;
+		const physics::Vec3 where = eye + hull.transform({std::sin(side) * std::cos(up), std::sin(up), std::cos(side) * std::cos(up)}) * 130;
+		world::Object* o = level.objects.create(level.templates.find("us_ag"), {where.x, where.y, where.z});
+		CHECK(o != nullptr);
+		if (!o) return;
+		o->setTeam(2);
+		craft = o->id();
+		level.run(1 / 30.0f);
+		const int crew[] = {level.world->addPlayer("Pilot", 2, false), level.world->addPlayer("AirGunner", 2, false)};
+		for (const int id : crew) {
+			CHECK(level.world->spawnSoldier(id) && level.world->entryPoint(craft, entry));
+			CHECK(level.world->setSoldierPosition(info(id).soldier, {entry.x, entry.y - 1, entry.z}));
+			level.world->setInput(id, use);
+			level.run(1 / 30.0f);
+			level.world->setInput(id, {});
+			level.run(1 / 30.0f);
+			CHECK(info(id).vehicle == craft);
+		}
+		// The gunner leads the gun on to it as a mouse does and shoots.
+		float look = 0;
+		for (int i = 0; i < 60 * 30 && left() > 800; ++i) {
+			CHECK(level.world->gunFrame(titan, seat, eye, hull) && level.world->gunAim(titan, seat, yaw, pitch));
+			const physics::Vec3 d = hull.untransform(physics::Vec3 {o->position().x, o->position().y, o->position().z} - eye);
+			const float dy = std::remainder(std::atan2(d.x, d.z) * 57.29578f - yaw, 360.0f);
+			const float dp = std::atan2(d.y, std::sqrt(d.x * d.x + d.z * d.z)) * 57.29578f - aa->restPitch - pitch;
+			look += 0.5f * dp;
+			game::SoldierInput in;
+			in.turn = 0.5f * dy;
+			in.aimPitch = look;
+			in.fire = std::fabs(dy) < 0.5f && std::fabs(dp) < 0.5f;
+			level.world->setInput(shooter, in);
+			const float before = left();
+			level.run(1 / 30.0f);
+			if (left() < before) hitAt = ticks;
+		}
+		level.world->setInput(shooter, byAuto ? use : game::SoldierInput {});
+		// Every round of his in, then (he has got up) one of the auto controller's.
+		for (int i = 0; i < 90 && left() > 0 && airborne(shooter) > 0; ++i) {
+			const float before = left();
+			level.run(1 / 30.0f);
+			level.world->setInput(shooter, {});
+			if (left() < before) hitAt = ticks;
+		}
+		if (byAuto) {
+			CHECK(info(shooter).vehicle != titan);
+			const float whole = left();
+			for (int i = 0; i < 60 && left() == whole; ++i) level.run(1 / 30.0f);
+			CHECK(left() < whole);
+			silence(1, -1);
+			for (int i = 0; i < 30 && airborne(-1) > 0; ++i) level.run(1 / 30.0f);
+		}
+		CHECK(airborne(-1) + airborne(shooter) == 0 && left() > 101); // nothing but the fire from here
+		level.world->setHitPoints(craft, byAuto ? 10.0f : 60.0f); // one burn's worth; four's
+		const float ceased = left();
+		CHECK(ceased > 0);
+		for (int i = 0; i < 20 * 30 && left() > 0; ++i) level.run(1 / 30.0f);
+		const float gap = static_cast<float>(ticks - hitAt) / 30;
+		const auto p = info(shooter);
+		const auto score = [&](const char* key) {
+			const auto v = bridge.playerScore(shooter, key);
+			return v.kind == game::ScriptValue::Kind::Float ? v.f : static_cast<double>(v.i);
+		};
+		std::fprintf(stderr, "  %s: left at %g, dead %.2f s after his last hit; killers %d %d; his kills %d, score %g, skill %g\n",
+			byAuto ? "auto controller last" : "gunner last", ceased, gap, info(crew[0]).killer, info(crew[1]).killer, p.kills, score("score"),
+			score("skillScore"));
+		CHECK(left() <= 0 && (byAuto ? gap < 2 : gap > 2));
+		for (const int id : crew) CHECK(!info(id).alive && info(id).deaths == 1 && info(id).killer == (byAuto ? -1 : shooter));
+		CHECK(p.kills == (byAuto ? 0 : 2) && p.teamKills == 0);
+		CHECK(score("skillScore") == (byAuto ? 0 : 2) && (score("score") > 0) == !byAuto);
+		if (!errors.empty()) std::fprintf(stderr, "%s", errors.c_str());
+		CHECK(errors.empty());
+	}
 }

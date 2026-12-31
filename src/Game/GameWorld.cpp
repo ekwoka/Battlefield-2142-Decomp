@@ -1263,6 +1263,7 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 	int attacker, bool splash, const physics::Vec3* source)
 {
 	float mod = m_materials ? m_materials->damageMod(projectileMaterial, surfaceMaterial) : 1.0f;
+	const float cell = mod;
 	// Friendly fire (0x005b7290): an attacker on a team hitting what its
 	// team controls (the victim's control object's team, slot 0x9c; the
 	// attacker's own things too) does the server's percentage of it. The
@@ -1298,6 +1299,11 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 			// The setters keep 0..100, under 1 as 0.
 			mod *= (percent < 1 ? 0.0f : std::min(percent, 100.0f)) * 0.01f;
 		}
+	}
+	// Tested for 0x004c0e40's least before the friendly fire, but a blast has
+	// had it taken off before it gets there (0x005a8a48).
+	if (amount * (splash ? mod : cell) >= 0.1f) {
+		keepShooter(object, attacker);
 	}
 	// The victim's unlocks (ability.setMaterialDamageMod, slot 0x94 of the
 	// Ability: the damage a projectile of that material does to it).
@@ -1352,6 +1358,14 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 	loseHitPoints(object, amount * mod, attacker);
 }
 
+void GameWorld::keepShooter(uint32_t object, int attacker)
+{
+	const bool known = findPlayer(attacker) != nullptr;
+	if (Body* body = known || m_damageAuto ? findBody(object) : nullptr) {
+		body->lastShooter = {known ? attacker : -1, 2.0f, m_damageWeapon};
+	}
+}
+
 void GameWorld::showHitIndicator(int id)
 {
 	Player* player = findPlayer(id);
@@ -1396,17 +1410,20 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 	}
 	const float now = left - amount;
 	m_hitPoints[object] = now;
+	// A burn of the last shooter's own vehicle has no giver from here on (0x005b8473).
+	const Player* last = m_burning ? findPlayer(attacker) : nullptr;
+	const int giver = last && last->vehicle == object ? -1 : attacker;
 	// The armour's damage lists and the team damage test (TeamDamage.cpp:
 	// 0x006557a0, then 0x004c0e40's tail).
-	if (attacker >= 0 && amount > 0) {
+	if (giver >= 0 && amount > 0) {
 		const world::Object* hit = m_objects.find(object);
 		const world::ObjectTemplate* t = hit ? hit->objectTemplate() : nullptr;
 		const float most = t ? number(*t, "armor.maxHitPoints", 0) : 0.0f;
 		const bool onDestroy = t && number(*t, "armor.damagePointOnDestroy", 0) != 0;
-		recordArmourDamage(object, object, amount, attacker, most);
-		checkTeamDamage(object, object, attacker, now <= 0, left <= 0, onDestroy, most);
+		recordArmourDamage(object, object, amount, giver, most);
+		checkTeamDamage(object, object, giver, now <= 0, left <= 0, onDestroy, most);
 	}
-	if (attacker >= 0 && amount > 0) {
+	if (attacker >= 0 && amount > 0 && !m_burning) { // 0x0089f8d0 hears a round's hits (0x005a523c)
 		const auto hit = [this, attacker](int victim) {
 			if (victim >= 0 && victim != attacker && m_aiHits.size() < 256) {
 				m_aiHits.push_back({victim, attacker});
@@ -1425,7 +1442,7 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 	Body* hitBody = findBody(object);
 	if (hitBody && armoured(*hitBody)) {
 		const world::Object* o = m_objects.find(object);
-		hitBody->spectacular = attacker >= 0 && o && o->objectTemplate()
+		hitBody->spectacular = giver >= 0 && o && o->objectTemplate()
 			&& spectacularHit(object, left, now, armorEffectList(*o->objectTemplate()).hitPoints);
 	}
 	if (now > 0) {
@@ -1657,6 +1674,9 @@ void GameWorld::keepProjectilesOf(int id)
 	for (Projectile& p : m_projectiles) {
 		if (p.player == id && p.alive && p.keepLeft < 0) {
 			p.keepLeft = std::max(p.keepProjectiles, 0.0f);
+		}
+		if (p.player == id) {
+			p.player = -1; // its handle on him is empty (0x005b4810, 0x006fa49d): the id goes to the next player
 		}
 	}
 	for (const Supply& supply : m_supplies) {
@@ -2321,7 +2341,7 @@ void GameWorld::stepVehicleDamage(float seconds)
 				// (+0x11c), wreckExplosionForce (+0x120), explosionYMod 1, its
 				// own armour left out, no instigator (the camera shake's x
 				// 0.1) and no hit object. (The giver, the armour's +0x24
-				// handle, the rewrite doesn't keep: no attacker.)
+				// handle, held 10 s for it by 0x00654266, isn't: no attacker.)
 				if (const float wreckDamage = number(t, "armor.wreckExplosionDamage", 0); wreckDamage > 0) {
 					ProjectileSettings blast;
 					blast.explosionDamage = wreckDamage;
@@ -2351,9 +2371,18 @@ void GameWorld::stepVehicleDamage(float seconds)
 		if (body.criticalTime >= 1) {
 			const float rate = number(t, "armor.hpLostWhileCriticalDamage", 0);
 			if (left <= number(t, "armor.criticalDamage", 0) && rate != 0) {
-				loseHitPoints(body.object, rate * body.criticalTime, -1);
+				// No shooter of its own: the armour's last one takes it (0x004c106f), his two seconds start again.
+				m_burning = true;
+				m_damageWeapon = body.lastShooter.weapon;
+				keepShooter(body.object, body.lastShooter.player);
+				loseHitPoints(body.object, rate * body.criticalTime, body.lastShooter.player);
+				m_damageWeapon.clear();
+				m_burning = false;
 			}
 			body.criticalTime = 0;
+		}
+		if ((body.lastShooter.left -= seconds) < 0) {
+			body.lastShooter = {}; // 0x006551fe, after the burn
 		}
 		// Upside down (0x00652b10): tested once a second; with
 		// hpLostWhileUpSideDown (+0x130) over 0.01, the body's up axis under
@@ -3425,6 +3454,12 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		uint32_t was;
 		~BlastSelf() { kept = was; }
 	} self {m_blastSelf, std::exchange(m_blastSelf, exclude)};
+	if (m_burning) {
+		// shortcut: a burnt vehicle's blast is no one's. 1.51 gives it the armour's giver (0x0065431b) with no
+		// team (0x00654342) and drops him where the wreck's own (0x004c0fdf) isn't his (0x005b76e4): to do for
+		// every wreck at once, those shot down too.
+		attacker = -1;
+	}
 	// A directional charge (claymore-like mines) reaches only its cone.
 	const auto inCone = [&](const physics::Vec3& target) {
 		if (settings.coneAngle <= 0) {
@@ -4792,6 +4827,7 @@ void GameWorld::stepProjectiles(float seconds)
 			offset = {0, p.settings->boxLow.y, 0};
 		}
 		const physics::Vec3 from = p.position + offset;
+		m_damageAuto = p.autoController;
 		m_damageWeapon = p.weaponName; // the kills it deals name its weapon, not what is in hand by then (a thrown motion mine)
 		if (!p.alive) {
 			continue; // set off already (remote charges)
@@ -5502,6 +5538,7 @@ void GameWorld::stepProjectiles(float seconds)
 			p.alive = through;
 		}
 	}
+	m_damageAuto = false;
 	m_damageWeapon.clear();
 	m_projectiles.erase(std::remove_if(m_projectiles.begin(), m_projectiles.end(),
 							[](const Projectile& p) { return !p.alive; }),
@@ -5898,6 +5935,11 @@ bool GameWorld::removePlayer(int id)
 	raise("PlayerDisconnect", {ScriptValue::player(id)});
 	m_fieldUnlocks.erase(id);
 	keepProjectilesOf(id);
+	for (Body& body : m_bodies) {
+		if (body.lastShooter.player == id) {
+			body.lastShooter = {};
+		}
+	}
 	// What lingers of it is left to the round (the corpse has its own
 	// countdown); the player itself goes.
 	player->present = false;
@@ -16263,6 +16305,7 @@ void GameWorld::fireSeatWeapon(Player& player, Body& body, const SeatLayout& sea
 		p.timeLeft = arm.projectile->timeToLive.sample(m_random);
 		p.shooter = body.object;
 		p.player = player.id;
+		p.autoController = player.id < 0;
 		p.team = player.team;
 		if (firearm) {
 			wireSettings(p, *firearm);
@@ -19018,6 +19061,7 @@ void GameWorld::fireSentry(Drone& drone, float seconds)
 	p.timeLeft = drone.projectile->timeToLive.sample(m_random);
 	p.shooter = drone.object;
 	p.player = drone.owner;
+	p.autoController = true;
 	p.team = drone.team;
 	p.yaw = yaw * 57.29578f;
 	if (!p.settings->tracerGeometry.empty() && drone.weapon->takeTracer(p.settings->tracerInterval)) {
