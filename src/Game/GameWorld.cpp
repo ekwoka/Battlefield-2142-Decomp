@@ -1659,24 +1659,55 @@ void GameWorld::keepProjectilesOf(int id)
 			p.keepLeft = std::max(p.keepProjectiles, 0.0f);
 		}
 	}
-	const auto keepOf = [this](const std::string& gadget) {
-		const world::ObjectTemplate* t = m_templates.find(gadget);
-		return t ? std::max(FireArmSettings::fromTemplate(*t).keepProjectiles, 0.0f) : 5.0f;
-	};
 	for (const Supply& supply : m_supplies) {
 		if (supply.owner == id) {
 			m_keptObjects.push_back({m_time + keepOf(supply.gadget), supply.object});
 		}
 	}
-	for (const auto& [key, object] : m_deployed) {
-		if (key.first == id) {
-			m_keptObjects.push_back({m_time + keepOf(key.second), object});
+	for (auto it = m_deployed.begin(); it != m_deployed.end();) {
+		const auto deployed = it++;
+		if (deployed->first.first != id) {
+			continue;
 		}
+		// A kit's sentry gun waits for its kit.
+		if (!m_sentryKits.count(deployed->second)) {
+			m_keptObjects.push_back({m_time + keepOf(deployed->first.second), deployed->second});
+		}
+		// No one's from now on: the id goes to the next player.
+		for (Drone& sentry : m_sentryGuns) {
+			if (sentry.object == deployed->second) {
+				sentry.owner = -1;
+			}
+		}
+		auto node = m_deployed.extract(deployed);
+		node.key().first = -1;
+		m_deployed.insert(std::move(node));
 	}
+}
+
+float GameWorld::keepOf(const std::string& gadget) const
+{
+	const world::ObjectTemplate* t = m_templates.find(gadget);
+	return t ? std::max(FireArmSettings::fromTemplate(*t).keepProjectiles, 0.0f) : 5.0f;
 }
 
 void GameWorld::stepKeptObjects()
 {
+	// A kit gone (its time on the ground up, or lost with its wearer)
+	// releases its firearms: the deployer's sentry gun gets event 0x21
+	// keepProjectiles later (0x005f1cc0), which deletes it (0x0063c6a0).
+	for (auto it = m_sentryKits.begin(); it != m_sentryKits.end();) {
+		if (m_objects.find(it->second)) {
+			++it;
+			continue;
+		}
+		for (const auto& [key, object] : m_deployed) {
+			if (object == it->first) {
+				m_keptObjects.push_back({m_time + keepOf(key.second), object});
+			}
+		}
+		it = m_sentryKits.erase(it);
+	}
 	for (auto it = m_keptObjects.begin(); it != m_keptObjects.end();) {
 		if (it->first > m_time) {
 			++it;
@@ -5704,6 +5735,12 @@ void GameWorld::resetRound()
 		gone.push_back(supply.object);
 	}
 	m_supplies.clear();
+	for (const auto& [key, object] : m_deployed) {
+		gone.push_back(object);
+	}
+	m_deployed.clear();
+	m_sentryKits.clear();
+	m_keptObjects.clear();
 	for (const Drone& drone : m_drones) {
 		gone.push_back(drone.object);
 	}
@@ -6126,6 +6163,13 @@ world::ObjectTemplate* GameWorld::deployableTemplate(const world::ObjectTemplate
 	const bool explodes = number(*t, "detonation.explosionDamage", 0) > 0 || number(*t, "detonation.isEMPWeapon", 0) != 0
 		|| number(*t, "detonation.triggerRadius", 0) > 0;
 	return mesh && armoured && !explodes && integer(*t, "armor.holdsSlBeacon", 0) == 0 ? t : nullptr;
+}
+
+// Run by the SentryGun auto controller (eu_sentrygun).
+static bool isSentryGun(const world::ObjectTemplate& t)
+{
+	const auto controller = t.settings().find("autoControllerTemplateName");
+	return controller != t.settings().end() && sameName(controller->second, "SentryGun");
 }
 
 world::ObjectTemplate* GameWorld::beaconTemplate(const world::ObjectTemplate* weapon) const
@@ -13211,10 +13255,24 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 			}
 		} else if (world::ObjectTemplate* deployable = deployableTemplate(inHand)) {
 			// A deployable (the portable shield): set down a metre ahead,
-			// one per owner and gadget; it stands until shot to pieces.
+			// one per owner and gadget; it stands until shot to pieces. A
+			// sentry gun is one per deployer: its kit's (m_sentryKits), or
+			// without a kit one per owner too.
 			const auto key = std::make_pair(player.id, std::string(inHand->name()));
-			if (const auto old = m_deployed.find(key); old != m_deployed.end()) {
-				m_objects.remove(old->second);
+			const uint32_t sentryKit = isSentryGun(*deployable) ? player.kitObject : 0;
+			if (sentryKit) {
+				const auto old = std::find_if(m_sentryKits.begin(), m_sentryKits.end(),
+					[sentryKit](const auto& sentry) { return sentry.second == sentryKit; });
+				if (old != m_sentryKits.end()) {
+					removeDeployed(old->first);
+					m_sentryKits.erase(old);
+				}
+			} else {
+				const auto [first, last] = m_deployed.equal_range(key);
+				const auto old = std::find_if(first, last, [this](const auto& own) { return !m_sentryKits.count(own.second); });
+				if (old != last) {
+					removeDeployed(old->second);
+				}
 			}
 			const float yaw = lookYaw(player) * 3.14159265f / 180.0f;
 			physics::Vec3 at = player.body.position + physics::Vec3 {std::sin(yaw), 0, std::cos(yaw)};
@@ -13236,7 +13294,10 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 											.yawPitchRoll();
 			if (world::Object* placed = m_objects.create(deployable, {at.x, at.y, at.z}, {frame.x, frame.y, frame.z})) {
 				placed->setTeam(player.team);
-				m_deployed[key] = placed->id();
+				m_deployed.emplace(key, placed->id());
+				if (sentryKit) {
+					m_sentryKits[placed->id()] = sentryKit;
+				}
 				// Set down by its origin on a Titan's floor, the shield's and
 				// the sentry gun's lowest vehicle-LOD vertices start 0.28 /
 				// 0.21 m under it and the mesh test (each vertex traced from
@@ -19252,11 +19313,7 @@ void GameWorld::stepDroneParts(Drone& drone, float seconds)
 void GameWorld::addSentryGun(const Player& player, const world::Object& placed)
 {
 	const world::ObjectTemplate* t = placed.objectTemplate();
-	if (!t) {
-		return;
-	}
-	const auto controller = t->settings().find("autoControllerTemplateName");
-	if (controller == t->settings().end() || !sameName(controller->second, "SentryGun")) {
+	if (!t || !isSentryGun(*t)) {
 		return;
 	}
 	float gunHeight = 0;

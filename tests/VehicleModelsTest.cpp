@@ -11241,6 +11241,77 @@ TEST(Vehicles_DeployedSentryGunFires)
 	CHECK(std::find(after.begin(), after.end(), "stand") != after.end());
 }
 
+// The shipped sentry gun with its owner gone: it fights on with no one to
+// credit, then goes 5 s after his kit's 30 (the deployer's own defaults).
+TEST(Vehicles_SentryGunGoesWithItsOwnersKit)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		Garage g(gameDir(), mod);
+		world::ObjectTemplate* kit = g.loaded ? g.templates.find("EU_Assault") : nullptr;
+		CHECK(kit && g.templates.find("Unl_Deployer_Sentrygun") && g.templates.find("eu_sentrygun"));
+		if (!kit) {
+			continue;
+		}
+		kit->children() = {{"eu_ar_rifle", {}, {}}, {"Unl_Deployer_Sentrygun", {}, {}}};
+		world::ObjectTemplate* point = g.templates.create("ControlPoint", "garage_cp_pac");
+		point->settings()["controlPointId"] = "1";
+		point->settings()["team"] = "1";
+		point->settings()["unableToChangeTeam"] = "1";
+		g.objects.create(point, {200, 0, 0});
+		g.objects.create(g.templates.find("garage_sp"), {0, 0, 25}, {180, 0, 0})->setControlPointId(1);
+		g.start("eu_fav", {30, 2, 30});
+		const int enemy = g.world->addPlayer("Pac", 1, true);
+		const int mate = g.world->addPlayer("Mate", 2, true);
+		CHECK(g.world->spawnPlayer(2) != nullptr);
+		const int owner = g.world->localPlayer();
+		g.run(1);
+		CHECK(g.world->spawnSoldier(enemy) && g.world->spawnSoldier(mate));
+		game::GameWorld::PlayerInfo info;
+		CHECK(g.world->playerInfo(enemy, info) && info.alive);
+		g.world->setSoldierPosition(info.soldier, {0, 0, -400});
+		CHECK(g.world->playerInfo(mate, info));
+		g.world->setSoldierPosition(info.soldier, {0, 0, -420});
+		g.run(1);
+		game::SoldierInput take;
+		take.selectItem = 5;
+		g.drive(take, 1.5f);
+		game::SoldierInput fire;
+		fire.fire = true;
+		g.drive(fire, 0.1f);
+		g.drive({}, 2.5f);
+		const auto sentries = [&] {
+			return std::count_if(g.objects.objects().begin(), g.objects.objects().end(),
+				[](const auto& o) { return o->objectTemplate() && o->objectTemplate()->name() == "eu_sentrygun"; });
+		};
+		CHECK(sentries() == 1);
+		CHECK(g.world->playerInfo(owner, info));
+		const uint32_t worn = info.kit;
+		CHECK(g.world->removePlayer(owner));
+		g.run(6); // past the 5 s it had after its owner
+		CHECK(sentries() == 1);
+		CHECK(g.world->playerInfo(enemy, info) && info.alive);
+		g.world->setSoldierPosition(info.soldier, {0, 0, 25});
+		bool killed = false;
+		for (int i = 0; i < 450 && !killed; ++i) {
+			g.run(1 / 30.0f);
+			killed = g.world->playerInfo(enemy, info) && !info.alive;
+		}
+		CHECK(killed);
+		float waited = 0;
+		for (; g.objects.find(worn) && waited < 60; waited += 1 / 30.0f) {
+			g.run(1 / 30.0f);
+		}
+		CHECK(!g.objects.find(worn));
+		g.run(4.8f);
+		CHECK(sentries() == 1);
+		g.run(0.4f);
+		CHECK(sentries() == 0);
+	}
+}
+
 // checkLineOfFire (AutoControllers.ai: 1 for SentryGun and UAVDrone): the
 // fire plan's condition (AIDLL 0x100db150 -> 0x100dad90) holds the
 // trigger while a teammate on foot stands within 0.5 + 0.02 t of the line

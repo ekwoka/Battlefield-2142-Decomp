@@ -5413,6 +5413,386 @@ TEST(GameWorld_DroppedKitsArePickedUpAndTimeOut)
 	CHECK(range.world->droppedKits().empty() && !range.objects.find(ownKit));
 }
 
+namespace {
+
+// A kit with a sentry gun's deployer (Unl_Deployer_Sentrygun: its placed
+// object run by the SentryGun auto controller), the portable shield and a
+// squad beacon. The kit lies 2 s, the deployer's keepProjectiles is 1 s.
+struct SentryRange : Range {
+	SentryRange()
+	{
+		templates.registerType(6, "Kit");
+		templates.registerType(20, "PlayerControlObject");
+		const auto item = [this](const char* name, const char* slot, const char* placed) {
+			auto& s = templates.create("GenericFireArm", name)->settings();
+			s["itemIndex"] = slot;
+			s["projectileTemplate"] = placed;
+			s["ammo.magSize"] = "3";
+			s["keepProjectiles"] = "1";
+		};
+		item("deployer", "5", "sentry");
+		item("shield", "6", "placed_shield");
+		item("beacon", "8", "placed_beacon");
+		for (auto* placed : {templates.create("PlayerControlObject", "sentry"), templates.create("GenericProjectile", "placed_shield")}) {
+			placed->settings()["physicsType"] = "Mesh";
+			placed->settings()["armor.maxHitPoints"] = "120";
+		}
+		templates.find("sentry")->settings()["autoControllerTemplateName"] = "SentryGun";
+		templates.create("GenericProjectile", "placed_beacon")->settings()["armor.holdsSlBeacon"] = "1";
+		templates.find("eu_ar_rifle")->settings()["itemIndex"] = "3";
+		world::ObjectTemplate* kit = templates.create("Kit", "EU_Assault");
+		kit->settings()["timeToLiveAfterDeath"] = "2";
+		kit->children() = {{"eu_ar_rifle", {}, {}}, {"deployer", {}, {}}, {"shield", {}, {}}, {"beacon", {}, {}}};
+		world->setSpawnTime(600);
+	}
+	void run(float seconds)
+	{
+		for (int i = 0; i < std::lround(seconds * 30); ++i) {
+			world->tick(1 / 30.0f);
+		}
+	}
+	game::GameWorld::PlayerInfo info(int id)
+	{
+		game::GameWorld::PlayerInfo i;
+		world->playerInfo(id, i);
+		return i;
+	}
+	int join(const char* name, float x)
+	{
+		const int id = world->addPlayer(name, 2, false);
+		spawn(id, x);
+		return id;
+	}
+	// No kit template of that name: only the default rifle, which deploys.
+	int joinWithoutAKit(const char* name, float x)
+	{
+		auto& rifle = templates.find("eu_ar_rifle")->settings();
+		rifle["projectileTemplate"] = "sentry";
+		rifle["keepProjectiles"] = "1";
+		const int id = world->addPlayer(name, 2, false);
+		world->setKit(id, "no_kit", "");
+		spawn(id, x);
+		return id;
+	}
+	void spawn(int id, float x)
+	{
+		CHECK(world->spawnSoldier(id));
+		world->setSoldierPosition(info(id).soldier, {x, 0, 0});
+		run(0.1f);
+	}
+	void press(int id, const game::SoldierInput& input)
+	{
+		world->setInput(id, input);
+		run(1 / 30.0f);
+		world->setInput(id, {});
+		run(0.2f);
+	}
+	void place(int id, int slot = 5)
+	{
+		game::SoldierInput input;
+		input.selectItem = slot;
+		press(id, input);
+		input = {};
+		input.fire = true;
+		press(id, input);
+	}
+	void die(int id)
+	{
+		world->setHitPoints(info(id).soldier, 0);
+		run(1 / 30.0f);
+	}
+	std::vector<uint32_t> placed(const char* name)
+	{
+		std::vector<uint32_t> found;
+		for (const auto& object : objects.objects()) {
+			if (object->objectTemplate() && object->objectTemplate()->name() == name) {
+				found.push_back(object->id());
+			}
+		}
+		return found;
+	}
+	std::vector<uint32_t> sentries() { return placed("sentry"); }
+};
+
+} // namespace
+
+// A kit gone from the ground releases its firearms (0x005c5080): what the
+// deployer placed goes keepProjectiles seconds later (0x005f1cc0, event
+// 0x21). The death alone leaves it, a new life with another kit doesn't
+// save it. The beacon is left out (0x005f1cf0); the shield is as it was.
+TEST(GameWorld_SentryGoesWithItsDeployersKit)
+{
+	SentryRange range;
+	const int id = range.world->addPlayer("Lead", 2, false);
+	CHECK(range.world->joinSquad(id, 1));
+	range.spawn(id, 0);
+	range.place(id);
+	range.place(id, 6);
+	range.place(id, 8);
+	CHECK(range.sentries().size() == 1 && range.placed("placed_shield").size() == 1 && range.placed("placed_beacon").size() == 1);
+	range.run(5); // worn, the kit has no time to run out
+	CHECK(range.sentries().size() == 1);
+	range.die(id);
+	CHECK(range.world->droppedKits().size() == 1);
+	range.spawn(id, 20);
+	range.run(1.6f);
+	CHECK(range.world->droppedKits().size() == 1 && range.sentries().size() == 1);
+	range.run(1); // 2.7 s: the kit went at 2
+	CHECK(range.world->droppedKits().empty() && range.sentries().size() == 1);
+	range.run(0.5f); // 3.2 s
+	CHECK(range.sentries().empty());
+	range.run(5);
+	CHECK(range.placed("placed_shield").size() == 1 && range.placed("placed_beacon").size() == 1);
+}
+
+// Picked up, the kit's time stops (0x0056cbc0) and starts over when it is
+// dropped again. The sentry is the deployer's, not its first holder's: he
+// leaves the game and it stands, the new holder's next one replaces it.
+TEST(GameWorld_SentryStaysWithThePickedUpKit)
+{
+	SentryRange range;
+	const int first = range.join("First", 0);
+	const int second = range.join("Second", 2);
+	range.place(first);
+	const auto old = range.sentries();
+	const uint32_t kit = range.info(first).kit;
+	range.run(2);
+	range.die(first);
+	range.run(1);
+	// Within 3 m, the only kit about; his own goes down and out.
+	game::SoldierInput use;
+	use.use = true;
+	range.press(second, use);
+	CHECK(range.info(second).kit == kit);
+	range.run(6);
+	CHECK(range.sentries() == old);
+	CHECK(range.world->removePlayer(first));
+	range.run(3);
+	CHECK(range.sentries() == old);
+	range.place(second);
+	const auto next = range.sentries();
+	CHECK(next.size() == 1 && next != old);
+	// Dropped and taken back by himself, twice: each drop starts over.
+	for (int i = 0; i < 2; ++i) {
+		range.die(second);
+		range.run(1.5f);
+		range.spawn(second, 2);
+		range.press(second, use);
+		CHECK(range.info(second).kit == kit);
+		range.run(3.5f);
+		CHECK(range.sentries() == next);
+	}
+	range.die(second);
+	range.run(2.7f);
+	CHECK(range.sentries() == next);
+	range.run(0.5f);
+	CHECK(range.sentries().empty());
+}
+
+// maxProjectilesInWorld 1 is each deployer's own list (0x005f2bb0): one
+// from a new kit leaves the old kit's sentry to its time, another from the
+// same kit replaces it. Shot down before its time, nothing is left to go.
+TEST(GameWorld_SentryReplacedByItsOwnDeployerOnly)
+{
+	SentryRange range;
+	const int id = range.join("One", 0);
+	range.place(id);
+	const uint32_t old = range.sentries().at(0);
+	range.die(id);
+	range.spawn(id, 20);
+	range.place(id);
+	CHECK(range.sentries().size() == 2 && range.objects.find(old));
+	range.place(id);
+	CHECK(range.sentries().size() == 2 && range.objects.find(old));
+	range.run(3.2f);
+	CHECK(range.sentries().size() == 1 && !range.objects.find(old));
+	range.run(5);
+	CHECK(range.sentries().size() == 1);
+	range.die(id);
+	range.world->setHitPoints(range.sentries().at(0), 0);
+	CHECK(range.sentries().empty());
+	range.spawn(id, 40);
+	range.place(id);
+	const auto last = range.sentries();
+	range.run(5);
+	CHECK(last.size() == 1 && range.sentries() == last);
+}
+
+// Dropping the kit for another's starts its time like a death.
+TEST(GameWorld_SentryGoesAfterItsKitIsSwapped)
+{
+	SentryRange range;
+	const int id = range.join("One", 0);
+	const int mate = range.join("Mate", 2);
+	range.place(id);
+	const uint32_t kit = range.info(id).kit;
+	range.run(2);
+	range.die(mate);
+	game::SoldierInput use;
+	use.use = true;
+	range.press(id, use);
+	CHECK(range.info(id).alive && range.info(id).kit != kit && range.world->isDroppedKit(kit));
+	range.run(2.4f);
+	CHECK(range.sentries().size() == 1);
+	range.run(0.7f);
+	CHECK(range.sentries().empty());
+}
+
+// Leaving the game is a death (0x004acfb0): his kit lies its time, then
+// the sentry's. The next player with his id doesn't take it over.
+TEST(GameWorld_SentryOutlastsItsOwnerByTheKitsTime)
+{
+	SentryRange range;
+	const int id = range.join("Gone", 0);
+	range.place(id);
+	const uint32_t old = range.sentries().at(0);
+	CHECK(range.world->removePlayer(id));
+	CHECK(range.join("New", 20) == id);
+	range.place(id);
+	range.run(1.6f);
+	CHECK(range.sentries().size() == 2 && range.objects.find(old));
+	CHECK(range.world->removePlayer(id));
+	range.run(1.6f);
+	CHECK(range.sentries().size() == 1 && !range.objects.find(old));
+	range.run(1.8f);
+	CHECK(range.sentries().empty());
+}
+
+// Killed in a seat the kit goes with the body (0x0058a5dd's event 0x1d at
+// once): the sentry's own second is all that is left.
+TEST(GameWorld_SentryGoesAtOnceWithAKitLostInAVehicle)
+{
+	SentryRange range;
+	range.collisionTemplates.add("jeep_mesh", boxMesh(1));
+	range.templates.registerType(23, "Engine");
+	range.templates.create("Engine", "jeep_engine")->settings()["engineType"] = "c_ETCar";
+	world::ObjectTemplate* jeep = range.templates.create("PlayerControlObject", "jeep");
+	range.addEntry(*jeep);
+	makeMobile(*jeep, "jeep_mesh");
+	jeep->children().push_back({"jeep_engine", {}, {}});
+	const int id = range.join("Driver", 0);
+	range.place(id);
+	range.world->setSoldierPosition(range.info(id).soldier, {30, 0, 0});
+	range.objects.create(jeep, {30, 1, 3});
+	range.run(0.1f);
+	game::SoldierInput use;
+	use.use = true;
+	range.press(id, use);
+	CHECK(range.info(id).vehicle != 0);
+	range.run(3);
+	CHECK(range.sentries().size() == 1);
+	range.die(id);
+	CHECK(range.world->droppedKits().empty());
+	range.run(0.8f);
+	CHECK(range.sentries().size() == 1);
+	range.run(0.4f);
+	CHECK(range.sentries().empty());
+}
+
+// The round's reset (0x004ce910) empties the vehicle and projectile maps:
+// what was deployed goes with it, on a kit or not.
+TEST(GameWorld_DeployedGadgetsGoAtTheRoundsReset)
+{
+	SentryRange range;
+	const int id = range.join("One", 0);
+	const int bare = range.joinWithoutAKit("Bare", 20);
+	range.place(id);
+	range.place(id, 6);
+	range.place(bare, 3);
+	CHECK(range.sentries().size() == 2 && range.placed("placed_shield").size() == 1);
+	range.world->restartPlayers(60);
+	range.world->resetRound();
+	CHECK(range.sentries().empty() && range.placed("placed_shield").empty());
+	range.spawn(id, 0);
+	range.place(id);
+	range.run(5);
+	CHECK(range.sentries().size() == 1);
+}
+
+// Without a kit there is no deployer's list to hold it: one per player as
+// the other deployables, and gone keepProjectiles after he leaves. The
+// next player with his id has nothing to do with it.
+TEST(GameWorld_SentryWithoutAKitIsOnePerPlayer)
+{
+	SentryRange range;
+	const int first = range.joinWithoutAKit("First", 0);
+	const int second = range.joinWithoutAKit("Second", 10);
+	CHECK(range.info(first).kit == 0 && range.info(second).kit == 0);
+	range.place(first, 3);
+	const auto firsts = range.sentries();
+	range.place(second, 3);
+	CHECK(firsts.size() == 1 && range.sentries().size() == 2 && range.objects.find(firsts.at(0)));
+	range.run(5);
+	CHECK(range.sentries().size() == 2);
+	range.place(first, 3);
+	auto both = range.sentries();
+	CHECK(both.size() == 2 && !range.objects.find(firsts.at(0)));
+	if (both.size() != 2) {
+		return;
+	}
+	const uint32_t seconds = both[0], replaced = both[1]; // in the order made
+	range.die(first);
+	range.run(3);
+	CHECK(range.sentries() == both); // a death alone takes nothing
+	CHECK(range.world->removePlayer(first));
+	CHECK(range.joinWithoutAKit("New", 20) == first);
+	range.place(first, 3);
+	CHECK(range.sentries().size() == 3 && range.objects.find(replaced));
+	range.run(0.7f);
+	CHECK(range.sentries().size() == 2 && range.objects.find(seconds) && !range.objects.find(replaced));
+	range.run(5);
+	CHECK(range.sentries().size() == 2);
+}
+
+// A new life without a kit neither replaces nor keeps the old kit's sentry.
+TEST(GameWorld_SentryWithoutAKitSparesTheKitsOwn)
+{
+	SentryRange range;
+	auto& rifle = range.templates.find("eu_ar_rifle")->settings();
+	rifle["projectileTemplate"] = "sentry";
+	rifle["keepProjectiles"] = "1";
+	const int id = range.join("One", 0);
+	range.place(id, 3);
+	const uint32_t old = range.sentries().at(0);
+	range.die(id);
+	range.world->setKit(id, "no_kit", "");
+	range.spawn(id, 20);
+	CHECK(range.info(id).kit == 0);
+	range.place(id, 3);
+	range.place(id, 3);
+	CHECK(range.sentries().size() == 2 && range.objects.find(old));
+	range.run(3.2f);
+	CHECK(range.sentries().size() == 1 && !range.objects.find(old));
+}
+
+// Shot down or taken back, a sentry leaves nothing behind on its kit: the
+// next from it stands, and goes with the kit.
+TEST(GameWorld_SentryGoneEarlyLeavesItsKitFree)
+{
+	SentryRange range;
+	range.templates.find("deployer")->settings()["pickupEnabled"] = "1";
+	const int id = range.join("One", 0);
+	range.place(id);
+	range.world->setHitPoints(range.sentries().at(0), 0);
+	CHECK(range.sentries().empty());
+	range.place(id);
+	CHECK(range.sentries().size() == 1);
+	range.run(2);
+	game::SoldierInput use;
+	use.use = true;
+	range.press(id, use);
+	CHECK(range.sentries().empty() && range.info(id).alive);
+	range.place(id);
+	const auto last = range.sentries();
+	range.run(5);
+	CHECK(last.size() == 1 && range.sentries() == last);
+	range.die(id);
+	range.run(2.7f);
+	CHECK(range.sentries() == last);
+	range.run(0.5f);
+	CHECK(range.sentries().empty());
+}
+
 // A spawn group is active for a player when one of its points takes him
 // (SpawnGroup slot 0x28, 0x00633060): the spawn map greys out the rest.
 TEST(GameWorld_SpawnGroupActive)
