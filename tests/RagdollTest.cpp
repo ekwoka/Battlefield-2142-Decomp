@@ -9,6 +9,7 @@
 #include "Game/CombatAreas.h"
 #include "Console/Console.h"
 #include "Console/ConsoleBinding.h"
+#include "Game/Bots.h"
 #include "Game/GameLogic.h"
 #include "Game/GameWorld.h"
 #include "Main/HostedGame.h"
@@ -332,6 +333,141 @@ TEST(RagDoll_KilledSoldierFallsToRestAndGetsUpWhenRevived)
 	}
 	CHECK(!gettingUp);
 	CHECK(std::abs(game.world->hitPoints(soldier) - 100) < 1e-3f);
+}
+
+// Revived with his next spawn point chosen already (a bot chooses it as he
+// goes down, a person by DONE): he gets up in the body he lay in and nothing
+// spawns him. 0x004bff90 passes by a player who is alive (slot 0x74) and not
+// down (slot 0x114) before it asks for his time and his group.
+TEST(RagDoll_RevivedWithASpawnPointChosenKeepsHisBody)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	struct Case {
+		const char* name;
+		bool ai;
+		float after; // seconds from the wound to the first shock
+	};
+	for (const Case& c : {Case {"bot, falling", true, 1}, Case {"bot, landed", true, 6}, Case {"person, DONE pressed", false, 1}}) {
+		Game game(gameDir);
+		world::ObjectTemplate* defib = game.templates.create("GenericFireArm", "unl_defibrillator");
+		for (const auto& [key, value] : {std::pair<const char*, const char*> {"itemIndex", "5"}, {"projectileTemplate", "shock"},
+				 {"velocity", "60"}, {"ammo.magSize", "1"}, {"ammo.reloadTime", "0.6"}, {"ammo.nrOfMags", "50"}, {"ammo.autoReload", "1"}}) {
+			defib->settings()[key] = value;
+		}
+		world::ObjectTemplate* shock = game.templates.create("GenericProjectile", "shock");
+		for (const auto& [key, value] : {std::pair<const char*, const char*> {"damage", "1000"}, {"damageMandownSoldiers", "1"},
+				 {"collision.resurrectDamage", "20000"}, {"collision.restoreHP", "120"}, {"timeToLive", "CRD_NONE/0.05/0/0"}}) {
+			shock->settings()[key] = value;
+		}
+		world::ObjectTemplate* kit = game.templates.create("Kit", "EU_Assault");
+		kit->children().push_back({"eu_ar_rifle", {}, {}});
+		kit->children().push_back({"unl_defibrillator", {}, {}});
+		game.start();
+		game::BotSettings settings;
+		game::BotManager bots(*game.world, settings);
+		const auto run = [&](float seconds) {
+			for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5f); ++i) {
+				bots.update(1 / 30.0f);
+				game.world->tick(1 / 30.0f);
+			}
+		};
+		CHECK(game.world->spawnPlayer(2) != nullptr);
+		const int medic = game.world->localPlayer(), mate = game.world->addPlayer("Mate", 2, c.ai);
+		CHECK(game.world->spawnSoldier(mate));
+		game::GameWorld::PlayerInfo info, me;
+		game.world->playerInfo(medic, me);
+		game.world->playerInfo(mate, info);
+		const uint32_t soldier = info.soldier;
+		// Away from the spawn point: a second soldier made there is seen to be elsewhere.
+		game.world->setSoldierPosition(me.soldier, {30, 0, 0});
+		game.world->setSoldierPosition(soldier, {30, 0, 1.2f});
+		game.world->setSpawnTime(30);
+		game.world->setManDownTime(30);
+		run(0.5f);
+		const anim::Skeleton* skeleton = game.systems.skeleton("Objects/Soldiers/Common/Animations/3p_setup.ske");
+		CHECK(skeleton != nullptr);
+		if (!skeleton) {
+			return;
+		}
+		const std::vector<anim::Matrix> setup = anim::worldMatrices(*skeleton, anim::setupPose(*skeleton));
+		const auto hand = static_cast<size_t>(skeleton->find("L_wrist"));
+		CHECK(hand < setup.size());
+		for (int wound = 1; wound <= 2; ++wound) {
+			game.world->setHitPoints(soldier, 0);
+			run(0.1f);
+			if (!c.ai) {
+				game.world->requireSpawnConfirmation(mate);
+				game.world->setSpawnGroupChoice(mate, game.world->spawnableGroups(2, mate).at(0).id);
+				CHECK(game.world->requestSpawn(mate));
+			}
+			CHECK(game.world->spawnGroupChoice(mate) >= 0); // chosen, the wait not over
+			run(c.after);
+			CHECK(game.world->bodyLanded(mate) == (c.after > 4));
+			game.world->playerInfo(mate, info);
+			CHECK(info.manDown && info.respawnIn > 0);
+			game::SoldierInput input;
+			input.selectItem = 5;
+			game.world->setPlayerInput(input);
+			run(0.7f);
+			for (int i = 0; i < 20 && game.count("PlayerRevived") < wound; ++i) {
+				const anim::RagDoll* body = game.world->ragDoll(soldier);
+				CHECK(body != nullptr);
+				if (!body) {
+					return;
+				}
+				const anim::Vec mid = body->middle();
+				game.world->playerInfo(medic, me);
+				// In front of him, a little over a metre off.
+				const float yaw = me.yaw / 57.29578f;
+				game.world->setSoldierPosition(me.soldier, {mid[0] - 1.2f * std::sin(yaw), 0, mid[2] - 1.2f * std::cos(yaw)});
+				input = {};
+				input.fire = true;
+				input.aimPitch = -std::atan2(1.5f - mid[1], 1.2f) * 57.29578f + static_cast<float>(i % 5 - 2) * 4;
+				game.world->setPlayerInput(input);
+				run(0.2f);
+				game.world->setPlayerInput({});
+				run(0.7f);
+			}
+			CHECK(game.count("PlayerRevived") == wound);
+			game.world->playerInfo(medic, me);
+			game.world->playerInfo(mate, info);
+			CHECK(info.alive && !info.manDown && info.soldier == soldier); // the body he lay in
+			CHECK(physics::lengthSquared(info.position - me.position) < 5 * 5);
+			// And it goes where its player does: the AI's own way, the person's keys.
+			const physics::Vec3 up = info.position;
+			if (!c.ai) {
+				game::SoldierInput walk;
+				walk.throttle = 1;
+				game.world->setInput(mate, walk);
+			}
+			run(3);
+			game.world->playerInfo(mate, info);
+			CHECK(info.alive && info.soldier == soldier && game.count("PlayerDeath") == 0);
+			CHECK(physics::lengthSquared(info.position - up) > 1);
+			const world::Object* body = game.objects.find(soldier);
+			CHECK(body && std::hypot(body->position().x - info.position.x, body->position().z - info.position.z) < 0.1f);
+			CHECK(game.world->hitPoints(soldier) == 100);
+			long soldiers = 0;
+			for (const auto& object : game.objects.objects()) {
+				soldiers += object->objectTemplate() && object->objectTemplate()->typeName() == "Soldier";
+			}
+			CHECK(soldiers == 2); // none left standing without a player
+			std::vector<anim::Matrix> pose;
+			const bool posed = game.world->skeletonPose(soldier, *skeleton, pose); // else drawn in the setup pose, arms out
+			CHECK(posed && pose.size() == setup.size());
+			const float off = posed && hand < pose.size() ? distance({pose[hand][12], pose[hand][13], pose[hand][14]},
+				{setup[hand][12], setup[hand][13], setup[hand][14]}) : 0;
+			CHECK(off > 0.2f);
+			std::fprintf(stderr, "  %s, wound %d: soldier %u -> %u, %.1f m on after 3 s, %ld soldiers, posed %d, wrist %.2f m off the setup pose\n",
+				c.name, wound, soldier, info.soldier, std::sqrt(physics::lengthSquared(info.position - up)), soldiers, posed, off);
+			if (info.soldier != soldier) {
+				break;
+			}
+		}
+	}
 }
 
 TEST(RagDoll_SeatedSoldierTakesTheSeatsPose)

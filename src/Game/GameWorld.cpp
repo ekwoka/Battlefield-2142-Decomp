@@ -12456,8 +12456,10 @@ void GameWorld::stepPlayersAfter(float seconds)
 			}
 			// Retail 0x004bfff8 requires a confirmed group even after the
 			// countdown ends. Bots and diagnostic callers retain autoRespawn.
+			// One revived this tick has his group chosen already; a player who is
+			// up is passed by first (0x004bff9e, slots 0x74 and 0x114).
 			const bool hasChoice = player.spawnChoice != -1 || player.spawnGroupChoice != -1;
-			if (autoRespawn && player.respawnIn <= 0
+			if (autoRespawn && !player.alive && player.respawnIn <= 0
 				&& (player.spawnConfirmationRequired ? player.spawnRequested
 						: player.awaitsSpawnChoice	 ? hasChoice
 													 : hadRespawnTimer)) {
