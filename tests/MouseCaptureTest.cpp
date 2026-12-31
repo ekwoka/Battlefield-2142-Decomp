@@ -109,3 +109,67 @@ TEST(Viewer_MousePressLatchedUnderPointerScreens)
 	CHECK(!latchMousePress(true, true));  // the Esc menu has its own clicks
 	CHECK(!latchMousePress(false, false));
 }
+
+// A macOS start as the system log showed it (2026-12-31): the first event poll makes the app the front one, its
+// activation event comes about 10 ms later among the mouse's, and WindowServer empties a buffer left unread past 16 KB.
+struct StartingApp {
+	bool userLeft = false; // another app is in front: no activation comes
+	bool focused = false;
+	unsigned long long ms = 0;
+
+	void poll()
+	{
+		if (activationAt == 0 && !userLeft) activationAt = ms + 10;
+		focused = focused || activationQueued;
+		activationQueued = false;
+		unread = 0;
+	}
+	void pass(int milliseconds)
+	{
+		for (; milliseconds > 0; --milliseconds) {
+			if (++ms == activationAt) activationQueued = true;
+			if ((unread += 300) > 16384) {
+				unread = 0;
+				activationQueued = false;
+			}
+		}
+	}
+	bool settle()
+	{
+		return settleStartFocus([this] { return focused; }, [this] { poll(); pass(1); }, [this] { return ms; });
+	}
+
+private:
+	unsigned long long activationAt = 0;
+	bool activationQueued = false;
+	int unread = 0;
+};
+
+TEST(Viewer_StartFocusIsReadBeforeTheFirstFrame)
+{
+	// The game's loop polls, then draws: a short first frame leaves the activation event in the buffer.
+	StartingApp quick;
+	quick.poll();
+	quick.pass(40);
+	quick.poll();
+	CHECK(quick.focused);
+
+	// A long one overflows it, unless the focus was read first.
+	StartingApp app;
+	app.settle();
+	app.poll();
+	app.pass(130);
+	app.poll();
+	CHECK(app.focused);
+
+	// Already focused (the next level in the same window): no wait.
+	const auto then = app.ms;
+	CHECK(app.settle());
+	CHECK(app.ms == then);
+
+	// The user went to another app during the load: the start goes on without the focus.
+	StartingApp left;
+	left.userLeft = true;
+	CHECK(!left.settle());
+	CHECK(left.ms == 500);
+}

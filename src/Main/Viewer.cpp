@@ -527,6 +527,8 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 		bool firstPerson = false; // the last frame's view
 
 		render::GpuContext::Target target;
+		settleStartFocus([window] { return (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0; },
+			[] { SDL_PumpEvents(); SDL_Delay(1); }, SDL_GetTicks);
 		Uint64 last = SDL_GetTicksNS();
 		const Uint64 start = last;
 		shown.opened = last; // scripted input starts after the level is ready
