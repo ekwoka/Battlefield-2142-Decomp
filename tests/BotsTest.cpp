@@ -4972,6 +4972,85 @@ TEST(Bots_ChangeLeavesAVehicleInAStrikeSpot)
 	CHECK(leftAt > 30 * 4); // not before 4 s in the spot
 }
 
+// The same test on foot (0x1006c726 leaves out ITAir objects only, 0x1006cd2c skips the other vehicles): in the spot he
+// weighs none, neither the one he got out of nor an aircraft; the strike over, he gets in. Every mode, Enhanced or not.
+TEST(Bots_SoldierInAStrikeSpotTakesNoVehicle)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mode : {"gpm_cq", "gpm_ti"}) {
+		for (const bool on : {false, true}) {
+			for (const bool aircraft : {false, true}) {
+				CarField field(gameDir);
+				field.world->setGameMode(mode);
+				field.settings.enhanced = field.settings.botTitan = field.settings.botLoneSeat = &on;
+				std::string out;
+				if (aircraft) {
+					field.console.execute("aiTemplate.active TestCar", out);
+					for (const char* type : {"ITAir", "ITHelicopter"}) field.console.execute(std::string("aiTemplate.addType ") + type, out);
+					CHECK(field.settings.typeFlags("TestCar") & game::kITAir);
+				}
+				const uint32_t car = field.car("car", 3, 0);
+				const int bot = field.soldier("Bot", true, 0, 0);
+				field.ticks(90);
+				if (!aircraft) field.board(bot, 0);
+				game::BotManager bots(*field.world, field.settings);
+				if (aircraft) field.world->setSoldierPosition(field.info(bot).soldier, {-20, 0, 0});
+				field.ticks(1, &bots);
+				bots.noteStrike(2, field.info(bot).position);
+				int returns = 0, exits = 0;
+				uint32_t last = field.info(bot).vehicle;
+				CHECK(last == (aircraft ? 0 : car));
+				const auto run = [&](int ticks) {
+					for (int tick = 0; tick < ticks; ++tick) {
+						// He would run out of the spot, or reach the aircraft before the 4 s are over.
+						if (aircraft && bots.time() < 5) field.world->setSoldierPosition(field.info(bot).soldier, {-20, 0, 0});
+						field.ticks(1, &bots);
+						const uint32_t now = field.info(bot).vehicle;
+						returns += now && !last;
+						exits += !now && last;
+						last = now;
+					}
+				};
+				run(30 * 24); // the spot lasts 25 s
+				CHECK(exits == (aircraft ? 0 : 1) && returns == 0);
+				run(30 * 10);
+				CHECK(returns == 1 && last == car);
+			}
+		}
+	}
+}
+
+// An ITAir object isn't tested (0x1006c726): its pilot stays through a strike a car's driver gets out of.
+TEST(Bots_PilotStaysInAStrikeSpot)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mode : {"gpm_cq", "gpm_ti"}) {
+		for (const bool on : {false, true}) {
+			CarField field(gameDir);
+			field.world->setGameMode(mode);
+			field.settings.enhanced = field.settings.botTitan = &on;
+			std::string out;
+			field.console.execute("aiTemplate.active TestCar", out);
+			field.console.execute("aiTemplate.addType ITAir", out);
+			CHECK(field.settings.typeFlags("TestCar") & game::kITAir);
+			const uint32_t car = field.car("car", 3, 0);
+			const int bot = field.soldier("Bot", true, 0, 0);
+			field.ticks(90);
+			field.board(bot, 0);
+			game::BotManager bots(*field.world, field.settings);
+			field.ticks(1, &bots);
+			bots.noteStrike(2, field.info(bot).position);
+			for (int tick = 0; tick < 30 * 24; ++tick) {
+				field.ticks(1, &bots);
+				CHECK(field.info(bot).vehicle == car);
+				if (field.info(bot).vehicle != car) return;
+			}
+		}
+	}
+}
+
 // Avoid (0x10064850): a wreck within reach adds 100, x2 in the level's
 // first 5 s (the comm's +0x78 stamp at 0 against the game's clock).
 TEST(Bots_AvoidDoubledInTheFirstFiveSeconds)

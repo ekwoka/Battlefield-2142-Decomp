@@ -5664,7 +5664,8 @@ bool BotManager::threatened(const Bot& bot, const GameWorld::PlayerInfo& self) c
 //     only that one counts, x5.
 // From a vehicle the other vehicles are weighed too unless the way out is
 // already the best, a bail_out is held, the bot's object is ITAir or it is
-// in a strike spot past 4 s; the bot's own vehicle is left out. A driver of a Mobile
+// in a strike spot past 4 s (that last one holds for a soldier too: he weighs
+// none); the bot's own vehicle is left out. A driver of a Mobile
 // root (and a soldier) takes one with UseNoPathfindingToGetToObject
 // (Unit +0x15, 0x00884eaf), or one without a Mobile part, or one whose
 // spot on the infantry map lies within its radius + the bot's of it (the
@@ -5788,6 +5789,11 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 	} else {
 		current = 1.2f * seatValue(bot, self, 0, 0, false);
 		best = current;
+		// The strike spot's test is any bot object's that isn't ITAir (0x1006c726), the soldier's own too, and past 4 s
+		// in it no vehicle is weighed (0x1006cd2c), an aircraft neither.
+		float struck = -1;
+		int strikeSide = 0;
+		weighOthers = !(strikeSpotHit(self.team, self.position, strikeSide, &struck) && struck > 4.0f);
 	}
 	// The get_in sender's vehicle when it is the one the bot heads for
 	// (+local_e: only that one, x5).

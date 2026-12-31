@@ -16135,7 +16135,10 @@ value, or 10000 for a wreck or a vehicle that has stood more than 4 s in
 a commander's strike spot (0x100880e0 on the strike manager DAT_1013950c,
 its time since the strike over 4.0; earlier misread here as 4 m off the
 vehicle mesh), a test 0x1006c520 runs only for a bot object that isn't
-ITAir (its flags' bit 1). A seat another
+ITAir (its flags' bit 1, 0x1006c726). A soldier is tested at his own spot and
+past the 4 s weighs no vehicle at all (0x1006cd2c), so he doesn't get back into
+the one the strike sent him out of while it lasts (25 s); a "get in" called to
+him then gets the "negative". An aircraft's crew isn't tested. A seat another
 bot reserved is worth nothing to others, but not to the bot sitting in it
 (the rewrite's reading: a passenger heading for the vehicle would
 otherwise turn its driver out). The other seats' factor (0x1006b910): 1 with the
