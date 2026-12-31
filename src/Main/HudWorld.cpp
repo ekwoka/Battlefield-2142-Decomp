@@ -43,6 +43,12 @@ int HudWorld::playerTeam() const
 	return playerInfo(localPlayer(), me) ? me.team : 0;
 }
 
+bool HudWorld::onLadder() const
+{
+	PlayerInfo me;
+	return playerInfo(localPlayer(), me) && me.alive && me.ladder > 0;
+}
+
 // --- the local round
 
 float LocalHudWorld::pilotThrust(uint32_t vehicle) const
@@ -241,6 +247,10 @@ void RemoteHudWorld::fill(const net::RemotePlayer& p, PlayerInfo& out) const
 	}
 	if (body && body->weapon >= 0) {
 		out.inHandSlot = body->weapon;
+	}
+	if (body) {
+		out.ladder = body->ladder;
+		out.ladderPosition = body->ladderPosition;
 	}
 	if (p.local) {
 		physics::Vec3 feet;

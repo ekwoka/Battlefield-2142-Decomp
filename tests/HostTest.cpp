@@ -1169,6 +1169,125 @@ TEST(Host_LocalHudHealthIsTheSoldiers)
 	CHECK(std::abs(local.health() - 0.487f) < 1e-4f);
 }
 
+// HudWorld::onLadder, which takes the weapon's gui index (its crosshair) off
+// the HUD: the control object on a ladder is the LadderContainer (0x0059fbf0),
+// whose VehicleHud has no guiIndex (0x007a01e0: 0). True going up, holding
+// still and going down, false once off, in the local round, for a joined
+// client's own soldier and for the player it follows (viewedPlayer).
+TEST(NetHost_HudKnowsTheLadder)
+{
+	namespace hfe = dice::hfe;
+	HostRange range;
+	hfe::game::GameWorld& round = *range.round;
+	hfe::physics::CollisionSubGeometry part;
+	for (uint32_t type = 0; type < 3; ++type) {
+		hfe::physics::CollisionLod lod;
+		lod.collisionType = type;
+		lod.vertices = {{-0.3f, 0, -0.05f}, {0.3f, 0, -0.05f}, {0.3f, 6, -0.05f}, {-0.3f, 6, -0.05f}};
+		lod.faces = {{{0, 1, 2}, 0}, {{0, 2, 3}, 0}};
+		lod.boundsMin = lod.vertices[0];
+		lod.boundsMax = lod.vertices[2];
+		part.lods.push_back(lod);
+	}
+	hfe::physics::CollisionGeometry geometry;
+	geometry.subGeometries = {part};
+	hfe::physics::CollisionMeshFile mesh;
+	mesh.version = 10;
+	mesh.geometries = {geometry};
+	range.collisionTemplates.add("ladder_mesh", mesh);
+	range.templates.registerType(8, "Ladder");
+	hfe::world::ObjectTemplate* ladder = range.templates.create("Ladder", "ladder_5m_c");
+	ladder->settings()["collisionMesh"] = "ladder_mesh";
+	range.objects.create(ladder, {0, 0, 40});
+	range.objects.create(ladder, {10, 0.2f, 40});
+	round.startRound();
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+	CHECK(round.spawnPlayer(2) != nullptr);
+	const int host = round.localPlayer();
+	net::GameClient client;
+	client.world().setGhostTemplates([&range](uint32_t id) {
+		const hfe::world::ObjectTemplate* t = range.templates.findById(id);
+		return t ? net::ghostTemplateFrom(range.templates, *t) : net::GhostTemplateNode {};
+	});
+	client.sendOnTicks = true;
+	net::GameClientOptions options;
+	options.playerName = "Climber";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	// Both climbers get the same input: the host's by the round, the client's by its moves.
+	hfe::game::SoldierInput input;
+	float sentPitch = 0;
+	const auto step = [&] {
+		round.setPlayerInput(input);
+		client.setInput(net::playerInputFrom(input, sentPitch));
+		sentPitch = input.aimPitch;
+		input.turn = 0;
+		client.update();
+		client.simulatedTick();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int me = client.world().localPlayer();
+	CHECK(me != host);
+	round.setPlayerTeam(me, 2);
+	CHECK(round.spawnSoldier(me));
+
+	const host::LocalHudWorld local(round, range.logic);
+	std::map<uint16_t, uint32_t> ghostObjects;
+	host::RemoteHudWorld own(client.world(), round, ghostObjects), followed(client.world(), round, ghostObjects);
+	followed.viewedPlayer = host;
+	const auto shown = [&](bool on) { return local.onLadder() == on && own.onLadder() == on && followed.onLadder() == on; };
+	hfe::game::GameWorld::PlayerInfo info;
+	const auto height = [&](int player) {
+		CHECK(round.playerInfo(player, info));
+		return info.position.y;
+	};
+	CHECK(pumpUntil(step, [&] { return own.playerInfo(me, info) && info.alive && followed.playerInfo(host, info) && info.alive; }));
+	CHECK(shown(false));
+
+	// Facing the ladders (+z) and looking up, on they go.
+	for (const int player : {host, me}) {
+		CHECK(round.playerInfo(player, info));
+		round.setSoldierPosition(info.soldier, {player == host ? 0.0f : 10.0f, player == host ? 0.0f : 0.2f, 39.5f});
+		CHECK(std::abs(std::remainder(info.yaw, 360.0f)) < 1);
+	}
+	input.aimPitch = 20;
+	input.throttle = 1;
+	CHECK(pumpUntil(step, [&] { return round.onLadder(host) && round.onLadder(me) && shown(true); }));
+	const float low = height(host), lowMine = height(me);
+	for (int i = 0; i < 30; ++i) { // up
+		step();
+		CHECK(shown(true));
+	}
+	const float high = height(host), highMine = height(me);
+	CHECK(high > low + 0.5f && highMine > lowMine + 0.5f);
+	input.throttle = 0;
+	for (int i = 0; i < 30; ++i) { // still
+		step();
+		CHECK(shown(true));
+	}
+	input.throttle = -1;
+	for (int i = 0; i < 15; ++i) { // down
+		step();
+		CHECK(shown(true));
+	}
+	CHECK(height(host) < high - 0.3f && height(me) < highMine);
+	// Off with the jump key.
+	input.throttle = 0;
+	input.jump = true;
+	step();
+	input.jump = false;
+	CHECK(pumpUntil(step, [&] { return !round.onLadder(host) && !round.onLadder(me) && shown(false); }));
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
+}
+
 // The weapon feel reads the soldier as a move finds him (0x005de980, before
 // the tick's step): on the tick he gets up from prone the get-up time is
 // still 0, and the step then sets it.

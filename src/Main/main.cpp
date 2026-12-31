@@ -2628,6 +2628,9 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			dice::hfe::menu::updateSoldierWeaponHud(hud, rifle, now, false,
 				sprintTest, hud.number("CrosshairIconShow") != 0);
 		}
+		if (world.onLadder()) {
+			hud.set("GuiIndex", 0); // the ladder's own HUD, not the weapon's
+		}
 	}
 }
 
@@ -12121,7 +12124,7 @@ int runGame(Options& options, Session& session)
 			// scopes' dots and reticles).
 			// The shown world's: a joined client's round holds no player of ours.
 			const world::ObjectTemplate* zoomedGun = hudShown.heldWeapon().weapon;
-			if (hudCamera.zoomed() && !hudShown.vehicle()) {
+			if (hudCamera.zoomed() && !hudShown.vehicle() && !hudShown.onLadder()) {
 				if (zoomedGun) {
 					const auto& settings = zoomedGun->settings();
 					const auto alt = settings.find("weaponHud.altGuiIndex");

@@ -68,6 +68,11 @@ public:
 	virtual std::vector<PlayerInfo> playerList() const = 0;
 	// The local player's team (0 without one).
 	int playerTeam() const;
+	// Whether localPlayer()'s soldier is on a ladder: his control object is
+	// the LadderContainer then (0x0059fbf0), which has no weapon and a
+	// VehicleHud without a guiIndex, so the HUD's GuiIndex is 0 (0x007a01e0,
+	// 0x00657660) and no weapon's crosshair shows.
+	bool onLadder() const;
 	// The scoreboard's numbers (the player's networkable on a client: score,
 	// rplScore, ping; the scripts' score locally). skillScore (stats +8,
 	// one of the order's keys) isn't in the networkable (0x005981a0), so a
