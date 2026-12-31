@@ -5743,8 +5743,9 @@ theirs too.
 the body has landed when it has no ragdoll, or a particle has touched
 something (`+0x63`) and `ragdollLandedDelay` seconds have passed since
 the death. The armour's corpse countdown (`0x00652380`) waits for it (or
-60 s); on the server a GameLogic slot `0xf4` call in `0x0058d350` waits
-too (not identified).
+60 s); on the server a downed player's kit drop does too (`0x0058da3f`:
+player slot `0x114`, then the game logic's slot `0xf4`). The final death
+(`0x004cd390`) drops the kit without waiting (`0x0058a590`).
 
 The pose (`0x008acde0`) is relative to the middle particle, in world axes;
 the soldier's object sits there, unturned. Each `toSkeleton` entry

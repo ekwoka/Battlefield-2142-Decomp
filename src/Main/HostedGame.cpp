@@ -2674,8 +2674,8 @@ void HostedGame::trackPlayers()
 		}
 		PlayerSeen& s = seen->second;
 		// The kit let go by its body (HandleDrop, 0x0050c1c0: the game logic's
-		// slot 61 with the kit's position): on landing dead (0x0058da3f) or
-		// for another kit (0x0058b680 drops first).
+		// slot 61 with the kit's position): on landing while down (0x0058da3f),
+		// at the final death or for another kit (0x0058b680 drops first).
 		if (s.kit && s.kit != p.bodyKit) {
 			if (const uint16_t kitGhost = ghostOfObject(s.kit)) {
 				const world::Object* kit = m_round->objects().find(s.kit);

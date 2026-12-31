@@ -5757,9 +5757,6 @@ void GameWorld::resetRound()
 	m_parachutes.clear();
 	for (const Corpse& corpse : m_corpses) {
 		gone.push_back(corpse.object);
-		if (corpse.kit.object) {
-			gone.push_back(corpse.kit.object);
-		}
 	}
 	m_corpses.clear();
 	for (const SeatCorpse& corpse : m_seatCorpses) {
@@ -6050,13 +6047,6 @@ bool GameWorld::playerInfo(int id, PlayerInfo& info) const
 	if (player->kitObject) {
 		info.bodyKit = player->kitObject;
 		info.bodyKitWearer = player->object;
-	} else {
-		for (const Corpse& corpse : m_corpses) {
-			if (corpse.player == id && corpse.kit.object) {
-				info.bodyKit = corpse.kit.object;
-				info.bodyKitWearer = corpse.object;
-			}
-		}
 	}
 	info.weapon = handles.weapon;
 	// The host's handles: the soldier (or the corpse) while its object is
@@ -9515,7 +9505,6 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 	// vehicle) as a corpse (stepCorpses). In a vehicle that is destroyed,
 	// the occupants die and are deleted (0x005cacf0): gone at once.
 	bool slumped = false, thrown = false, deleted = false;
-	bool thrownLater = false; // in a parachute or pod: thrown out at its event 0x21 (throwSeatCorpse)
 	if (victim.vehicle) {
 		deleted = true;
 		if (Body* body = findBody(victim.vehicle);
@@ -9546,7 +9535,6 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 				corpse.diedAt = victim.diedAt;
 				m_seatCorpses.push_back(std::move(corpse));
 				slumped = true;
-				thrownLater = true;
 				deleted = false;
 			} else if (victim.seatAnimation && victim.skeleton && victim.seatAnimation->play("die")) {
 				SeatCorpse corpse;
@@ -9566,8 +9554,6 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 				m_seatCorpses.push_back(std::move(corpse));
 				victim.seatAnimationPath.clear();
 				slumped = true;
-				thrownLater = std::any_of(m_parachutes.begin(), m_parachutes.end(),
-					[&victim](const Parachute& chute) { return chute.object == victim.vehicle; });
 				deleted = false;
 			} else if (world::Object* corpse = m_objects.find(soldier)) {
 				// Out at the seat's exit, facing as the vehicle (enterOrLeaveVehicle's
@@ -9598,10 +9584,11 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 		}
 	}
 	const bool onFoot = !victim.vehicle;
-	// The body keeps wearing the kit until it has landed, then the kit falls
-	// where it lies (0x0058da3f, Kits.cpp); killed in a seat it goes with the body.
-	const bool keepKit = onFoot || thrown || thrownLater;
-	if (!keepKit && victim.kitObject) {
+	// Killed in a seat, whatever becomes of the body, the kit goes at once:
+	// the died exit drops it (0x005cef04 -> 0x0058a590) before it lets the
+	// soldier go, and with a parent still, event 0x1d takes it with no delay.
+	// On foot it falls to the ground (finishDeath, Kits.cpp).
+	if (!onFoot && victim.kitObject) {
 		raise("DropKit", {ScriptValue::player(victim.id), ScriptValue::object(victim.kitObject)});
 	}
 	victim.alive = false;
@@ -9622,7 +9609,7 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 		}
 	}
 	victim.respawnIn = m_spawnTime * spawnMod;
-	for (const uint32_t object : {victim.weaponObject, keepKit ? 0u : victim.kitObject}) {
+	for (const uint32_t object : {victim.weaponObject, onFoot ? 0u : victim.kitObject}) {
 		if (object) {
 			m_hitPoints.erase(object);
 			m_effects.releaseAnchor(object);
@@ -9630,7 +9617,7 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 		}
 	}
 	victim.weaponObject = 0;
-	if (!keepKit) {
+	if (!onFoot) {
 		victim.kitObject = 0;
 	}
 	// Man down (sv.manDownTime): the body lies where it fell and a medic
@@ -9709,11 +9696,6 @@ void GameWorld::stepSeatCorpses(float seconds)
 			if (soldier) {
 				m_objects.remove(it->object);
 			}
-			// A parachute's or pod's body goes with the kit it still wears.
-			if (Player* p = findPlayer(it->player); p && !p->alive && !p->object && p->kitObject) {
-				m_objects.remove(p->kitObject);
-				p->kitObject = 0;
-			}
 			it = m_seatCorpses.erase(it);
 			continue;
 		}
@@ -9771,9 +9753,8 @@ void GameWorld::throwSeatCorpse(uint32_t vehicle, const physics::Vec3& velocity)
 	victim->body.velocity = velocity;
 	soldier->setHidden(false);
 	if (startRagDoll(*victim, true)) {
-		keepCorpse(*victim); // with the kit it wore
+		keepCorpse(*victim);
 	} else {
-		dropKit(*victim);
 		m_hitPoints.erase(victim->object);
 		m_objects.remove(victim->object);
 	}
@@ -9792,11 +9773,11 @@ void GameWorld::finishDeath(Player& victim, BodyFate fate)
 	victim.manDown = false;
 	victim.manDownLeft = 0;
 	raise("PlayerDeath", {ScriptValue::player(victim.id), ScriptValue::object(soldier)});
-	// A body that goes, or has already landed, lets its kit go now; a falling
-	// corpse keeps wearing it (stepCorpses), as does one in a parachute or pod
-	// (a seat death's kit is otherwise gone already, kill), thrown out later.
-	if (victim.kitObject && fate != BodyFate::Seat
-		&& !(fate == BodyFate::Corpse && soldier && m_objects.find(soldier) && !bodyLanded(victim.id))) {
+	// The final death (0x004cd390: man down over, a suicide, leaving the game)
+	// takes the player out of his soldier, which drops the kit there and then
+	// (0x004a96a0 -> 0x0058a590), landed or not; only man down waits for the
+	// landing (0x0058da3f, stepPlayersAfter). A seat's is gone already (kill).
+	if (victim.kitObject) {
 		dropKit(victim);
 	}
 	if (soldier) {
@@ -9825,10 +9806,6 @@ void GameWorld::keepCorpse(Player& victim)
 	corpse.pose = victim.pose;
 	corpse.worldPose = victim.worldPose;
 	corpse.diedAt = victim.diedAt;
-	corpse.player = victim.id;
-	if (victim.kitObject) {
-		corpse.kit = packKit(victim);
-	}
 	// The soldier object's own template (its armour's).
 	const world::ObjectTemplate* t = m_objects.find(soldier)->objectTemplate();
 	if (!t && !victim.soldierTemplate.empty()) {
@@ -9864,9 +9841,6 @@ void GameWorld::stepCorpses(float seconds)
 		world::Object* body = m_objects.find(corpse.object);
 		if (!body) {
 			m_hitPoints.erase(corpse.object);
-			if (corpse.kit.object) {
-				layKit(std::move(corpse.kit), corpse.player, 0);
-			}
 			it = m_corpses.erase(it);
 			continue;
 		}
@@ -9878,15 +9852,6 @@ void GameWorld::stepCorpses(float seconds)
 			body->setRotation({0, 0, 0});
 		}
 		const bool landed = !corpse.ragDoll || (corpse.ragDoll->touched() && m_time > corpse.diedAt + corpse.landedDelay);
-		if (world::Object* kit = corpse.kit.object ? m_objects.find(corpse.kit.object) : nullptr) {
-			kit->setPosition(body->position());
-			kit->setRotation(body->rotation());
-			kit->setFade(body->fade());
-			// 0x0058da3f: worn until the body has landed (0x005eda20).
-			if (landed) {
-				layKit(std::exchange(corpse.kit, {}), corpse.player, corpse.object);
-			}
-		}
 		const bool begin = (m_time > corpse.diedAt + corpse.stayAsWreck && landed) || m_time > corpse.diedAt + 60;
 		if (begin && corpse.fadeFrom < 0) {
 			corpse.fadeFrom = m_time;
@@ -9898,9 +9863,6 @@ void GameWorld::stepCorpses(float seconds)
 			body->setFade(std::clamp(static_cast<float>(left / corpse.afterDestroyed), 0.0f, 1.0f));
 		}
 		if (corpse.fadeFrom >= 0 && corpse.afterDestroyed + corpse.fadeFrom - m_time <= 0) {
-			if (corpse.kit.object) {
-				layKit(std::move(corpse.kit), corpse.player, corpse.object); // removed before landing: 0x0058a3b0
-			}
 			m_hitPoints.erase(corpse.object);
 			m_objects.remove(corpse.object);
 			it = m_corpses.erase(it);
@@ -12069,12 +12031,6 @@ bool GameWorld::skeletonPose(uint32_t object, const anim::Skeleton& skeleton, st
 			break;
 		}
 	}
-	for (const Corpse& corpse : m_corpses) {
-		if (object != 0 && corpse.kit.object == object) {
-			object = corpse.object; // a corpse still wearing it (0x0058da3f)
-			break;
-		}
-	}
 	if (const auto worn = m_wornKits.find(object); worn != m_wornKits.end()) {
 		object = worn->second;
 	}
@@ -12484,7 +12440,7 @@ void GameWorld::stepPlayersAfter(float seconds)
 					if (const world::Object* body = m_objects.find(player.object)) {
 						followKit(player, *body);
 					}
-					// 0x0058da3f: the dead soldier's kit goes once his body has landed (0x005eda20).
+					// 0x0058da3f: the downed soldier's kit goes once his body has landed (0x005eda20).
 					if (bodyLanded(player.id)) {
 						dropKit(player);
 					}

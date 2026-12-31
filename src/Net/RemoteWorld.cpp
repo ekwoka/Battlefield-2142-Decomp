@@ -373,6 +373,11 @@ bool RemoteWorld::apply(const GameEvent& event)
 			m_stuck.erase(g);
 			m_objectHints.erase(g);
 			m_ghostParts.erase(g);
+			for (auto& [id, player] : m_players) { // killed in a seat, his kit goes with no HandleDrop
+				if (player.kitGhost == g) {
+					player.kitGhost = 0;
+				}
+			}
 		}
 		return true;
 	}

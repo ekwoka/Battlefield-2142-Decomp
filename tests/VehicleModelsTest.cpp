@@ -4746,18 +4746,8 @@ TEST(Vehicles_ParachuteCanopyDeploysIdlesAndCollapses)
 	body = g.objects.find(me.soldier);
 	std::fprintf(stderr, "  the body: %.1f m up, a second on %.1f m\n", from, body ? body->position().y : -1.0f);
 	CHECK(body && body->position().y < from - 3);
-	// It wore its kit down; landed, the kit lies by it (stepCorpses).
-	g.run(5);
-	const std::vector<uint32_t> kits = g.world->droppedKits();
-	body = g.objects.find(me.soldier);
-	const world::Object* kit = g.objects.find(me.kit);
-	CHECK(me.kit && std::find(kits.begin(), kits.end(), me.kit) != kits.end());
-	CHECK(body && kit);
-	if (body && kit) {
-		const float apart = std::hypot(kit->position().x - body->position().x, kit->position().z - body->position().z);
-		std::fprintf(stderr, "  the kit lies %.1f m from the body\n", apart);
-		CHECK(apart < 3);
-	}
+	// The kit went with the seat's died exit (0x005cef04 -> 0x0058a590).
+	CHECK(me.kit && !g.objects.find(me.kit) && g.world->droppedKits().empty());
 }
 
 // A drop pod whose rider dies in flight: the rider is hidden in it, so the
@@ -4837,18 +4827,36 @@ TEST(Vehicles_PodRiderKilledInFlightFallsOut)
 	CHECK(podVelocity.y > 5);
 	CHECK(top > out.y + 1.5f);
 	CHECK(body && body->position().y < top - 3);
-	// It wore its kit out of the pod; landed, the kit lies by it.
-	g.run(4);
-	const std::vector<uint32_t> kits = g.world->droppedKits();
-	body = g.objects.find(me.soldier);
-	const world::Object* kit = g.objects.find(me.kit);
-	CHECK(me.kit && std::find(kits.begin(), kits.end(), me.kit) != kits.end());
-	CHECK(body && kit);
-	if (body && kit) {
-		const float apart = std::hypot(kit->position().x - body->position().x, kit->position().z - body->position().z);
-		std::fprintf(stderr, "  the kit lies %.1f m from the body, %.1f m up\n", apart, kit->position().y);
-		CHECK(apart < 3);
+	// The kit went with the seat's died exit, before the hidden rider's test
+	// (0x005cef04, 0x005cef07).
+	CHECK(me.kit && !g.objects.find(me.kit) && g.world->droppedKits().empty());
+}
+
+// Leaving the game under a canopy: the kit doesn't outlive the player.
+TEST(Vehicles_LeavingUnderAParachuteTakesTheKit)
+{
+	if (!gameDir()) {
+		return;
 	}
+	Garage g(gameDir());
+	if (!g.loaded) {
+		return;
+	}
+	g.start("supply_crate", {50, 0.5f, 50}, 0.5f);
+	g.animate();
+	CHECK(g.world->spawnPlayer(2));
+	game::GameWorld::PlayerInfo me;
+	g.world->playerInfo(g.world->localPlayer(), me);
+	g.world->setSoldierPosition(me.soldier, {0, 60, 0});
+	game::SoldierInput nine;
+	nine.selectItem = 9;
+	g.drive({}, 1.5f);
+	g.drive(nine, 1 / 30.0f);
+	g.run(1);
+	CHECK(g.world->parachutes().size() == 1 && g.objects.find(me.kit));
+	CHECK(g.world->removePlayer(me.id));
+	g.run(20);
+	CHECK(g.world->parachutes().empty() && !g.objects.find(me.kit) && g.world->droppedKits().empty());
 }
 
 // The parachute's room (0x005e45e0 / 0x006f2760): the round's collision

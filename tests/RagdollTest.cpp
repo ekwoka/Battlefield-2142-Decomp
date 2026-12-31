@@ -776,6 +776,7 @@ TEST(RagDoll_ThrownOutOfASeatWithoutADieBundle)
 		}
 	}
 	game.templates.create("EntryPoint", "car_entry")->settings()["entryRadius"] = "3";
+	game.templates.create("Kit", "EU_Assault")->children().push_back({"eu_ar_rifle", {}, {}});
 	game.start();
 	const uint32_t vehicle = game.objects.create(car, {3, 1.2f, 0}, {0, 0, 0})->id();
 	CHECK(game.world->spawnPlayer(2) != nullptr);
@@ -788,7 +789,12 @@ TEST(RagDoll_ThrownOutOfASeatWithoutADieBundle)
 	game.world->setPlayerInput({});
 	game.run(0.5f);
 	CHECK(game.world->playerVehicle() && game.world->playerVehicle()->id() == vehicle);
+	game::GameWorld::PlayerInfo info;
+	CHECK(game.world->playerInfo(game.world->localPlayer(), info) && info.kit);
 	game.world->setHitPoints(soldier, 0);
+	// The seat's died exit drops the kit (0x005cef04) before it lets the body
+	// go: with a parent still, event 0x1d takes it at once (0x0058a5b1).
+	CHECK(!game.objects.find(info.kit) && game.world->droppedKits().empty());
 	CHECK(game.count("PlayerDeath") == 1);           // dead at once
 	CHECK(game.world->seatCorpse(vehicle, 0) == 0);  // not slumped: no die bundle
 	const world::Object* body = game.objects.find(soldier);
@@ -3835,11 +3841,11 @@ TEST(RagDoll_RemoteWornKitTakesItsSoldiersPose)
 	CHECK(game.world->isDroppedKit(lying));
 }
 
-// A dead soldier's body wears its kit (helmet, vest, pack) until it has
-// landed (0x0058da3f: player dead and 0x005eda20), then the kit lies on the
-// ground under it (0x00589890): while man down and as a corpse after
-// PlayerDeath.
-TEST(RagDoll_DeadBodyWearsItsKitUntilItLands)
+// A downed soldier's body wears its kit (helmet, vest, pack) until it has
+// landed (0x0058da3f: man down, player slot 0x114, and 0x005eda20), then the
+// kit lies on the ground under it (0x00589890). The final death (0x004cd390)
+// takes him out of his body, which drops it at once (0x0058a590).
+TEST(RagDoll_DownedBodyWearsItsKitUntilItLands)
 {
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");
 	if (!gameDir) {
@@ -3863,11 +3869,18 @@ TEST(RagDoll_DeadBodyWearsItsKitUntilItLands)
 		const uint32_t soldier = info.soldier, kit = info.kit;
 		CHECK(kit != 0);
 		game.world->setHitPoints(soldier, 0);
+		if (manDown == 0) {
+			CHECK(game.world->isDroppedKit(kit) && game.count("DropKit") == 1);
+			CHECK(game.world->ragDoll(soldier) != nullptr); // still falling
+			game.run(6);
+			CHECK(game.world->isDroppedKit(kit) && game.count("DropKit") == 1);
+			continue;
+		}
 		game.world->tick(1 / 30.0f);
 		CHECK(game.count("DropKit") == 0 && !game.world->isDroppedKit(kit));
 		std::vector<anim::Matrix> body, worn;
 		game.run(1);
-		CHECK(!game.world->bodyLanded(bot) || manDown == 0);
+		CHECK(!game.world->bodyLanded(bot));
 		CHECK(skeleton && game.world->skeletonPose(soldier, *skeleton, body) && game.world->skeletonPose(kit, *skeleton, worn));
 		CHECK(!body.empty() && worn.size() == body.size() && worn[47][13] == body[47][13]); // on its head
 		CHECK(!game.world->isDroppedKit(kit));
@@ -3884,70 +3897,272 @@ TEST(RagDoll_DeadBodyWearsItsKitUntilItLands)
 	}
 }
 
-// A joined client is told of the kit's drop when the body lands
-// (HandleDrop, 0x0050c1c0), not at the death: until then the bot's player
-// keeps its kit ghost, which main.cpp draws on the body.
+// Leaving the game is a final death (0x004acfb0 -> 0x004cd390): alive or
+// down with the body still falling, the kit drops in that tick and its time
+// (30 s) starts; on the ground already, its time runs on.
+TEST(RagDoll_LeaverDropsHisKitAtOnce)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const float downed : {0.0f, 1.0f, 8.0f}) { // seconds down before leaving
+		Game game(gameDir);
+		game.templates.create("Kit", "EU_Assault")->children().push_back({"eu_ar_rifle", {}, {}});
+		game.start();
+		const int bot = game.world->addPlayer("Gone", 2, true);
+		CHECK(game.world->spawnSoldier(bot));
+		game.world->setSpawnTime(600);
+		game.world->setManDownTime(30);
+		game.run(0.5f);
+		game::GameWorld::PlayerInfo info;
+		CHECK(game.world->playerInfo(bot, info) && info.kit);
+		float lying = 0;
+		if (downed > 0) {
+			game.world->setHitPoints(info.soldier, 0);
+			for (int i = 0; i < std::lround(downed * 30); ++i) {
+				game.world->tick(1 / 30.0f);
+				lying += game.world->isDroppedKit(info.kit) ? 1 / 30.0f : 0;
+			}
+		}
+		CHECK((lying > 0) == (downed > 4)); // landed 4 s after the death at the earliest
+		CHECK(game.world->removePlayer(bot));
+		CHECK(game.world->isDroppedKit(info.kit) && game.count("DropKit") == 1);
+		for (; lying < 60 && game.objects.find(info.kit); lying += 1 / 30.0f) {
+			game.world->tick(1 / 30.0f);
+		}
+		std::fprintf(stderr, "  left %.0f s after the death: the kit lay %.2f s\n", downed, lying);
+		CHECK(std::abs(lying - 30) < 0.1f);
+	}
+}
+
+namespace {
+
+// A hosted round with a bot and a joined client that has heard of its kit.
+struct JoinedRound : Game {
+	game::GameLogic logic;
+	std::unique_ptr<host::HostedGame> hosted;
+	net::GameClient client;
+	std::vector<net::GameClient*> others;
+	int bot = -1;
+	game::GameWorld::PlayerInfo info; // the bot's, alive
+	uint16_t kitGhost = 0;
+
+	JoinedRound(const char* gameDir, float manDown) : Game(gameDir)
+	{
+		for (const char* name : {"EU_Assault", "Pac_Assault"}) {
+			world::ObjectTemplate* kit = templates.create("Kit", name);
+			kit->children().push_back({"eu_ar_rifle", {}, {}});
+			kit->settings()["networkableInfo"] = "KitInfo"; // as the shipped kits: ghosted
+		}
+		start();
+		logic.startRound();
+		host::HostSetup setup;
+		setup.level = "Camp_Gibraltar";
+		setup.gameMode = "gpm_cq";
+		setup.mapSize = 32;
+		setup.gamePort = 0;
+		setup.queryPort = 0;
+		hosted = std::make_unique<host::HostedGame>(*world, logic, templates, setup);
+		CHECK(hosted->start());
+		CHECK(world->spawnPlayer(2) != nullptr);
+		bot = world->addPlayer("Mate", 2, true);
+		CHECK(world->spawnSoldier(bot));
+		world->setSpawnTime(600);
+		world->setManDownTime(manDown);
+		connect(client, "Joiner");
+		kitGhost = waitForKit(bot);
+		CHECK(world->playerInfo(bot, info) && info.soldier);
+	}
+	void connect(net::GameClient& c, const char* name)
+	{
+		// As main.cpp: the level's templates name the ghosts and lay out their states.
+		c.world().setTemplateResolver([this](uint32_t id) {
+			const world::ObjectTemplate* t = templates.findById(id);
+			return t ? t->name() : std::string();
+		});
+		c.world().setGhostTemplates([this](uint32_t id) {
+			const world::ObjectTemplate* t = templates.findById(id);
+			return t ? net::ghostTemplateFrom(templates, *t) : net::GhostTemplateNode {};
+		});
+		net::GameClientOptions options;
+		options.playerName = name;
+		CHECK(c.connect("127.0.0.1", hosted->gamePort(), options));
+	}
+	void step(int ticks = 1)
+	{
+		for (int i = 0; i < ticks; ++i) {
+			client.update();
+			for (net::GameClient* c : others) {
+				c->update();
+			}
+			hosted->tick();
+			world->tick(1 / 30.0f);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2)); // the loopback's packets
+		}
+	}
+	uint16_t kitOn(int player)
+	{
+		const net::RemotePlayer* p = client.world().player(player);
+		return p ? p->kitGhost : 0;
+	}
+	uint16_t waitForKit(int player)
+	{
+		for (int i = 0; i < 30 * 60 && kitOn(player) == 0; ++i) {
+			step();
+		}
+		CHECK(kitOn(player) != 0);
+		return kitOn(player);
+	}
+	// Whether the client comes, within a second, to have the kit lying where the host does.
+	bool lies(uint16_t ghost, uint32_t kit)
+	{
+		for (int i = 0;; ++i) {
+			const net::RemoteObject* seen = client.world().object(ghost);
+			const world::Object* there = objects.find(kit);
+			const physics::Vec3 a = seen ? physics::Vec3 {seen->position.x, seen->position.y, seen->position.z} : physics::Vec3 {};
+			const physics::Vec3 b = there ? physics::Vec3 {there->position().x, there->position().y, there->position().z} : physics::Vec3 {};
+			if (seen && there && world->isDroppedKit(kit) && std::abs(a.x - b.x) < 0.02f && std::abs(a.y - b.y) < 0.02f
+				&& std::abs(a.z - b.z) < 0.02f) {
+				return true;
+			}
+			if (i == 30) {
+				std::fprintf(stderr, "  kit on the client %d (%.2f %.2f %.2f), on the host %d dropped %d (%.2f %.2f %.2f)\n", seen != nullptr,
+					a.x, a.y, a.z, there != nullptr, world->isDroppedKit(kit), b.x, b.y, b.z);
+				return false;
+			}
+			step();
+		}
+	}
+};
+
+} // namespace
+
+// A joined client is told of a downed player's kit's drop when the body
+// lands (HandleDrop, 0x0050c1c0), not at the kill: until then the bot's
+// player keeps its kit ghost, which main.cpp draws on the body.
 TEST(RagDoll_JoinedClientSeesTheKitDropWhenTheBodyLands)
 {
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");
 	if (!gameDir) {
 		return;
 	}
-	Game game(gameDir);
-	world::ObjectTemplate* kitTemplate = game.templates.create("Kit", "EU_Assault");
-	kitTemplate->children().push_back({"eu_ar_rifle", {}, {}});
-	kitTemplate->settings()["networkableInfo"] = "KitInfo"; // as the shipped kits: ghosted
-	game.start();
-	game::GameLogic logic;
-	logic.startRound();
-	host::HostSetup setup;
-	setup.level = "Camp_Gibraltar";
-	setup.gameMode = "gpm_cq";
-	setup.mapSize = 32;
-	setup.gamePort = 0;
-	setup.queryPort = 0;
-	host::HostedGame hosted(*game.world, logic, game.templates, setup);
-	CHECK(hosted.start());
-	CHECK(game.world->spawnPlayer(2) != nullptr);
-	const int bot = game.world->addPlayer("Mate", 2, true);
-	CHECK(game.world->spawnSoldier(bot));
-	game.world->setSpawnTime(30);
-	game.world->setManDownTime(0);
-	net::GameClient client;
-	net::GameClientOptions options;
-	options.playerName = "Joiner";
-	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
-	const auto step = [&] {
-		client.update();
-		hosted.tick();
-		game.world->tick(1 / 30.0f);
-		std::this_thread::sleep_for(std::chrono::milliseconds(2)); // the loopback's packets
-	};
-	const auto botKitGhost = [&]() -> uint16_t {
-		const net::RemotePlayer* p = client.world().player(bot);
-		return p ? p->kitGhost : 0;
-	};
-	int frames = 0;
-	for (; frames < 30 * 60 && botKitGhost() == 0; ++frames) {
-		step();
-	}
-	const uint16_t kitGhost = botKitGhost();
-	CHECK(kitGhost != 0);
-	game::GameWorld::PlayerInfo info;
-	CHECK(game.world->playerInfo(bot, info) && info.soldier);
-	game.world->setHitPoints(info.soldier, 0);
-	for (int i = 0; i < 30; ++i) {
-		step();
-	}
-	CHECK(game.count("PlayerDeath") == 1 && botKitGhost() == kitGhost); // dead, still wearing it
+	JoinedRound game(gameDir, 30);
+	game.world->setHitPoints(game.info.soldier, 0);
+	game.step(30);
+	game::GameWorld::PlayerInfo down;
+	CHECK(game.world->playerInfo(game.bot, down) && down.manDown && game.kitOn(game.bot) == game.kitGhost); // still wearing it
 	int ticks = 0;
-	for (; ticks < 30 * 10 && botKitGhost() != 0; ++ticks) {
-		step();
+	for (; ticks < 30 * 10 && game.kitOn(game.bot) != 0; ++ticks) {
+		game.step();
 	}
 	std::fprintf(stderr, "  the client heard the drop %.2f s after the death\n", 1 + ticks / 30.0f);
-	CHECK(botKitGhost() == 0 && game.world->isDroppedKit(info.kit));
+	CHECK(game.kitOn(game.bot) == 0 && game.world->isDroppedKit(game.info.kit) && game.client.world().object(game.kitGhost));
 	CHECK(1 + ticks / 30.0f > 3.9f); // ragdollLandedDelay (4 s)
-	client.disconnect();
+	game.client.disconnect();
+}
+
+// Without man down the death is final: the client hears of the drop with
+// it, the body still falling, and has the kit where it lies for its 30 s.
+TEST(RagDoll_JoinedClientSeesTheKitDropAtAFinalDeath)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	JoinedRound game(gameDir, 0);
+	game.world->setHitPoints(game.info.soldier, 0);
+	CHECK(game.count("PlayerDeath") == 1 && game.world->isDroppedKit(game.info.kit));
+	int ticks = 0;
+	for (; ticks < 30 * 10 && game.kitOn(game.bot) != 0; ++ticks) {
+		game.step();
+	}
+	std::fprintf(stderr, "  the client heard the drop %.2f s after the death\n", ticks / 30.0f);
+	CHECK(ticks <= 30 && game.client.world().object(game.kitGhost)); // told of a drop, not of the kit's end
+	CHECK(game.lies(game.kitGhost, game.info.kit));
+	game.step(28 * 30);
+	CHECK(game.lies(game.kitGhost, game.info.kit));
+	game.step(3 * 30);
+	CHECK(!game.objects.find(game.info.kit) && !game.client.world().object(game.kitGhost));
+	game.client.disconnect();
+}
+
+// A player leaving, alive or down: DestroyPlayer takes him, no HandleDrop
+// names his kit, and the kit's own ghost has it on the ground at once.
+TEST(RagDoll_JoinedClientSeesALeaversKit)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const bool downed : {false, true}) {
+		JoinedRound game(gameDir, 30);
+		net::GameClient leaver;
+		game.others.push_back(&leaver);
+		game.connect(leaver, "Leaver");
+		int id = -1;
+		for (int i = 0; i < 30 * 60 && (id < 0 || !leaver.world().player(id)); ++i) {
+			game.step();
+			for (const auto& p : game.world->playerList()) {
+				id = p.name == "Leaver" ? p.id : id;
+			}
+		}
+		CHECK(id >= 0 && game.world->spawnSoldier(id));
+		const uint16_t ghost = game.waitForKit(id);
+		game::GameWorld::PlayerInfo info;
+		CHECK(game.world->playerInfo(id, info) && info.kit);
+		if (downed) {
+			game.world->setHitPoints(info.soldier, 0);
+			game.step(30);
+			CHECK(game.kitOn(id) == ghost && !game.world->isDroppedKit(info.kit));
+		}
+		leaver.disconnect();
+		int ticks = 0;
+		for (; ticks < 30 * 10 && game.client.world().player(id); ++ticks) {
+			game.step();
+		}
+		std::fprintf(stderr, "  %s: gone for the client after %.2f s\n", downed ? "down" : "alive", ticks / 30.0f);
+		CHECK(!game.client.world().player(id));
+		CHECK(game.lies(ghost, info.kit));
+		game.step(28 * 30);
+		CHECK(game.lies(ghost, info.kit));
+		game.step(3 * 30);
+		CHECK(!game.objects.find(info.kit) && !game.client.world().object(ghost));
+		game.client.disconnect();
+	}
+}
+
+// A rider killed in his seat: his kit goes with it (0x0058a5b1), so no
+// HandleDrop comes, and the client forgets the kit with the object.
+TEST(RagDoll_JoinedClientForgetsARidersKit)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	JoinedRound game(gameDir, 0);
+	const int rider = game.world->localPlayer();
+	const uint16_t ghost = game.waitForKit(rider);
+	const auto at = game.objects.find(game.world->playerObject())->position();
+	const uint32_t vehicle = makeCar(game, {at.x + 3, at.y + 1.2f, at.z});
+	game.step(60);
+	game::SoldierInput input;
+	input.use = true;
+	game.world->setPlayerInput(input);
+	game.step();
+	game.world->setPlayerInput({});
+	game.step(15);
+	CHECK(game.world->playerVehicle() && game.world->playerVehicle()->id() == vehicle);
+	CHECK(game.kitOn(rider) == ghost);
+	game.world->setHitPoints(game.world->playerObject(), 0);
+	int ticks = 0;
+	for (; ticks < 30 * 10 && game.kitOn(rider) != 0; ++ticks) {
+		game.step();
+	}
+	std::fprintf(stderr, "  the client's kit ghost: %d, its object %d, %.2f s after the death\n", game.kitOn(rider),
+		game.client.world().object(ghost) != nullptr, ticks / 30.0f);
+	CHECK(game.kitOn(rider) == 0);
+	game.client.disconnect();
 }
 
 // A radio message's emote (0x005edbf0): the sender's 3P system plays the

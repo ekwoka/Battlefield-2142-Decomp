@@ -636,8 +636,8 @@ public:
 		bool squadOrderBar = false;
 		int fieldUnlockCredits = 0;
 		uint32_t soldier = 0, vehicle = 0, kit = 0, weapon = 0;
-		// The kit the player's body still wears, living, down or a corpse yet
-		// to land (0x0058da3f), and that body: its HandleDrop is due when it goes.
+		// The kit the player's body still wears, living or down and yet to land
+		// (0x0058da3f), and that body: its HandleDrop is due when it goes.
 		uint32_t bodyKit = 0, bodyKitWearer = 0;
 		// What the host module's pmgr_p_get hands the scripts (0x0056ae00's
 		// "vehicle" and "defaultvehicle"): the player's weak handles, the
@@ -5111,8 +5111,6 @@ private:
 		float stayAsWreck = 20;     // armor.timeToStayAsWreck (+0x158)
 		float afterDestroyed = 0;   // armor.timeToStayAfterDestroyed (+0x15c)
 		double fadeFrom = -1;       // +0x64: when the countdown began
-		int player = -1;            // whose body it was
-		DroppedKit kit;             // still worn until the body lands (object 0: none)
 	};
 	std::vector<Corpse> m_corpses;
 	void stepCorpses(float seconds);

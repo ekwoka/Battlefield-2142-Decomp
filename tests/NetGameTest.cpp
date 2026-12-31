@@ -383,6 +383,15 @@ TEST(NetGame_RemoteWorldFromEvents)
 		pickup.values = {2, 50, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 		world.apply(pickup);
 		CHECK(world.player(2)->soldierGhost == 60 && world.player(2)->alive);
+		// The kit destroyed with no HandleDrop (its wearer killed in a seat).
+		net::GameEvent destroy;
+		destroy.type = net::kEvDestroyObject;
+		destroy.values = {51};
+		world.apply(destroy);
+		CHECK(world.player(2)->kitGhost == 50);
+		destroy.values = {50};
+		world.apply(destroy);
+		CHECK(world.player(2)->kitGhost == 0);
 	}
 
 	net::CreateObjectInfo tank;
