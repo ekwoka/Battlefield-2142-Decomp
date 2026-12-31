@@ -2051,10 +2051,13 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	// PlayerHealthString: ceil(health x 100) (0x007a0f80).
 	hud.setString("PlayerHealthString", std::to_string(static_cast<int>(std::ceil(health * 100 - 1e-4f))));
 	const game::FireArm* weapon = held.gun;
-	if (weapon && !inVehicle) {
+	// The ladder's container has no weapon and no useChildHud, so the weapon
+	// block shows none (0x007c394b: PrimaryAmmoShow and UsingChildHud off).
+	const bool onLadder = world.onLadder();
+	if (weapon && !inVehicle && !onLadder) {
 		heldGun = weapon;
 		heldGunTemplate = held.weapon;
-	} else if (!inVehicle && held.weapon) {
+	} else if (!inVehicle && !onLadder && held.weapon) {
 		heldGunTemplate = held.weapon; // a joined game's: the template and the server's counts
 	}
 	// UsingChildHud (0x007c38c0): on foot with a gun, or in a seat with
@@ -2212,7 +2215,6 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 				in.burstDistance = burst;
 			}
 		}
-		g_burstWheel = 0; // taken (or not wanted) this frame
 		const std::string sound = g_weaponHud.update(hud, in);
 		if (g_inputTrace) {
 			static int lastRounds = -999, lastMags = -999;
@@ -2237,6 +2239,7 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 	} else {
 		g_weaponHud.hide(hud);
 	}
+	g_burstWheel = 0; // taken (or not wanted) this frame
 	// The hit direction arrow (HitDirectionHud: HUD event 0x39 per hit
 	// taken, 0x00449d80 each frame with the view's heading).
 	{
@@ -2628,7 +2631,7 @@ void updateHud(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 			dice::hfe::menu::updateSoldierWeaponHud(hud, rifle, now, false,
 				sprintTest, hud.number("CrosshairIconShow") != 0);
 		}
-		if (world.onLadder()) {
+		if (onLadder) {
 			hud.set("GuiIndex", 0); // the ladder's own HUD, not the weapon's
 		}
 	}
