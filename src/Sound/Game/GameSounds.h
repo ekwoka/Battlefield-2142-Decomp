@@ -144,6 +144,11 @@ public:
 	// again on each step (slot 0x14). The template's position is an offset
 	// in the object's frame, and occlusion is asked there every update.
 	void playOn(uint32_t object, const std::string& templateName, const Vec3& position, const Matrix4& rotation);
+	// The "Start" sound of an effect bundle that is a part of something, a
+	// gun's muzzle flash: made once with the bundle (0x00619700) and played at
+	// each start (0x0061a1c0), so it holds two voices at most. `bundle` tells
+	// it from the others of its template; a minute without a start drops it.
+	void playBundle(uint64_t bundle, const std::string& templateName, const Vec3& position);
 	// Each tick: where the objects holding sounds are now. `where` false
 	// (the object gone) releases its sounds to play out where they are.
 	void placeHeld(const std::function<bool(uint32_t object, Vec3& position, Matrix4& rotation)>& where);
@@ -178,6 +183,8 @@ private:
 		std::shared_ptr<Transform> place; // the 3P fire sounds' transform (the gun)
 	};
 	ISound* create(const std::string& templateName, uint32_t owner);
+	void replay(std::unique_ptr<Held>& held, uint32_t object, const std::string& templateName, const Vec3& position,
+		const Matrix4& rotation);
 	void release(WeaponState& state);
 	static void moveWeapon(WeaponState& state, const Vec3& position, const Vec3& velocity);
 	void fire(WeaponState& state, const std::string& prefix, bool firstPerson, const Vec3& position, bool muteOnFire,
@@ -192,6 +199,7 @@ private:
 	std::map<std::pair<uint64_t, std::string>, std::unique_ptr<Loop>> m_loops;
 	// shortcut: kept per template until the object goes; retail's set holds 4 and drops them on a material change (0x007fd840).
 	std::map<std::pair<uint32_t, std::string>, std::unique_ptr<Held>> m_held;
+	std::map<std::pair<uint64_t, std::string>, std::unique_ptr<Held>> m_bundles;
 	int m_tick = 0;
 	int m_firingTick = -100; // muteOnFire's last shot
 	std::map<std::string, int> m_lastDeploy;

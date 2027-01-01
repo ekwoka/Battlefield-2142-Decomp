@@ -46,6 +46,7 @@ struct GameSounds::Loop {
 struct GameSounds::Held {
 	ISound* sound = nullptr;
 	Transform transform;
+	int lastTick = 0; // a bundle's last start
 };
 
 GameSounds::GameSounds(SoundManager& manager) : m_manager(manager)
@@ -80,14 +81,34 @@ void GameSounds::stopAll()
 		}
 	}
 	m_held.clear();
+	for (auto& [key, held] : m_bundles) {
+		if (held->sound) {
+			held->sound->stopImmediately();
+			held->sound->release();
+		}
+	}
+	m_bundles.clear();
 }
 
 void GameSounds::playOn(uint32_t object, const std::string& templateName, const Vec3& position, const Matrix4& rotation)
 {
-	if (!m_manager.hasSound(templateName)) {
-		return;
+	if (m_manager.hasSound(templateName)) {
+		replay(m_held[{object, templateName}], object, templateName, position, rotation);
 	}
-	auto& held = m_held[{object, templateName}];
+}
+
+void GameSounds::playBundle(uint64_t bundle, const std::string& templateName, const Vec3& position)
+{
+	if (m_manager.hasSound(templateName)) {
+		auto& held = m_bundles[{bundle, templateName}];
+		replay(held, 0, templateName, position, {});
+		held->lastTick = m_tick;
+	}
+}
+
+void GameSounds::replay(std::unique_ptr<Held>& held, uint32_t object, const std::string& templateName, const Vec3& position,
+	const Matrix4& rotation)
+{
 	if (!held) {
 		held = std::make_unique<Held>();
 		held->sound = create(templateName, object);
@@ -366,6 +387,16 @@ void GameSounds::endTick()
 		};
 		drop(m_weapons);
 		drop(m_stowed);
+		for (auto it = m_bundles.begin(); it != m_bundles.end();) {
+			if (m_tick - it->second->lastTick > 1800) {
+				if (it->second->sound) {
+					it->second->sound->release();
+				}
+				it = m_bundles.erase(it);
+			} else {
+				++it;
+			}
+		}
 	}
 	// muteOnFire lasts while the weapon fires (0x005db6c0 clears it when
 	// the trigger is let go): two ticks without a round.

@@ -7507,11 +7507,11 @@ int runGame(Options& options, Session& session)
 				camera.firstPerson = false;
 			}
 			for (const auto& sound : playerCamera.takeSounds()) {
-				gameAudio.effectSound(sound.name, {sound.position.x, sound.position.y, sound.position.z});
+				gameAudio.effectSound(sound);
 			}
 			followCamera.takeSounds(); // (a followed player's bundles sound in the world already: his third person's)
 			for (const auto& sound : objectEffects.takeSounds()) {
-				gameAudio.effectSound(sound.name, {sound.position.x, sound.position.y, sound.position.z});
+				gameAudio.effectSound(sound);
 			}
 			// The bundles' looping start sounds, at their sound intensity.
 			for (const auto& loop : objectEffects.bundleLoops()) {

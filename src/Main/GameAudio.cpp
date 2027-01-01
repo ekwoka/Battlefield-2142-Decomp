@@ -318,7 +318,14 @@ bool GameAudio::playerInfo(int player, game::GameWorld::PlayerInfo& out) const
 	return m_hud ? m_hud->playerInfo(player, out) : m_round.playerInfo(player, out);
 }
 
-void GameAudio::effectSound(const std::string& name, const sound::Vec3& position) { m_sounds.play(name, position); }
+void GameAudio::effectSound(const effects::EffectManager::StartedSound& started)
+{
+	if (started.anchor) {
+		m_sounds.playBundle(static_cast<uint64_t>(started.tag) << 32 | started.anchor, started.name, toSound(started.position));
+	} else {
+		m_sounds.play(started.name, toSound(started.position));
+	}
+}
 
 void GameAudio::effectLoop(uint64_t key, const std::string& name, const sound::Vec3& position, float intensity)
 {
@@ -363,7 +370,7 @@ void GameAudio::tick(const Camera& given)
 	// A bundle plays its Sound children as it starts (0x00619700 makes the
 	// "Start" sound); the round's own bundles too, not only the renderer's.
 	for (const auto& sound : m_round.takeEffectSounds()) {
-		m_sounds.play(sound.name, toSound(sound.position));
+		effectSound(sound);
 	}
 	weapons(camera);
 	engines();

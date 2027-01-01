@@ -8385,8 +8385,11 @@ prints each sound triggered.
 - Projectiles: DefaultProjSoundComp's Looping (`0x005ea930`) follows a
   projectile in flight.
 - The round's own sounds (footsteps, ragdoll impacts, `takeSounds`) and
-  the effect bundles' Start sounds (explosions, impacts, muzzle flashes)
-  are one-shots where they happen.
+  the effect bundles' Start sounds (explosions, impacts) are one-shots
+  where they happen. A bundle that is a part of an object, a gun's muzzle
+  flash, is there as long as the object and has one sound (`0x00619700`),
+  played at each start (`0x0061a1c0`): `GameSounds::playBundle` keeps it,
+  so a cannon's far layer (six seconds a shot) holds two voices at most.
 - `sound.noisy` (template `+0xc`, on unless 0; the object part's slot
   0x98 `0x005e7840`): read only by the firearm's fire (`0x005c4500`), which
   sends the ambient triggers' weapon-fired event 2 (`0x005149d0`) for a

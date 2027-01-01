@@ -1494,6 +1494,8 @@ bool EffectManager::spawnAttached(const std::string& name, uint32_t anchor, cons
 	for (size_t i = sounds; i < m_startedSounds.size(); ++i) {
 		const Vec3 mounted = position + rotation.transform(m_startedSounds[i].position);
 		m_startedSounds[i].position = place.position + place.rotation.transform(mounted);
+		m_startedSounds[i].anchor = anchor;
+		m_startedSounds[i].tag = tag;
 	}
 	return true;
 }

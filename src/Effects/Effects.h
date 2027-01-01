@@ -965,6 +965,9 @@ public:
 		// intensity at the start (modifier 5; 0 unless it sets one).
 		const world::ObjectTemplate* bundle = nullptr;
 		float intensity = 0;
+		// The object that bundle is a part of and its tag there
+		// (spawnAttached); 0 for one made for this start.
+		uint32_t anchor = 0, tag = 0;
 	};
 	std::vector<StartedSound> takeSounds() { return std::exchange(m_startedSounds, {}); }
 	// Those started since `mark` (soundsStarted() before a spawn), taken.

@@ -97,6 +97,19 @@ std::vector<effects::Sprite> sprites(const effects::EffectManager& manager)
 
 } // namespace
 
+// A start sound knows the object its bundle is a part of, which keeps that one
+// sound (0x00619700); a bundle made for the start, an impact's, has none.
+TEST(Effects_StartSoundKnowsItsObject)
+{
+	world::ObjectTemplateManager templates;
+	addFlame(templates, true);
+	effects::EffectManager manager(templates);
+	CHECK(manager.spawnAttached("e_flame", 7, {}, {}, effects::EffectManager::View::Any, 3));
+	CHECK(manager.spawn("e_flame", {}));
+	const auto sounds = manager.takeSounds();
+	CHECK(sounds.size() == 2 && sounds[0].anchor == 7 && sounds[0].tag == 3 && sounds[1].anchor == 0);
+}
+
 TEST(Effects_AttachedBundlesFollowTheirAnchor)
 {
 	world::ObjectTemplateManager templates;

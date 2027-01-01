@@ -65,7 +65,7 @@ public:
 		bool firstPerson = false; // the local player's own eyes (its weapon's 1P sounds)
 	};
 	// A sound some effect started this tick (S_<bundle>_Start).
-	void effectSound(const std::string& name, const sound::Vec3& position);
+	void effectSound(const effects::EffectManager::StartedSound& started);
 	// An effect bundle's looping start sound, kept on while it is asked for
 	// each tick, its envelopes read at the bundle's sound intensity
 	// (EffectManager::bundleLoops).

@@ -399,6 +399,27 @@ TEST(GameSounds_WeaponSoundsGoWithTheirWeapons)
 	CHECK(g.playing() == 0 && g.alive() == before);
 }
 
+// A gun's muzzle bundle has one start sound (0x00619700), played at each of
+// its starts (0x0061a1c0): the far layer of a cannon's shots, seconds long,
+// holds two voices and not one for every shot. Another gun's holds its own.
+TEST(GameSounds_MuzzleBundleHoldsTwoVoices)
+{
+	Guns g(2);
+	const int before = g.alive();
+	for (const uint64_t gun : {1, 2}) {
+		for (int i = 0; i < 6; ++i) {
+			g.sounds->playBundle(gun, "S_rifle_Fire3P", {3, 0, 0});
+			g.tick();
+		}
+	}
+	CHECK(g.playing() == 4 && g.alive() == before + 2);
+	g.wait(2500);
+	for (int i = 0; i < 1900; ++i) {
+		g.sounds->endTick();
+	}
+	CHECK(g.playing() == 0 && g.alive() == before);
+}
+
 // A weapon without a 1P sound plays its Fire3P at the listener's head for its
 // own shooter with enhanced audio, and at the gun once he is seen from
 // outside: one sound now serves both.
