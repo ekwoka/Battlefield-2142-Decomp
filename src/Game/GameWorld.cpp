@@ -10851,7 +10851,24 @@ void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& b
 	player.seatAnimation->update(look, seconds);
 	std::vector<bool> touched;
 	player.seatAnimation->apply(*player.skeleton, player.pose, touched);
-	// The hands on the seat's grips (the IK object 0x005ee910 found at
+	// The weapon in hand over the seat (0x005ef250): its system takes the
+	// seat's pose and turn (0x008b99a0), no movement; the seat's clip leaves
+	// the spine and the arms to it.
+	const bool inHand = seat.weaponInHand() && player.weaponObject != 0;
+	if (inHand) {
+		anim::AnimationInput held;
+		held.pose = look.pose;
+		held.turn = held.lookAroundY = look.lookAroundY;
+		if (player.weapon && passengerWeapon(seat)) { // elsewhere his firearm isn't stepped: its last pulses are old
+			weaponAnimationInput(player, held);
+			held.pulses = (held.pulses & ~1u) | player.weapon->animationPulses();
+		}
+		stepWeaponAnimation(player, held, seconds);
+		if (player.weaponAnimation) {
+			player.weaponAnimation->apply(*player.skeleton, player.pose, touched);
+		}
+	}
+	// With no weapon in hand, the hands on the seat's grips (the IK object 0x005ee910 found at
 	// entering, its targets set each frame by 0x005efc00), unless the
 	// soldier's IK is off (+0x2ea, 0x005ed890; read by the soldier's pose
 	// 0x005ef250 before it solves): the seat's setDucking (PCO slot 0x12c,
@@ -10862,10 +10879,13 @@ void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& b
 	std::vector<anim::IkTarget> targets;
 	const auto& at = soldier.position();
 	const physics::Vec3 place {at.x, at.y, at.z};
-	if (!ducking && seatIkTargets(player.vehicle, player.skeleton, seat, rotation, place, targets)) {
+	if (!inHand && !ducking && seatIkTargets(player.vehicle, player.skeleton, seat, rotation, place, targets)) {
 		player.worldPose = anim::worldMatricesWithIk(*player.skeleton, player.pose, targets);
 	} else {
 		player.worldPose = anim::worldMatrices(*player.skeleton, player.pose);
+	}
+	if (inHand) {
+		followSoldier(player, soldier);
 	}
 }
 
@@ -11145,6 +11165,53 @@ void GameWorld::setAnimationSystems(anim::AnimationSystems* systems, AnimationLo
 	m_loadAnimationSystem = std::move(load);
 }
 
+// What the weapon in hand sends its systems: the zoom, the reload's start and
+// the shots since the last step (taken here).
+void GameWorld::weaponAnimationInput(Player& player, anim::AnimationInput& input)
+{
+	if (player.zoomed) {
+		input.messages |= 4; // the shipped body graph's zoom message
+	}
+	// The reload message once, as the reload starts (0x005e0fd0's kind 3;
+	// see PlayerCamera::tick).
+	const bool reloading = player.weapon && player.weapon->reloading();
+	if (reloading && !player.reloadingWas && player.weapon->settings().reloadAmount == 0) {
+		input.pulses |= 2;
+		// ThrownAnimationComp's reload (0x005e1410): the system reset first.
+		if (player.weapon->settings().thrown && player.weaponAnimation) {
+			player.weaponAnimation->reset();
+		}
+	}
+	player.reloadingWas = reloading;
+	if (player.fired) {
+		if (!player.weapon || !player.weapon->settings().loopingFire) {
+			input.pulses |= 1; // fire
+		}
+		player.fired = false;
+	}
+	if (player.weapon) {
+		input.pulses |= player.weapon->animationPulses() & ~1u;
+		input.messages |= player.weapon->animationMessages();
+	}
+}
+
+// The held weapon's own system (animationSystem3P) a step on.
+void GameWorld::stepWeaponAnimation(Player& player, const anim::AnimationInput& input, float seconds)
+{
+	if (player.weaponAnimation) {
+		player.weaponAnimation->update(input, seconds);
+		// The weapon's effect events (0x2c + N) go down its tree (the base
+		// handler 0x0063ca60 passes each event to the children's slot
+		// 0x100); an EffectBundle (vtable 0x0097b658's 0x0061a4e0) starts
+		// when its startOnEffects has bit 9 + N (1 << (event - 0x23)).
+		for (const anim::AnimationState::FiredEvent& event : player.weaponAnimation->takeEvents()) {
+			if (event.type == anim::Bundle::EffectEvent && event.id >= 0 && event.id < 10) {
+				startEffectsOn(player, event.id);
+			}
+		}
+	}
+}
+
 // What the soldier's animation systems see (the soldier's state the
 // triggers read, 0x008b9...): pose, messages, the movement's direction in
 // the soldier's frame, speed and turn rate.
@@ -11217,48 +11284,12 @@ void GameWorld::stepAnimation(Player& player, float seconds)
 	input.turn = std::clamp(turn / seconds, -1499.0f, 1499.0f) * 0.01f;
 	player.lastYaw = player.body.yawDegrees;
 	input.pose = static_cast<int>(player.input.pose);
-	if (player.zoomed) {
-		input.messages |= 4; // the shipped body graph's zoom message
-	}
-	// The reload message once, as the reload starts (0x005e0fd0's kind 3;
-	// see PlayerCamera::tick).
-	const bool reloading = player.weapon && player.weapon->reloading();
-	if (reloading && !player.reloadingWas && player.weapon->settings().reloadAmount == 0) {
-		input.pulses |= 2;
-		// ThrownAnimationComp's reload (0x005e1410): the system reset first.
-		if (player.weapon->settings().thrown && player.weaponAnimation) {
-			player.weaponAnimation->reset();
-		}
-	}
-	player.reloadingWas = reloading;
-	if (player.fired) {
-		if (!player.weapon || !player.weapon->settings().loopingFire) {
-			input.pulses |= 1; // fire
-		}
-		player.fired = false;
-	}
-	if (player.weapon) {
-		input.pulses |= player.weapon->animationPulses() & ~1u;
-		input.messages |= player.weapon->animationMessages();
-	}
+	weaponAnimationInput(player, input);
 	player.bodyAnimation->update(input, seconds);
-	if (player.weaponAnimation) {
-		auto weaponInput = input;
-		if (player.weapon) {
-			weaponInput.pulses = (weaponInput.pulses & ~1u) | player.weapon->animationPulses();
-			weaponInput.messages |= player.weapon->animationMessages();
-		}
-		player.weaponAnimation->update(weaponInput, seconds);
-		// The weapon's effect events (0x2c + N) go down its tree (the base
-		// handler 0x0063ca60 passes each event to the children's slot
-		// 0x100); an EffectBundle (vtable 0x0097b658's 0x0061a4e0) starts
-		// when its startOnEffects has bit 9 + N (1 << (event - 0x23)).
-		for (const anim::AnimationState::FiredEvent& event : player.weaponAnimation->takeEvents()) {
-			if (event.type == anim::Bundle::EffectEvent && event.id >= 0 && event.id < 10) {
-				startEffectsOn(player, event.id);
-			}
-		}
+	if (player.weapon) { // its own shots in place of the body's
+		input.pulses = (input.pulses & ~1u) | player.weapon->animationPulses();
 	}
+	stepWeaponAnimation(player, input, seconds);
 	// The body's events go to the soldier's handler (0x00587b90): sound 0
 	// (event 0x36) plays the footstep set's sound through 0x007fd970 (its
 	// slot 3, else 0; see playAnimationSound). The shipped soldier and
@@ -11402,8 +11433,49 @@ void GameWorld::leaveRemoteSeat(RemoteSoldier& remote, world::Object& soldier)
 	}
 }
 
+// The weapon in a remote soldier's hands ("" none).
+void GameWorld::holdRemoteWeapon(RemoteSoldier& remote, const world::Object& soldier, const std::string& name)
+{
+	if (name == remote.weaponName) {
+		return;
+	}
+	// The weapon in hand changed (selectItem's object, 0x00582xxx): its
+	// object and its animationSystem3P.
+	remote.weaponName = name;
+	remote.rounds = -1; // its magazine starts full
+	remote.reloadLeft = 0;
+	remote.burstLeft = 0;
+	if (remote.weaponObject) {
+		m_objects.remove(remote.weaponObject);
+		remote.weaponObject = 0;
+	}
+	remote.weapon.reset();
+	if (world::ObjectTemplate* held = name.empty() ? nullptr : m_templates.find(name)) {
+		if (world::Object* made = m_objects.create(held, soldier.position(), soldier.rotation())) {
+			remote.weaponObject = made->id();
+		}
+		const auto path = held->settings().find("animationSystem3P");
+		if (const anim::AnimationSystemTemplate* weapon = path != held->settings().end() ? m_loadAnimationSystem(path->second) : nullptr) {
+			remote.weapon = std::make_unique<anim::AnimationState>(*m_animationSystems, *weapon);
+		}
+		loadRecoil(*held, remote.recoil, remote.recoilGraph, remote.recoilUp, remote.recoilLeftRight);
+		remote.deviation = SoldierDeviation::fromTemplate(*held);
+	} else {
+		remote.deviation = {};
+	}
+}
+
+void GameWorld::placeRemoteWeapon(const RemoteSoldier& remote, const world::Object& soldier)
+{
+	if (world::Object* held = remote.weaponObject ? m_objects.find(remote.weaponObject) : nullptr) {
+		held->setPosition(soldier.position());
+		held->setRotation(soldier.rotation());
+		held->setHidden(soldier.hidden());
+	}
+}
+
 void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatIndex, float bodyYaw, float seconds,
-	bool ducking)
+	bool ducking, const std::string& weapon)
 {
 	RemoteSoldier* started = startRemoteSoldier(object);
 	world::Object* soldier = m_objects.find(object);
@@ -11415,18 +11487,12 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	if (!carrier || !carrier->objectTemplate()) {
 		// The vehicle isn't here (out of our scope: 0x0057bb10 hides its
 		// tree, the seat's soldier with it): neither is he.
+		holdRemoteWeapon(remote, *soldier, {});
 		remote.hiddenBySeat = true;
 		soldier->setHidden(true);
 		remote.worldPose.clear();
 		return;
 	}
-	// The weapon is put away in a seat (0x005878b0).
-	if (remote.weaponObject) {
-		m_objects.remove(remote.weaponObject);
-		remote.weaponObject = 0;
-	}
-	remote.weapon.reset();
-	remote.weaponName.clear();
 	remote.onLadder = false;
 	const VehicleLayout& layout = vehicleLayout(*carrier->objectTemplate());
 	const SeatLayout* seat = seatIndex >= 0 && static_cast<size_t>(seatIndex) < layout.seats.size()
@@ -11476,6 +11542,12 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	const physics::Vec3 ypr = rotation.yawPitchRoll();
 	soldier->setRotation({ypr.x, ypr.y, ypr.z});
 	remote.lastYaw = ypr.x;
+	// His weapon: in hand or put away by the seat (poseSeated). Its rounds and
+	// presses start over when he is back on foot.
+	holdRemoteWeapon(remote, *soldier, seat && seat->seatShown && seat->weaponInHand() ? weapon : std::string());
+	remote.rounds = -1;
+	remote.reloadLeft = 0;
+	remote.burstLeft = 0;
 	const std::string path = seat ? seat->animationSystem : std::string();
 	// A seat that doesn't show its sitter (no seatInformation object: the
 	// enter disables him, updateFlags (1, 0)) or has no seatAnimationSystem:
@@ -11483,6 +11555,7 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	if (!seat || !seat->seatShown || !remoteSeatSystem(remote, path)) {
 		remote.hiddenBySeat = true;
 		soldier->setHidden(true);
+		placeRemoteWeapon(remote, *soldier);
 		remote.worldPose.clear();
 		return;
 	}
@@ -11501,6 +11574,15 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	remote.seat->takeEvents();
 	std::vector<bool> touched;
 	remote.seat->apply(*remote.skeleton, remote.pose, touched);
+	if (remote.weapon) { // in hand over the seat (poseSeated)
+		anim::AnimationInput held;
+		held.pose = look.pose;
+		held.turn = held.lookAroundY = look.lookAroundY;
+		remote.weapon->update(held, seconds);
+		remote.weapon->takeEvents();
+		remote.weapon->apply(*remote.skeleton, remote.pose, touched);
+	}
+	placeRemoteWeapon(remote, *soldier);
 	// The hands on the grips (0x005efc00 each frame, on the client as on the
 	// server: the IK object's world matrix, its parts turned as their ghosts
 	// turn them). The soldier object stands where the ghost put it. A
@@ -11509,7 +11591,7 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	// as on the server; 0x005ef250 skips the solve).
 	std::vector<anim::IkTarget> targets;
 	const physics::Vec3 place {soldier->position().x, soldier->position().y, soldier->position().z};
-	if (!ducking && seatIkTargets(vehicle, remote.skeleton, *seat, rotation, place, targets, true)) {
+	if (!remote.weaponObject && !ducking && seatIkTargets(vehicle, remote.skeleton, *seat, rotation, place, targets, true)) {
 		remote.worldPose = anim::worldMatricesWithIk(*remote.skeleton, remote.pose, targets);
 	} else {
 		remote.worldPose = anim::worldMatrices(*remote.skeleton, remote.pose);
@@ -11524,13 +11606,6 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 		return;
 	}
 	RemoteSoldier& remote = *started;
-	const auto system = [this](const world::ObjectTemplate* of) -> const anim::AnimationSystemTemplate* {
-		if (!of) {
-			return nullptr;
-		}
-		const auto it = of->settings().find("animationSystem3P");
-		return it != of->settings().end() ? m_loadAnimationSystem(it->second) : nullptr;
-	};
 	// On a ladder (0x20000): the container's climb at the networked height.
 	if (state.ladder > 0 && static_cast<size_t>(state.ladder) <= m_ladders.size()) {
 		Ladder& ladder = m_ladders[static_cast<size_t>(state.ladder - 1)];
@@ -11560,31 +11635,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 	}
 	leaveRemoteSeat(remote, *soldier);
 	remote.posture = state.pose;
-	if (state.weapon != remote.weaponName) {
-		// The weapon in hand changed (selectItem's object, 0x00582xxx): its
-		// object and its animationSystem3P.
-		remote.weaponName = state.weapon;
-		remote.rounds = -1; // its magazine starts full
-		remote.reloadLeft = 0;
-		remote.burstLeft = 0;
-		if (remote.weaponObject) {
-			m_objects.remove(remote.weaponObject);
-			remote.weaponObject = 0;
-		}
-		remote.weapon.reset();
-		if (world::ObjectTemplate* held = state.weapon.empty() ? nullptr : m_templates.find(state.weapon)) {
-			if (world::Object* made = m_objects.create(held, soldier->position(), soldier->rotation())) {
-				remote.weaponObject = made->id();
-			}
-			if (const anim::AnimationSystemTemplate* weapon = system(held)) {
-				remote.weapon = std::make_unique<anim::AnimationState>(*m_animationSystems, *weapon);
-			}
-			loadRecoil(*held, remote.recoil, remote.recoilGraph, remote.recoilUp, remote.recoilLeftRight);
-			remote.deviation = SoldierDeviation::fromTemplate(*held);
-		} else {
-			remote.deviation = {};
-		}
-	}
+	holdRemoteWeapon(remote, *soldier, state.weapon);
 	// Another's deviation, a tick (0x005c3ecf..0x005c3f43: the firearm's
 	// update when no input stepped it, an all-zero input, the firing flag,
 	// the stance and the zoom); our own is the moves' (main.cpp's).
@@ -11758,11 +11809,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 		remote.worldPose = anim::worldMatrices(*remote.skeleton, remote.pose,
 			soldierAimBend(remote.skeleton->nodes.size(), state.aimPitch, twist, static_cast<int>(state.pose)));
 	}
-	if (world::Object* held = remote.weaponObject ? m_objects.find(remote.weaponObject) : nullptr) {
-		held->setPosition(soldier->position());
-		held->setRotation(soldier->rotation());
-		held->setHidden(soldier->hidden());
-	}
+	placeRemoteWeapon(remote, *soldier);
 }
 
 bool GameWorld::remoteWeapon(uint32_t object, RemoteWeapon& out) const
@@ -12996,9 +13043,15 @@ void GameWorld::stepSoldierAfter(Player& player, float seconds)
 			const VehicleLayout& layout = vehicleLayout(*vehicle->objectTemplate());
 			if (static_cast<size_t>(player.seat) < layout.seats.size()) {
 				// The pose used during the tick was placed before the carrier moved.
-				// Publish it and the worn kit in the solved vehicle frame for drawing.
-				placeSeated(player, *soldier, *body, layout.seats[static_cast<size_t>(player.seat)]);
-				followKit(player, *soldier);
+				// Publish it, the weapon in hand and the worn kit in the solved
+				// vehicle frame for drawing.
+				const SeatLayout& seat = layout.seats[static_cast<size_t>(player.seat)];
+				placeSeated(player, *soldier, *body, seat);
+				if (seat.weaponInHand()) {
+					followSoldier(player, *soldier);
+				} else {
+					followKit(player, *soldier);
+				}
 			}
 		}
 	}
@@ -13442,8 +13495,10 @@ void GameWorld::followSoldier(const Player& player, const world::Object& soldier
 		held->setPosition(soldier.position());
 		held->setRotation(soldier.rotation());
 		// A thrown weapon put away until it shows again (FireArm::hidden);
-		// put away while swimming (0x005878b0: pose 3 or +0x30c).
-		held->setHidden(soldier.hidden() || (player.weapon && player.weapon->hidden()) || player.body.swimming());
+		// put away while swimming (0x005878b0: pose 3 or +0x30c, which
+		// entering a seat clears, 0x0058cf00).
+		held->setHidden(soldier.hidden() || (player.weapon && player.weapon->hidden())
+			|| (player.body.swimming() && !player.vehicle));
 		// The muzzle flash still burning follows the gun.
 		physics::Vec3 at;
 		physics::Mat3 rotation;

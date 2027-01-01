@@ -2978,6 +2978,11 @@ TEST(Ik_DriverHoldsTheWheel)
 	steering->settings()["ik.rotationRight"] = "-114.531/21.6388/120.12";
 	steering->settings()["ik.poleVectorRight"] = "0.148879/-0.231249/0.143271";
 	car->children().push_back({"car_steering", {0, 0.85f, 0.85f}, {0, 20, 0}});
+	// The seat's camera, as every shipped seat with grips has one: without it
+	// he would keep his weapon in hand (0x0058cf00).
+	game.templates.registerType(11, "Camera");
+	game.templates.create("Camera", "car_camera");
+	car->children().push_back({"car_camera", {0, 1.2f, 0.4f}, {}});
 	game.templates.create("EntryPoint", "car_entry")->settings()["entryRadius"] = "3";
 	game.start();
 	const uint32_t vehicle = game.objects.create(car, {3, 1.2f, 0}, {30, 0, 0})->id();
@@ -3311,7 +3316,7 @@ TEST(RagDoll_RemoteSoldierSeatedAndOnLadder)
 		game.world->animateRemoteSeated(id, vehicle, 0, 0, 1 / 30.0f);
 	}
 	CHECK(game.world->skeletonPose(id, *skeleton, seated) && seated.size() > 9);
-	CHECK(game.world->remoteSoldierWeapon(id) == 0); // put away
+	CHECK(game.world->remoteSoldierWeapon(id) == 0); // none given
 	CHECK(!ghost->hidden());
 	CHECK(std::abs(std::remainder(ghost->rotation().x - 30, 360.0f)) < 0.5f);
 	// At the seat (a seated soldier's ghost gets no update: he is the seat's
@@ -3342,7 +3347,10 @@ TEST(RagDoll_RemoteSoldierSeatedAndOnLadder)
 		game.world->animateRemoteSeated(id, chute, 0, 0, 1 / 30.0f);
 		CHECK(!ghost->hidden() && std::abs(ghost->position().y - (60 - 1.95f - 1)) < 0.05f);
 		game.objects.find(chute)->setPosition({25, 50, 20});
-		game.world->animateRemoteSeated(id, chute, 0, 0, 1 / 30.0f);
+		game.world->animateRemoteSeated(id, chute, 0, 0, 1 / 30.0f, false, foot.weapon);
+		// No camera there: his rifle in his hands, with him.
+		const world::Object* held = game.objects.find(game.world->remoteSoldierWeapon(id));
+		CHECK(held && !held->hidden() && held->position().x == ghost->position().x && held->position().y == ghost->position().y);
 		CHECK(std::abs(ghost->position().y - (50 - 1.95f - 1)) < 0.05f && std::abs(ghost->position().x - 25) < 0.2f);
 		game.objects.remove(chute);
 	}

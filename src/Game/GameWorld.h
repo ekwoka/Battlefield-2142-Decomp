@@ -349,14 +349,16 @@ public:
 	// or the soldier's: `bodyYaw` the body's turn from the seat, which
 	// 0x00587a30 turns the body by, Ry(+0x25c) x the seat, and the
 	// LookAroundTrigger takes / 360). Hidden in a seat without a
-	// seatAnimationSystem, its weapon put away. The place is the ghost's
+	// seatAnimationSystem; `weapon` (the template he holds, "" none) in his
+	// hands in a seat without a camera (SeatLayout::weaponInHand), else put
+	// away. The place is the ghost's
 	// (the server's, which carries the seat's mount); the turn is the
 	// vehicle object's with the seat's own (a mount's turret turn and the
 	// hands' IK aren't networked to the client: not applied).
 	// `ducking`: the seat's (its ghost's bit 8, or the root's 0x100000),
 	// which lets the hands' grips go (0x005c7cf0 -> the soldier's +0x2ea).
 	void animateRemoteSeated(uint32_t object, uint32_t vehicle, int seat, float bodyYaw, float seconds,
-		bool ducking = false);
+		bool ducking = false, const std::string& weapon = {});
 	// A joined client's vehicle ghost with a bundleAnimationSystem (the
 	// mechs): the exe's client runs every object's skeleton helper in its
 	// own update (the object base's 0x0063d5b0 -> 0x0063d2f0, then
@@ -1889,6 +1891,12 @@ public:
 		// of its own (a Titan's pod array, titan_pod_launcher_podCamera) aims and
 		// fires its launcher either way.
 		bool kitWeapon() const { return podLauncher && group == 0 && cameras.empty(); }
+		// A soldier entering puts his weapon away only for a seat with a
+		// camera of its own (0x0058cf00 counts the seat's cameras); without
+		// one he keeps it in hand, drawn, its animationSystem3P over the
+		// seat's (0x005ef250), and the seat's networkable sends his own state
+		// ("soldier sitting in vehicle (handweapon active)", 0x00605650).
+		bool weaponInHand() const { return cameras.empty(); }
 		// specialToggleWeaponInput (PCO template +0x46c, 0x40 none; 0x005c7f80):
 		// a press of that input moves the PIFire group on as PIToggleWeapon
 		// does, and while it is held that input fires nothing (0x005c69a0 in
@@ -4532,6 +4540,8 @@ private:
 	anim::AnimationSystems* m_animationSystems = nullptr;
 	AnimationLoader m_loadAnimationSystem;
 	void stepAnimation(Player& player, float seconds);
+	void weaponAnimationInput(Player& player, anim::AnimationInput& input);
+	void stepWeaponAnimation(Player& player, const anim::AnimationInput& input, float seconds);
 	// `thrown`: a body thrown out of its seat, pushed along its forward by
 	// rd_dieInVehicleForce (0x005f0f50 with +0x2eb) instead of a blast's push.
 	bool startRagDoll(Player& victim, bool thrown = false);
@@ -5238,6 +5248,8 @@ private:
 	RemoteSoldier* startRemoteSoldier(uint32_t object);
 	bool remoteSeatSystem(RemoteSoldier& remote, const std::string& path);
 	void leaveRemoteSeat(RemoteSoldier& remote, world::Object& soldier);
+	void holdRemoteWeapon(RemoteSoldier& remote, const world::Object& soldier, const std::string& name);
+	void placeRemoteWeapon(const RemoteSoldier& remote, const world::Object& soldier);
 	// A remote soldier's round: the projectiles (fire.batchSize) its firearm
 	// makes on a client (ones without a networkable), from the muzzle along
 	// the aim. `deviation` strays the main one, subProjectileDev the rest, as

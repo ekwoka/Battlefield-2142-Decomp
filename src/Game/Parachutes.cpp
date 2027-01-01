@@ -377,9 +377,6 @@ bool GameWorld::openParachute(Player& player)
 	player.kitGeometry = -1;
 	player.seatBodyYaw = player.seatTwist = 0;
 	player.lastLookPitch = player.input.aimPitch;
-	if (world::Object* held = player.weaponObject ? m_objects.find(player.weaponObject) : nullptr) {
-		held->setHidden(true);
-	}
 	raise("EnterVehicle", {ScriptValue::player(player.id), ScriptValue::object(made->id())});
 	return true;
 }

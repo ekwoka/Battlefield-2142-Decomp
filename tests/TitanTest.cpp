@@ -1748,6 +1748,90 @@ TEST(Titan_GunSeatsAreMannedAndFire)
 	CHECK(info.vehicle == 0);
 }
 
+// A Titan's gunner has no weapon in his hands: every seat of the Titan's has a
+// camera of its own, so entering it puts the weapon away (0x0058cf00 counts
+// the seat's cameras before 0x005cdd60 seats him). Both Titans, each of the six
+// guns, for the gunner himself and as a joined client shows him; he has it
+// again on the deck. (The two pod arrays have their own entries.)
+TEST(Titan_GunnerHasNoWeaponInHand)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		TitanLevel level(gameDir, "Minsk", 48, true, mod);
+		CHECK(level.loaded);
+		if (!level.loaded) return;
+		anim::AnimationSystems systems {[&](const std::string& path, std::vector<uint8_t>& data) { return level.files.readFile(path, data); }};
+		anim::registerAnimationConsoleMethods(level.console, systems);
+		std::string out;
+		level.console.run("Objects/Soldiers/Common/Animations/ValueHolders.inc", {}, out);
+		level.world->setAnimationSystems(&systems, [&](const std::string& path) {
+			return systems.get(path, [&] { level.console.run(path, {}, out); });
+		});
+		for (int team = 1; team <= 2; ++team) {
+			const uint32_t titan = level.world->titanOf(team);
+			const auto seats = level.world->vehicleSeats(titan);
+			CHECK(seats.size() == 8);
+			const int gunner = level.world->addPlayer("Gunner", team, false);
+			CHECK(level.world->spawnSoldier(gunner));
+			game::GameWorld::PlayerInfo me;
+			CHECK(level.world->playerInfo(gunner, me));
+			CHECK(level.world->setSoldierPosition(me.soldier, level.titan(team)->position + physics::Vec3 {0, 11, -30}));
+			physics::Vec3 entry;
+			float radius = 0;
+			int seat = -1;
+			CHECK(level.world->titanGunEntry(gunner, entry, radius, seat));
+			CHECK(level.world->setSoldierPosition(me.soldier, entry - physics::Vec3 {0, 1, 0}));
+			level.run(0.1f);
+			CHECK(level.world->playerInfo(gunner, me) && level.objects.find(me.weapon));
+			CHECK(!level.objects.find(me.weapon)->hidden()); // on the deck
+			const world::Object* soldier = level.objects.find(me.soldier);
+			const std::string rifle = level.objects.find(me.weapon)->objectTemplate()->name();
+			const uint32_t other = level.objects.create(soldier->objectTemplate(), soldier->position())->id();
+			game::GameWorld::RemoteSoldierState foot;
+			foot.weapon = rifle;
+			level.world->animateRemoteSoldier(other, foot, 1 / 30.0f);
+			CHECK(level.world->remoteSoldierWeapon(other) != 0);
+			game::SoldierInput key;
+			key.use = true;
+			level.world->setInput(gunner, key);
+			level.run(0.1f);
+			int guns = 0, drawn = 0;
+			for (int i = 0; i < static_cast<int>(seats.size()); ++i) {
+				CHECK(!seats[static_cast<size_t>(i)].cameras.empty());
+				if (seats[static_cast<size_t>(i)].name.rfind("titan_pod_array", 0) == 0) continue;
+				++guns;
+				key = {};
+				key.switchSeat = i + 1;
+				level.world->setInput(gunner, key);
+				level.run(0.1f);
+				level.world->setInput(gunner, {});
+				level.run(0.1f);
+				CHECK(level.world->playerInfo(gunner, me) && me.vehicle == titan && me.seat == i);
+				drawn += !level.objects.find(me.soldier)->hidden();
+				CHECK(level.objects.find(me.weapon)->hidden());
+				level.world->animateRemoteSeated(other, titan, i, 0, 1 / 30.0f, false, rifle);
+				CHECK(level.world->remoteSoldierWeapon(other) == 0);
+			}
+			std::fprintf(stderr, "  %s team %d: %d guns, the gunner is drawn in %d\n", mod, team, guns, drawn);
+			CHECK(guns == 6 && drawn == 6);
+			key = {};
+			key.use = true;
+			level.world->setInput(gunner, key);
+			level.run(0.1f);
+			level.world->setInput(gunner, {});
+			level.run(0.5f);
+			CHECK(level.world->playerInfo(gunner, me) && me.vehicle == 0);
+			CHECK(!level.objects.find(me.weapon)->hidden());
+			level.world->animateRemoteSoldier(other, foot, 1 / 30.0f);
+			CHECK(level.world->remoteSoldierWeapon(other) != 0);
+		}
+	}
+}
+
 // The team forcefields (collisionGroups 0x100 the PAC Titan's own, 0x200
 // the EU Titan's): an object passes its own team's and meets the other's,
 // but the spawn room's field mesh carries no soldier LOD, so soldiers of

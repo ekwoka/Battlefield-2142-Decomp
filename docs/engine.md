@@ -1429,8 +1429,15 @@ rotation in the vehicle's frame, with its skeleton a metre below that
 point. The engine keeps a soldier's object at its physics origin, a metre
 above the skeleton's root (at death `0x005f0a00` poses the skeleton at
 0/−1/0 from the object). A seat without a seat animation system (closed
-cockpits) keeps its soldier hidden, and a seated soldier's handheld weapon
-is put away. Rewritten in `GameWorld::poseSeated`.
+cockpits) keeps its soldier hidden. Entering puts the handheld weapon away
+only for a seat with a camera of its own (`0x0058cf00` counts the seat's
+cameras and sets `+0x3ea` by it, which `0x005878b0` reads; a change of seats
+is an exit and an entry, `0x004bda00`). Without one (the air transports'
+passengers, the FAVs' open positions, the parachute) it stays in hand, with no
+search for the seat's grips, and its animationSystem3P goes over the seat's
+(`0x005ef250`; `0x008b99a0` hands it the seat's pose and turn): those seats'
+clips pose the legs alone. Rewritten in `GameWorld::poseSeated`
+(`SeatLayout::weaponInHand`).
 
 Rewritten in `GameWorld` (`vehicleLayout`, `seatPlayer`, `stepGunner`). Child
 placements turn their offsets by their parents' rotations, as the wheels'
@@ -2432,7 +2439,10 @@ ghost's part is the seat (a Titan's is one less), its occupant state's yaw the b
 the soldier's own): Ry(+0x25c) × the seat's turn on the vehicle object's,
 at the ghost's place (the server's, which carries the seat's mount), the
 LookAroundTrigger at +0x25c / 360, hidden in a seat without
-seatAnimationSystem, the weapon put away. Not on the client: a mount's
+seatAnimationSystem, the weapon in hand or put away as on the server
+(`SeatLayout::weaponInHand`: the seat networkable `0x00605650` writes the
+occupant's soldier state under the same condition, "handweapon active"). Not
+on the client: a mount's
 turret turn in the rotation and the hands' IK on the grips: neither is in
 the soldier's state, and the exe's client needs neither there: the
 turrets are the vehicle ghost's RotationalBundle networkables (read
@@ -7543,7 +7553,11 @@ seconds over all its maps.
   is × the percentage / 100: sv.soldierFriendlyFire /
   soldierSplashFriendlyFire for soldiers, vehicleFriendlyFire /
   vehicleSplashFriendlyFire for anything else (setters 0..100, under 1 as
-  0). `GameWorld::setFriendlyFire`. A round started without `--host` (the
+  0). A blast takes both, one after the other: the splash one as
+  `0x005a8900` queues it (`0x005a8a48`), a direct hit's as `0x004c0e40`
+  deals it (`0x004c1217`; the only two callers), so 25 and 25 leave 6.25 %.
+  What is under 0.1 between the two is dropped (`0x004c0e79`).
+  `GameWorld::setFriendlyFire`. A round started without `--host` (the
   menu, `+level`) takes them and friendlyFireWithMines in the original's
   order (`host::loadLocalFriendlyFire`): the settings file (`0x00409950`;
   the menu's page object starts from the mod's, `0x00499430`), the open
@@ -10838,9 +10852,10 @@ Vehicles take damage through their armour settings:
   gravity's 14.73). A blast's hits are dealt together and the blasts of what
   they wreck after them (`0x005a8d00`: in the next flush; here in the same
   tick). `GameWorld::destroyVehicle`, `GameWorld::damage`. Not done: a
-  commander's asset and a prop keep the shooter's own friendly fire, a
   soldier's own last shooter isn't kept, and the weapon named is the round's
-  (1.51 takes the one the victim's armour remembers, `0x004c1096`).
+  (1.51 takes the one the victim's armour remembers, `0x004c1096`). A
+  commander's asset and a prop send theirs the same way: the asset by its
+  team, the prop, no control object, by none.
 - **Water:** the signed `armor.waterLevel` and `armor.deepWaterLevel` are
   added to the vehicle's position (`0x006527a3`): it is in water when
   `position.y + waterLevel` is under the water's height. The shipped -0.3

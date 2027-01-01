@@ -274,6 +274,25 @@ struct Garage {
 
 const char* gameDir() { return std::getenv("BF2142_GAME_DIR"); }
 
+// `soldier` has `weapon` in hand: drawn, where he is, his hands together on
+// it (over a metre apart in the skeleton's setup pose).
+bool holdsWeapon(const Garage& g, uint32_t soldier, uint32_t weapon)
+{
+	const world::Object* body = g.objects.find(soldier);
+	const world::Object* held = weapon ? g.objects.find(weapon) : nullptr;
+	const anim::Skeleton* skeleton = g.systems->skeleton("Objects/Soldiers/Common/Animations/3p_setup.ske");
+	std::vector<anim::Matrix> pose;
+	if (!body || !held || !skeleton || !g.world->skeletonPose(soldier, *skeleton, pose)) {
+		return false;
+	}
+	const anim::Matrix& l = pose[static_cast<size_t>(skeleton->find("L_wrist"))];
+	const anim::Matrix& r = pose[static_cast<size_t>(skeleton->find("R_wrist"))];
+	const world::Vec3 at = body->position(), its = held->position(), turned = body->rotation(), itsTurn = held->rotation();
+	return !body->hidden() && !held->hidden() && at.x == its.x && at.y == its.y && at.z == its.z && turned.x == itsTurn.x
+		&& turned.y == itsTurn.y && turned.z == itsTurn.z
+		&& std::sqrt(physics::lengthSquared({l[12] - r[12], l[13] - r[13], l[14] - r[14]})) < 0.6f;
+}
+
 } // namespace
 
 // The tracked tank (eu_tank: Engine c_ETTank, EngineGrip wheels; the old
@@ -4784,6 +4803,7 @@ TEST(Vehicles_SoldierParachuteOpensFallsAndLands)
 		return std::find(names.begin(), names.end(), bundle) != names.end();
 	};
 	CHECK(playing("still")); // 3p_parachute_animSys's message 1
+	CHECK(holdsWeapon(g, me.soldier, me.weapon)); // a PlayerControlObject without a camera
 	// The use key doesn't let him out (dontAllowExit).
 	game::SoldierInput use;
 	use.use = true;
@@ -10989,6 +11009,104 @@ TEST(Vehicles_BipodDuckPlaysTheDuckPose)
 	const float remoteSitting = remoteHead(false), remoteDucked = remoteHead(true);
 	CHECK(remoteDucked < remoteSitting - 0.1f);
 	CHECK(std::fabs(remoteHead(false) - remoteSitting) < 0.02f);
+}
+
+// Entering a seat puts the soldier's weapon away only when the seat has a
+// camera of its own (0x0058cf00; the pilots, drivers and gunners). In the
+// others, whose clips pose the legs alone, he keeps it in hand, its
+// animationSystem3P over the seat's (0x005ef250): also after each change of
+// seat (an exit and an entry, 0x004bda00), under way, and as a joined client
+// shows him.
+TEST(Vehicles_PassengerHoldsHisWeapon)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* name : {"as_at", "eu_at", "as_fav", "eu_fav"}) {
+			Garage g(gameDir(), mod);
+			CHECK(g.loaded);
+			if (!g.loaded) return;
+			const uint32_t ride = g.start(name, {0, 2, 6});
+			g.animate();
+			CHECK(g.enter(ride));
+			const auto seats = g.world->vehicleSeats(ride);
+			const int last = std::min(static_cast<int>(seats.size()), 7) - 1;
+			game::GameWorld::PlayerInfo me;
+			CHECK(g.world->playerInfo(g.world->localPlayer(), me) && g.objects.find(me.weapon));
+			const std::string rifle = g.objects.find(me.weapon)->objectTemplate()->name();
+			const uint32_t other = g.objects.create(g.templates.find("us_light_soldier"), {3, 1.2f, 8})->id();
+			int inHand = 0, putAway = 0;
+			const auto sit = [&](int seat) {
+				game::SoldierInput key;
+				key.switchSeat = seat + 1;
+				for (int i = 0; i < 10; ++i) {
+					CHECK(g.world->setBodyVelocity(ride, {4, 0, 2})); // under way: the weapon goes along
+					g.world->setPlayerInput(i == 0 ? key : game::SoldierInput {});
+					g.world->tick(1 / 30.0f);
+					g.world->animateRemoteSeated(other, ride, seat, 0, 1 / 30.0f, false, rifle);
+				}
+				CHECK(g.world->playerInfo(g.world->localPlayer(), me) && me.vehicle == ride && me.seat == seat);
+				const bool away = !seats[static_cast<size_t>(seat)].cameras.empty();
+				++(away ? putAway : inHand);
+				const uint32_t others = g.world->remoteSoldierWeapon(other);
+				if (away) {
+					CHECK(g.objects.find(me.weapon)->hidden());
+					CHECK(others == 0);
+				} else {
+					CHECK(holdsWeapon(g, me.soldier, me.weapon));
+					CHECK(holdsWeapon(g, other, others));
+				}
+			};
+			for (int seat = last; seat >= 0; --seat) sit(seat);
+			for (int seat = 1; seat <= last; ++seat) sit(seat);
+			std::fprintf(stderr, "  %s %s: weapon in hand %d times, put away %d\n", mod, name, inHand, putAway);
+			CHECK(inHand > 0 && putAway > 0);
+			// Out on foot he has it; a joined client's with his vehicle out of scope has not.
+			game::SoldierInput use;
+			use.use = true;
+			g.drive(use, 1 / 30.0f);
+			g.drive({}, 0.5f);
+			CHECK(g.world->playerInfo(g.world->localPlayer(), me) && me.vehicle == 0);
+			CHECK(holdsWeapon(g, me.soldier, me.weapon));
+			g.world->animateRemoteSeated(other, 0, -1, 0, 1 / 30.0f, false, rifle);
+			CHECK(g.objects.find(other)->hidden() && g.world->remoteSoldierWeapon(other) == 0);
+			game::GameWorld::RemoteSoldierState foot;
+			foot.weapon = rifle;
+			for (int i = 0; i < 10; ++i) g.world->animateRemoteSoldier(other, foot, 1 / 30.0f);
+			CHECK(holdsWeapon(g, other, g.world->remoteSoldierWeapon(other)));
+		}
+	}
+}
+
+// Swimming puts the weapon away, and entering a seat ends it (0x0058cf00
+// clears +0x30c): a swimmer who takes a passenger's seat has it in hand.
+TEST(Vehicles_SwimmerBoardsWithHisWeapon)
+{
+	if (!gameDir()) {
+		return;
+	}
+	Garage g(gameDir());
+	if (!g.loaded) {
+		return;
+	}
+	const uint32_t car = g.start("eu_fav", {0, 1, 6}, 3, -1.3f, 0); // in 1.3 m of water
+	g.animate();
+	CHECK(g.world->spawnPlayer(2));
+	game::GameWorld::PlayerInfo me;
+	CHECK(g.world->playerInfo(g.world->localPlayer(), me));
+	g.world->setSoldierPosition(me.soldier, {-15, -1.3f, 6});
+	g.drive({}, 1);
+	CHECK(g.world->soldierBody(me.id)->swimming() && g.objects.find(me.weapon)->hidden());
+	CHECK(g.enter(car, false));
+	game::SoldierInput key;
+	key.switchSeat = 3; // the open position
+	g.drive(key, 1 / 30.0f);
+	g.drive({}, 0.5f);
+	CHECK(g.world->playerInfo(me.id, me) && me.vehicle == car && me.seat == 2);
+	CHECK(g.world->soldierBody(me.id)->swimming()); // the body's own flag waits for its next step on foot
+	CHECK(holdsWeapon(g, me.soldier, me.weapon));
 }
 
 // The motion mine (Unl_Mine_Motion_Projectile: physicsType Mesh, drag 10,

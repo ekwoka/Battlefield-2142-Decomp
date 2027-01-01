@@ -8319,6 +8319,7 @@ int runGame(Options& options, Session& session)
 					}
 					me.alive = player->alive;
 					me.soldier = seated->id();
+					me.weapon = round.remoteSoldierWeapon(seated->id()); // in hand in a seat without a camera
 					me.soldierTemplate = seated->objectTemplate();
 					me.vehicle = vehicle->id();
 					me.seat = ghost->part - round.firstSeatPart(me.vehicle);
@@ -9119,6 +9120,29 @@ int runGame(Options& options, Session& session)
 			// (GameWorld::animateRemoteSoldier: posed and holding the weapon
 			// in hand, the kit's firearm of the selected item, mask 0x2000;
 			// ours from its prediction).
+			// The weapon a player holds: his kit's firearm of the item index
+			// (-1 unknown: 3, the primary), else its first.
+			const auto heldWeapon = [&](const net::RemotePlayer& p, int item) -> std::string {
+				const auto kit = ghostObjects.find(p.kitGhost);
+				const world::Object* worn = p.kitGhost && kit != ghostObjects.end() ? objects.find(kit->second) : nullptr;
+				if (!worn || !worn->objectTemplate()) {
+					return {};
+				}
+				const int wanted = item >= 0 ? item : 3;
+				std::string first, held;
+				for (const world::ChildTemplate& child : worn->objectTemplate()->children()) {
+					const world::ObjectTemplate* t = templates.find(child.name);
+					if (!t || t->typeName() != "GenericFireArm") {
+						continue;
+					}
+					const auto index = t->settings().find("itemIndex");
+					if (index != t->settings().end() && std::atoi(index->second.c_str()) == wanted) {
+						held = t->name();
+					}
+					first = first.empty() ? t->name() : first;
+				}
+				return held.empty() ? first : held;
+			};
 			std::set<uint32_t> animated;
 			std::vector<client::RemoteSeatGuns::Seat> gunners;
 			for (const net::RemotePlayer& p : client.world().playerList()) {
@@ -9142,8 +9166,9 @@ int runGame(Options& options, Session& session)
 							bodyYaw = seatGhost->occupantState.yaw;
 						}
 						client::RemoteSeatGuns::Seat gunner = client::RemoteSeatGuns::seatOf(p, *seatGhost, vehicle->second, round);
+						const bool seatSaysItem = seatGhost->hasOccupantState && (seatGhost->occupantState.mask & 0x2000);
 						round.animateRemoteSeated(found->second, vehicle->second, gunner.seat, bodyYaw, 1.0f / 30.0f,
-							seatGhost->seatDucking);
+							seatGhost->seatDucking, heldWeapon(p, seatSaysItem ? seatGhost->occupantState.weapon : body->weapon));
 						animated.insert(found->second);
 						seatedSoldierTick[ghost] = body->positionTick;
 						if (options.verbose) {
@@ -9264,24 +9289,7 @@ int runGame(Options& options, Session& session)
 				if (g_follow.active && p.id == g_follow.player) {
 					state.muzzleEffects = false; // a followed player in his first person: the follow camera's own
 				}
-				const auto kit = ghostObjects.find(p.kitGhost);
-				const world::Object* worn = p.kitGhost && kit != ghostObjects.end() ? objects.find(kit->second) : nullptr;
-				if (worn && worn->objectTemplate()) {
-					const int wanted = body->weapon >= 0 ? body->weapon : 3;
-					std::string first;
-					for (const world::ChildTemplate& child : worn->objectTemplate()->children()) {
-						const world::ObjectTemplate* t = templates.find(child.name);
-						if (!t || t->typeName() != "GenericFireArm") {
-							continue;
-						}
-						const auto index = t->settings().find("itemIndex");
-						if (index != t->settings().end() && std::atoi(index->second.c_str()) == wanted) {
-							state.weapon = t->name();
-						}
-						first = first.empty() ? t->name() : first;
-					}
-					state.weapon = state.weapon.empty() ? first : state.weapon;
-				}
+				state.weapon = heldWeapon(p, body->weapon);
 				round.animateRemoteSoldier(found->second, state, 1.0f / 30.0f);
 				animated.insert(found->second);
 				if (p.local) {
