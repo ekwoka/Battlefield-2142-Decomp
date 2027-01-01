@@ -33,7 +33,7 @@ constexpr const char* kRagDollScript = "Objects/Soldiers/Common/Animations/ragDo
 // The radius trigger's interval (weapon-detonationTriggerFreq, 0x008e7260:
 // 0.25 s; read by 0x005e9f60).
 constexpr float kDetonationTriggerFrequency = 0.25f;
-// A soldier's box for the trigger's pyramid (0x005e8aa0: the collision
+// A soldier's box for the trigger's and the blast's pyramids (0x005e8aa0, 0x005a6370: the collision
 // mesh's slot 0x54(1), its width +0x24 0x00561d30 and height +0x28
 // 0x005a6350). Every soldier template names the built-in
 // Soldier_CollisionMesh, which 0x006e4880 builds without a file: LOD 1 a
@@ -1264,7 +1264,7 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 	int attacker, bool splash, const physics::Vec3* source)
 {
 	float mod = m_materials ? m_materials->damageMod(projectileMaterial, surfaceMaterial) : 1.0f;
-	const float cell = mod;
+	float sent = mod; // what 0x004c0e40 is handed: a blast's has its splash percentage off already
 	// A wreck's own blast: sent without a giver, it takes the last shooter of
 	// what it hits (0x004c106f). The wreck's team, put in as it is dealt
 	// (0x004c0fc1), then drops a giver of another (0x005b76e4); friendly fire
@@ -1311,17 +1311,24 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 			|| is("LadderContainer") || is("FreeCamera");
 		if (team == fromTeam && hasControl) {
 			const bool soldier = victim || is("Soldier") || is("LadderContainer");
-			const float percent = soldier ? (splash ? m_friendlyFire.soldierSplash : m_friendlyFire.soldier)
-										  : (splash ? m_friendlyFire.vehicleSplash : m_friendlyFire.vehicle);
 			// The setters keep 0..100, under 1 as 0.
-			mod *= (percent < 1 ? 0.0f : std::min(percent, 100.0f)) * 0.01f;
+			const auto share = [](float percent) { return (percent < 1 ? 0.0f : std::min(percent, 100.0f)) * 0.01f; };
+			// A blast takes both: the splash one as it is queued (0x005a8a48),
+			// a direct hit's as it is dealt (0x004c1217).
+			if (splash) {
+				sent *= share(soldier ? m_friendlyFire.soldierSplash : m_friendlyFire.vehicleSplash);
+			}
+			mod = sent * share(soldier ? m_friendlyFire.soldier : m_friendlyFire.vehicle);
 		}
 	}
-	// Tested for 0x004c0e40's least before the friendly fire, but a blast has
-	// had it taken off before it gets there (0x005a8a48). A wreck's blast
-	// with no one left to it leaves the last shooter (0x005b770a).
-	if (amount * (splash ? mod : cell) >= 0.1f && (attacker >= 0 || !ofWreck)) {
-		keepShooter(object, attacker);
+	// 0x004c0e40's least, between the two: under it a blast does nothing. A
+	// wreck's blast with no one left to it leaves the last shooter (0x005b770a).
+	if (amount * sent >= 0.1f) {
+		if (attacker >= 0 || !ofWreck) {
+			keepShooter(object, attacker);
+		}
+	} else if (splash) {
+		mod = 0;
 	}
 	// The victim's unlocks (ability.setMaterialDamageMod, slot 0x94 of the
 	// Ability: the damage a projectile of that material does to it).
@@ -1493,7 +1500,9 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 					blast.endEffect = effect->second;
 				}
 				if (blast.explosionRadius > 0) {
-					explode({target->position().x, target->position().y, target->position().z}, blast, attacker, 0, object);
+					// Any armour's blast goes by its own team (destroyVehicle): the assets are control objects.
+					explode({target->position().x, target->position().y, target->position().z}, blast, attacker, 0, object, 0,
+						nullptr, std::max(0, target->team()));
 				}
 			}
 		}
@@ -3077,8 +3086,9 @@ physics::Vec3 transformPoint(const anim::Matrix& m, const physics::Vec3& v)
 //   or one from a point min(0.02 radius, 0.5) m beside the blast (below,
 //   left, right, above; itself in sight of the blast). The sum is the
 //   soldier's share. A directional charge reaches only soldiers in its
-//   cone (0x005a6370).
-// - Other armoured objects take a share of 1, measured to their centre.
+//   cone (0x005a6370: blastConeReaches).
+// - Other armoured objects take a share of 1, measured to their centre,
+//   all round a directional charge too (only the soldiers' loop asks).
 // Damage (0x005a8900) = explosionDamage x falloff x share, x the cell of
 // the explosion's material against the target's material in damage();
 // 0.1 or less is dropped. The distance is the shorter of the two to the
@@ -3480,7 +3490,7 @@ bool GameWorld::detonateHit(Projectile& p, const physics::Vec3& point, const phy
 	if (p.visual) {
 		explodeEffects(at, *p.settings, &up, hitObject);
 	} else {
-		explode(at, *p.settings, p.player, p.yaw, 0, hitObject, &up);
+		explode(at, *p.settings, p.player, &p, 0, hitObject, &up);
 	}
 	// DefaultDetonationComp 0x005e9300 always runs the normal blast path (which
 	// starts detonation.endEffectTemplate), then, when +0x5e is set, calls
@@ -3506,7 +3516,24 @@ bool GameWorld::detonateHit(Projectile& p, const physics::Vec3& point, const phy
 	return true;
 }
 
-void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& settings, int attacker, float facing,
+// A round's frame (its matrix, slot 0x7c): stuck, up along the face's normal
+// with its x axis kept (stuckFrame, 0x005e83d0); lying, its facing; in
+// flight, its heading.
+static physics::Mat3 roundFrame(const Projectile& p)
+{
+	const physics::Mat3 facing = physics::Mat3::fromYawPitchRoll({p.yaw, 0, 0});
+	if (p.stuck) {
+		return stuckFrame(facing, p.stuckNormal);
+	}
+	if (!p.resting && physics::lengthSquared(p.velocity) > 1e-6f) {
+		const physics::Vec3& v = p.velocity;
+		return physics::Mat3::fromYawPitchRoll({std::atan2(v.x, v.z) * 57.29578f,
+			-std::atan2(v.y, std::sqrt(v.x * v.x + v.z * v.z)) * 57.29578f, 0});
+	}
+	return facing;
+}
+
+void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& settings, int attacker, const Projectile* charge,
 	uint32_t exclude, uint32_t hitObject, const physics::Vec3* up, int wreckTeam)
 {
 	struct BlastSelf {
@@ -3520,14 +3547,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 			keptTeam = wasTeam;
 		}
 	} self {m_blastSelf, std::exchange(m_blastSelf, exclude), m_wreckTeam, std::exchange(m_wreckTeam, wreckTeam)};
-	// A directional charge (claymore-like mines) reaches only its cone.
-	const auto inCone = [&](const physics::Vec3& target) {
-		if (settings.coneAngle <= 0) {
-			return true;
-		}
-		const float heading = std::atan2(target.x - at.x, target.z - at.z) * 57.29578f;
-		return std::fabs(std::remainder(heading - facing, 360.0f)) <= settings.coneAngle;
-	};
+	const physics::Mat3 frame = charge ? roundFrame(*charge) : physics::Mat3 {}; // a directional charge's
 	if (!settings.endEffect.empty()) {
 		m_effects.spawn(settings.endEffect, at, up ? standingOn(*up) : physics::Mat3 {});
 		bundleCameraShake(settings.endEffect, at);
@@ -3610,7 +3630,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		// Retail 0x005a94b1 adds a processed vehicle's occupants to the
 		// soldier pass, even if the vehicle centre takes no blast damage.
 		if (body.vehicle) blastVehicles.push_back(body.object);
-		if (distance >= radius || !inCone(position)) continue;
+		if (distance >= radius) continue;
 		if (hitPoints(body.object) >= 0) {
 			hits.push_back({body.object, falloff(distance) * settings.explosionDamage * share});
 		}
@@ -3660,7 +3680,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 			continue; // counted with the bodies
 		}
 		const float distance = distanceTo(drone.position);
-		if (distance < radius && inCone(drone.position)) {
+		if (distance < radius) {
 			hits.push_back({drone.object, falloff(distance) * settings.explosionDamage});
 		}
 	}
@@ -3673,7 +3693,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		}
 		const physics::Vec3 p {object->position().x, object->position().y, object->position().z};
 		const float distance = distanceTo(p);
-		if (distance < radius && hitPoints(asset.object) > 0 && inCone(p)) {
+		if (distance < radius && hitPoints(asset.object) > 0) {
 			const float share = staticShare(asset.object, p);
 			if (share > 0) hits.push_back({asset.object, falloff(distance) * settings.explosionDamage * share});
 		}
@@ -3688,7 +3708,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		}
 		const physics::Vec3 p {object->position().x, object->position().y, object->position().z};
 		const float distance = distanceTo(p);
-		if (distance < radius && hitPoints(prop) > 0 && inCone(p)) {
+		if (distance < radius && hitPoints(prop) > 0) {
 			const float share = staticShare(prop, p);
 			if (share > 0) hits.push_back({prop, falloff(distance) * settings.explosionDamage * share});
 		}
@@ -3702,7 +3722,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 			continue;
 		}
 		const float distance = distanceTo(round.position);
-		if (distance >= radius || !inCone(round.position)) {
+		if (distance >= radius) {
 			continue;
 		}
 		const physics::Vec3 line = round.position - at;
@@ -3737,7 +3757,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 			? physics::Mat3::fromYawPitchRoll({soldier->rotation().x, soldier->rotation().y, soldier->rotation().z}).transform({0, 1, 0})
 			: physics::Vec3 {0, 1, 0};
 		const physics::Vec3 origin = feet + up;
-		if (!inCone(origin)) continue;
+		if (!blastConeReaches(settings.coneAngle, frame.untransform(origin - at), kSoldierBoxWidth, kSoldierBoxHeight)) continue;
 		const float distance = distanceTo(origin);
 		if (distance >= radius) {
 			continue;
@@ -4923,7 +4943,7 @@ void GameWorld::stepProjectiles(float seconds)
 		if (p.settings && p.settings->hitPoints >= 0 && p.damageTaken >= p.settings->hitPoints) {
 			p.alive = false;
 			if (!p.visual && p.settings->explosionRadius > 0 && p.settings->onTimeEffect) {
-				explode(p.position, *p.settings, p.player, p.yaw);
+				explode(p.position, *p.settings, p.player, &p);
 			}
 			continue;
 		}
@@ -4950,7 +4970,7 @@ void GameWorld::stepProjectiles(float seconds)
 			if (p.visual) {
 				explodeEffects(p.position, *p.settings);
 			} else {
-				explode(p.position, *p.settings, p.player, p.yaw);
+				explode(p.position, *p.settings, p.player, &p);
 			}
 			continue;
 		}
@@ -4961,7 +4981,7 @@ void GameWorld::stepProjectiles(float seconds)
 				if (p.visual) {
 					explodeEffects(p.position, *p.settings);
 				} else {
-					explode(p.position, *p.settings, p.player, p.yaw);
+					explode(p.position, *p.settings, p.player, &p);
 				}
 				if (p.settings->useMMOnEndEffect && p.settings->explosionMaterial >= 0 && m_ground.waterLevel) {
 					const float surface = m_ground.waterLevel(p.position.x, p.position.z);
@@ -5028,8 +5048,10 @@ void GameWorld::stepProjectiles(float seconds)
 		//    radiusDetonateWithAirVehicles (+0x5c).
 		//  - triggerAngle above 0: in the mine's frame the object's origin
 		//    must be ahead (z >= 0) and within tan(angle) x z of the axis
-		//    across and up, less half its box's width and height (a
-		//    pyramid, not a cone; 360 leaves a line ahead as wide as the box).
+		//    across and up, less half its box's width and height, the edge
+		//    included (a pyramid, not a cone; 360 leaves a line ahead as
+		//    wide as the box). A soldier's is a metre over his feet, in any
+		//    pose (slot 0x60).
 		//  - nothing in the way from the mine to its origin (0x006f2530);
 		//    for a soldier something in the way is tried again to his body
 		//    (0x00586e50 bone 2).
@@ -5052,7 +5074,7 @@ void GameWorld::stepProjectiles(float seconds)
 			if (fused && seekTargetPoint(p, quarry)
 				&& physics::lengthSquared(quarry - p.position)
 					< p.settings->detonateDistanceToTarget * p.settings->detonateDistanceToTarget) {
-				explode(p.position, *p.settings, p.player, p.yaw);
+				explode(p.position, *p.settings, p.player, &p);
 				p.alive = false;
 				continue;
 			}
@@ -5064,17 +5086,7 @@ void GameWorld::stepProjectiles(float seconds)
 				return owner && who && who->team == owner->team
 					&& (who->ai || (!m_friendlyFireWithMines && mine.allowFriendlyFireDetonation));
 			};
-			// The mine's frame (its matrix, slot 0x7c): stuck, up along the
-			// face's normal with its x axis kept (stuckFrame, 0x005e83d0);
-			// lying, its facing; in flight, its heading.
-			physics::Mat3 frame = physics::Mat3::fromYawPitchRoll({p.yaw, 0, 0});
-			if (p.stuck) {
-				frame = stuckFrame(frame, p.stuckNormal);
-			} else if (!p.resting && physics::lengthSquared(p.velocity) > 1e-6f) {
-				const physics::Vec3& v = p.velocity;
-				frame = physics::Mat3::fromYawPitchRoll({std::atan2(v.x, v.z) * 57.29578f,
-					-std::atan2(v.y, std::sqrt(v.x * v.x + v.z * v.z)) * 57.29578f, 0});
-			}
+			const physics::Mat3 frame = roundFrame(p);
 			const auto clear = [&](const physics::Vec3& to) {
 				physics::CollisionWorld::Hit blocked {};
 				return !m_projectileCollision.raycast(p.position, to, blocked);
@@ -5088,15 +5100,16 @@ void GameWorld::stepProjectiles(float seconds)
 					if (!victim.present || !victim.alive || victim.vehicle || spared(&victim)) {
 						continue;
 					}
-					// The soldier's origin (his feet) and Soldier_CollisionMesh's box.
+					// The soldier's origin and Soldier_CollisionMesh's box.
 					TriggerCandidate c;
 					c.soldier = true;
-					c.origin = victim.body.position - physics::Vec3 {0, 1.0f, 0};
-					c.boxMin = {-kSoldierBoxWidth / 2, 0, -kSoldierBoxWidth / 2};
-					c.boxMax = {kSoldierBoxWidth / 2, kSoldierBoxHeight, kSoldierBoxWidth / 2};
+					c.origin = victim.body.position;
+					c.boxMin = {-kSoldierBoxWidth / 2, -1.0f, -kSoldierBoxWidth / 2};
+					c.boxMax = {kSoldierBoxWidth / 2, kSoldierBoxHeight - 1.0f, kSoldierBoxWidth / 2};
 					c.velocity = victim.body.velocity;
-					const physics::Vec3 chest = c.origin + physics::Vec3 {0, 1.2f, 0};
-					if (physics::lengthSquared(c.origin - p.position) > reach2 && physics::lengthSquared(chest - p.position) > reach2) {
+					const physics::Vec3 feet = c.origin - physics::Vec3 {0, 1.0f, 0};
+					const physics::Vec3 chest = feet + physics::Vec3 {0, 1.2f, 0};
+					if (physics::lengthSquared(feet - p.position) > reach2 && physics::lengthSquared(chest - p.position) > reach2) {
 						continue;
 					}
 					if (radiusTriggerShape(mine, p.position, frame, c) && (clear(c.origin) || clear(chest))) {
@@ -5142,7 +5155,7 @@ void GameWorld::stepProjectiles(float seconds)
 				}
 			}
 			if (tripped) {
-				explode(p.position, *p.settings, p.player, p.yaw);
+				explode(p.position, *p.settings, p.player, &p);
 				p.alive = false;
 				continue;
 			}
@@ -13025,7 +13038,7 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 		bool detonated = false;
 		for (Projectile& charge : m_projectiles) {
 			if (charge.alive && charge.player == player.id && charge.settings->remote) {
-				explode(charge.position, *charge.settings, player.id, charge.yaw);
+				explode(charge.position, *charge.settings, player.id, &charge);
 				charge.alive = false;
 				detonated = true;
 			}

@@ -209,8 +209,8 @@ struct ProjectileSettings {
 	bool allowLiquidPenetration = true;
 	// Mines: an enemy inside triggerRadius and triggerAngle (degrees either
 	// side of the mine's facing) moving faster than triggerVictimMinSpeed
-	// sets it off; the blast reaches explosionConeAngle either side of the
-	// facing (0: all round).
+	// sets it off; the blast reaches the soldiers within explosionConeAngle
+	// of the facing (0: all round; blastConeReaches).
 	float triggerRadius = 0;
 	float triggerAngle = 0; // +0x78: 0 or less the box form (GameWorld's radius trigger)
 	float triggerMinSpeed = 0;
@@ -1044,8 +1044,7 @@ std::vector<FireBundle> fireBundles(const world::ObjectTemplateManager& template
 // or less, all but soldiers need the point min(distance, triggerRadius)
 // from the mine towards the origin inside the box (0x005a60a0), and one
 // touching nothing radiusDetonateWithAirVehicles; above 0, the origin in
-// the mine's frame `mineFrame` (rows x, y, z) ahead and within tan(angle)
-// x z of its axis across and up, less half the box's width and height.
+// the mine's frame `mineFrame` (rows x, y, z) by blastConeReaches' rule.
 // Then its speed at least triggerVictimMinSpeed.
 struct TriggerCandidate {
 	physics::Vec3 origin;
@@ -1057,6 +1056,13 @@ struct TriggerCandidate {
 };
 bool radiusTriggerShape(const ProjectileSettings& mine, const physics::Vec3& minePosition, const physics::Mat3& mineFrame,
 	const TriggerCandidate& candidate);
+
+// Whether a directional charge's blast reaches a soldier (0x005a6370), his
+// origin (a metre over his feet) at `local` in its frame: ahead (z >= 0) and
+// within tan(coneAngle) x z of the axis across and up, less half his box's
+// width and height, the edge included. 0 or less reaches all round. No other
+// object is asked.
+bool blastConeReaches(float coneAngle, const physics::Vec3& local, float boxWidth, float boxHeight);
 
 // A round's frame once it sticks (StickyCollisionComp, 0x005e83d0): its
 // up the face's normal, its x axis as near the frame it had as that

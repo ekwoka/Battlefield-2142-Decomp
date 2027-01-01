@@ -112,18 +112,23 @@ bool radiusTriggerShape(const ProjectileSettings& mine, const physics::Vec3& min
 				return false;
 			}
 		}
-	} else {
-		const physics::Vec3 local = mineFrame.untransform(c.origin - minePosition);
-		if (local.z < 0) {
-			return false; // behind it
-		}
-		const float reach = std::fabs(std::tan(mine.triggerAngle * 0.017453292f) * local.z); // DAT_00a02d70
-		if (std::fabs(local.x) - (c.boxMax.x - c.boxMin.x) * 0.5f >= reach
-			|| std::fabs(local.y) - (c.boxMax.y - c.boxMin.y) * 0.5f >= reach) {
-			return false;
-		}
+	} else if (!blastConeReaches(mine.triggerAngle, mineFrame.untransform(c.origin - minePosition), c.boxMax.x - c.boxMin.x,
+				   c.boxMax.y - c.boxMin.y)) {
+		return false; // 0x005e8cea, 0x005e8d2d: the cone's own comparisons
 	}
 	return std::sqrt(physics::lengthSquared(c.velocity)) >= mine.triggerMinSpeed; // the node's slot 100
+}
+
+bool blastConeReaches(float coneAngle, const physics::Vec3& local, float boxWidth, float boxHeight)
+{
+	if (coneAngle <= 0) {
+		return true;
+	}
+	if (local.z < 0) {
+		return false;
+	}
+	const float reach = std::tan(coneAngle * 0.017453292f) * local.z; // across, past 90 degrees, its sign counts
+	return std::fabs(local.x) - boxWidth * 0.5f <= reach && std::fabs(local.y) - boxHeight * 0.5f <= std::fabs(reach);
 }
 
 physics::Mat3 stuckFrame(const physics::Mat3& before, const physics::Vec3& normal)

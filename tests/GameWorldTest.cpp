@@ -6151,6 +6151,54 @@ TEST(GameWorld_FriendlyFireScaling)
 	CHECK(enemy > 1 && std::fabs(half - enemy * 0.5f) < 0.01f && none == 0);
 }
 
+// A blast takes the splash percentage as it is queued (0x005a8a48) and a
+// direct hit's as it is dealt (0x004c1217); an enemy's neither.
+TEST(GameWorld_BlastTakesBothFriendlyFires)
+{
+	const auto lost = [](bool soldier, const game::GameWorld::FriendlyFire& ff, int attackerTeam) {
+		Range range;
+		range.templates.registerType(20, "PlayerControlObject");
+		range.collisionTemplates.add("car_mesh", boxMesh(0.5f));
+		world::ObjectTemplate* car = range.templates.create("PlayerControlObject", "car");
+		makeMobile(*car, "car_mesh");
+		car->settings()["armor.maxHitPoints"] = "100";
+		world::ObjectTemplate* blast = range.templates.create("GenericProjectile", "blast");
+		blast->components().push_back("DefaultDetonationComp");
+		blast->settings()["detonation.explosionDamage"] = "40";
+		blast->settings()["detonation.explosionMaterial"] = "69";
+		range.world->setFriendlyFire(ff);
+		const int victim = range.world->addPlayer("Victim", 2, true);
+		const int attacker = range.world->addPlayer("Attacker", attackerTeam, true);
+		CHECK(range.world->spawnSoldier(victim) && range.world->spawnSoldier(attacker));
+		world::Object* parked = range.objects.create(car, {0, 10, 0});
+		parked->setTeam(2);
+		range.world->tick(1 / 30.0f);
+		game::GameWorld::PlayerInfo info;
+		range.world->playerInfo(victim, info);
+		const uint32_t hit = soldier ? info.soldier : parked->id();
+		CHECK(range.world->detonate("blast", soldier ? info.position + physics::Vec3 {0, 1, 2} : physics::Vec3 {0, 10, 2}, attacker));
+		return 100 - range.world->hitPoints(hit);
+	};
+	// {soldier, vehicle, soldierSplash, vehicleSplash}, what is left of a soldier's and of a car's.
+	const struct {
+		game::GameWorld::FriendlyFire ff;
+		float soldier, car;
+	} cases[] = {
+		{{40, 50, 20, 30}, 0.08f, 0.15f}, {{25, 25, 25, 25}, 0.0625f, 0.0625f}, {{100, 100, 25, 25}, 0.25f, 0.25f},
+		{{25, 25, 100, 100}, 0.25f, 0.25f}, {{0, 0, 100, 100}, 0, 0}, {{100, 100, 0, 0}, 0, 0},
+		{{0.5f, 0.5f, 100, 100}, 0, 0}, {{250, 250, 50, 50}, 0.5f, 0.5f}, {{100, 100, 100, 100}, 1, 1},
+	};
+	for (const bool soldier : {true, false}) {
+		for (const auto& c : cases) {
+			const float enemy = lost(soldier, c.ff, 1), own = lost(soldier, c.ff, 2), share = soldier ? c.soldier : c.car;
+			std::fprintf(stderr, "  %s, direct %g splash %g: %.3f from an enemy, %.3f from a teammate, expected %.3f\n",
+				soldier ? "soldier" : "car", soldier ? c.ff.soldier : c.ff.vehicle, soldier ? c.ff.soldierSplash : c.ff.vehicleSplash,
+				enemy, own, enemy * share);
+			CHECK(enemy > 10 && std::fabs(own - enemy * share) < 0.01f);
+		}
+	}
+}
+
 // 0x005b7290 scales damage by team only when the victim's root (0x006f1d70)
 // or a parent of it answers interface 0xc4c5 (PlayerControlObject, Parachute,
 // Soldier, LadderContainer, FreeCamera): a deployed hub (GenericProjectile),
@@ -6188,6 +6236,168 @@ TEST(GameWorld_FriendlyFireSparesNoHub)
 		CHECK(enemy > 1);
 		CHECK(std::string(type) == "PlayerControlObject" ? own == 0 : std::fabs(own - enemy) < 0.01f);
 	}
+}
+
+// A directional charge's blast: its cone (0x005a6370) counts half a soldier's
+// box, turns and tilts with the charge, and is asked of soldiers alone
+// (0x005a9090), so what else stands behind takes it all the same.
+TEST(GameWorld_DirectionalBlastCone)
+{
+	// What a charge thrown at the ground towards `yaw` takes from someone
+	// `across` and `ahead` of where it lies, the ground rising `rise` a metre along +z.
+	const auto taken = [](float yaw, float across, float ahead, float rise, bool car, game::SoldierPose pose = game::SoldierPose::Stand) {
+		Range range;
+		physics::Ground ground;
+		ground.height = [rise](float, float z) { return rise * z; };
+		ground.heightAndNormal = [rise](float, float z, physics::Vec3& normal) {
+			normal = physics::Vec3 {0, 1, -rise} * (1 / std::sqrt(1 + rise * rise));
+			return rise * z;
+		};
+		range.templates.registerType(20, "PlayerControlObject");
+		range.collisionTemplates.add("car_mesh", boxMesh(0.5f));
+		world::ObjectTemplate* parked = range.templates.create("PlayerControlObject", "car");
+		makeMobile(*parked, "car_mesh");
+		parked->settings()["armor.maxHitPoints"] = "1000";
+		range.templates.find("us_light_soldier")->settings()["armor.maxHitPoints"] = "1000";
+		world::ObjectTemplate* charge = range.templates.create("GenericProjectile", "charge");
+		charge->components() = {"DefaultDetonationComp", "StickyCollisionComp"};
+		charge->settings()["physicsType"] = "Mesh";
+		charge->settings()["collision.bouncing"] = "1";
+		charge->settings()["collision.maxStickAngle"] = "45";
+		charge->settings()["timeToLive"] = "CRD_NONE/1/0/0";
+		charge->settings()["detonation.explosionDamage"] = "200";
+		charge->settings()["detonation.explosionRadius"] = "12";
+		charge->settings()["detonation.explosionMaterial"] = "69";
+		charge->settings()["detonation.explosionYMod"] = "0";
+		charge->settings()["detonation.explosionConeAngle"] = "45";
+		range.world->enablePhysics(range.files, range.collisionTemplates, ground);
+		const float turn = yaw * 0.017453292f;
+		const physics::Vec3 forward {std::sin(turn), 0, std::cos(turn)}, right {std::cos(turn), 0, -std::sin(turn)};
+		CHECK(range.world->launchProjectile("charge", {0, 1, 0}, forward * 2.0f + physics::Vec3 {0, -5, 0}, -1));
+		for (int i = 0; i < 20; ++i) range.world->tick(1 / 30.0f);
+		CHECK(range.world->projectiles().size() == 1 && range.world->projectiles().front().stuck);
+		physics::Vec3 p = range.world->projectiles().front().position + right * across + forward * ahead;
+		p.y = rise * p.z;
+		uint32_t victim = 0;
+		int id = -1;
+		if (car) {
+			victim = range.objects.create(parked, {p.x, p.y + 0.6f, p.z})->id();
+		} else {
+			id = range.world->addPlayer("Victim", 2, true);
+			CHECK(range.world->spawnSoldier(id));
+			game::GameWorld::PlayerInfo info;
+			range.world->playerInfo(id, info);
+			victim = info.soldier;
+		}
+		for (int i = 0; i < 30 && !range.world->projectiles().empty(); ++i) {
+			if (!car) {
+				game::SoldierInput input;
+				input.pose = pose;
+				range.world->setInput(id, input);
+				range.world->setSoldierPosition(victim, p);
+			}
+			range.world->tick(1 / 30.0f);
+		}
+		CHECK(range.world->projectiles().empty());
+		return 1000 - range.world->hitPoints(victim);
+	};
+	const struct {
+		float across, ahead, rise;
+		bool car, hit;
+	} cases[] = {
+		{0, 3, 0, false, true}, {3.3f, 3, 0, false, true}, {-3.3f, 3, 0, false, true}, {3.5f, 3, 0, false, false}, {-3.5f, 3, 0, false, false},
+		{0.6f, 0.3f, 0, false, true}, {0, -0.2f, 0, false, false}, {0, -3, 0, false, false}, {0, 3, 0, true, true}, {0, -3, 0, true, true},
+		// On a slope of 40 degrees, thrown along it, the cone tilts with the face: 2.7 m up it is out, where a level one has him.
+		{-1.5f, 3, 0.839f, false, true}, {-2.7f, 3, 0.839f, false, false},
+	};
+	for (const float yaw : {0.0f, 90.0f, 200.0f}) {
+		for (const auto& c : cases) {
+			if (c.rise > 0 && yaw != 90) continue;
+			const float lost = taken(yaw, c.across, c.ahead, c.rise, c.car);
+			std::fprintf(stderr, "  yaw %g, %s %.1f across %.1f ahead%s: %.1f\n", yaw, c.car ? "a car" : "a soldier", c.across, c.ahead,
+				c.rise > 0 ? " on the slope" : "", lost);
+			CHECK((lost > 1) == c.hit);
+		}
+	}
+	// It asks nothing of his pose: the origin and the box are the same (0x005a6370).
+	for (const game::SoldierPose pose : {game::SoldierPose::Crouch, game::SoldierPose::Prone}) {
+		for (const float side : {-1.0f, 1.0f}) {
+			const float in = taken(0, side * 3.3f, 3, 0, false, pose), out = taken(0, side * 3.5f, 3, 0, false, pose);
+			std::fprintf(stderr, "  %s, 3.3 across: %.1f, 3.5 across: %.1f\n", pose == game::SoldierPose::Prone ? "prone" : "crouching", in, out);
+			CHECK(in > 1 && out == 0);
+		}
+	}
+}
+
+// What sets a mine off is judged at the soldier's origin, a metre over his feet
+// along the world's up (0x005e8aa0, slot 0x60): on a side slope one above it is
+// that much farther out of its pyramid, one below it farther in. Not by his pose.
+TEST(GameWorld_MineTriggerPyramid)
+{
+	// Whether someone moving 3 m ahead of the mine, `across` of it along the face
+	// of a slope that rises `rise` a metre along +x, sets it off; or `ahead`, his
+	// feet `lift` off the ground, or with a beam between them at the height of his knees.
+	const auto trips = [](float across, float rise, game::SoldierPose pose, float ahead = 3, float lift = 0, bool beam = false) {
+		Range range;
+		physics::Ground ground;
+		const float face = std::sqrt(1 + rise * rise);
+		ground.height = [rise](float x, float) { return rise * x; };
+		ground.heightAndNormal = [rise, face](float x, float, physics::Vec3& normal) {
+			normal = physics::Vec3 {-rise, 1, 0} * (1 / face);
+			return rise * x;
+		};
+		world::ObjectTemplate* mine = range.templates.create("GenericProjectile", "mine");
+		mine->components() = {"DefaultDetonationComp", "StickyCollisionComp"};
+		mine->settings()["physicsType"] = "Mesh";
+		mine->settings()["collision.bouncing"] = "1";
+		mine->settings()["collision.maxStickAngle"] = "45";
+		mine->settings()["timeToLive"] = "CRD_NONE/100/0/0";
+		mine->settings()["detonation.triggerRadius"] = "5";
+		mine->settings()["detonation.triggerType"] = "MTYPersonnel";
+		mine->settings()["detonation.triggerAngle"] = "30"; // 1.73 m of reach there, and half his box
+		mine->settings()["detonation.triggerVictimMinSpeed"] = "0.3"; // prone he makes 0.8 m/s
+		if (beam) { // from 0.35 to 0.85 m up, half way
+			range.templates.registerType(6, "SimpleObject");
+			range.collisionTemplates.add("beam_mesh", boxMesh(0.25f));
+			range.templates.create("SimpleObject", "beam")->settings()["collisionMesh"] = "beam_mesh";
+			range.objects.create(range.templates.find("beam"), {0, 0.6f, 1.9f});
+		}
+		range.world->enablePhysics(range.files, range.collisionTemplates, ground);
+		const int id = range.world->addPlayer("Victim", 2, true);
+		CHECK(range.world->spawnSoldier(id));
+		game::GameWorld::PlayerInfo info;
+		range.world->playerInfo(id, info);
+		range.world->setSoldierPosition(info.soldier, {0, 0, -20});
+		CHECK(range.world->launchProjectile("mine", {0, 1, 0}, {0, -5, 2}, -1));
+		for (int i = 0; i < 20; ++i) range.world->tick(1 / 30.0f);
+		CHECK(range.world->projectiles().size() == 1 && range.world->projectiles().front().stuck);
+		physics::Vec3 p = range.world->projectiles().front().position + physics::Vec3 {across / face, 0, ahead};
+		p.y = rise * p.x + lift;
+		for (int i = 0; i < 90 && !range.world->projectiles().empty(); ++i) {
+			game::SoldierInput input;
+			input.pose = pose;
+			input.throttle = 1;
+			range.world->setInput(id, input);
+			range.world->setSoldierPosition(info.soldier, p);
+			range.world->tick(1 / 30.0f);
+		}
+		return range.world->projectiles().empty();
+	};
+	for (const game::SoldierPose pose : {game::SoldierPose::Stand, game::SoldierPose::Crouch, game::SoldierPose::Prone}) {
+		for (const float side : {-1.0f, 1.0f}) CHECK(trips(side * 2.0f, 0, pose) && !trips(side * 2.3f, 0, pose));
+	}
+	// 40 degrees: his origin is 0.64 m up the face from his feet.
+	for (const float across : {-2.6f, -2.3f, 1.3f, 1.8f}) {
+		const bool set = trips(across, 0.839f, game::SoldierPose::Stand);
+		std::fprintf(stderr, "  %.1f m %s it: %s\n", std::fabs(across), across < 0 ? "below" : "above", set ? "set off" : "still");
+		CHECK(set == (across < 1.5f));
+	}
+	CHECK(!trips(-3.0f, 0.839f, game::SoldierPose::Stand));
+	// Jumping over it he is above the pyramid until it is high enough for his box.
+	const auto stand = game::SoldierPose::Stand;
+	CHECK(!trips(0, 0, stand, 0.8f, 0.5f) && trips(0, 0, stand, 1.4f, 0.5f) && !trips(0, 0, stand, 1.5f, 1) && trips(0, 0, stand, 2.2f, 1));
+	// The line goes to his origin and his body, not to his feet (0x005e8e59).
+	CHECK(!trips(0, 0, stand, 3, 0, true));
 }
 
 // hasOnTimeEffect (0x005b62a0): a fused round whose time runs out goes off
@@ -9070,6 +9280,24 @@ TEST(GameWorld_BurnAfterFriendlyFire)
 		range.credited(round ? range.mate : range.a);
 		CHECK(range.teamDamage == (round ? std::vector<int64_t> {range.mate} : std::vector<int64_t> {}));
 	}
+	// 0.1 is asked for after the splash percentage and before the other
+	// (0x004c0e79): a blast over it takes the armour over whatever it then
+	// does, one under it does nothing.
+	const struct {
+		game::GameWorld::FriendlyFire ff;
+		bool sent, hurts;
+	} blasts[] = {{{0, 0, 100, 100}, true, false}, {{1, 1, 100, 100}, true, true}, {{100, 100, 1, 1}, false, false}};
+	for (const auto& c : blasts) {
+		BurnRange range;
+		range.world->setFriendlyFire(c.ff);
+		range.blast(range.a);
+		range.run(5);
+		const float before = range.world->hitPoints(range.car);
+		range.blast(range.mate);
+		CHECK((range.world->hitPoints(range.car) < before) == c.hurts);
+		range.burn(50);
+		range.credited(c.sent ? range.mate : range.a);
+	}
 	// The driver's own blast: his passenger is his team kill, he is nobody's.
 	BurnRange range;
 	range.blast(range.a);
@@ -9233,6 +9461,131 @@ TEST(GameWorld_WrecksBlastGoesByTheWrecksTeam)
 				CHECK(range.wrecked == std::vector<int64_t> {by});
 			}
 		}
+	}
+}
+
+// So does a prop's (no control object: no friendly fire, whoever broke it) and
+// a commander's asset's (its team's own take a direct hit's percentages).
+TEST(GameWorld_PropAndAssetBlastsGoByTheirOwnTeam)
+{
+	for (const int assetTeam : {0, 1, 2}) { // 0: a barrel
+		float full[2] {};
+		for (const bool cut : {false, true}) {
+			Range range;
+			range.templates.registerType(20, "PlayerControlObject");
+			range.templates.registerType(21, "DestroyableObject");
+			range.templates.registerType(22, "RemoteControlledObject");
+			range.collisionTemplates.add("barrel_mesh", boxMesh(0.5f));
+			range.templates.create("RemoteControlledObject", "asset_rc")->settings()["rcType"] = "RCUav";
+			world::ObjectTemplate* t = range.templates.create(assetTeam ? "PlayerControlObject" : "DestroyableObject", "explosive");
+			if (assetTeam) t->children().push_back({"asset_rc", {}, {}});
+			t->settings()["collisionMesh"] = "barrel_mesh";
+			t->settings()["armor.maxHitPoints"] = "40";
+			t->settings()["armor.explosionDamage"] = "40";
+			t->settings()["armor.explosionRadius"] = "12";
+			t->settings()["armor.explosionMaterial"] = "69";
+			world::Object* object = range.objects.create(t, {0, 0.5f, 40});
+			object->setTeam(assetTeam);
+			const int shooter = range.world->addPlayer("Shooter", 2, true);
+			const int victims[2] {range.world->addPlayer("Enemy", 1, true), range.world->addPlayer("Mate", 2, true)};
+			range.world->startRound();
+			CHECK(range.world->spawnSoldier(shooter));
+			uint32_t soldiers[2] {};
+			for (int i = 0; i < 2; ++i) {
+				CHECK(range.world->spawnSoldier(victims[i]));
+				game::GameWorld::PlayerInfo info;
+				range.world->playerInfo(victims[i], info);
+				soldiers[i] = info.soldier;
+				range.world->setSoldierPosition(soldiers[i], {i ? 4.0f : -4.0f, 0, 40});
+			}
+			range.world->tick(1 / 30.0f);
+			CHECK(assetTeam == 0 || range.world->isCommanderAsset(object->id()));
+			if (cut) range.world->setFriendlyFire({40, 50, 20, 30});
+			range.world->applyDamage(object->id(), 1000, shooter);
+			for (int i = 0; i < 2; ++i) {
+				const float taken = 100 - range.world->hitPoints(soldiers[i]);
+				if (!cut) full[i] = taken;
+				const float share = cut && assetTeam == i + 1 ? 0.4f : 1.0f;
+				std::fprintf(stderr, "  %s of %d, a soldier of %d: %.2f of %.2f, expected %.2f\n", assetTeam ? "asset" : "barrel", assetTeam,
+					i + 1, taken, full[i], full[i] * share);
+				CHECK(full[i] > 1 && std::fabs(taken - full[i] * share) < 0.01f);
+			}
+		}
+	}
+}
+
+// The friendly fire goes by the teams alone (0x005b7290): one's own blast takes
+// both percentages off oneself and the vehicle one sits in, as off a teammate.
+TEST(GameWorld_OwnBlastTakesBothFriendlyFires)
+{
+	for (const float percent : {100.0f, 25.0f, 0.0f}) {
+		const float share = percent * percent / 10000;
+		for (const bool seated : {false, true}) {
+			float taken[2] {};
+			for (const bool own : {false, true}) {
+				BurnRange range;
+				const int id = seated ? range.driver : range.mate;
+				const uint32_t hit = seated ? range.car : range.stand(id, -8);
+				range.run(5);
+				range.world->setFriendlyFire({percent, percent, percent, percent});
+				const float before = range.world->hitPoints(hit);
+				const physics::Vec3 at = seated ? range.at() + physics::Vec3 {0, 0, -2} : range.info(id).position + physics::Vec3 {0, 1, 2};
+				CHECK(range.world->detonate("blast", at, own ? id : range.a));
+				taken[own] = before - range.world->hitPoints(hit);
+				CHECK(range.killed.empty() && range.wrecked.empty() && range.teamDamage.empty());
+			}
+			std::fprintf(stderr, "  friendly fire %g %%, %s: %.4f from an enemy, %.4f from his own, expected %.4f\n", percent,
+				seated ? "the car he drives" : "on foot", taken[0], taken[1], taken[0] * share);
+			CHECK(taken[0] > 1 && std::fabs(taken[1] - taken[0] * share) < 0.001f);
+		}
+	}
+}
+
+// Whose a prop's and a commander's asset's blast is (0x005b76e4): a barrel, of
+// no team, leaves it to who shot it, whoever it kills; an asset drops a shooter
+// of the other team, its kills are no one's and he isn't the last to have hit
+// what stands by. None shows the hit indicator or is heard as a round's hit.
+TEST(GameWorld_PropAndAssetBlastCredit)
+{
+	for (const int assetTeam : {0, 1, 2}) { // 0: a barrel
+		BurnRange range(0, false);
+		range.templates.registerType(21, "DestroyableObject");
+		range.templates.registerType(22, "RemoteControlledObject");
+		range.templates.create("RemoteControlledObject", "asset_rc")->settings()["rcType"] = "RCUav";
+		world::ObjectTemplate* t = range.templates.create(assetTeam ? "PlayerControlObject" : "DestroyableObject", "explosive");
+		if (assetTeam) t->children().push_back({"asset_rc", {}, {}});
+		t->settings()["collisionMesh"] = "jeep_mesh";
+		t->settings()["armor.maxHitPoints"] = "40";
+		t->settings()["armor.explosionDamage"] = "40";
+		t->settings()["armor.explosionRadius"] = "12";
+		t->settings()["armor.explosionMaterial"] = "69";
+		world::Object* object = range.objects.create(t, {-8, 1, 40});
+		object->setTeam(assetTeam);
+		range.world->startRound();
+		const uint32_t victims[2] {range.stand(range.b, -12), range.stand(range.mate, -13)};
+		range.run(35); // the assets are looked for once a second
+		CHECK(assetTeam == 0 || range.world->isCommanderAsset(object->id()));
+		for (const uint32_t victim : victims) range.world->setHitPoints(victim, 1);
+		range.wrecked.clear();
+		range.killed.clear();
+		range.world->takeHitIndicator(range.a);
+		range.world->takeAiHits();
+		const float before = range.world->hitPoints(range.car);
+		range.world->applyDamage(object->id(), 1000, range.a); // A is of team 1
+		const int64_t by = assetTeam == 2 ? -1 : range.a;
+		std::fprintf(stderr, "  %s of team %d: the car near it lost %.1f, killed", assetTeam ? "asset" : "barrel", assetTeam,
+			before - range.world->hitPoints(range.car));
+		for (const auto& [victim, attacker] : range.killed) std::fprintf(stderr, " %lld by %lld", static_cast<long long>(victim), static_cast<long long>(attacker));
+		std::fprintf(stderr, "\n");
+		CHECK(range.killed.size() == 2 && range.world->hitPoints(range.car) < before - 1);
+		for (const auto& [victim, attacker] : range.killed) CHECK(attacker == by);
+		const auto a = range.info(range.a);
+		CHECK(a.kills == (by < 0 ? 0 : 1) && a.teamKills == (by < 0 ? 0 : 1)); // B is of his own team
+		CHECK(!range.world->takeHitIndicator(range.a) && range.world->takeAiHits().empty());
+		range.wrecked.clear();
+		range.world->setHitPoints(range.car, 5);
+		for (int i = 0; i < 40 && range.wrecked.empty(); ++i) range.run(1);
+		CHECK(range.wrecked == std::vector<int64_t> {by});
 	}
 }
 

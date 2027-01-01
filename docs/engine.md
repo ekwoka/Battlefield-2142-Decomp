@@ -10174,7 +10174,7 @@ Rewritten in `GameWorld::explode`, `blastShare` and `empBlast`;
   blast reaches it, or one from a point min(0.02 × radius, 0.5) m beside the
   blast (below, left, right, then above; each point used only when the
   blast sees it). A directional charge reaches only soldiers inside
-  `explosionConeAngle` (`0x005a6370`). A bone out of sight counts half
+  `explosionConeAngle` (`0x005a6370`, see **Mines**). A bone out of sight counts half
   when the object the last blocked ray met (`0x006f2d20`'s out, kept
   across the rays and bones; it or the first parent with armour, `+0x48`)
   is destroyed by what the blasts have dealt it so far: `0x005a8900`
@@ -10678,8 +10678,14 @@ HUD's object markers (`Bf2ObjectMarkerNode`) show the state.
 - **Mines:** a mine fires when someone faster than
   `triggerVictimMinSpeed` (3.6 m/s: walking past is safe) comes within its
   `triggerRadius`, inside `triggerAngle` of its facing (the radius
-  trigger's test `0x005e8aa0`). Its blast reaches only
-  `explosionConeAngle` of that facing. Who sets it off is its
+  trigger's test `0x005e8aa0`). Its blast takes only the soldiers within
+  `explosionConeAngle` of that facing (`0x005a6370`, called for them alone:
+  `0x005a9567`, and by the EMP's blast `0x005a826e`): in the mine's frame,
+  tilted with the face it sticks to, the soldier's origin a metre over his
+  feet must be ahead (z >= 0) and no farther than tan(angle) × z off the
+  axis across and up, less half his box's width and height (0.8 × 1.8 m), the
+  edge included (`game::blastConeReaches`). Vehicles, props and armoured
+  rounds take it all round. Who sets it off is its
   `detonation.triggerType` (`+0x64`, RadiusTriggerType): MTYNone (the
   default) nobody, MTYPersonnel soldiers, MTYVehicle anything but soldiers
   (the EMP and motion mines; a vehicle within the radius of its bounds),
@@ -10705,9 +10711,11 @@ HUD's object markers (`Bf2ObjectMarkerNode`) show the state.
     rewrite counts its wheels' ground contact as contacts.
   - above 0 (the anti-personnel mine's 30, the static AA flak's 360): in
     the mine's frame the object's origin must be ahead and within tan(angle)
-    × z of the axis across and up, less half its box's width and height:
-    a pyramid. At 360 that leaves a line ahead as wide as the box, the
-    flak's proximity fuse along its flight.
+    × z of the axis across and up, less half its box's width and height,
+    the edge included (`0x005e8cea`, `0x005e8d2d`; the blast cone's rule,
+    `game::blastConeReaches`): a pyramid. A soldier's origin is a metre over
+    his feet and his box the same in any pose. At 360 that leaves a line
+    ahead as wide as the box, the flak's proximity fuse along its flight.
   - then nothing in the way to the origin (`0x006f2530`; a soldier tried
     again to his body, bone 2), and a speed (the whole velocity) of at
     least `triggerVictimMinSpeed`.

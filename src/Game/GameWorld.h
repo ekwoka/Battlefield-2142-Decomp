@@ -1454,7 +1454,8 @@ public:
 	// vehicleFriendlyFire, soldierSplashFriendlyFire,
 	// vehicleSplashFriendlyFire: settings +0x128..+0x134, 0..100): damage
 	// from a teammate x the percentage / 100 (0x005b7290), soldiers' by the
-	// soldier ones, everything else's by the vehicle ones.
+	// soldier ones, everything else's by the vehicle ones; a blast's by the
+	// splash one and then by the other too.
 	struct FriendlyFire {
 		float soldier = 100, vehicle = 100, soldierSplash = 100, vehicleSplash = 100;
 	};
@@ -4561,7 +4562,7 @@ private:
 	std::optional<PlayerInfo> m_joinedLocal; // setJoinedLocal
 	float m_cameraShake = 0;
 	uint32_t m_blastSelf = 0; // the object whose own blast explode() runs (its rays pass it)
-	int m_wreckTeam = -1; // the team of the wreck whose own blast explode() runs (0 none), -1 for any other blast
+	int m_wreckTeam = -1; // the team of the wreck (a commander's asset and a prop too) whose own blast explode() runs (0 none), -1 for any other blast
 	struct WreckBlast {
 		physics::Vec3 at;
 		ProjectileSettings settings;
@@ -4619,7 +4620,8 @@ private:
 	// `hitObject`: what the round hit (0x005e9300's param_2; the camera
 	// shake's own-object test).
 	// `wreckTeam`: a vehicle's wreck's own blast, and that wreck's team (0 none).
-	void explode(const physics::Vec3& at, const ProjectileSettings& settings, int attacker, float facing = 0,
+	// `charge`: the round going off, whose frame a directional charge's cone is in.
+	void explode(const physics::Vec3& at, const ProjectileSettings& settings, int attacker, const Projectile* charge = nullptr,
 		uint32_t exclude = 0, uint32_t hitObject = 0, const physics::Vec3* up = nullptr, int wreckTeam = -1);
 	// Damage to an armoured round (ProjectileSettings::hitPoints): `amount`
 	// times the cell of `material` against its armour, 0.1 or less dropped
