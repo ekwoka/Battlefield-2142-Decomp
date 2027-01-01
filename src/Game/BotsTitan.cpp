@@ -830,8 +830,9 @@ bool BotManager::titanPlay(Bot& bot, const GameWorld::PlayerInfo& self, SoldierI
 						g.seedOf(transport->object, m_world.titanToLocal(titan->object, transport->position), m_time), true));
 				return true;
 			}
+			const std::vector<GameWorld::TitanPartInfo> parts = m_world.titanParts(titan->team, titan->object); // posts point into it
 			std::vector<const GameWorld::TitanPartInfo*> posts;
-			for (const GameWorld::TitanPartInfo& part : m_world.titanParts(titan->team, titan->object)) {
+			for (const GameWorld::TitanPartInfo& part : parts) {
 				if (part.kind == GameWorld::TitanPartInfo::Console && !part.wreck) {
 					posts.push_back(&part);
 				}
