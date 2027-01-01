@@ -6456,6 +6456,134 @@ TEST(Bots_GunnerDrivesItsYawBundleByItsLookInput)
 	CHECK(std::fabs(std::remainder(yaw + hull - 35, 360.0f)) < 8);
 }
 
+// A seat gun's strength and range are its aiTemplate's weaponTemplate's, whatever the firearm's own name (the
+// shipped guns mostly differ: as_fav_Gun -> AS_FAV_MachineGun), and strength 0 is no weapon for that target
+// (AIDLL 0x100768af..0x10076a08 for the target, 0x10075450..0x1007546b for the weapon). Only without any AI
+// scripts does a seat gun count as strength 1 out to 100 m.
+TEST(Bots_SeatGunStrengthComesFromItsAiTemplate)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	struct Result {
+		bool targeted = false;
+		int gunShots = 0, cannonShots = 0;
+	};
+	// A bot in a tank whose gun (Infantry 5, HeavyArmour 0, 60 m) names `ai`, eight seconds against an enemy ahead:
+	// on foot, or driving a HeavyArmour vehicle. `cannon`: also a HeavyArmour 2 gun on the alternate fire.
+	const auto run = [&](const char* ai, bool heavy, float distance, bool scripts = true, bool cannon = false) {
+		CarField field(gameDir);
+		field.templates.create("GenericProjectile", "bullet")->settings()["damage"] = "0";
+		field.templates.create("Soldier", "pac_light_soldier")->settings()["armor.maxHitPoints"] = "100";
+		field.addCar("heavy", "heavy_gun");
+		field.templates.find("heavy")->settings()["aiTemplate"] = "TestHeavy";
+		world::ObjectTemplate* tank = field.templates.create("PlayerControlObject", "tank");
+		for (const auto& [key, value] : field.templates.find("car")->settings()) {
+			tank->settings()[key] = value;
+		}
+		tank->settings()["seatInformation"] = "tank 0/0.5/0.4 0/0/0";
+		tank->settings()["aiTemplate"] = "TestTank";
+		tank->children().push_back({"car_entry", {-1.5f, 0, 0}, {}});
+		tank->children().push_back({"car_engine", {0, -0.44f, 0}, {}});
+		tank->children().push_back({"tank_turret", {0, 0.9f, 0}, {}});
+		world::ObjectTemplate* turret = field.templates.create("RotationalBundle", "tank_turret");
+		turret->settings()["inputToYaw"] = "PIMouseLookX";
+		turret->children().push_back({"tank_barrel", {0, 0.2f, 0.5f}, {}});
+		world::ObjectTemplate* barrel = field.templates.create("RotationalBundle", "tank_barrel");
+		barrel->settings()["inputToPitch"] = "PIMouseLookY";
+		barrel->settings()["minRotation"] = "0/-20/0";
+		barrel->settings()["maxRotation"] = "0/10/0";
+		const auto addGun = [&](const char* name, const char* aiTemplate, const char* input) {
+			barrel->children().push_back({name, {0, 0, 1}, {}});
+			world::ObjectTemplate* gun = field.templates.create("GenericFireArm", name);
+			gun->settings()["projectileTemplate"] = "bullet";
+			gun->settings()["velocity"] = "300";
+			gun->settings()["aiTemplate"] = aiTemplate;
+			gun->settings()["fire.fireInput"] = input;
+			gun->settings()["fire.roundsPerMinute"] = "120";
+			gun->settings()["ammo.magSize"] = "100";
+			gun->settings()["ammo.nrOfMags"] = "1";
+		};
+		addGun("tank_gun", ai, "PIFire");
+		if (cannon) {
+			addGun("tank_cannon", "TestCannon", "PIAltFire");
+		}
+		std::string out;
+		for (const char* line : {"aiTemplatePlugIn.create Physical TestHeavy_Physical", "aiTemplatePlugIn.setStrType HeavyArmour",
+				 "aiTemplate.create TestHeavy", "aiTemplate.addType ITGround", "aiTemplate.addPlugIn TestCar_Mobile",
+				 "aiTemplate.addPlugIn TestHeavy_Physical", "aiTemplatePlugIn.create Mobile TestTank_Mobile",
+				 "aiTemplatePlugIn.maxSpeed 12", "aiTemplatePlugIn.create Unit TestTank_Unit",
+				 "aiTemplatePlugIn.equipmentTypeName Tank", "aiTemplate.create TestTank", "aiTemplate.addType ITGround",
+				 "aiTemplate.addPlugIn TestTank_Mobile", "aiTemplate.addPlugIn TestTank_Unit",
+				 "weaponTemplate.create TestMachineGun", "weaponTemplate.setStrength Infantry 5",
+				 "weaponTemplate.setStrength HeavyArmour 0", "weaponTemplate.maxRange 60", "weaponTemplate.allowedDeviation 2",
+				 "weaponTemplate.create TestCannon", "weaponTemplate.setStrength HeavyArmour 2", "weaponTemplate.minRange 45",
+				 "weaponTemplate.maxRange 150", "weaponTemplate.allowedDeviation 2", "aiSettings.setBehaviourModifier Fire 7.5",
+				 "aiSettings.createBehaviourModifiers UnitWeights", "aiSettings.setBehaviourModifier Idle 1.0",
+				 "aiSettings.setBehaviourModifier Fire 1.0",
+				 "aiSettings.setVehicleBehaviour Tank Idle BBIdle BBPIdle2d 5 UCUnion UnitWeights",
+				 "aiSettings.setVehicleBehaviour Tank Fire BBFireInfantery BBPFireInfantery 4 UCUnion UnitWeights",
+				 "aiSettings.setVehicleDefaultBehaviour Tank Idle", "aiSettings.setViewDistance 200"}) {
+			field.console.execute(line, out);
+		}
+		if (std::string(ai) == "tank_gun") {
+			field.settings.weapons["tank_gun"] = field.settings.weapon("TestMachineGun");
+		}
+		if (!scripts) {
+			field.settings.weapons.clear();
+		}
+		const uint32_t id = field.objects.create(tank, {3, 1.2f, 0}, {0, 0, 0})->id();
+		const int bot = field.soldier("Bot", true, 0, 0);
+		field.ticks(90);
+		field.board(bot, 0);
+		CHECK(field.info(bot).vehicle == id && field.info(bot).seat == 0);
+		const int enemy = field.world->addPlayer("Enemy", 1, false);
+		field.world->spawnSoldier(enemy);
+		const physics::Vec3 at = field.info(bot).position + physics::Vec3 {0, 0, distance};
+		if (heavy) {
+			const uint32_t target = field.car("heavy", at.x, at.z);
+			field.ticks(60);
+			field.world->setSoldierPosition(field.info(enemy).soldier, {at.x - 3, 0, at.z});
+			field.board(enemy, 0);
+			CHECK(field.info(enemy).vehicle == target);
+		} else {
+			field.world->setSoldierPosition(field.info(enemy).soldier, {at.x, 0, at.z});
+		}
+		game::BotManager bots(*field.world, field.settings);
+		Result result;
+		for (int tick = 0; tick < 30 * 8; ++tick) {
+			field.ticks(1, &bots);
+			result.targeted = result.targeted || bots.target(bot) == enemy;
+		}
+		const auto shots = [&](int index) {
+			const game::FireArm* gun = field.world->seatFireArm(id, 0, index);
+			return gun ? 100 - gun->roundsInAll() : 0;
+		};
+		result.gunShots = shots(0);
+		result.cannonShots = cannon ? shots(1) : 0;
+		std::printf("  %s, %s at %.0f m%s%s: targeted %d, gun %d, cannon %d\n", ai, heavy ? "heavy" : "infantry", distance,
+			scripts ? "" : ", no scripts", cannon ? ", with a cannon" : "", result.targeted, result.gunShots, result.cannonShots);
+		return result;
+	};
+	for (const char* ai : {"TestMachineGun", "tank_gun"}) { // another name than the firearm's, and the same
+		const Result heavy = run(ai, true, 20);
+		CHECK(!heavy.targeted && heavy.gunShots == 0);
+		const Result infantry = run(ai, false, 20);
+		CHECK(infantry.targeted && infantry.gunShots > 0);
+		CHECK(!run(ai, false, 85).targeted); // past 1.2 x its 60 m, inside the stand-in's 100
+	}
+	// The weapon choice too: the cannon scores 0.02 inside its minRange, the machine gun nothing.
+	const Result both = run("TestMachineGun", true, 20, true, true);
+	CHECK(both.targeted && both.gunShots == 0);
+	const Result inReach = run("TestMachineGun", true, 50, true, true);
+	CHECK(inReach.cannonShots > 0 && inReach.gunShots == 0);
+	// An aiTemplate no script made: no weapon (0x100768b7). No scripts at all: the stand-in.
+	CHECK(!run("TestMissing", false, 20).targeted);
+	const Result bare = run("TestMissing", true, 20, false);
+	CHECK(bare.targeted && bare.gunShots > 0);
+}
+
 // The vehicle plan's move (0x100795a0: If NOT ObjectDistance [minRange,
 // 1.1 D] then MoveToObjectFinding 0x100cff90): a target nearer than the
 // move's near limit min(1.1 minRange, D) sends the driver off to a spot

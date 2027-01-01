@@ -4664,7 +4664,7 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 					score = std::max(score, 4.0f); // enhanced.botTitan: a Titan's gun at the enemy's (where it reaches, below)
 				}
 				float range = w.maxRange;
-				if (!m_settings.weapons.count(lower(gun)) && !m_titanGunWeapons.count(lower(gun))) {
+				if (!m_settings.weapons.count(lower(aiTemplateOf(gun))) && !m_titanGunWeapons.count(lower(gun))) {
 					// No weaponTemplate for the gun (the vehicles' ai/Weapons.ai
 					// not run, as in the tests; the shipped vehicles have one):
 					// any target, out to 100 m.
@@ -5036,7 +5036,7 @@ void BotManager::pickWeapon(Bot& bot, const GameWorld::PlayerInfo& self, const s
 		o.fireMode2 = fireMode(t) == 2;
 		o.minRange = w.minRange;
 		o.maxRange = w.maxRange;
-		if (gunning && !m_settings.weapons.count(lower(name))) {
+		if (gunning && !m_settings.weapons.count(lower(aiTemplateOf(name)))) {
 			o.strength = std::max(o.strength, 1.0f); // as the targets' loop: no weaponTemplate, any target to 100 m
 			o.maxRange = std::max(o.maxRange, 100.0f);
 		}
