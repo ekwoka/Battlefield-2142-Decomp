@@ -8300,7 +8300,8 @@ instances of their `S_<owner>_<event>` children (made by `0x0060e910`, see
 `SoundManager::registerTemplateType`) with the object as their transform.
 The rewrite's world doesn't carry those components, so `GameSounds` keeps
 the instances by owner: one-shots get a sound of their own that is
-released at once and plays out where it started (`Sound::detach`); loops
+released at once and plays out where it started (`Sound::detach`), except
+a weapon's shots (below); loops
 (engines, projectiles) are kept while their owner refreshes them each tick,
 their volume and pitch envelopes read at the owner's value. Templates
 without files (most generated ones) are skipped. `BF2142_SOUND_LOG=1`
@@ -8329,7 +8330,16 @@ prints each sound triggered.
   (`+0x44`), sample 3 at the release after a hold (2 if slot 0xe0 were
   under 0.5), 0 for a single. Two or three samples play nothing.
   maxSoundsPerBurst (template `+0x10`, slot 0x9c `0x008a1d00`) stops the
-  batch's sound after that many rounds (`0x005c3cb0`). Reload
+  batch's sound after that many rounds (`0x005c3cb0`). Each slot's sound
+  is made once, at set-up (`0x005dc450`), and every shot plays it again. A
+  sound has two voices (BF2142Audio `0x10017950`), so the last shot, or a
+  burst's tail, rings on under the next and the third takes the oldest.
+  The sounds go with the weapon (`0x005dbd10`), not with the switch:
+  putting it away (`0x005dc2d0`) lets the loop go and stops the reload,
+  and the tail plays out. `GameSounds` keeps the put-away weapons of a
+  user, and drops any after a minute without an event. Not followed yet: a
+  tail rides its gun in 1.51; here it stays where the trigger was let go.
+  Reload
   (`0x005dbfe0`, by the ammo component's state, slot 0xd8: 3 a magazine, 4
   / 5 / 6 a shell reload's first, middle and last, `0x005f4830`, 7 the
   second part from the component at `+0x1d4`): Reload1P / Reload3P; with

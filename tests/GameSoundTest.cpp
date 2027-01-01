@@ -23,6 +23,7 @@
 #include "Sound/Game/SoundObjectTemplate.h"
 #include "Sound/Game/VoiceMessages.h"
 #include "Sound/SoundEngine/ISoundEngine.h"
+#include "SilentWav.h"
 #include "TestMain.h"
 #include "World/Object.h"
 #include "World/ObjectTemplateManager.h"
@@ -32,6 +33,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -227,6 +229,195 @@ TEST(GameSounds_TappedAutomaticShotPlaysOutAfterRelease)
 	}
 	engine->shutdown();
 	sound::shutdownSoundEngine();
+}
+
+namespace {
+
+// Guns on the null device. Their sounds are silence, and a stopped loop plays
+// its pass out, as the shipped rifles' (stop type 1).
+struct Guns {
+	std::filesystem::path wav;
+	sound::ISoundEngine* engine = nullptr;
+	world::ObjectTemplateManager templates;
+	std::optional<sound::SoundManager> manager;
+	std::optional<sound::GameSounds> sounds;
+	explicit Guns(uint32_t seconds) : wav(test::silentWav(seconds))
+	{
+		test::setEnv("ALSOFT_DRIVERS", "null");
+		engine = sound::getSoundEngine();
+		CHECK(engine->initialize(0, "Software Audio", 32) == 0);
+		manager.emplace(engine, templates);
+		manager->registerTemplateType();
+		for (const char* event : {"rifle_Fire3P", "pistol_Fire3P", "rifle_Reload3P"}) {
+			addSoundTemplate(templates, std::string("S_") + event, wav.string());
+			if (auto* t = manager->soundTemplate(std::string("S_") + event)) {
+				t->setIs3dSound(true);
+				t->setStopType(1);
+			}
+		}
+		engine->reloadSoundFiles();
+		sounds.emplace(*manager);
+	}
+	~Guns()
+	{
+		sounds.reset();
+		manager.reset();
+		engine->shutdown();
+		sound::shutdownSoundEngine();
+		std::error_code ignored;
+		std::filesystem::remove(wav, ignored);
+	}
+	// A game tick with a shot in it, or with none for an empty name.
+	void tick(const std::string& gun = {}, int mode = 0, uint64_t user = 1)
+	{
+		if (!gun.empty()) {
+			sound::GameSounds::FireInfo info;
+			info.mode = mode;
+			sounds->weapon(sound::GameSounds::WeaponEvent::Fire, gun, false, {3, 0, 0}, true, user, 0, &info);
+		}
+		sounds->endTick();
+		manager->update(1);
+	}
+	void wait(int ms)
+	{
+		for (int t = 0; t < ms; t += 20) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			tick();
+		}
+	}
+	int playing() { return engine->statistics()->playingSamples; }
+	int alive() { return engine->statistics()->soundsAlive; }
+};
+
+} // namespace
+
+// A weapon plays each slot's one sound again and again (made at set-up,
+// 0x005dc450, played by 0x005dbdc0), and a sound has two voices (BF2142Audio
+// 0x10017950): a fast pistol holds two, not one for every shot still ringing.
+TEST(GameSounds_ShotsOfOneGunHoldTwoVoices)
+{
+	Guns g(2);
+	for (int i = 0; i < 6; ++i) {
+		g.tick("pistol");
+	}
+	CHECK(g.playing() == 2);
+	// Another shooter's pistol is another weapon.
+	for (int i = 0; i < 6; ++i) {
+		g.tick("pistol", 0, 2);
+	}
+	CHECK(g.playing() == 4);
+	// And so is the same shooter's gun in another seat slot.
+	g.tick("rifle", 0, 3);
+	CHECK(g.playing() == 5);
+}
+
+// The next burst takes the sound's other voice (0x005dbdc0 stops nothing), so
+// the last one's tail rings on under it; the third takes the oldest.
+TEST(GameSounds_BurstPlaysOverTheLastOnesTail)
+{
+	Guns g(2);
+	g.tick("rifle", 2);
+	sound::ISound* const first = g.sounds->fireSound(1, 2);
+	CHECK(first && g.playing() == 1);
+	for (int burst = 0; burst < 3; ++burst) {
+		g.sounds->releaseTrigger(1);
+		g.tick();
+		g.tick("rifle", 2);
+		CHECK(g.sounds->fireLooping(1) && g.sounds->fireSound(1, 2) == first);
+		CHECK(g.playing() == 2);
+	}
+	g.sounds->releaseTrigger(1);
+	CHECK(!g.sounds->fireLooping(1));
+}
+
+// Putting a weapon away lets its loop go (0x005dc2d0 through 0x005db6c0) and
+// keeps its sounds: the tail rings on beside the next weapon's shot, then
+// ends. The reload's sound stops at once, so the next reload is heard.
+TEST(GameSounds_WeaponPutAwayKeepsItsTail)
+{
+	using E = sound::GameSounds::WeaponEvent;
+	Guns g(1);
+	g.tick("rifle", 2);
+	CHECK(g.playing() == 1);
+	g.sounds->weapon(E::Deploy, "pistol", false, {}, true, 1);
+	CHECK(!g.sounds->fireLooping(1));
+	g.tick("pistol");
+	CHECK(g.playing() == 2);
+	g.wait(1500);
+	CHECK(g.playing() == 0);
+	int reloads = 0;
+	g.sounds->onTrigger = [&](const sound::GameSounds::Triggered& t) { reloads += t.name == "S_rifle_Reload3P"; };
+	for (int i = 0; i < 2; ++i) {
+		g.sounds->weapon(E::Reload, "rifle", false, {}, true, 1);
+		g.tick();
+		CHECK(reloads == i + 1 && g.playing() == 1);
+		g.sounds->weapon(E::Deploy, "pistol", false, {}, true, 1);
+		CHECK(g.playing() == 0);
+	}
+}
+
+// A burst's rounds still to skip (+0x3c) are forgotten when the weapon is
+// drawn again (0x005dc1d0).
+TEST(GameSounds_DrawnWeaponFiresItsFirstShot)
+{
+	Sounds s;
+	addSoundTemplate(s.templates, "S_rifle_Fire3P");
+	sound::GameSounds::FireInfo burst;
+	burst.mode = 1;
+	burst.burstRounds = 3;
+	using E = sound::GameSounds::WeaponEvent;
+	s.game.weapon(E::Fire, "rifle", false, {}, true, 1, 0, &burst);
+	CHECK(s.triggered.size() == 1);
+	s.game.weapon(E::Deploy, "pistol", false, {}, true, 1);
+	s.game.weapon(E::Deploy, "rifle", false, {}, true, 1);
+	s.game.weapon(E::Fire, "rifle", false, {}, true, 1, 0, &burst);
+	CHECK(s.triggered.size() == 2);
+}
+
+// The sounds go with the component (0x005dbd10): a minute after the last
+// event, carried or put away, and all at once with the round.
+TEST(GameSounds_WeaponSoundsGoWithTheirWeapons)
+{
+	Guns g(1);
+	const int before = g.alive();
+	for (uint64_t user = 1; user <= 3; ++user) {
+		g.tick("rifle", 0, user);
+		g.tick("pistol", 0, user);
+	}
+	CHECK(g.alive() == before + 6);
+	g.wait(1500);
+	CHECK(g.playing() == 0 && g.alive() == before + 6);
+	for (int i = 0; i < 1900; ++i) {
+		g.sounds->endTick();
+	}
+	g.tick();
+	CHECK(g.alive() == before);
+	g.tick("rifle", 2);
+	g.tick("pistol");
+	g.sounds->stopAll();
+	g.wait(1500); // a shot already out is heard to its end
+	CHECK(g.playing() == 0 && g.alive() == before);
+}
+
+// A weapon without a 1P sound plays its Fire3P at the listener's head for its
+// own shooter with enhanced audio, and at the gun once he is seen from
+// outside: one sound now serves both.
+TEST(GameSounds_StandInSoundGoesBackToTheGun)
+{
+	sound::setEnhancedAudio(true);
+	{
+		Guns g(1);
+		using E = sound::GameSounds::WeaponEvent;
+		const sound::GameSounds::FireInfo single;
+		g.sounds->weapon(E::Fire, "rifle", true, {3, 0, 0}, true, 1, 7, &single);
+		sound::ISound* const shot = g.sounds->fireSound(1, 2);
+		CHECK(shot && shot->headRelative() && shot->parameter(0) == 0);
+		g.tick();
+		g.sounds->weapon(E::Fire, "rifle", false, {9, 0, 0}, true, 1, 7, &single);
+		CHECK(shot && g.sounds->fireSound(1, 2) == shot && !shot->headRelative() && shot->parameter(0) == 7);
+		CHECK(shot && shot->transform()->worldTransform()->m[3][0] == 9);
+	}
+	sound::setEnhancedAudio(false);
 }
 
 // 0x005dbdc0 plays the fire sounds with no position (slots 4 / 8): a 3P

@@ -186,7 +186,8 @@ private:
 		int reloadState);
 
 	SoundManager& m_manager;
-	std::map<uint64_t, WeaponState> m_weapons;
+	std::map<uint64_t, WeaponState> m_weapons; // the one in hand
+	std::map<std::pair<uint64_t, std::string>, WeaponState> m_stowed; // the kit's others, their tails ringing out
 	bool m_log = false;
 	std::map<std::pair<uint64_t, std::string>, std::unique_ptr<Loop>> m_loops;
 	// shortcut: kept per template until the object goes; retail's set holds 4 and drops them on a material change (0x007fd840).
