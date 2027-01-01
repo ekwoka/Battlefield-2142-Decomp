@@ -2032,6 +2032,12 @@ void BotManager::update(float seconds)
 				m_downBots.erase(self.id);
 			}
 			m_teamKillsSeen[self.id] = self.teamKills;
+			if (bot.lastInput.fire || bot.lastInput.altFire) { // or a revive finds the trigger it fell with still down
+				SoldierInput input;
+				input.pose = bot.lastInput.pose; // as the clients are told of the body
+				input.aimPitch = bot.lastInput.aimPitch;
+				m_world.setInput(self.id, input);
+			}
 			bot = Bot();
 			bot.spawnedAt = -1;
 			m_world.setZoomed(self.id, false);
@@ -2150,18 +2156,24 @@ void BotManager::update(float seconds)
 		if (i < count) {
 			executed.push_back(&self);
 		} else {
-			// Skipped this frame (0x10098c00): while it moves (and for 15
+			// Skipped this frame. The quota's skip calls 0x10098c00 with 0,
+			// which only zeroes the count of skips: the inputs stay as they are.
+			// Called with 1 (0x100c9557: its turn came after the time budget,
+			// which isn't modelled here): while it moves (and for 15
 			// frames at most) the last input stays but for PIFire,
 			// PIAltFire, PIReload and PILie; otherwise 0x10097e60 clears the
 			// movement, the look and the buttons, and a driver brakes
-			// (PIThrottle -clamp(0.5 v.forward, +-0.4)). The rewrite's
+			// (PIThrottle -clamp(0.5 v.forward, +-0.4)). The rewrite treats the
+			// movement of every skip as the latter's. Its
 			// presses (use, item, seat) act once per tick, so they are not
 			// repeated (the original's held inputs make no new press).
 			++bot.skips;
 			SoldierInput input = bot.lastInput;
-			// Enhanced transport miniguns must stay spun up between decisions.
-			if (!m_settings.titanPlay() || bot.skips >= 16 || !self.vehicle
-				|| self.vehicle != bot.continuousFireVehicle || self.seat != bot.continuousFireSeat) {
+			// An automatic's trigger (TriggerContinously 0x1008ecd0) stays down
+			// to the bot's next turn, so a gun with a fireStartDelay spins up; the
+			// other presses are for one tick, and so is one on a weapon left since.
+			if (self.vehicle != bot.continuousFireVehicle || self.seat != bot.continuousFireSeat
+				|| (!self.vehicle && self.inHandSlot != bot.weaponSlot)) {
 				input.fire = input.altFire = false;
 			}
 			input.use = false;
@@ -2208,8 +2220,7 @@ void BotManager::update(float seconds)
 	for (const GameWorld::PlayerInfo* self : executed) {
 		Bot& bot = m_bots[self->id];
 		bot.skips = 0;
-		bot.continuousFireVehicle = 0;
-		bot.continuousFireSeat = -1;
+		bot.continuousFireSeat = -2;
 		bot.gunTurn = false;
 		// enhanced.botTitan: a repair claim and the tool's AI target last one think; titanRepair names them
 		// again while it is still on the way to the part or at it (off the hull, in a seat, the setting off: none).
@@ -7705,7 +7716,8 @@ bool zoomStatementPress(bool moving, bool zoomed, bool ready)
 // 0x100d44c0); then the guided fire statements (0x100781e0), else only the
 // guided aim (0x100d4f10). The statements, in a Parallell: the aim
 // (0x100d4f10, destructor 0x100d4f60, its look direction 0x100d4fa0) at the target, and BAPATrigger (0x100d3110) on the weapon's
-// fire input (its slot 0x64) held unless an OR (0x100cf1b0) holds: the
+// fire input (its slot 0x64), pressed on one turn and let go on the next
+// (its release flag +0x30), not pressed while an OR (0x100cf1b0) holds: the
 // chosen weapon not in hand (0x100da090's condition 0x100da0c0); for a
 // heat-seeking or laser-guided weapon (guidance 1, 2) no lock (NOT
 // 0x100d9fd0: the weapon's slot 0xac for the bot gives no object,
@@ -7817,7 +7829,6 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	std::string weaponTemplate;
 	int fireGroup = 0;
 	int seatIndex = -1; // the seat weapon fought with (SeatLayout::weapons)
-	bool transportGun = false;
 	if (gunning) {
 		// The seat's chosen weapon: pressed on its own fire input (the AI
 		// weapon's slot 0x60, BF2142.exe 0x008927c0: the fire component's
@@ -7830,7 +7841,6 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 		seatIndex = chosen;
 		if (static_cast<size_t>(self.seat) < seats.size()) {
 			const GameWorld::SeatLayout& seat = seats[static_cast<size_t>(self.seat)];
-			transportGun = titanTransportGun(self, seat);
 			if (chosen >= 0 && static_cast<size_t>(chosen) < seat.weapons.size()) {
 				const GameWorld::SeatWeapon& w = seat.weapons[static_cast<size_t>(chosen)];
 				weaponTemplate = w.weapon;
@@ -8123,7 +8133,9 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	// go on the next.
 	const bool automatic = fireMode(gun) == 2;
 	if (guidedPlan) {
-		input.fire = ready; // BAPATrigger (0x100d3110): held while nothing stops it
+		// BAPATrigger (0x100d3110) with its release flag (+0x30, set at 0x100784dd): pressed on one turn, let go
+		// on the next (0x1008f751); a launcher busyUntilButtonRelease fires its second rocket only after that.
+		input.fire = ready && !bot.tapped;
 	} else if (weapon.type == WeaponAi::FireAndForget) {
 		input.fire = ready && !bot.firedLast;
 	} else if (automatic) {
@@ -8167,7 +8179,7 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 			input.reload = !bot.reloadedLast;
 		}
 	}
-	if (transportGun && automatic && weapon.type != WeaponAi::FireAndForget && (input.fire || input.altFire)) {
+	if (automatic && weapon.type != WeaponAi::FireAndForget && (input.fire || input.altFire)) {
 		bot.continuousFireVehicle = self.vehicle;
 		bot.continuousFireSeat = self.seat;
 	}

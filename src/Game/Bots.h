@@ -1375,8 +1375,10 @@ private:
 		int thinkAge = 0, senseAge = 0; // entry +8, +0x10
 		int skips = 0;               // bot +0x1b4
 		SoldierInput lastInput;
+		// The gun an automatic's trigger was held on at the last turn (vehicle 0 and seat -1 on foot), kept down
+		// over a skipped one; seat -2 none.
 		uint32_t continuousFireVehicle = 0;
-		int continuousFireSeat = -1;
+		int continuousFireSeat = -2;
 		// A seat gun's aim this frame (aim): the error, in degrees, its turn
 		// left; a skipped frame's held turn goes no further.
 		bool gunTurn = false;

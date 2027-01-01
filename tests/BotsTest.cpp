@@ -8379,6 +8379,303 @@ TEST(Bots_DeadBotKeepsItsTurn)
 	}
 }
 
+// The quota's skip leaves the inputs (0x10098c00 called with 0): an automatic's trigger (TriggerContinously
+// 0x1008ecd0) stays down to the bot's next turn, so a gun with a fireStartDelay fires; the other triggers are
+// pressed on one turn and let go on the next. `bots` counts the unspawned ones, whose turns are spent too.
+TEST(Bots_AutomaticHeldOverSkippedTurns)
+{
+	struct Case {
+		const char* name;
+		const char* rates; // fire.addFireRate: 0 single, 1 burst, 2 automatic
+		const char* delay; // fire.fireStartDelay
+		bool forget;       // the AI weapon's FireAndForget
+		bool held;
+	};
+	for (const Case& c : {Case {"automatic", "2", "0", false, true}, Case {"spin-up", "2", "0.5", false, true},
+			 Case {"single", "0", "0", false, false}, Case {"burst", "1", "0", false, false}, Case {"fire and forget", "2", "0", true, false}}) {
+		for (const int count : {1, 2, 3, 16}) {
+			Field field;
+			world::ObjectTemplate* rifle = field.templates.find("eu_ar_rifle");
+			rifle->settings()["fire.addFireRate.list"] = c.rates;
+			rifle->settings()["fire.fireStartDelay"] = std::string("CRD_NONE/") + c.delay + "/0/0";
+			rifle->settings()["ammo.magSize"] = "1000";
+			Console console;
+			game::BotSettings settings = scriptedSettings(console);
+			std::string out;
+			for (const char* line : {"weaponTemplate.create eu_ar_rifle", "weaponTemplate.maxRange 100", "weaponTemplate.setStrength Infantry 5"}) {
+				console.execute(line, out);
+			}
+			if (c.forget) {
+				console.execute("weaponTemplate.weaponType FireAndForget", out);
+			}
+			settings.maxBots = 64;
+			game::BotManager bots(*field.world, settings);
+			const int bot = field.soldier(2, true, 0, 0);
+			for (int i = 1; i < count; ++i) {
+				field.world->addPlayer("Filler" + std::to_string(i), 2, true);
+			}
+			const int enemy = field.soldier(1, false, 0, 15);
+			game::GameWorld::PlayerInfo info;
+			field.world->playerInfo(enemy, info);
+			field.world->setHitPoints(info.soldier, 1e9f);
+			int skipped = 0, kept = 0, turns = 0, wanted = 0, longest = 0, hold = 0;
+			for (int tick = 0; tick < 30 * 8; ++tick) {
+				bots.update(1 / 30.0f);
+				const auto& b = game::BotManagerTestAccess::bot(bots, bot);
+				field.world->playerInfo(bot, info);
+				if (b.skips == 0) {
+					++turns;
+					wanted += b.lastInput.fire;
+					CHECK(info.firing == b.lastInput.fire);
+				} else if (b.lastInput.fire) {
+					++skipped;
+					kept += info.firing;
+				}
+				hold = info.firing ? hold + 1 : 0;
+				longest = std::max(longest, hold);
+				field.world->tick(1 / 30.0f);
+			}
+			std::printf("  %s, %d bots: %d rounds, fire on %d of %d turns, kept on %d of %d skips, held %d ticks\n", c.name, count,
+				field.fired(bot), wanted, turns, kept, skipped, longest);
+			CHECK(wanted > 0 && field.fired(bot) > 0);
+			CHECK((skipped > 0) == (count != 2)); // two bots run every frame
+			CHECK(kept == (c.held ? skipped : 0));
+			CHECK(c.held ? longest > 30 : longest <= 1);
+		}
+	}
+}
+
+// A held trigger comes up at the bot's own next turn when its target dies or is lost, and no later than the next
+// frame when the weapon in hand changes or the bot dies; the next life starts with it up.
+TEST(Bots_HeldTriggerLetsGo)
+{
+	enum End { TargetDies, TargetLost, WeaponChanges, Respawns, Revived };
+	for (const End end : {TargetDies, TargetLost, WeaponChanges, Respawns, Revived}) {
+		for (const int count : {1, 2, 3}) {
+			Field field([](Field& f) {
+				defibrillatorKit(f);
+				world::ObjectTemplate* rifle = f.templates.find("eu_ar_rifle");
+				rifle->settings()["ammo.magSize"] = "1000";
+				rifle->settings()["fire.addFireRate.list"] = "2";
+			});
+			field.world->setManDownTime(end == Revived ? 15.0f : 0.0f);
+			field.world->setSpawnTime(1);
+			Console console;
+			game::BotSettings settings = scriptedSettings(console);
+			std::string out;
+			for (const char* line : {"weaponTemplate.create eu_ar_rifle", "weaponTemplate.maxRange 100", "weaponTemplate.setStrength Infantry 5"}) {
+				console.execute(line, out);
+			}
+			game::BotManager bots(*field.world, settings);
+			CHECK(field.world->spawnPlayer(2) != nullptr); // the medic
+			const int bot = field.soldier(2, true, 0, 0);
+			for (int i = 1; i < count; ++i) {
+				field.world->addPlayer("Filler" + std::to_string(i), 2, true);
+			}
+			const int enemy = field.soldier(1, false, 0, 15);
+			game::GameWorld::PlayerInfo info, other;
+			field.world->playerInfo(enemy, other);
+			field.world->setHitPoints(other.soldier, 1e9f);
+			const auto down = [&] {
+				field.world->playerInfo(bot, info);
+				return info.firing;
+			};
+			int hold = 0;
+			for (int tick = 0; tick < 30 * 8 && hold < 20; ++tick) {
+				bots.update(1 / 30.0f);
+				// Ends on one of its turns: the next frame would hold it.
+				hold = down() && (hold < 19 || game::BotManagerTestAccess::bot(bots, bot).skips == 0) ? hold + 1 : down() ? hold : 0;
+				if (hold < 20) {
+					field.world->tick(1 / 30.0f);
+				}
+			}
+			CHECK(hold == 20);
+			const int before = field.fired(bot);
+			const float look = info.aimPitch;
+			CHECK(std::fabs(look) > 0.1f);
+			if (end == WeaponChanges) {
+				game::SoldierInput input = bots.lastInputFor(bot);
+				input.selectItem = 5;
+				field.world->setInput(bot, input);
+			} else if (end == TargetDies) {
+				field.world->setHitPoints(other.soldier, 0);
+			} else if (end == TargetLost) {
+				field.move(enemy, 0, -900);
+			} else {
+				field.world->autoRespawn = end == Respawns;
+				field.world->setHitPoints(info.soldier, 0);
+			}
+			field.world->tick(1 / 30.0f);
+			if (end == TargetDies || end == TargetLost || end == WeaponChanges) {
+				int frames = 0; // until it is up
+				for (; frames < 90; ++frames) {
+					bots.update(1 / 30.0f);
+					const auto& b = game::BotManagerTestAccess::bot(bots, bot);
+					CHECK(!down() || b.lastInput.fire); // never outlasts the bot's own wish
+					if (!info.firing) {
+						break;
+					}
+					field.world->tick(1 / 30.0f);
+				}
+				std::printf("  %s, %d bots: up after %d frames\n", end == TargetDies ? "target dies" : end == TargetLost ? "target lost" : "weapon changes", count, frames);
+				CHECK(end == TargetLost ? frames < 90 : frames <= (end == TargetDies ? 1 : 0));
+				continue;
+			}
+			// A round before the new life's first turn is the old life's press.
+			bool stale = false, back = false;
+			int inputs = 0;
+			for (int tick = 0; tick < 30 * 6 && !back; ++tick) {
+				if (end == Revived) {
+					game::GameWorld::PlayerInfo me;
+					field.world->playerInfo(field.world->localPlayer(), me);
+					field.world->setSoldierPosition(me.soldier, info.position + physics::Vec3 {0, 0, -1});
+					game::SoldierInput input;
+					input.selectItem = tick == 5 ? 5 : 0;
+					input.fire = tick > 15;
+					input.aimPitch = -58;
+					field.world->setPlayerInput(input);
+				}
+				bots.update(1 / 30.0f);
+				if (tick == 0) {
+					CHECK(!down() && !info.alive && near(info.aimPitch, look, 0.01f)); // the body's look stays
+				}
+				field.world->tick(1 / 30.0f); // respawned or revived, and stepped
+				stale = down() || stale;
+				inputs += info.firing;
+				back = info.alive;
+			}
+			std::printf("  %s, %d bots: back %d, old press %d, rounds since its death %d\n", end == Respawns ? "respawns" : "revived", count, back, inputs, field.fired(bot) - before);
+			CHECK(back);
+			CHECK(!stale && field.fired(bot) <= before + 1); // one may leave as it is hit
+		}
+	}
+}
+
+// The same on a seat, by either trigger and without the Enhanced settings: the transports' miniguns and the gunships'
+// cannon spin up. Out of the seat between two turns, the bot holds nothing.
+TEST(Bots_SeatAutomaticHeldOverSkippedTurns)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const char* trigger : {"PIFire", "PIAltFire"}) {
+		CarField field(gameDir);
+		const bool alt = std::string(trigger) == "PIAltFire";
+		field.templates.create("GenericProjectile", "bullet")->settings()["damage"] = "1";
+		field.templates.create("Soldier", "pac_light_soldier")->settings()["armor.maxHitPoints"] = "100";
+		field.addCar("car_c", "car_firearm_c");
+		world::ObjectTemplate* gun = field.templates.find("car_firearm_c");
+		gun->settings()["velocity"] = "300";
+		gun->settings()["fire.roundsPerMinute"] = "600";
+		gun->settings()["fire.fireStartDelay"] = "CRD_NONE/0.5/0/0";
+		gun->settings()["fire.fireInput"] = trigger;
+		gun->settings()["ammo.magSize"] = "-1";
+		gun->settings()["aiTemplate"] = "car_firearm_c";
+		if (alt) { // beside a gun on PIFire that is none of the AI's
+			field.templates.create("GenericFireArm", "car_firearm_d")->settings()["projectileTemplate"] = "bullet";
+			field.templates.find("car_c_base")->children().push_back({"car_firearm_d", {0, 0.1f, 0}, {}});
+		}
+		std::string out;
+		for (const char* line : {"weaponTemplate.create car_firearm_c", "weaponTemplate.setStrength Infantry 5",
+				 "weaponTemplate.maxRange 100", "weaponTemplate.allowedDeviation 2", "aiSettings.setBehaviourModifier Fire 7.5",
+				 "aiSettings.createBehaviourModifiers UnitWeights", "aiSettings.setBehaviourModifier Idle 1.0",
+				 "aiSettings.setBehaviourModifier Change 1.0", "aiSettings.setBehaviourModifier Fire 1.0",
+				 "aiSettings.setVehicleBehaviour Fixed Fire BBFireInfantery BBPFireInfantery 4 UCUnion UnitWeights",
+				 "aiSettings.setViewDistance 200"}) {
+			field.console.execute(line, out);
+		}
+		const uint32_t id = field.car("car_c", 3, 0);
+		const int driver = field.soldier("Driver", false, 0, 0);
+		const int gunner = field.soldier("Gunner", true, 0, 1); // the only bot: every other frame is skipped
+		field.ticks(90);
+		field.board(driver, 0);
+		field.board(gunner, 1);
+		CHECK(field.info(gunner).vehicle == id && field.info(gunner).seat == 1);
+		const int enemy = field.world->addPlayer("Enemy", 1, false);
+		field.world->spawnSoldier(enemy);
+		const physics::Vec3 at = field.info(gunner).position;
+		field.world->setSoldierPosition(field.info(enemy).soldier, {at.x + 12, 0, at.z + 16});
+		field.world->setHitPoints(field.info(enemy).soldier, 1e9f);
+		game::BotManager bots(*field.world, field.settings);
+		const auto& b = game::BotManagerTestAccess::bot(bots, gunner);
+		const auto down = [&] { return alt ? field.info(gunner).altFiring : field.info(gunner).firing; };
+		int skipped = 0, kept = 0, rounds = 0;
+		for (int tick = 0; tick < 30 * 10 || b.skips != 0 || !down(); ++tick) {
+			CHECK(tick < 30 * 20);
+			if (tick >= 30 * 20) {
+				return;
+			}
+			if (tick) {
+				field.world->tick(1 / 30.0f);
+				for (const game::Projectile& p : field.world->projectiles()) {
+					rounds += p.player == gunner && p.age <= 1 / 30.0f + 1e-4f;
+				}
+			}
+			bots.update(1 / 30.0f);
+			if (b.skips != 0 && (b.lastInput.fire || b.lastInput.altFire)) {
+				++skipped;
+				kept += down();
+			}
+		}
+		std::printf("  %s: %d rounds, kept on %d of %d skips\n", trigger, rounds, kept, skipped);
+		CHECK(rounds > 0);
+		CHECK(skipped > 30 && kept == skipped);
+		game::SoldierInput input = b.lastInput;
+		input.use = true;
+		field.world->setInput(gunner, input);
+		field.world->tick(1 / 30.0f);
+		CHECK(field.info(gunner).vehicle == 0);
+		bots.update(1 / 30.0f);
+		CHECK(b.skips != 0 && !field.info(gunner).firing && !field.info(gunner).altFiring);
+	}
+}
+
+// The guided plan's trigger is pressed on one turn and let go on the next (BAPATrigger 0x100d3110's release flag,
+// 0x100784dd): a launcher busyUntilButtonRelease (eu_aa, as_aa: two rockets) fires the second one too, with two
+// bots as well, when no skipped frame comes between.
+TEST(Bots_GuidedLauncherFiresItsSecondRocket)
+{
+	for (const int count : {1, 2, 3, 16}) {
+		Field field;
+		world::ObjectTemplate* launcher = field.templates.find("eu_ar_rifle");
+		launcher->settings()["target.targetSystem"] = "TSWireGuided"; // needs no lock
+		launcher->settings()["fire.addFireRate.list"] = "0";
+		launcher->settings()["fire.busyUntilButtonRelease"] = "1";
+		launcher->settings()["fire.roundsPerMinute"] = "60";
+		launcher->settings()["ammo.magSize"] = "2";
+		launcher->settings()["ammo.reloadTime"] = "60";
+		Console console;
+		game::BotSettings settings = scriptedSettings(console);
+		std::string out;
+		for (const char* line : {"weaponTemplate.create eu_ar_rifle", "weaponTemplate.minRange 20", "weaponTemplate.maxRange 100",
+				 "weaponTemplate.setStrength Infantry 5"}) {
+			console.execute(line, out);
+		}
+		settings.maxBots = 64;
+		game::BotManager bots(*field.world, settings);
+		const int bot = field.soldier(2, true, 0, 0);
+		for (int i = 1; i < count; ++i) {
+			field.world->addPlayer("Filler" + std::to_string(i), 2, true);
+		}
+		const int enemy = field.soldier(1, false, 0, 35);
+		game::GameWorld::PlayerInfo info;
+		field.world->playerInfo(enemy, info);
+		field.world->setHitPoints(info.soldier, 1e9f);
+		int longest = 0, hold = 0;
+		for (int tick = 0; tick < 30 * 8; ++tick) {
+			bots.update(1 / 30.0f);
+			field.world->playerInfo(bot, info);
+			hold = info.firing ? hold + 1 : 0;
+			longest = std::max(longest, hold);
+			field.world->tick(1 / 30.0f);
+		}
+		std::printf("  %d bots: %d rockets, held %d ticks\n", count, field.fired(bot), longest);
+		CHECK(field.fired(bot) == 2);
+		CHECK(longest == 1);
+	}
+}
+
 // AIMain's kick on a human's join (slot 7, 0x10056110): over the server's
 // maximum with maxBotsIncludeHumans, the last bot of the team with more
 // players goes.

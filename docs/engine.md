@@ -14624,10 +14624,8 @@ supports it for 20 s after arriving within 40 m, then chooses another silo
 (another station around the same silo if only one exists). Friendly pilots'
 assignments spread them out, and enemy or neutral silos are preferred.
 Gunners use their ordinary target, aim, friendly-fire and heat checks.
-Enhanced transport gunners hold an automatic trigger between round-robin
-decisions: clearing it on every skipped frame cancelled the EU minigun's
-authored half-second spin-up before any round could fire. Other bots keep
-the original skipped-frame input policy. Maps without silos use ordinary
+Like every bot, they hold an automatic trigger between round-robin turns
+(see Plan execution). Maps without silos use ordinary
 flight. There is no mandatory return. The
 Titan transport's `_spawn` variant remains a mobile spawn point, subject to
 team, control-point, armour and seat availability. Transports not departing
@@ -14811,11 +14809,19 @@ each slice to its count, as a machine on which no budget runs out would:
   robin: N/2 + 1 and N/2 on alternate frames for an odd N, N/2 + 1 for an
   even one. N is every bot on the list: a dead one is passed over and its
   turn is spent (0x100c9586), a downed one keeps its place (0x100c5ea0).
-  A bot skipped while moving keeps its last input for up to 15
-  more frames, but for PIFire, PIAltFire, PIReload and PILie (0x10098c00);
-  after that, or standing, 0x10097e60 clears the movement, the look and
-  the buttons, and a driver brakes (PIThrottle −clamp(0.5 v·forward,
-  ±0.4)).
+  A bot the quota leaves out gets 0x10098c00 with 0, which only zeroes its
+  count of skips (`+0x1b4`): every input stays down until its next turn. The
+  one bot a frame whose turn comes after the time budget gets it with 1
+  (0x100c9557): while moving it keeps its last input for up to 15 more
+  frames, but for PIFire, PIAltFire, PIReload and PILie; after that, or
+  standing, 0x10097e60 clears the movement, the look and the buttons, and a
+  driver brakes (PIThrottle −clamp(0.5 v·forward, ±0.4)). In the rewrite an
+  automatic's trigger (TriggerContinously 0x1008ecd0) stays down over a
+  skip, on the same gun and seat; let go on every skip, a gun with a
+  `fire.fireStartDelay` (the AT miniguns, US_AG_Cannon_fireArm) fired only
+  with two bots in the game, when none is skipped. Its other presses are made for one tick and end there, and the movement
+  of every skip still follows the call with 1 (a difference)
+  (`Bots_AutomaticHeldOverSkippedTurns`).
 - **Thinking** (AIDLL 0x100c95f0): a bot gathers the time of the frames it
   executed. With a plan it thinks again after 0.5 s of them
   (`setPlannedDecisionMakingThreshold`), without one after 0.3 s
@@ -16976,7 +16982,10 @@ keeps no copy). Kept as the binary does it.
     memory): the guided fire statements (0x100781e0), else the guided aim
     alone (0x100d4f10). The statements: a Parallell (0xe) of the aim
     (0x100d4f10 at the target) and BAPATrigger (0x100d3110) on the weapon's
-    fire input (slot 0x64), held unless an OR holds — the chosen weapon not
+    fire input (slot 0x64), pressed on one turn and let go on the next
+    (its release flag `+0x30`, 1 at 0x100784dd; 0x1008f751), which a
+    busyUntilButtonRelease launcher needs for its second rocket, and not
+    pressed while an OR holds — the chosen weapon not
     in hand (0x100da090, its 0x100da0c0); for guidance 1 and 2 no lock (NOT
     0x100d9fd0: the weapon's slot 0xac for the bot gives no object,
     0x100da010); the look more than 5 degrees off the aim for guidance 2,
