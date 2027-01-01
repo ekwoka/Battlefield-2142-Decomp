@@ -8963,6 +8963,53 @@ TEST(Bots_WiredLauncherAfterItsTargetsDeath)
 	}
 }
 
+// The weapon choice's x10 (0x10075a3e) for a launcher whose round it still guides: empty, it would weigh less than the
+// handgun (5 x 0.33 against 3), and putting it away would let the rocket go.
+TEST(Bots_KeepsTheWiredLauncherUnderItsRocket)
+{
+	Field field;
+	wiredLauncher(field, 1);
+	auto& handgun = field.templates.create("GenericFireArm", "eu_handgun")->settings();
+	handgun["itemIndex"] = "2";
+	handgun["aiTemplate"] = "eu_handgun";
+	handgun["projectileTemplate"] = "bullet";
+	handgun["ammo.magSize"] = "12";
+	auto& items = field.templates.create("Kit", "test_wired_kit")->children();
+	items.push_back({"eu_handgun", {}, {}});
+	items.push_back({"eu_ar_rifle", {}, {}});
+	Console console;
+	game::BotSettings settings = wiredSettings(console);
+	std::string out;
+	for (const char* line : {"weaponTemplate.create eu_handgun", "weaponTemplate.maxRange 100", "weaponTemplate.setStrength Infantry 3"}) {
+		console.execute(line, out);
+	}
+	game::BotManager bots(*field.world, settings);
+	const int bot = field.world->addPlayer("Bot", 2, true);
+	field.world->setKit(bot, "test_wired_kit", "us_light_soldier");
+	field.world->spawnSoldier(bot);
+	field.move(bot, 0, 0);
+	game::GameWorld::PlayerInfo info;
+	field.world->playerInfo(field.soldier(1, false, 0, 40), info);
+	field.world->setHitPoints(info.soldier, 1e9f);
+	int guided = 0, unguided = 0, after = 0;
+	for (int tick = 0; tick < 30 * 10; ++tick) {
+		bots.update(1 / 30.0f);
+		field.world->tick(1 / 30.0f);
+		field.world->playerInfo(bot, info);
+		const auto& rounds = field.world->projectiles();
+		const auto rocket = std::find_if(rounds.begin(), rounds.end(), [](const auto& p) { return p.weaponName == "eu_ar_rifle"; });
+		if (rocket != rounds.end()) {
+			++(rocket->wireLost ? unguided : guided);
+		} else if (guided + unguided) {
+			after += info.inHandSlot == 2;
+		}
+	}
+	std::printf("  the rocket guided %d ticks, unguided %d; the handgun %d ticks after it\n", guided, unguided, after);
+	CHECK(guided > 100);
+	CHECK(unguided == 0);
+	CHECK(after > 0); // nothing guided any more: the handgun weighs more again
+}
+
 // The wait is the guided round's of the weapon in hand (0x100f08f0 -> 0x005e2410): a rocket let go by another weapon
 // or by a ride in a vehicle (0x005e2320) still flies, and the bot back at its empty launcher reloads under it.
 TEST(Bots_WiredLauncherForgetsAReleasedRocket)

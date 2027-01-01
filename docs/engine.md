@@ -17021,8 +17021,9 @@ keeps no copy). Kept as the binary does it.
   `stamina`, a vehicle's `GameWorld::vehicleStamina`). A human's
   attention on the bot is the sensing agent's newest record of him (the
   map +0x84 read by 0x100eb7f0, filled by 0x100ebdd0; `humanAttends`).
-  Stand-ins: no bot is an auto controller (the +0x264 flag: the drones' and silos' controllers aren't bots here); no wire-guided weapon holds a target
-  (LPTargetComp's target isn't modelled); the area guard's per-side spot
+  Stand-ins: no bot is an auto controller (the +0x264 flag: the drones' and silos' controllers aren't bots here); a wire-guided weapon's x10
+  (`0x10075a3e`: it guides a round, slot `0x13c`) is set for a hand launcher
+  only, not for a seat's gun; the area guard's per-side spot
   is the control point (0x100623c0 starts it at the area's position) and
   its per-side radius (+0x98 + 4 team: the spot's distance to the area's
   +0x118 point) the control point's radius. C4's guard on a moving

@@ -579,8 +579,8 @@ static const Projectile* wiredRound(const GameWorld& world, int player)
 //     guard (strategicAreaGuard) holds, nor with the target inside that
 //     area; then explosivePick;
 //   - an empty magazine of an unguided weapon that reloads by itself in
-//     more than 1.9 s: the score 0.1; wire guided (3) with a target
-//     locked: x10; without the bonus, below minRange x (0.1 - 0.09 min(1,
+//     more than 1.9 s: the score 0.1; wire guided (3) with a round
+//     in flight that it guides: x10; without the bonus, below minRange x (0.1 - 0.09 min(1,
 //     (minRange - d) / 5)), beyond maxRange x (1 - 0.9 min(1, (d -
 //     maxRange) / 5)); an empty magazine x0.33.
 // The best score above 0 wins.
@@ -4908,9 +4908,9 @@ void BotManager::planFire(Bot& bot, const GameWorld::PlayerInfo& self, bool gunn
 // read by 0x100eb7f0; -1000 with none) is under 9995 s old, which is
 // nearly always. No target is run by an auto
 // controller (+0x264: set by 0x100c8d20 and IAIAutoControllersManager's
-// 0x1004d140 / 0x1004d8e0; the rewrite's drones and silos aren't bots), and
-// no wire-guided weapon holds a target for a bot (the LPTargetComp's
-// target isn't modelled). The choice reads +0x248 as the fire plan's
+// 0x1004d140 / 0x1004d8e0; the rewrite's drones and silos aren't bots). A
+// hand launcher counts as locked while it guides a round (slot 0x13c:
+// LPTargetComp's +0x54). The choice reads +0x248 as the fire plan's
 // last plan left it (0x100795a0 -> 0x100d11c0 when 0x100775f0 finds the
 // spot: fireKeepsToOrder, bot.orderMove).
 void BotManager::pickWeapon(Bot& bot, const GameWorld::PlayerInfo& self, const std::vector<GameWorld::PlayerInfo>& players)
@@ -5064,6 +5064,7 @@ void BotManager::pickWeapon(Bot& bot, const GameWorld::PlayerInfo& self, const s
 			o.maxRange = std::max(o.maxRange, 100.0f);
 		}
 		o.guidance = guidanceKind(t);
+		o.locked = !self.vehicle && slot == self.inHandSlot && wiredRound(m_world, self.id) != nullptr;
 		o.firesThroughTransparent = w.firesThroughTransparent;
 		o.emp = w.emp;
 		if (const GameWorld::WeaponAmmo* a = ammoOf(ammo, name); a && a->magSize >= 0) {
