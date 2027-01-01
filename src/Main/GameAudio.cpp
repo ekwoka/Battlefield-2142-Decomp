@@ -452,7 +452,9 @@ void GameAudio::weapons(const Camera& camera)
 		const game::GameWorld::PlayerInfo* seated = event.player >= 0 ? info(event.player) : nullptr;
 		// A seat carries several fire components (cannon, launcher): each is
 		// its own sound component (0x005dbdc0), so key the state by weapon.
-		const uint32_t part = seated && seated->vehicle ? static_cast<uint32_t>(std::hash<std::string>()(event.weapon)) : 0;
+		// Without a player the gun tells them apart: a Titan has several of one weapon.
+		const std::string gun = event.player < 0 ? event.weapon + "#" + std::to_string(event.gun) : event.weapon;
+		const uint32_t part = (seated && seated->vehicle) || event.player < 0 ? static_cast<uint32_t>(std::hash<std::string>()(gun)) : 0;
 		const uint64_t user = (static_cast<uint64_t>(static_cast<uint32_t>(event.player)) << 32) | (event.object ^ part);
 		sound::GameSounds::FireInfo fire;
 		if (event.kind == Kind::Fire) {
@@ -470,6 +472,9 @@ void GameAudio::weapons(const Camera& camera)
 			trigger.firing = true;
 			trigger.lastRound = m_tick;
 			trigger.interval = 2 + (fire.roundsPerMinute > 0 ? static_cast<int>(std::ceil(1800.0f / fire.roundsPerMinute)) : 0);
+			trigger.object = event.object;
+			trigger.gun = event.gun;
+			trigger.altFire = event.altFire;
 		} else if (event.kind == Kind::Reload) {
 			m_sounds.releaseTrigger(user);
 			m_triggers.erase(user);
@@ -481,7 +486,6 @@ void GameAudio::weapons(const Camera& camera)
 		if (event.kind == Kind::Fire && m_round.bodyMotion(event.object, at, velocity)) {
 			m_sounds.moveWeapon(user, toSound(event.position), toSound(velocity));
 			if (const auto t = m_triggers.find(user); t != m_triggers.end()) {
-				t->second.object = event.object;
 				t->second.offset = event.position - at;
 			}
 		}
@@ -489,8 +493,10 @@ void GameAudio::weapons(const Camera& camera)
 	for (auto it = m_triggers.begin(); it != m_triggers.end();) {
 		const int player = static_cast<int>(static_cast<uint32_t>(it->first >> 32));
 		const game::GameWorld::PlayerInfo* p = info(player);
-		const bool held = p && p->alive && (p->firing || p->altFiring);
-		if (!held || m_tick - it->second.lastRound > it->second.interval) {
+		const Trigger& t = it->second;
+		const bool held = player < 0 ? m_round.autoTriggerHeld(t.object, t.gun, t.altFire) : p && p->alive && (p->firing || p->altFiring);
+		// A sentry's siren sounds once a press.
+		if (!held || (!t.altFire && m_tick - t.lastRound > t.interval)) {
 			m_sounds.releaseTrigger(it->first);
 			it = m_triggers.erase(it);
 		} else {

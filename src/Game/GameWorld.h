@@ -538,7 +538,15 @@ public:
 		int fireMode = -1; // a seat gun's fire component mode (0 single, 1 burst, 2 automatic); -1 unknown
 		bool fireHeld = false; // ThrownFireComp state 2: pin-removal sample
 		int reloadState = 3; // whole magazine 3, incremental first/middle/last 4/5/6
+		// No player's (-1): which of a weapon's guns it is, each with its own
+		// sound component: its seat on the object, or a strike's asset. altFire:
+		// it is on PIAltFire (a sentry's siren).
+		int gun = -1;
+		bool altFire = false;
 	};
+	// Whether an auto controller holds that gun's trigger: its fire sound
+	// loops till it is let go (0x005c1010 -> 0x005db6c0).
+	bool autoTriggerHeld(uint32_t object, int gun, bool altFire) const;
 	std::vector<WeaponSoundEvent> takeWeaponSounds() { return std::exchange(m_weaponSounds, {}); }
 
 	RoundState state() const { return m_state; }
@@ -5281,6 +5289,8 @@ private:
 	// 0x00895ab0, from its player) and the siren's press.
 	void autoControllerReport(Drone& drone, const Player& target);
 	void autoControllerSiren(const Drone& drone);
+	void autoGunSound(const Drone& drone, const std::string& weapon, int fireMode, bool altFire = false);
+	void autoGunFired(const Drone& drone);
 	bool removeDrone(uint32_t object);
 	Drone* findDrone(uint32_t object);
 	bool isDrone(uint32_t object) const;

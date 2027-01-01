@@ -623,6 +623,11 @@ TEST(Commander_OrbitalStrike)
 		CHECK(std::fabs(fired[0].at.x) < 1e-3f && std::fabs(fired[0].at.z - 50) < 1e-3f
 			&& std::fabs(fired[0].at.y - world.terrainHeight(0, 50) - 500) < 1);
 	}
+	// Its shot's sound is its asset's, apart from the other side's strike.
+	const auto heard = world.takeWeaponSounds();
+	CHECK(std::count_if(heard.begin(), heard.end(), [&](const auto& e) {
+		return e.player == -1 && e.gun == static_cast<int>(station);
+	}) == 1);
 	CHECK(world.takeStrikeFires().empty());
 	// The firearm's second round (0x005c50e0 tries fire and alt fire,
 	// both input 0x40): 46 ticks after the first (launch delay 45 + 1).

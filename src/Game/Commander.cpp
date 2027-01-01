@@ -881,6 +881,7 @@ void GameWorld::fireStrike(Strike& strike, StrikeFire& fire)
 	// but leave player/object unset so GameAudio selects its 3P sound.
 	WeaponSoundEvent fireSound {WeaponSoundEvent::Fire, -1, 0, fire.fireArm, from};
 	fireSound.fireMode = 0; // SingleFireComp; one Fire3P one-shot per shell.
+	fireSound.gun = static_cast<int>(fire.asset); // both sides' strikes at once sound apart
 	m_weaponSounds.push_back(std::move(fireSound));
 	if (m_weaponSounds.size() > 256) {
 		m_weaponSounds.erase(m_weaponSounds.begin(), m_weaponSounds.end() - 256);

@@ -4,6 +4,7 @@
 #include "Console/Console.h"
 #include "Game/Bots.h"
 #include "Game/GameWorld.h"
+#include "GunEars.h"
 #include "IO/File/FileManager.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "TestMain.h"
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <set>
 
 using namespace dice::hfe;
 
@@ -414,6 +416,161 @@ TEST(Drones_SentryShootsEnemies)
 	game::GameWorld::PlayerInfo me;
 	CHECK(field.world->playerInfo(leader, me) && me.kills == 1);
 	CHECK(field.world->playerInfo(mate, info) && info.alive && field.world->hitPoints(info.soldier) == 100);
+}
+
+// Each round of the sentry's sounds as any gun's: the firearm's shot
+// (0x005c3cb0) plays its DefaultSoundComp (0x005dbdc0) and asks nothing about
+// who holds the trigger. One Fire a round, no player's, at the drone.
+TEST(Drones_SentryRoundsAreHeard)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = field.world->addPlayer("Pac", 1, true);
+	CHECK(field.world->spawnSoldier(enemy));
+	field.world->setHitPoints(me(field, enemy).soldier, 1e9f);
+	field.world->setSoldierPosition(me(field, enemy).soldier, {0, 0, 80}); // its rounds fly a few ticks
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	std::set<uint32_t> rounds;
+	int shots = 0;
+	const auto listen = [&](float seconds) {
+		for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5f); ++i) {
+			field.run(1 / 30.0f);
+			for (const auto& p : field.world->projectiles()) {
+				if (p.shooter == drone) {
+					rounds.insert(p.serial);
+				}
+			}
+			for (const auto& e : field.world->takeWeaponSounds()) {
+				if (e.weapon == "unl_drone_sentry_FireArm") {
+					++shots;
+					CHECK(e.kind == game::GameWorld::WeaponSoundEvent::Fire && e.player == -1 && e.object == drone);
+					CHECK(physics::lengthSquared(e.position - field.at(drone)) < 1);
+				}
+			}
+		}
+	};
+	listen(1.5f);
+	CHECK(rounds.empty() && shots == 0); // nothing reported: it only looks round
+	field.world->reportBattlefieldObjects(leader, {enemy});
+	listen(2);
+	CHECK(rounds.size() > 15);
+	CHECK(shots == static_cast<int>(rounds.size()));
+}
+
+// A recon drone's pulse is its gun's round and sounds as one: 10 a minute.
+TEST(Drones_ReconPulsesAreHeard)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_recon_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	field.run(15);
+	const auto heard = field.world->takeWeaponSounds();
+	CHECK(std::count_if(heard.begin(), heard.end(), [&](const auto& e) {
+		return e.kind == game::GameWorld::WeaponSoundEvent::Fire && e.weapon == "unl_drone_recon_FireArm" && e.player == -1
+			&& e.object == drone;
+	}) == 3);
+}
+
+// Its fire sound loops while the auto controller holds the trigger and stops
+// as it lets go (0x005dbdc0, 0x005c1010 -> 0x005db6c0): the target shot, EMP
+// (0x005ca2e0 cuts PIFire), the drone gone. A new burst starts it again.
+TEST(Drones_SentryFireLoopIsHeldWithItsTrigger)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	world::ObjectTemplate* emp = field.templates.create("GenericProjectile", "emp_grenade");
+	emp->components().push_back("DefaultDetonationComp");
+	emp->settings()["detonation.isEMPWeapon"] = "1";
+	emp->settings()["detonation.explosionRadius"] = "9";
+	emp->settings()["detonation.explosionMaterial"] = "0";
+	const std::string gun = "unl_drone_sentry_FireArm";
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = field.world->addPlayer("Pac", 1, true);
+	CHECK(field.world->spawnSoldier(enemy)); // 20 m off
+	field.world->setHitPoints(me(field, enemy).soldier, 1e9f);
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	field.run(1.5f);
+	test::GunEars ears(*field.world, field.objects, field.templates, {gun});
+	int playing = 0;
+	// Runs a while; how many of its ticks end with the loop playing.
+	const auto heard = [&](float seconds) {
+		int ticks = 0;
+		for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5f); ++i) {
+			field.run(1 / 30.0f);
+			playing = ears.tick();
+			CHECK(playing <= 1);
+			ticks += playing;
+		}
+		return ticks;
+	};
+	// The enemy reported, the head comes round to him and the gun starts.
+	const auto engage = [&] {
+		field.world->reportBattlefieldObjects(leader, {enemy});
+		for (int i = 0; i < 60 && !playing; ++i) {
+			heard(1 / 30.0f);
+		}
+		CHECK(playing == 1);
+	};
+	CHECK(heard(0.5f) == 0);
+	engage();
+	CHECK(heard(1) == 30 && ears.started[gun] == 1); // one loop, no gaps
+	field.world->setHitPoints(me(field, enemy).soldier, 0);
+	heard(2 / 30.0f);
+	CHECK(playing == 0);
+	CHECK(field.world->spawnSoldier(enemy));
+	field.world->setHitPoints(me(field, enemy).soldier, 1e9f);
+	engage();
+	CHECK(heard(0.5f) == 15 && ears.started[gun] == 2);
+	CHECK(field.world->detonate("emp_grenade", field.at(drone)));
+	heard(2 / 30.0f);
+	CHECK(playing == 0);
+	CHECK(heard(9.5f) == 0); // two of its three levels to go
+	heard(1);
+	engage();
+	CHECK(ears.started[gun] == 3);
+	field.world->setHitPoints(drone, 0);
+	heard(2 / 30.0f);
+	CHECK(field.world->drone(leader) == 0 && playing == 0);
+}
+
+// The siren is a gun of its own (PIAltFire): held for the plan's first second
+// beside the gun's loop, neither cutting the other.
+TEST(Drones_SentrySirenIsHeldBesideItsGun)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = field.world->addPlayer("Pac", 1, true);
+	CHECK(field.world->spawnSoldier(enemy));
+	field.world->setHitPoints(me(field, enemy).soldier, 1e9f);
+	field.launch();
+	field.run(1.5f);
+	test::GunEars ears(*field.world, field.objects, field.templates, {"unl_drone_sentry_FireArm", "Car_horn_Alt"});
+	field.world->reportBattlefieldObjects(leader, {enemy});
+	int both = 0, last = 0;
+	for (int i = 0; i < 60; ++i) {
+		field.run(1 / 30.0f);
+		last = ears.tick();
+		both += last == 2 ? 1 : 0;
+	}
+	CHECK(both >= 20 && both <= 30);
+	CHECK(last == 1 && ears.started["Car_horn_Alt"] == 1 && ears.started["unl_drone_sentry_FireArm"] == 1);
 }
 
 TEST(Drones_EmpSilencesTheSentry)

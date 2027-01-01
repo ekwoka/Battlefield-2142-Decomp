@@ -14,6 +14,7 @@
 #include "Game/Bots.h"
 #include "Game/Vehicle.h"
 #include "Geometry/GeometryTemplateManager.h"
+#include "GunEars.h"
 #include "Hud/Hud.h"
 #include "IO/File/FileManager.h"
 #include "Main/HudMenusVehicles.h"
@@ -50,6 +51,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -11279,9 +11281,20 @@ TEST(Vehicles_DeployedSentryGunFires)
 	CHECK(g.world->playerInfo(enemy, info) && info.alive);
 	g.world->setSoldierPosition(info.soldier, {0, 0, 25});
 	// Its scan (0.9 rad/s) comes round to him, then the reaction time.
+	// Each round sounds, at the gun and no player's.
 	bool firing = false, killed = false;
+	int shots = 0;
+	std::set<uint32_t> rounds;
+	g.world->takeWeaponSounds();
 	for (int i = 0; i < 450 && !killed; ++i) {
 		g.run(1 / 30.0f);
+		for (const auto& p : g.world->projectiles()) {
+			if (p.shooter == sentry) rounds.insert(p.serial);
+		}
+		for (const auto& e : g.world->takeWeaponSounds()) {
+			shots += e.kind == game::GameWorld::WeaponSoundEvent::Fire && e.player == -1 && e.object == sentry
+				&& e.weapon == "eu_SentryGun_FireArm" ? 1 : 0;
+		}
 		const auto playing = g.world->objectAnimation(sentry);
 		firing = firing || std::find(playing.begin(), playing.end(), "fire") != playing.end();
 		game::GameWorld::PlayerInfo me;
@@ -11289,6 +11302,7 @@ TEST(Vehicles_DeployedSentryGunFires)
 	}
 	CHECK(killed);
 	CHECK(firing);
+	CHECK(!rounds.empty() && shots == static_cast<int>(rounds.size()));
 	// Its head is posed: the yaw bundle turns with the scan and the gun's
 	// pitch bundle tilts to the target, though the arms are bone parts.
 	world::Vec3 offset, yawed, pitched;
@@ -11498,6 +11512,7 @@ TEST(Vehicles_SentryGunFlipsOut)
 	g.world->setHitPoints(sentry, 50); // over 30: still calm
 	g.run(0.5f);
 	CHECK(!firing());
+	test::GunEars ears(*g.world, g.objects, g.templates, {"eu_SentryGun_FireArm", "Car_horn_Alt"});
 	g.world->setHitPoints(sentry, 29);
 	bool flipped = false;
 	for (int i = 0; i < 30 && !flipped; ++i) {
@@ -11505,6 +11520,17 @@ TEST(Vehicles_SentryGunFlipsOut)
 		flipped = firing();
 	}
 	CHECK(flipped);
+	// PIFire and PIAltFire both stay down: the gun's loop and the siren's play
+	// on together till it is gone.
+	int both = 0;
+	for (int i = 0; i < 60; ++i) {
+		g.run(1 / 30.0f);
+		both += ears.tick() == 2 ? 1 : 0;
+	}
+	CHECK(both == 60 && ears.started["eu_SentryGun_FireArm"] == 1 && ears.started["Car_horn_Alt"] == 1);
+	g.world->setHitPoints(sentry, 0);
+	g.run(2 / 30.0f);
+	CHECK(ears.tick() == 0);
 }
 
 // A burn after a deployed sentry gun's round: its deployer's, or no one's with

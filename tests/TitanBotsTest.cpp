@@ -1,5 +1,6 @@
 #include "AI/NavMesh.h"
 #include "Game/Bots.h"
+#include "GunEars.h"
 #include "TitanLevel.h"
 #include "World/TemplateFiles.h"
 
@@ -2431,6 +2432,40 @@ TEST(Titan_AutoControllerKeepsToItsCameraLimits)
 		CHECK(c.highest < 35 ? high == 0 : high > 0);
 		CHECK(again > 0);
 	}
+}
+
+// The PAC Titan's two anti-aircraft guns are one weapon's (EU_AAcannon_Firearm_
+// Barrel), each with its own DefaultSoundComp: two loops at once, each held
+// with its own gun's trigger.
+TEST(Titan_AutoGunsOfOneWeaponLoopApart)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	AutoGunLevel guns(gameDir);
+	if (!guns.level.loaded) return;
+	TitanLevel& level = guns.level;
+	const uint32_t titan = level.world->titanOf(1);
+	physics::Vec3 from[2];
+	physics::Mat3 hull;
+	const char* names[2] = {"as_aacannon_00_hub", "as_aacannon_01_hub"};
+	for (int i = 0; i < 2; ++i) {
+		const int seat = guns.seat(1, names[i]);
+		CHECK(seat >= 0);
+		if (seat < 0 || !level.world->gunFrame(titan, seat, from[i], hull)) return;
+	}
+	const physics::Vec3 middle = (from[0] + from[1]) * 0.5f;
+	test::GunEars ears(*level.world, level.objects, level.templates, {"EU_AAcannon_Firearm_Barrel"});
+	// Over the quarter both take, 15 degrees up.
+	int both = 0;
+	guns.addTransport(2, middle + hull.transform({170, 65, -170}));
+	level.afterTick = [&] {
+		guns.hold();
+		both += ears.tick({middle.x, middle.y, middle.z}) == 2 ? 1 : 0;
+	};
+	level.run(16);
+	CHECK(both >= 30);
+	// A loop a burst, not one a round.
+	CHECK(ears.started["EU_AAcannon_Firearm_Barrel"] < 10);
 }
 
 // The yaws turn with the gun: the EU's eu_groundcanone3_03, a quarter turn

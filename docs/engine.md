@@ -11288,6 +11288,19 @@ The drones' guns are run by auto controllers (`AI/AutoControllers.ai`):
   breadth-first search found first, so before this the shipped sentry
   drone never fired (`GameWorld::autoControlledGun`;
   `Drones_SentryShootsEnemies` with the siren in place).
+- **Its sound:** any firearm's. The shot (`0x005c4500` → `0x005c3cb0`)
+  plays the gun's DefaultSoundComp (`0x005dbdc0`) and asks nothing about who
+  holds the trigger or what the ammo component is (the recon drone's pulse
+  sounds too); the release (event 9, `0x005c1010` → `0x005db6c0`) ends an
+  automatic's loop. Here each round is a WeaponSoundEvent with no player
+  (`GameWorld::autoGunFired`), and GameAudio holds the loop with the
+  auto controller's trigger (`GameWorld::autoTriggerHeld`), each gun's its
+  own (`WeaponSoundEvent::gun`: a Titan has several of one weapon). Until
+  January 2027 the drones and the deployed sentry fired in silence, and a
+  Titan's automatic guns began their loop again every few rounds
+  (`Drones_SentryRoundsAreHeard`, `Drones_ReconPulsesAreHeard`,
+  `Drones_SentryFireLoopIsHeldWithItsTrigger`,
+  `Titan_AutoGunsOfOneWeaponLoopApart`).
 - **Deployed sentry gun (`SentryGun`):** the engineer's
   Unl_Deployer_Sentrygun sets down `eu_sentrygun`, a PlayerControlObject
   with `setAutoControllerTemplateName SentryGun`, which the same
@@ -11337,10 +11350,10 @@ The drones' guns are run by auto controllers (`AI/AutoControllers.ai`):
     - **useSiren** (`+0x14`; `0x100d8090` / `0x100d80f0`): PIAltFire is
       held for the plan's first second (from the target's taking). The
       siren on PIAltFire, Car_horn_Alt (a SingleFireComp), sounds once a
-      press: one horn as the target is taken, and one as the gun flips
-      out (the scan statement holds PIAltFire too). EMP cuts the input
-      (no horn). `GameWorld::autoControllerSiren` (its fire sound at the
-      gun, no player).
+      press and loops while it is held: one horn as the target is taken,
+      and one as the gun flips out (the scan statement holds PIAltFire
+      too). EMP cuts the input (no horn). `GameWorld::autoControllerSiren`
+      (its fire sound at the gun, no player).
     - **reportEnemiesToTeam** (`+0x21`; `0x100d7fa0` / `0x100d7ff0`): on
       the plan's first execution and every 5 s after (AIDLL's clock),
       IAIGame slot `0x68` (`0x00895ab0`) with the target's object from the

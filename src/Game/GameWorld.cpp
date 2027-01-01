@@ -16777,6 +16777,9 @@ GameWorld::WeaponSoundEvent* GameWorld::weaponSound(WeaponSoundEvent::Kind kind,
 		return nullptr;
 	}
 	m_weaponSounds.push_back({kind, player.id, object, weapon, position, fireMode});
+	if (player.id < 0) {
+		m_weaponSounds.back().gun = player.seat;
+	}
 	if (m_weaponSounds.size() > 256) {
 		m_weaponSounds.erase(m_weaponSounds.begin(), m_weaponSounds.end() - 256);
 	}
@@ -18493,6 +18496,7 @@ void GameWorld::stepDrones(float seconds)
 			fireMessage(drone, trigger, fired);
 			if (fired) {
 				pulse(drone);
+				autoGunFired(drone);
 			}
 		} else if (drone.weapon) {
 			fireSentry(drone, seconds);
@@ -18825,7 +18829,7 @@ void GameWorld::autoControllerReport(Drone& drone, const Player& target)
 
 // The siren: the GenericFireArm on PIAltFire in the object's tree
 // (Car_horn_Alt under eu_sentrygun and unl_drone_sentry, a SingleFireComp:
-// one sound a press), its fire sound at the gun.
+// one sound a press, looping while it is held), its fire sound at the gun.
 void GameWorld::autoControllerSiren(const Drone& drone)
 {
 	const world::Object* object = m_objects.find(drone.object);
@@ -18841,14 +18845,37 @@ void GameWorld::autoControllerSiren(const Drone& drone)
 			}
 			const auto input = c->settings().find("fire.fireInput");
 			if (sameName(c->typeName(), "GenericFireArm") && input != c->settings().end() && sameName(input->second, "PIAltFire")) {
-				m_weaponSounds.push_back({WeaponSoundEvent::Fire, -1, drone.object, c->name(), drone.position});
-				if (m_weaponSounds.size() > 256) {
-					m_weaponSounds.erase(m_weaponSounds.begin(), m_weaponSounds.end() - 256);
-				}
+				autoGunSound(drone, c->name(), -1, true);
 				return;
 			}
 			open.push_back(c);
 		}
+	}
+}
+
+// A fire sound (0x005c3cb0 -> 0x005dbdc0) from a gun no player of the round's
+// holds, a drone's or a deployed sentry's.
+void GameWorld::autoGunSound(const Drone& drone, const std::string& weapon, int fireMode, bool altFire)
+{
+	WeaponSoundEvent e {WeaponSoundEvent::Fire, -1, drone.object, weapon, drone.position, fireMode};
+	e.altFire = altFire;
+	m_weaponSounds.push_back(std::move(e));
+	if (m_weaponSounds.size() > 256) {
+		m_weaponSounds.erase(m_weaponSounds.begin(), m_weaponSounds.end() - 256);
+	}
+}
+
+// Its gun's round (a recon drone's pulse too): the sound any firearm's makes,
+// whoever holds the trigger.
+void GameWorld::autoGunFired(const Drone& drone)
+{
+	const world::Object* object = m_objects.find(drone.object);
+	const world::ObjectTemplate* gun = object ? autoControlledGun(*object->objectTemplate(), nullptr) : nullptr;
+	if (!gun) {
+		return;
+	}
+	if (drone.weapon->fireSoundThisTick()) {
+		autoGunSound(drone, gun->name(), drone.weapon->fireMode());
 	}
 }
 
@@ -18977,7 +19004,7 @@ void GameWorld::fireSentry(Drone& drone, float seconds)
 	}
 	if (autoControlled && std::ceil(drone.empLevel) > 1) {
 		drone.gunDeviation.update(false);
-		drone.weapon->tick(seconds, false);
+		drone.weapon->tick(seconds, autoTrigger(drone, false));
 		fireMessage(drone, false, false);
 		drone.altFireHeld = false;
 		return;
@@ -19076,6 +19103,21 @@ void GameWorld::fireSentry(Drone& drone, float seconds)
 	}
 	p.serial = ++m_projectileSerial;
 	m_projectiles.push_back(p);
+	autoGunFired(drone);
+}
+
+bool GameWorld::autoTriggerHeld(uint32_t object, int gun, bool altFire) const
+{
+	for (const std::vector<Drone>* list : {&m_drones, &m_sentryGuns}) {
+		for (const Drone& drone : *list) {
+			if (drone.object == object) {
+				return altFire ? drone.altFireHeld : drone.tapped;
+			}
+		}
+	}
+	return std::any_of(m_seatControllers.begin(), m_seatControllers.end(), [&](const SeatController& c) {
+		return c.vehicle == object && c.seat == gun && c.driving && c.tapped;
+	});
 }
 
 // checkLineOfFire's test (0x100dad90): a teammate's soldier on foot, not
