@@ -1402,7 +1402,9 @@ bool vehicleMarker(const world::ObjectTemplate& vehicle, MapRelation relation, b
 	const MapIcons& m = mapIcons(vehicle);
 	const bool useInside = inside && !m.iconInside.empty();
 	const std::string& texture = useInside ? m.iconInside : m.icon;
-	if (texture.empty()) {
+	// usePlayerIcon is tested before the own icon (0x00794e53), so its rider shows on one without any (a drop pod).
+	out.asPlayer = m.usePlayerIcon && relation != MapRelation::Neutral;
+	if (texture.empty() && !out.asPlayer) {
 		return false;
 	}
 	// 0x00793b60: friends', neutral and his own always; the enemy's while
@@ -1418,7 +1420,6 @@ bool vehicleMarker(const world::ObjectTemplate& vehicle, MapRelation relation, b
 	const auto& offset = useInside ? m.offsetInside : m.offset;
 	out.offsetX = offset[0];
 	out.offsetY = offset[1];
-	out.asPlayer = m.usePlayerIcon && relation != MapRelation::Neutral;
 	return true;
 }
 

@@ -9103,8 +9103,11 @@ showBatteryIconInHud +0x127), and their textures through slot 0x4c.
   when spotted or with showOnEnemyMinimap, any with alwaysShowOnMinimap;
   `Minimap.setPaintVehicle` filters by vehicleType (`0x0077e520`). The
   texture is miniMapIcon (miniMapIconInside from inside), sized
-  miniMapIconSize (16 × 16), turned with the vehicle; with usePlayerIcon a
-  crewed vehicle shows as its occupant (slot 0x138). The tint is the
+  miniMapIconSize (16 × 16), turned with the vehicle; with usePlayerIcon
+  (`0x00794e53`, tested before the texture is asked for) a friend's vehicle
+  shows as its occupant (slot 0x138), whether or not it has a miniMapIcon,
+  and as nothing when empty (`0x00794fa5`); a neutral one shows its
+  miniMapIcon. The tint is the
   players' (`0x00b3be30`). The template's fields are read once
   (`menu::mapIcons`). miniMapIconOffset / miniMapIconOffsetInside (block
   `+0x100` / `+0x108`, by the same inside index as the size; `0x0077dd70`
@@ -9504,14 +9507,16 @@ showBatteryIconInHud +0x127), and their textures through slot 0x4c.
   The map node's list is the game's (`DAT_00a1c170` slot `0x1a4`) of the
   root objects with a PlayerControlObject (interface `0xc4c5`), so the
   map also takes what isn't a vehicle body here: the deployed sentry gun
-  (`eu_sentrygun`, mini_sentry, vehicleType 3), the drones and the drop
-  pods (`GameWorld::mapObjects`, added to the local HudWorld's
-  vehicleList; a joined client's vehicleList already lists every
-  PlayerControlObject ghost). The sentry drone's icon turns with its gun
+  (`eu_sentrygun`, mini_sentry, vehicleType 3), the drones, the drop
+  pods and the soldiers' parachutes (a Parachute joins the list as a
+  PlayerControlObject does, `0x005cf6d0`; `GameWorld::mapObjects`, added
+  to the local HudWorld's vehicleList; a joined client's vehicleList lists
+  every PlayerControlObject and Parachute ghost). The sentry drone's icon
+  turns with its gun
   bundle (`unl_drone_sentry_guns`, its camera's parent), the heading the
   rewrite turns (`Drone::gunYaw`); the deployed gun doesn't turn in the
-  rewrite, so its icon keeps the object's yaw. The pods set no
-  miniMapIcon, only usePlayerIcon: their rider is the player's icon.
+  rewrite, so its icon keeps the object's yaw. The pods and the parachute
+  set no miniMapIcon, only usePlayerIcon: their rider is the player's icon.
 
 - **The blinks** (the blinker `0x00778040`, vtable `0x009b264c`, ticked
   with the frame's time by `0x00778080`; `menu::HudBlink`): 0x0079e5a0

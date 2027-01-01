@@ -1989,8 +1989,16 @@ TEST(Titan_ApcPodLandsAndDisappearsOnDeck)
 		CHECK(level.world->setBodyVelocity(pod, {0, -15, 0}));
 		int ticks = 0;
 		physics::Vec3 landed;
+		// The map's list has the pod once, with its rider, all the way down (his icon stands for it).
+		game::GameLogic logic;
+		const host::LocalHudWorld hud(*level.world, logic);
+		const auto listed = [&] {
+			const auto list = hud.vehicleList();
+			return std::count_if(list.begin(), list.end(), [pod](const auto& v) { return v.object == pod; });
+		};
 		while (ticks < 180 && level.world->ridingPod(player)) {
 			for (const auto& p : level.world->pods()) if (p.object == pod) landed = p.position;
+			CHECK(listed() == 1 && hud.vehicleOccupants(pod) == std::vector<int> {player});
 			level.run(1 / 30.0f);
 			++ticks;
 		}

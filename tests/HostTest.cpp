@@ -3091,6 +3091,115 @@ TEST(NetHost_JoinedRepairCells)
 	client.disconnect();
 }
 
+// A drop pod seen from a joined client: the map's list (0x005cf6d0 puts a Parachute in it as a
+// PlayerControlObject's 0x005cd4f0 does) has the pod once with its rider, a teammate or the client's own player,
+// from the launch until he is out, and he is on foot again after it.
+TEST(NetHost_JoinedPodOnTheMap)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	HostGarage garage(gameDir, "eu_apc_pods", {0, 0, 12});
+	CHECK(garage.round != nullptr);
+	if (!garage.round) {
+		return;
+	}
+	dice::hfe::game::GameWorld& round = *garage.round;
+	host::HostSetup setup;
+	setup.level = "Garage";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, garage.logic, garage.templates, setup);
+	CHECK(hosted.start());
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Watcher";
+	client.world().setGhostTemplates([&garage](uint32_t id) {
+		const dice::hfe::world::ObjectTemplate* t = garage.templates.findById(id);
+		return t ? net::ghostTemplateFrom(garage.templates, *t) : net::GhostTemplateNode {};
+	});
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	const auto step = [&] {
+		client.update();
+		client.simulatedTick();
+		hosted.tick();
+		round.tick(1.0f / 30);
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().localPlayer() >= 0 && client.world().player(client.world().localPlayer()); }, 8000));
+	const int me = client.world().localPlayer();
+	round.setPlayerTeam(me, 2);
+	const int mate = round.addPlayer("Mate", 2, false);
+	std::map<uint16_t, uint32_t> ghostObjects;
+	const host::RemoteHudWorld hud(client.world(), round, ghostObjects);
+	for (const int rider : {mate, me}) {
+		round.setSpawnVehicle(rider, garage.vehicle);
+		CHECK(round.spawnSoldier(rider));
+		const auto seats = round.vehicleSeats(garage.vehicle);
+		int seat = -1;
+		for (size_t i = 0; i < seats.size() && seat < 0; ++i) {
+			std::string name = seats[i].name;
+			std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			seat = name.find("podcannon") != std::string::npos ? static_cast<int>(i) : -1;
+		}
+		CHECK(seat > 0);
+		dice::hfe::game::SoldierInput input;
+		input.switchSeat = seat + 1;
+		round.setInput(rider, input);
+		round.tick(1.0f / 30);
+		round.setInput(rider, {});
+		for (int i = 0; i < 10; ++i) {
+			step();
+		}
+		CHECK(round.launchPod(rider) && !round.pods().empty());
+		if (round.pods().empty()) {
+			break;
+		}
+		const uint32_t pod = round.pods().back().object;
+		const dice::hfe::world::Object* object = round.objects().find(pod);
+		const uint32_t podTemplate = object->objectTemplate()->id();
+		int known = 0, good = 0, steps = 0;
+		bool landed = false;
+		for (; steps < 900 && !landed; ++steps) {
+			step();
+			if (steps == 20) {
+				round.setBodyVelocity(pod, {15, -15, 0}); // down, clear of the APC
+			}
+			for (const net::RemoteObject& o : client.world().objectList()) {
+				if (o.part == 0 && o.templateId == podTemplate) {
+					ghostObjects[o.ghost] = pod;
+				}
+			}
+			dice::hfe::game::GameWorld::PlayerInfo info;
+			CHECK(hud.playerInfo(rider, info));
+			if (info.vehicle == pod && round.objects().find(pod)) { // (the host's object stands in for the client's)
+				++known;
+				const auto list = hud.vehicleList();
+				good += std::count_if(list.begin(), list.end(), [pod](const auto& v) { return v.object == pod; }) == 1
+					&& hud.vehicleOccupants(pod) == std::vector<int> {rider} ? 1 : 0;
+			} else if (info.vehicle == pod) {
+				continue; // the client's own control record is a few ticks behind
+			} else if (known > 0) {
+				landed = true;
+				CHECK(info.alive && info.vehicle == 0);
+			}
+		}
+		std::fprintf(stderr, "  %s in the pod for %d of the client's ticks, on its map in %d; out after %d\n",
+			rider == me ? "the client" : "a mate", known, good, steps);
+		CHECK(landed && known > 20 && good == known);
+		dice::hfe::game::GameWorld::PlayerInfo out;
+		CHECK(round.playerInfo(rider, out));
+		round.setSoldierPosition(out.soldier, {60, 0, 60}); // clear of the next pod
+		for (int i = 0; i < 15; ++i) {
+			step();
+		}
+		ghostObjects.clear();
+	}
+	client.disconnect();
+}
+
 // A ducking seat seen from a joined client: the host's player in a bipod
 // (allowDucking) crouches, the seat ducks (0x005ca2e0 -> setDucking,
 // 0x005c7cf0), and the vehicle root's networkable carries it (SimpleObject

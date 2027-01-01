@@ -2538,6 +2538,12 @@ std::vector<GameWorld::VehicleInfo> GameWorld::mapObjects() const
 		const world::Object* object = m_objects.find(pod.object);
 		add(pod.object, pod.position, object ? object->rotation().x : 0.0f, pod.velocity);
 	}
+	// The soldiers' parachutes: of the same class as the pods, in the list as a PlayerControlObject is (0x005cf6d0).
+	for (const Body& body : m_bodies) {
+		if (findParachute(body.object)) {
+			add(body.object, body.body.position, body.body.rotation.yawPitchRoll().x, body.body.velocity);
+		}
+	}
 	return list;
 }
 

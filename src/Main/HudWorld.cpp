@@ -430,7 +430,8 @@ std::vector<HudWorld::VehicleInfo> RemoteHudWorld::vehicleList() const
 		}
 		const world::Object* object = m_round.objects().find(objectOf(o.ghost));
 		const world::ObjectTemplate* t = object ? object->objectTemplate() : nullptr;
-		if (!t || t->typeName() != "PlayerControlObject") {
+		// A Parachute (the drop pods, the soldiers' own) is a PlayerControlObject and joins the list as one (0x005cf6d0).
+		if (!t || (t->typeName() != "PlayerControlObject" && t->typeName() != "Parachute")) {
 			continue;
 		}
 		VehicleInfo v {};

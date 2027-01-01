@@ -899,7 +899,7 @@ TEST(HudVehicle_SeatsAndMarkers)
 	templates.registerType(1, "PlayerControlObject");
 	world::registerWorldConsoleMethods(console, templates, objects);
 	world::registerUntypedTemplateProperties(console, templates,
-		{"vehicleHud.miniMapIcon", "vehicleHud.miniMapIconSize", "vehicleHud.showOnEnemyMinimap"});
+		{"vehicleHud.miniMapIcon", "vehicleHud.miniMapIconSize", "vehicleHud.showOnEnemyMinimap", "vehicleHud.usePlayerIcon"});
 	console.execute("ObjectTemplate.create PlayerControlObject tank", out);
 	console.execute("ObjectTemplate.vehicleHud.miniMapIcon Ingame\\mini_tank.tga", out);
 	console.execute("ObjectTemplate.vehicleHud.miniMapIconSize 20/35", out);
@@ -912,6 +912,22 @@ TEST(HudVehicle_SeatsAndMarkers)
 	CHECK(menu::vehicleMarker(*tank, R::Enemy, false, true, marker)); // spotted
 	console.execute("ObjectTemplate.vehicleHud.showOnEnemyMinimap 1", out);
 	CHECK(menu::vehicleMarker(*tank, R::Enemy, false, false, marker));
+	// usePlayerIcon without an icon of its own (the drop pods, the parachute): its rider's stands for it
+	// (0x00794e53, before the own icon's 0x00794e8c); an enemy's stays hidden and no one's has nothing to draw.
+	console.execute("ObjectTemplate.create PlayerControlObject pod", out);
+	console.execute("ObjectTemplate.vehicleHud.usePlayerIcon 1", out);
+	const world::ObjectTemplate* pod = templates.find("pod");
+	CHECK(pod);
+	for (const R relation : {R::Own, R::Friendly}) {
+		marker = {};
+		CHECK(menu::vehicleMarker(*pod, relation, false, false, marker) && marker.asPlayer);
+	}
+	CHECK(!menu::vehicleMarker(*pod, R::Enemy, false, false, marker));
+	CHECK(!menu::vehicleMarker(*pod, R::Neutral, false, false, marker));
+	console.execute("ObjectTemplate.vehicleHud.miniMapIcon Ingame\\mini_aa.tga", out);
+	CHECK(menu::vehicleMarker(*pod, R::Friendly, false, false, marker) && marker.asPlayer);
+	CHECK(menu::vehicleMarker(*pod, R::Neutral, false, false, marker) && !marker.asPlayer && marker.texture == "Ingame/mini_aa.tga");
+	CHECK(!menu::vehicleMarker(*pod, R::Enemy, false, false, marker));
 }
 
 // The passengers' names (0x007a34f0) and the scoreboard's squads

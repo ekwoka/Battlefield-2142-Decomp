@@ -1309,16 +1309,20 @@ void updateMap(hud::HudManager& hud, const host::HudWorld& world, game::GameWorl
 		}
 		// vehicleHud.usePlayerIcon (the stationary AA; 0x00794e53 -> 0x00794f9e): its rider's own
 		// icon (slot 0x138, 0x0077d9f0) at his soldier, and his heading arrow when he has one,
-		// turned by his camera (player slot 0x1b4(0)); the vehicle's icon not at all.
-		if (look.asPlayer && (occupied || mine)) {
+		// turned by his camera (player slot 0x1b4(0)); the vehicle's icon not at all, an empty one
+		// (0x00794fa5) nothing.
+		if (look.asPlayer) {
 			const bool local = rider.id == me.id;
-			float seatTurn = 0;
-			if (local) {
-				riderIn.yaw = viewHeading.value_or(me.yaw);
-			} else if (round.seatYaw(vehicle.object, rider.seat, seatTurn)) {
-				// His camera (player slot 0x1b4(0)) turns with his seat's yaw bundle.
-				riderIn.yaw = vehicle.yaw + seatTurn;
+			// Out already (0x007817f3: a landed pod keeps its seat for 0.1 s), or under his call's marker (0x00794e3e):
+			// drawn with the soldiers below.
+			if (!(occupied || mine) || !rider.alive || rider.vehicle != vehicle.object
+				|| (!local && !g_mapCalls.icon(rider.id).empty())) {
+				continue;
 			}
+			// His camera (player slot 0x1b4(0)) turns with the vehicle and his seat's yaw bundle, if it has one.
+			float seatTurn = 0;
+			world.seatYaw(vehicle.object, rider.seat, seatTurn);
+			riderIn.yaw = local ? viewHeading.value_or(me.yaw) : vehicle.yaw + seatTurn;
 			const dice::hfe::menu::MateMarker seated = dice::hfe::menu::mateMarker(riderIn);
 			auto& list = local ? localPlayerMarkers : markers;
 			if (seated.arrow) {

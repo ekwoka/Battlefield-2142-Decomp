@@ -611,6 +611,11 @@ TEST(Vehicles_MinimapRiderSeats)
 	};
 	const auto aa = names("static_aa");
 	CHECK(aa.second.size() == 1 && aa.second[0] == "static_aa" && !aa.first[0].yawBundle.empty());
+	// The other guns whose rider's own icon shows turn his heading arrow the same way.
+	for (const char* gun : {"static_ap", "static_av", "as_bipod", "eu_bipod", "hmg_bipod"}) {
+		const auto seats = names(gun).first;
+		CHECK(seats.size() == 1 && !seats[0].yawBundle.empty());
+	}
 	const auto tank = names("eu_tank");
 	CHECK(tank.second.size() >= 2 && tank.second[0] == "eu_tank");
 	CHECK(std::any_of(tank.second.begin(), tank.second.end(), [](const std::string& n) { return n != "eu_tank"; }));
@@ -618,6 +623,39 @@ TEST(Vehicles_MinimapRiderSeats)
 	const auto hub = names("eu_aacannon_hub");
 	CHECK(!hub.second.empty() && hub.second[0] == "eu_aacannon_hub");
 	CHECK(g.templates.find("eu_aacannon_hub") && g.templates.find("eu_aacannon_hub")->typeName() == "PlayerControlObject");
+}
+
+// Every shipped vehicleHud.usePlayerIcon template: a friend's rider stands for it whether or not it has an
+// icon of its own (the pods and the parachute have none), an enemy's never shows, and nobody's shows its own icon.
+TEST(Vehicles_MinimapPlayerIconTemplates)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		Garage g(gameDir(), mod);
+		CHECK(g.loaded);
+		if (!g.loaded) continue;
+		int all = 0, without = 0;
+		for (const auto& t : g.templates.templates()) {
+			const menu::MapIcons& icons = menu::mapIcons(*t);
+			if (!icons.usePlayerIcon) continue;
+			++all;
+			without += icons.icon.empty() ? 1 : 0;
+			std::fprintf(stderr, "  %s: %s %s icon '%s'\n", mod, t->typeName().c_str(), t->name().c_str(), icons.icon.c_str());
+			for (const auto relation : {menu::MapRelation::Own, menu::MapRelation::Friendly}) {
+				menu::VehicleMarker look;
+				CHECK(menu::vehicleMarker(*t, relation, false, false, look) && look.asPlayer);
+			}
+			menu::VehicleMarker look;
+			CHECK(!menu::vehicleMarker(*t, menu::MapRelation::Enemy, false, false, look));
+			CHECK(menu::vehicleMarker(*t, menu::MapRelation::Neutral, false, false, look) == !icons.icon.empty() && !look.asPlayer);
+		}
+		for (const char* name : {"eu_pod", "eu_pod0", "eu_pod_cq", "eu_pod_drop", "eu_pod_transport", "parachute"}) {
+			const world::ObjectTemplate* t = g.templates.find(name);
+			CHECK(t && menu::mapIcons(*t).usePlayerIcon && menu::mapIcons(*t).icon.empty());
+		}
+		std::fprintf(stderr, "  %s: %d templates with usePlayerIcon, %d of them without an icon\n", mod, all, without);
+	}
 }
 
 TEST(Vehicles_HoverTankGunFollowsHullAfterSteering)
@@ -4629,6 +4667,19 @@ TEST(Vehicles_SoldierParachuteOpensFallsAndLands)
 	g.world->playerInfo(g.world->localPlayer(), me);
 	CHECK(me.vehicle == open[0].object && open[0].player == me.id);
 	CHECK(g.world->ridingParachute(me.id));
+	// The map's list has it once (a root PlayerControlObject, 0x005cf6d0), where it hangs, with its rider.
+	{
+		game::GameLogic logic;
+		const host::LocalHudWorld hud(*g.world, logic);
+		int listed = 0;
+		for (const auto& v : hud.vehicleList()) {
+			if (v.object == open[0].object) {
+				++listed;
+				CHECK(physics::lengthSquared(v.position - g.position(open[0].object)) < 0.01f);
+			}
+		}
+		CHECK(listed == 1 && hud.vehicleOccupants(open[0].object) == std::vector<int> {me.id});
+	}
 	g.run(0.5f);
 	CHECK(!g.objects.find(me.soldier)->hidden()); // he hangs under it, seen
 	const auto playing = [&](const char* bundle) {
