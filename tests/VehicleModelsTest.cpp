@@ -11615,6 +11615,84 @@ TEST(Vehicles_BurnAfterADeployedSentryGun)
 	}
 }
 
+// A car of team 1 wrecked by a deployed sentry gun whose deployer is gone is no
+// one's. Its own blast drops the last shooter of the car behind it, who isn't of
+// its team, and leaves him to that car (0x005b770a), though the gun's own round
+// would have put him out.
+TEST(Vehicles_WreckByASentryGunLeavesTheNextOnesShooter)
+{
+	if (!gameDir()) {
+		return;
+	}
+	Garage g(gameDir());
+	world::ObjectTemplate* kit = g.loaded ? g.templates.find("EU_Assault") : nullptr;
+	world::ObjectTemplate* fav = g.templates.find("eu_fav");
+	if (!kit || !fav || !g.templates.find("Unl_Deployer_Sentrygun") || !g.templates.find("eu_sentrygun")) {
+		return;
+	}
+	kit->children() = {{"eu_ar_rifle", {}, {}}, {"Unl_Deployer_Sentrygun", {}, {}}};
+	fav->settings()["armor.explosionDamage"] = "60";
+	fav->settings()["armor.explosionRadius"] = "15";
+	fav->settings()["armor.explosionMaterial"] = "69";
+	world::ObjectTemplate* blast = g.templates.create("GenericProjectile", "burn_blast");
+	blast->components().push_back("DefaultDetonationComp");
+	blast->settings()["detonation.explosionDamage"] = "20";
+	blast->settings()["detonation.explosionRadius"] = "3";
+	blast->settings()["detonation.explosionMaterial"] = "69";
+	Animations a(g);
+	g.start("eu_fav", {60, 2, 60});
+	a.attach(g);
+	std::vector<int64_t> wrecked;
+	g.world->setEventSink([&](const std::string& event, const game::ScriptArgs& args) {
+		if (event == "VehicleDestroyed") wrecked.push_back(args[1].kind == game::ScriptValue::Kind::Player ? args[1].i : -1);
+	});
+	CHECK(g.world->spawnPlayer(2) != nullptr);
+	const int deployer = g.world->localPlayer();
+	const int before = g.world->addPlayer("Before", 2, false);
+	g.run(1);
+	game::SoldierInput take, fire;
+	take.selectItem = 5;
+	fire.fire = true;
+	g.drive(take, 1.5f);
+	g.drive(fire, 0.1f);
+	g.drive({}, 2.5f);
+	const world::Object* sentry = nullptr;
+	for (const auto& object : g.objects.objects()) {
+		if (object->objectTemplate() && object->objectTemplate()->name() == "eu_sentrygun") sentry = object.get();
+	}
+	CHECK(sentry != nullptr);
+	if (!sentry) return;
+	const uint32_t gun = sentry->id();
+	const world::Vec3 at = sentry->position();
+	const auto park = [&](float x, int team) {
+		world::Object* o = g.objects.create(fav, {at.x + x, at.y + 0.6f, at.z});
+		o->setTeam(team);
+		return o->id();
+	};
+	const uint32_t car = park(6, 1), next = park(12, 0);
+	g.run(1);
+	CHECK(g.world->removePlayer(deployer));
+	const physics::Vec3 there = g.position(next);
+	CHECK(g.world->detonate("burn_blast", {there.x + 2, there.y + 1, there.z}, before));
+	const float hit = g.world->hitPoints(next);
+	g.world->setHitPoints(car, 1);
+	g.world->setHitPoints(gun, 20); // nearly shot down it fires all round
+	int ticks = 0;
+	for (; ticks < 25 && wrecked.empty(); ++ticks) {
+		CHECK(g.world->hitPoints(next) == hit); // the car before it takes the rounds
+		g.run(1 / 30.0f);
+	}
+	g.objects.remove(gun);
+	const float left = g.world->hitPoints(next);
+	g.world->setHitPoints(next, 5);
+	for (; ticks < 58 && wrecked.size() < 2; ++ticks) g.run(1 / 30.0f); // inside his two seconds
+	std::fprintf(stderr, "  the next car %.1f -> %.1f, destroyed by", hit, left);
+	for (const int64_t by : wrecked) std::fprintf(stderr, " %lld", static_cast<long long>(by));
+	std::fprintf(stderr, " in %d ticks\n", ticks);
+	CHECK(left < hit - 1 && left > 0);
+	CHECK(wrecked == (std::vector<int64_t> {-1, before}));
+}
+
 // A gunship's pilot weapon (as_ag / us_ag PilotWeapon: ammo.autoReload, 10 x 6)
 // spent to nothing is rearmed by a pad's SupplyObject (the helipad's
 // dummy_helipad_repair_SupplyObject and the Titans' heliRepairRearm: radius,

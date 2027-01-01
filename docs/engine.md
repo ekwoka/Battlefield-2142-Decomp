@@ -10764,13 +10764,28 @@ Vehicles take damage through their armour settings:
   takes the place too, so the burn is no one's (`GameWorld::keepShooter`).
   What a burn takes is in the armour's damage lists as his, unless he sits
   in the vehicle (`0x005b8473`). The blast of a vehicle that burnt down is
-  no one's here. 1.51 sends every wreck's with the armour's giver
-  (`0x0065431b`) and team −1 (`0x00654342`), so friendly fire takes nothing
-  of it by his team; the damage routine then puts the wreck's own team in
-  (`0x004c0fdf`: the spawner's with `teamOnVehicle`, the crew being out by
-  then, `0x005c95b0`) and drops a giver of another (`0x005b76e4`). A vehicle
-  shot down still gives its blast to the shooter, with his team's friendly
-  fire: not done yet.
+  any wreck's:
+- **A wreck's own blast** (`armor.explosion*`, sent as the armour runs out,
+  `0x00654120`) has the giver the armour remembers (`0x0065431b`), no team
+  (`0x00654342`) and no instigator. As its damage is dealt the wreck's team
+  is put in (`0x004c0fc1`): the crew is out by then (`0x004cd390`), so it is
+  the spawner's with `teamOnVehicle`, else 0 (`+0xd0`, set as the vehicle is
+  made, `0x004ab99d`), or still the crew's when the last seat left has
+  `dontClearTeamOnExit` (`0x005c97af`). With no giver, each thing hit gives
+  its own last shooter (`0x004c106f`). On a wreck of no team, which most
+  are, the giver stays and friendly fire takes nothing, of his own side
+  either (`0x005b76e4`). On a wreck of a team, that team's men and vehicles
+  take the percentages of a direct hit (splash 0, `0x004c1217`) and a giver
+  of another team is dropped: no one's kill, and the last shooter of what it
+  hit stays who he was, the giver of that one's blast in turn. It never shows
+  the hit indicator (`0x005a9676`) and shakes as a blast with no instigator
+  (`0x005a70eb`; here it has no `armor.explosionForce` yet, so it shakes and
+  pushes nothing). A blast's hits are dealt together and the blasts of what
+  they wreck after them (`0x005a8d00`: in the next flush; here in the same
+  tick). `GameWorld::destroyVehicle`, `GameWorld::damage`. Not done: a
+  commander's asset and a prop keep the shooter's own friendly fire, a
+  soldier's own last shooter isn't kept, and the weapon named is the round's
+  (1.51 takes the one the victim's armour remembers, `0x004c1096`).
 - **Water:** the signed `armor.waterLevel` and `armor.deepWaterLevel` are
   added to the vehicle's position (`0x006527a3`): it is in water when
   `position.y + waterLevel` is under the water's height. The shipped -0.3

@@ -4544,6 +4544,16 @@ private:
 	std::optional<PlayerInfo> m_joinedLocal; // setJoinedLocal
 	float m_cameraShake = 0;
 	uint32_t m_blastSelf = 0; // the object whose own blast explode() runs (its rays pass it)
+	int m_wreckTeam = -1; // the team of the wreck whose own blast explode() runs (0 none), -1 for any other blast
+	struct WreckBlast {
+		physics::Vec3 at;
+		ProjectileSettings settings;
+		int giver;
+		uint32_t object;
+		int team;
+	};
+	std::vector<WreckBlast> m_wreckBlasts; // of the vehicles the blast being dealt has wrecked: after it
+	bool m_dealingBlast = false;
 	void raise(const std::string& event, const ScriptArgs& args)
 	{
 		if (m_events) {
@@ -4591,8 +4601,9 @@ private:
 	// param_6: neither hurt nor pushed by it).
 	// `hitObject`: what the round hit (0x005e9300's param_2; the camera
 	// shake's own-object test).
+	// `wreckTeam`: a vehicle's wreck's own blast, and that wreck's team (0 none).
 	void explode(const physics::Vec3& at, const ProjectileSettings& settings, int attacker, float facing = 0,
-		uint32_t exclude = 0, uint32_t hitObject = 0, const physics::Vec3* up = nullptr);
+		uint32_t exclude = 0, uint32_t hitObject = 0, const physics::Vec3* up = nullptr, int wreckTeam = -1);
 	// Damage to an armoured round (ProjectileSettings::hitPoints): `amount`
 	// times the cell of `material` against its armour, 0.1 or less dropped
 	// (0x005a8900). Out of hit points it goes off in the next projectile
@@ -4714,7 +4725,7 @@ private:
 	void keepShooter(uint32_t object, int attacker);
 	std::string m_damageWeapon; // the weapon template of the round being stepped
 	bool m_damageAuto = false; // and its Projectile::autoController
-	bool m_burning = false; // a burn's loss is being taken (stepVehicleDamage), not a hit's
+	bool m_burning = false; // the next loss is a burn's (stepVehicleDamage), not a hit's
 	std::vector<std::unique_ptr<Player>> m_players; // by id
 	std::map<int, SpawnGroupInfo> m_spawnGroups;
 	std::map<std::pair<int, uint32_t>, int> m_spawnGroupIds;

@@ -1265,6 +1265,21 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 {
 	float mod = m_materials ? m_materials->damageMod(projectileMaterial, surfaceMaterial) : 1.0f;
 	const float cell = mod;
+	// A wreck's own blast: sent without a giver, it takes the last shooter of
+	// what it hits (0x004c106f). The wreck's team, put in as it is dealt
+	// (0x004c0fc1), then drops a giver of another (0x005b76e4); friendly fire
+	// goes by it too, not by his, at a direct hit's percentages (0x004c1217).
+	// shortcut: a soldier's own last shooter isn't kept, so he has none here.
+	const bool ofWreck = m_wreckTeam >= 0;
+	if (ofWreck) {
+		splash = false;
+		if (const Body* body = attacker < 0 ? findBody(object) : nullptr) {
+			attacker = body->lastShooter.player;
+		}
+		if (const Player* giver = findPlayer(attacker); giver && m_wreckTeam > 0 && giver->team != m_wreckTeam) {
+			attacker = -1;
+		}
+	}
 	// Friendly fire (0x005b7290): an attacker on a team hitting what its
 	// team controls (the victim's control object's team, slot 0x9c; the
 	// attacker's own things too) does the server's percentage of it. The
@@ -1272,7 +1287,8 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 	// crew whose kit template lists the vehicle (+0x308), a list nothing in
 	// BF2142.exe fills (constructor 0x00570080, getter 0x0056cd80's two
 	// readers 0x0058cf00 / 0x00588ed0): always 1, so left out.
-	if (const Player* from = attacker >= 0 ? findPlayer(attacker) : nullptr; from && from->team > 0) {
+	const Player* from = attacker >= 0 ? findPlayer(attacker) : nullptr;
+	if (const int fromTeam = ofWreck ? m_wreckTeam : from ? from->team : 0; fromTeam > 0) {
 		const Player* victim = soldierPlayer(object);
 		const Body* cellBody = nullptr;
 		const Body::Cell* cell = nullptr;
@@ -1293,7 +1309,7 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 		const auto is = [&](const char* name) { return sameName(type, name); };
 		const bool hasControl = victim || is("PlayerControlObject") || is("Parachute") || is("Soldier")
 			|| is("LadderContainer") || is("FreeCamera");
-		if (team == from->team && hasControl) {
+		if (team == fromTeam && hasControl) {
 			const bool soldier = victim || is("Soldier") || is("LadderContainer");
 			const float percent = soldier ? (splash ? m_friendlyFire.soldierSplash : m_friendlyFire.soldier)
 										  : (splash ? m_friendlyFire.vehicleSplash : m_friendlyFire.vehicle);
@@ -1302,8 +1318,9 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 		}
 	}
 	// Tested for 0x004c0e40's least before the friendly fire, but a blast has
-	// had it taken off before it gets there (0x005a8a48).
-	if (amount * (splash ? mod : cell) >= 0.1f) {
+	// had it taken off before it gets there (0x005a8a48). A wreck's blast
+	// with no one left to it leaves the last shooter (0x005b770a).
+	if (amount * (splash ? mod : cell) >= 0.1f && (attacker >= 0 || !ofWreck)) {
 		keepShooter(object, attacker);
 	}
 	// The victim's unlocks (ability.setMaterialDamageMod, slot 0x94 of the
@@ -1319,8 +1336,9 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 	// player slot 0x20c(1)) when the damage (slot 0xe4, 0x004c0e40) says
 	// it was dealt: 0.1 or more of it (the materials' cell applied, before
 	// the friendly fire) to an armoured object whose control object has a
-	// team, a soldier or a vehicle.
-	if (attacker >= 0 && amount * (m_materials ? m_materials->damageMod(projectileMaterial, surfaceMaterial) : 1.0f) >= 0.1f) {
+	// team, a soldier or a vehicle. A wreck's own blast never says so
+	// (0x005a9676: its last argument 1).
+	if (attacker >= 0 && !ofWreck && amount * (m_materials ? m_materials->damageMod(projectileMaterial, surfaceMaterial) : 1.0f) >= 0.1f) {
 		const Body* cellBody = nullptr;
 		const Body::Cell* cell = nullptr;
 		const uint32_t root = shieldCell(object, cellBody, cell) ? cellBody->object : object;
@@ -1396,6 +1414,7 @@ bool GameWorld::takeHitIndicator(int id)
 
 void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 {
+	const bool burning = std::exchange(m_burning, false); // this loss alone, not what its wreck's blast takes
 	if (m_noteDamage && amount > 0 && m_damageNotes.size() < 1024) {
 		m_damageNotes.push_back({object, attacker, amount});
 	}
@@ -1411,9 +1430,11 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 	}
 	const float now = left - amount;
 	m_hitPoints[object] = now;
-	// A burn of the last shooter's own vehicle has no giver from here on (0x005b8473).
-	const Player* last = m_burning ? findPlayer(attacker) : nullptr;
-	const int giver = last && last->vehicle == object ? -1 : attacker;
+	// A burn or a wreck's blast has no giver from here on for the vehicle he sits in, on foot for himself
+	// (0x005b8473: what he controls, his slot 0x4c).
+	// shortcut: 1.51 has none for any hit there; only these two are done.
+	const Player* last = burning || m_wreckTeam >= 0 ? findPlayer(attacker) : nullptr;
+	const int giver = last && (last->vehicle ? last->vehicle : last->object) == object ? -1 : attacker;
 	// The armour's damage lists and the team damage test (TeamDamage.cpp:
 	// 0x006557a0, then 0x004c0e40's tail).
 	if (giver >= 0 && amount > 0) {
@@ -1424,7 +1445,7 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 		recordArmourDamage(object, object, amount, giver, most);
 		checkTeamDamage(object, object, giver, now <= 0, left <= 0, onDestroy, most);
 	}
-	if (attacker >= 0 && amount > 0 && !m_burning) { // 0x0089f8d0 hears a round's hits (0x005a523c)
+	if (attacker >= 0 && amount > 0 && !burning && m_wreckTeam < 0) { // 0x0089f8d0 hears a round's hits (0x005a523c)
 		const auto hit = [this, attacker](int victim) {
 			if (victim >= 0 && victim != attacker && m_aiHits.size() < 256) {
 				m_aiHits.push_back({victim, attacker});
@@ -1841,7 +1862,17 @@ void GameWorld::destroyVehicle(Body& body, int attacker)
 		blast.endEffect = effect->second;
 	}
 	if (blast.explosionRadius > 0 && !body.destroyNow) {
-		explode(body.body.position, blast, attacker, 0, body.object);
+		// Its giver is the armour's last shooter (0x0065431b), who may have been dropped as the killing hit's
+		// (damage); its team the wreck's, the crew being out by now (0x004cd390): a body that is no control
+		// object has none (0x004c0fd7). One wrecked by a blast waits for the rest of it: 1.51 deals a blast's
+		// hits together, the next one's in the next flush (0x005a8d00).
+		const int giver = attacker >= 0 ? attacker : body.lastShooter.player;
+		const int team = body.controlObject ? std::max(0, lockTargetTeam(*object)) : 0;
+		if (m_dealingBlast) {
+			m_wreckBlasts.push_back({body.body.position, blast, giver, body.object, team});
+		} else {
+			explode(body.body.position, blast, giver, 0, body.object, 0, nullptr, team);
+		}
 	}
 	// The UAV's wreck: 0x00654120 sends the object message 0x18 (slot
 	// 0x100), and UAVVehicle's handler (slot 64, 0x005a2130) has the UAV
@@ -2387,7 +2418,6 @@ void GameWorld::stepVehicleDamage(float seconds)
 				keepShooter(body.object, body.lastShooter.player);
 				loseHitPoints(body.object, rate * body.criticalTime, body.lastShooter.player);
 				m_damageWeapon.clear();
-				m_burning = false;
 			}
 			body.criticalTime = 0;
 		}
@@ -3464,19 +3494,19 @@ bool GameWorld::detonateHit(Projectile& p, const physics::Vec3& point, const phy
 }
 
 void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& settings, int attacker, float facing,
-	uint32_t exclude, uint32_t hitObject, const physics::Vec3* up)
+	uint32_t exclude, uint32_t hitObject, const physics::Vec3* up, int wreckTeam)
 {
 	struct BlastSelf {
 		uint32_t& kept;
 		uint32_t was;
-		~BlastSelf() { kept = was; }
-	} self {m_blastSelf, std::exchange(m_blastSelf, exclude)};
-	if (m_burning) {
-		// shortcut: a burnt vehicle's blast is no one's. 1.51 gives it the armour's giver (0x0065431b) with no
-		// team (0x00654342) and drops him where the wreck's own (0x004c0fdf) isn't his (0x005b76e4): to do for
-		// every wreck at once, those shot down too.
-		attacker = -1;
-	}
+		int& keptTeam;
+		int wasTeam;
+		~BlastSelf()
+		{
+			kept = was;
+			keptTeam = wasTeam;
+		}
+	} self {m_blastSelf, std::exchange(m_blastSelf, exclude), m_wreckTeam, std::exchange(m_wreckTeam, wreckTeam)};
 	// A directional charge (claymore-like mines) reaches only its cone.
 	const auto inCone = [&](const physics::Vec3& target) {
 		if (settings.coneAngle <= 0) {
@@ -3508,7 +3538,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		shake.radius = radius;
 		shake.damage = settings.explosionDamage;
 		shake.force = settings.explosionForce;
-		shake.instigated = attacker >= 0;
+		shake.instigated = attacker >= 0 && wreckTeam < 0; // a wreck's own has none (0x005a70eb)
 		shake.hitObject = hitObject;
 		cameraShake(shake);
 	}
@@ -3735,6 +3765,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 			}
 		}
 	}
+	const bool outermost = !std::exchange(m_dealingBlast, true);
 	for (const Hit& hit : hits) {
 		const uint32_t material = materialOf(hit.object);
 		const float mod = m_materials ? m_materials->damageMod(static_cast<uint32_t>(settings.explosionMaterial), material) : 1.0f;
@@ -3745,6 +3776,15 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		}
 		// shortcut: the blast's centre stands for retail's queued point (0x005a9090), close enough for the arrow.
 		damage(hit.object, hit.amount, static_cast<uint32_t>(settings.explosionMaterial), material, attacker, true, &at);
+	}
+	if (!outermost) {
+		return;
+	}
+	m_dealingBlast = false;
+	while (!m_wreckBlasts.empty()) { // and those they wreck in turn, in that order
+		const WreckBlast next = std::move(m_wreckBlasts.front());
+		m_wreckBlasts.erase(m_wreckBlasts.begin());
+		explode(next.at, next.settings, next.giver, 0, next.object, 0, nullptr, next.team);
 	}
 }
 
@@ -9575,7 +9615,13 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 				body->vehicle->setInput({});
 			}
 			if (body->wreckTime >= 0) {
-				// deleted with the vehicle
+				// Deleted with the vehicle; an exit like any other for its team (0x005c97af).
+				const world::Object* wreck = m_objects.find(body->object);
+				if (wreck && wreck->objectTemplate()) {
+					const VehicleLayout& layout = vehicleLayout(*wreck->objectTemplate());
+					body->dontClearTeam = static_cast<size_t>(seat) < layout.seats.size()
+						&& layout.seats[static_cast<size_t>(seat)].dontClearTeamOnExit;
+				}
 			} else if (ridingPod(victim.id)) {
 				// A pod's rider is hidden (flag 1, set on entering a seat with
 				// no seat parent, 0x005ce178), so the died exit does nothing
