@@ -10783,8 +10783,11 @@ Vehicles take damage through their armour settings:
   of another team is dropped: no one's kill, and the last shooter of what it
   hit stays who he was, the giver of that one's blast in turn. It never shows
   the hit indicator (`0x005a9676`) and shakes as a blast with no instigator
-  (`0x005a70eb`; here it has no `armor.explosionForce` yet, so it shakes and
-  pushes nothing). A blast's hits are dealt together and the blasts of what
+  (`0x005a70eb`, a tenth). It pushes with `armor.explosionForce` (`+0x108`,
+  `0x0065432c`), whatever friendly fire makes of the damage and whoever gave it
+  (`0x005a9422`), and throws the wreck itself straight up by that force, at most
+  `armor.explosionForceMax` (`0x00654476`; shipped 5 to 25 for one tick, against
+  gravity's 14.73). A blast's hits are dealt together and the blasts of what
   they wreck after them (`0x005a8d00`: in the next flush; here in the same
   tick). `GameWorld::destroyVehicle`, `GameWorld::damage`. Not done: a
   commander's asset and a prop keep the shooter's own friendly fire, a

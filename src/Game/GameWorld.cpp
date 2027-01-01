@@ -1858,10 +1858,17 @@ void GameWorld::destroyVehicle(Body& body, int attacker)
 	blast.explosionDamage = number(t, "armor.explosionDamage", 0);
 	blast.explosionRadius = number(t, "armor.explosionRadius", 0);
 	blast.explosionMaterial = integer(t, "armor.explosionMaterial", 0);
+	blast.explosionForce = number(t, "armor.explosionForce", 0); // +0x108 (0x0065432c)
 	if (const auto effect = t.settings().find("armor.explosionEffect"); effect != t.settings().end()) {
 		blast.endEffect = effect->second;
 	}
-	if (blast.explosionRadius > 0 && !body.destroyNow) {
+	if (blast.explosionDamage > 0 && !body.destroyNow) { // 0x00654304
+		// It leaves its own object out, which goes straight up by the force as it is, at most
+		// explosionForceMax (+0x110): 0x00654476..0x006544dc, after the blast there; not a major actor.
+		if (!body.majorActor) {
+			wake(body);
+			body.body.addForce({}, {0, std::min(blast.explosionForce, number(t, "armor.explosionForceMax", 10)), 0});
+		}
 		// Its giver is the armour's last shooter (0x0065431b), who may have been dropped as the killing hit's
 		// (damage); its team the wreck's, the crew being out by now (0x004cd390): a body that is no control
 		// object has none (0x004c0fd7). One wrecked by a blast waits for the rest of it: 1.51 deals a blast's
