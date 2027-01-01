@@ -539,6 +539,18 @@ int guidanceKind(const world::ObjectTemplate* weapon)
 	return 0;
 }
 
+// The round the player's hand launcher guides now (the weapon in hand, 0x100f08f0 -> 0x005e2410: LPTargetComp's
+// +0x54): a volley's main round, until it ends, the launcher reloads or is put away.
+static const Projectile* wiredRound(const GameWorld& world, int player)
+{
+	for (const Projectile& p : world.projectiles()) {
+		if (p.player == player && p.alive && p.wireEndsWithWeapon && !p.wireLost && !p.wireLead) {
+			return &p;
+		}
+	}
+	return nullptr;
+}
+
 // The weapon choice (0x10074ef0), for each weapon of the bot's object
 // (its armament, vt+0x1c) in order:
 //   - only a usable one (slot 0x1c) of type FireArm, C4, Revive,
@@ -7994,9 +8006,9 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 		// target's motion on x and z over the time to it at the closing
 		// speed (|Vr - Vt|, Vr the bot's facing x 20 without a round) when
 		// that is under 2.5 s. The lead is in the point: the aim leads no more.
-		const Projectile* round = nullptr;
+		const Projectile* round = guidance == 3 ? wiredRound(m_world, self.id) : nullptr;
 		for (const Projectile& p : m_world.projectiles()) {
-			if (p.player == self.id && p.alive && !p.resting && p.settings && (p.settings->seek != ProjectileSettings::Seek::None || p.wireMaxDistance > 0)) {
+			if (guidance != 3 && p.player == self.id && p.alive && !p.resting && p.settings && (p.settings->seek != ProjectileSettings::Seek::None || p.wireMaxDistance > 0)) {
 				round = &p;
 			}
 		}
@@ -8155,9 +8167,11 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	}
 	// An empty magazine in hand on foot is reloaded here:
 	//  - a guided weapon's own plan (0x10078570, for a weapon whose +0x6c
-	//    isn't 0; the rewrite runs this plan for it) ends its sequence with
-	//    a press of c_PIReload (BAPATrigger 0x100d3110 with button 0x20
-	//    between the constant conditions 0x101166b0 / 0x10116648);
+	//    isn't 0; the rewrite runs this plan for it) has a press of
+	//    c_PIReload (BAPATrigger 0x100d3110 with button 0x20) under an If
+	//    (0x10079259): the magazine empty (0x100da0c0) and no guided round
+	//    of the weapon in hand within 1000 m of the bot (NOT 0x100da3c0),
+	//    as the reload would take the round's guidance;
 	//  - the simple plan (0x100777a0) has no reload. Its Trigger statements
 	//    are done after a press and release (0x1008f1e0, 0x1008ecd0: the
 	//    outputs 1/1), so the plan ends, the plan maker (0x1007cf10) builds
@@ -8169,8 +8183,10 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	//    rewrite's stand-in, also for a sidearm the original would only swap
 	//    for the primary there).
 	if (!self.vehicle && self.roundsInMag == 0) {
+		const Projectile* round = wiredRound(m_world, self.id);
 		input.fire = false;
-		input.reload = !bot.reloadedLast;
+		input.reload = !bot.reloadedLast
+			&& !(round && physics::lengthSquared(round->position - self.position) < 1000.0f * 1000.0f);
 	}
 	// A gun of a seat: the vehicle plan (0x100795a0) built while the
 	// weapon's magazine is empty (the AI weapon's slot 0x14 not 1, its

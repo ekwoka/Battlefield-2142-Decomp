@@ -2881,6 +2881,7 @@ void GameWorld::fire(const Player& player, float aimPitch)
 	// fire.batchSize projectiles (FireComp 0x005f31d0), the first the main
 	// round, the rest sub-projectiles.
 	const int batch = player.weapon->settings().batchSize;
+	uint32_t wireLead = 0;
 	for (int index = 0; index < batch; ++index) {
 		physics::Vec3 direction = straight;
 		// Each strays by the weapon's soldier deviation (0x005f5540): two
@@ -2943,6 +2944,11 @@ void GameWorld::fire(const Player& player, float aimPitch)
 			p.wireWeapon = player.weaponObject;
 			p.wireVehicle = player.vehicle;
 			limitInWorld(firer, *gun, p);
+			if (p.wireEndsWithWeapon && batch > 1) {
+				p.serial = p.serial ? p.serial : ++m_projectileSerial;
+				p.wireLead = wireLead;
+				wireLead = wireLead ? wireLead : p.serial;
+			}
 		}
 		launchLocked(p, firer);
 		// A tracer round (0x005f2bb0): its tracer starts at the muzzle as
@@ -4546,6 +4552,12 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 	// firearm's disable (0x005c42f0) calls LPTargetComp's slot 0x64
 	// (0x005e2320), which stops the round's guidance and drops it (+0x54).
 	if (p.wireEndsWithWeapon && (shooter->vehicle != p.wireVehicle || shooter->weaponObject != p.wireWeapon)) {
+		p.wireLost = true;
+		return;
+	}
+	// The volley's main round gone: LPTargetComp (0x005e32e0) deactivates the target the others sought themselves.
+	if (p.wireLead && std::none_of(m_projectiles.begin(), m_projectiles.end(),
+			[&](const Projectile& lead) { return lead.serial == p.wireLead && lead.alive; })) {
 		p.wireLost = true;
 		return;
 	}

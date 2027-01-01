@@ -10326,7 +10326,11 @@ commander's orbital strikes (`Commander.cpp`). The rewrite's soldier fire
 (`GameWorld::fire`) and seat fire (`fireSeatWeapon`) loop over the batch
 (`GameWorld::batchDeviation`); a guided seat round lets the gun's earlier
 firings go, not its batch-mates. (Until 2026-11 both fired one round: a
-shotgun one pellet, the EU AV a quarter of its damage.)
+shotgun one pellet, the EU AV a quarter of its damage.) Of the EU AV's four
+only the main round is LPTargetComp's (`0x005c3cb0` registers a round below
+batchSize − the fire's slot `0x108`, batchSize − 1; `0x005e30a0`): the other
+three seek the same laser point themselves and lose it when the main round
+ends (`0x005e32e0` deactivates the target; `Projectile::wireLead`).
 
 **Soldier deviation** (hand-held firearms' `SoldierDeviationComp`, class
 `0x94e1`; the object's update `0x005de980` each tick with the holder's
@@ -15267,9 +15271,10 @@ vehicle's riders as hit.
   division) is under 0.8, so whenever it isn't full; with another weapon
   in hand it presses the primary's select input. (Falling faster than
   1 m/s it also presses input 22.) The guided weapons' plan
-  (`0x10078570`) ends with a c_PIReload press (BAPATrigger `0x100d3110`,
-  button `0x20`, between the constant conditions `0x101166b0` /
-  `0x10116648`); the simple plan (`0x100777a0`) has none, but its Trigger
+  (`0x10078570`) has a c_PIReload press (BAPATrigger `0x100d3110`, button
+  `0x20`) under an If (`0x10079259`): the magazine empty (`0x100da0c0`) and
+  no guided round of the weapon in hand within 1000 m (NOT `0x100da3c0`), so
+  a wire-guided rocket is steered to its end; the simple plan (`0x100777a0`) has none, but its Trigger
   statements are done after a press and release (`0x1008f1e0`,
   `0x1008ecd0`), so the plan ends and the executions until the next
   think run the weapon handling without `+0x188`. `BotManager::

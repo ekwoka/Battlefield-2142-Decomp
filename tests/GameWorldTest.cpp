@@ -3922,6 +3922,65 @@ TEST(GameWorld_InfantryWireGuidanceEndsWhenTheLauncherIsPutAway)
 	}
 }
 
+// LPTargetComp guides only a volley's main round (eu_av: batchSize 4): 0x005c3cb0 registers it alone, the others seek
+// the same laser point themselves. One of them gone changes nothing; the main one gone, its end (0x005e32e0) switches
+// the point off and the rest fly straight on, fire held or not.
+TEST(GameWorld_WiredVolleyIsLetGoWithItsMainRound)
+{
+	Range range;
+	auto* launcher = range.templates.find("eu_ar_rifle");
+	launcher->settings()["projectileTemplate"] = "missile";
+	launcher->settings()["velocity"] = "40";
+	launcher->settings()["fire.batchSize"] = "4";
+	launcher->settings()["ammo.magSize"] = "1";
+	launcher->settings()["ammo.nrOfMags"] = "4";
+	launcher->settings()["ammo.reloadTime"] = "0.2";
+	launcher->settings()["fire.busyUntilButtonRelease"] = "1";
+	launcher->settings()["target.targetSystem"] = "TSWireGuided";
+	launcher->settings()["target.disableGuidanceOnReload"] = "1";
+	auto* missile = range.templates.create("GenericProjectile", "missile");
+	missile->settings()["seek.targetType"] = "TTUnique";
+	missile->settings()["seek.trackingDelay"] = "0.01";
+	missile->settings()["follow.maxYaw"] = "0.45";
+	missile->settings()["follow.maxPitch"] = "0.85";
+	missile->settings()["gravityModifier"] = "0";
+	missile->settings()["timeToLive"] = "CRD_NONE/10/0/0";
+	CHECK(range.world->spawnPlayer(2) != nullptr);
+	range.world->autoReload = true;
+	game::SoldierInput input;
+	input.fire = true;
+	input.aimPitch = 3;
+	// The view turns, then `ticks` pass; how far each round has turned meanwhile.
+	const auto turned = [&](float turn, int ticks) {
+		std::vector<float> from, by;
+		const auto heading = [](const game::Projectile& p) { return std::atan2(p.velocity.x, p.velocity.z); };
+		for (const game::Projectile& p : range.world->projectiles()) from.push_back(heading(p));
+		for (int i = 0; i < ticks; ++i) {
+			input.turn = i ? 0 : turn;
+			range.world->setPlayerInput(input);
+			range.world->tick(1 / 30.0f);
+		}
+		for (const game::Projectile& p : range.world->projectiles()) by.push_back(heading(p) - from[by.size()]);
+		return by;
+	};
+	const auto end = [&](size_t round) { // as a hit takes it
+		const_cast<game::Projectile&>(range.world->projectiles()[round]).alive = false;
+		range.world->tick(1 / 30.0f);
+	};
+	range.world->setPlayerInput(input);
+	range.world->tick(1 / 30.0f);
+	CHECK(range.world->projectiles().size() == 4);
+	if (range.world->projectiles().size() != 4) return;
+	end(2);
+	CHECK(range.world->projectiles().size() == 3);
+	for (const float by : turned(30, 15)) CHECK(by > 0.08f); // a sub-round gone: the three still steer
+	end(0);
+	CHECK(range.world->projectiles().size() == 2);
+	for (const float by : turned(-50, 15)) CHECK(std::fabs(by) < 0.01f);
+	for (const game::Projectile& p : range.world->projectiles()) CHECK(p.wireLost);
+	CHECK(!range.world->playerWeapon()->reloading()); // fire held throughout
+}
+
 // A wire-guided round that goes out of the shooter's sight stays guided
 // (0x005e27a0: a cut line returns at 0x005e2ac5 without moving the target
 // and keeps the guided round +0x64): it chases the last point while the
