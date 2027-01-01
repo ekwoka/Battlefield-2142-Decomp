@@ -8096,7 +8096,9 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	}
 	const bool poseSettled = m_time - bot.poseRequested >= 0.8f || self.vehicle;
 	const world::ObjectTemplate* gun = m_world.templates().find(weaponTemplate);
-	if (settingNumber(gun, "heatAddWhenFire", 0) > 0) {
+	// The simple plan's alone: a guided weapon's (0x1007a2e6, 0x1007cc27 -> 0x100781e0) has no heat condition. self.heat
+	// is the seat's PIFire gun's, not that of the walkers' rockets beside it.
+	if (guidanceKind(gun) == 0 && settingNumber(gun, "heatAddWhenFire", 0) > 0) {
 		if (!bot.heatStop && self.heat >= 0.8f) {
 			bot.heatStop = true;
 		} else if (bot.heatStop && self.heat <= 0.5f) {

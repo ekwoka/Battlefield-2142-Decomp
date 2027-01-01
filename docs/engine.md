@@ -15294,7 +15294,12 @@ vehicle's riders as hit.
   distance play no part. So the assault rifles, machine guns and the like
   hold; pistols, shotguns, snipers, rockets and tank guns tap.
 - **Heat** (0x100d9000, 0x100d9040): with `heatAddWhenFire` over 0, the
-  trigger stops at heat 0.8 and starts again at 0.5.
+  trigger stops at heat 0.8 and starts again at 0.5. Only the simple plan
+  (0x100777a0, at 0x10077acb) has the condition, on the chosen weapon's own
+  heat. A vehicle's guided weapon gets other fire statements (0x1007a2e6,
+  0x1007cc27 → 0x100781e0) without it: the walkers' rockets don't wait for
+  the hot gun beside them, and they and `static_ap` fire until they
+  overheat.
 - **Teammates:** a teammate crossing the line of fire within 5 m holds
   the trigger for 1 s (0x100dad90) for firearms and snipers that aren't
   thrown.
