@@ -317,15 +317,7 @@ void GameWorld::wreckCollision(Body& body)
 	if (body.collisionWrecked || !body.meshFile || isTitan(body.object)) {
 		return;
 	}
-	body.collisionWrecked = true;
-	// Wrecked from inside the collision pass (a contact's damage), the pass
-	// still holds the old meshes' raw pointers (MeshActor::mesh): they stay
-	// alive until the pass ends (port: the original's instance outlives it).
-	for (const auto* old : {&body.vehicleMesh, &body.projectileMesh, &body.soldierMesh, &body.trunk}) {
-		if (*old) {
-			m_retiredMeshes.push_back(*old);
-		}
-	}
+	body.collisionWrecked = true; // the wheels' follow it (stepBody)
 	// The root's instance: its wreck sub-geometry, or out of the rays.
 	auto world = std::make_shared<physics::CollisionWorld>();
 	const bool wreckShape = body.meshFile->geometries[0].subGeometries.size() >= 2;
@@ -345,9 +337,6 @@ void GameWorld::wreckCollision(Body& body)
 	// the rewrite keeps the normal one then.
 	if (wreckShape) {
 		setBodyLods(body, *body.meshFile, body.meshMaterials, 1);
-	}
-	if (body.vehicle) {
-		body.vehicle->setWheelCollisionState(*body.meshFile, 1);
 	}
 	// The new shape may no longer be supported where the live one slept.
 	wake(body);

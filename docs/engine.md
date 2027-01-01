@@ -456,11 +456,19 @@ returns 0 for a wreck, and the object loses flag `0x100` (slot
 rays. The armour's wreck (`0x00654120`) calls it with 1 at once with
 wreckDelay (`+0x160`) at most 0.01 and no dontUseWreck (`+0x169`), else
 after the delay (event `0x27`, `0x00655320`); `0x00654070` and
-`0x00655630` call it with 0. So a wrecked vehicle meets the rays as its
+`0x00655630` call it with 0. The switch waits for the tick's end: an
+instance asked anything since it was made (`+0x10`, cleared by its first
+query, `0x006e5b26`) only queues with the collision manager (slot `0x30`,
+`0x006da530`), and the node manager's slot `0x20` (`0x006daa00`, after the
+collisions and the blasts' flush: `0x0059104c`, the server's `0x004afc2d`)
+applies the queue (slot `0x34`, `0x006d9e80` -> `0x006e5e90`). So the tick
+that kills a vehicle still meets it whole, and its springs take that
+tick's push in the next. From then on a wrecked vehicle meets the rays as its
 geometry 0's wreck shape alone (its parts have one sub-geometry), and a
 shield cell without a wreck sub-geometry leaves them.
-`GameWorld::wreckCollision` (from `destroyVehicle`, or
-`stepVehicleDamage` after a wreckDelay). Every other LOD query of the
+`GameWorld::wreckCollision` (from `stepVehicleDamage`, after the tick's
+collisions; the wheels' a spring step later, `stepBody`, as that step
+probes the ground itself). Every other LOD query of the
 instance goes through the same sub-geometry (slots 10–28): the ground
 pass reads the vehicle LOD's points through it each tick (`0x006b9260`,
 slot `0x3c(1)`), the mesh physics its faces, box and radius (slots
@@ -598,7 +606,11 @@ plus `friLatBrakeMod` at `0x79c`; defaults in `0x006291d0`). Per tick:
   parent back by `disp * strength * Physics.gravity * -0.101833 + speed *
   damping` (slot `0xa4`). The wheel is then put back at rest. Its first
   step that finds the wheel moving (`+0x284`, set by `0x006caae0`) takes
-  the speed as 0.
+  the speed as 0. It asks for no contact, and a wreck leaves the node's
+  displacement (`+0x26c`) and first step as they are (nothing in
+  `0x00654120`, `0x00651c60` or `0x006539f0` writes them): a wheel whose
+  wreck state has no shape springs back in one step, damped.
+  `Vehicle::setWheelCollisionState`.
 - Wheel (`0x006b7910`), for a wheel in contact: it takes the contact's
   velocity along the ground. The engine's torque (slot `0x1a4`,
   `0x0064f2a0`: the torque curve at the rpm × `torque * throttle *
@@ -818,7 +830,11 @@ Suez_Canal's bridges without sleeping (`GameWorld::feetOnObjects`,
 hull's ground points: the legs' segment from stepHeight above the foot
 (length under the legs' object) to the heightmap, the body pushed up and
 the approach taken out, then the drive: the velocity along the ground to
-the desired by at most 1 m/s a tick, ω × 0.75. The MechLegs node's leg
+the desired by at most 1 m/s a tick, ω × 0.75. The death's event 0x18
+(`0x006542f9`, down the tree) switches that response off (`0x00650810`,
+slot `0x14(0)`: the ground, object, solve and drive passes ask its
+`+0x14` first), so a walker's wreck falls off its legs and lies on its
+hull (`GameWorld::walker`, `Vehicles_WalkerWreckDropsOffItsLegs`). The MechLegs node's leg
 probes (slots 118–123) are dead code in BF2142, so spacing, footWidth,
 footLength, testCount and legEnableMask do nothing. The object's update
 runs while its node sleeps and wakes the node (slot 0x160) in any state

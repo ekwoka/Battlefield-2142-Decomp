@@ -1197,15 +1197,23 @@ TEST(Vehicle_WreckCanKeepAuthoredWheelSupport)
 	CHECK(car.body.acceleration.y > 0);
 	CHECK(car.vehicle->wheels()[0].contact);
 
-	// Switching to an empty state clears contact and the previous spring
-	// displacement; it must not kick the body or retain object support.
+	// Switching to an empty state drops the ground and the object under the
+	// wheels, not the springs' displacement (+0x26c): they come back to rest in
+	// one step, which their damping alone answers (0x006caef0), and then push nothing.
+	float rebound = 0;
+	for (const auto& wheel : car.vehicle->wheels()) {
+		CHECK(wheel.compression > 0.01f && !wheel.firstStep);
+		rebound -= wheel.compression * 30 * wheel.damping;
+	}
 	car.vehicle->touchObject(0, {0, 0.5f, 0}, {}, {0, 1, 0}, {}, 0.8f);
 	car.vehicle->setWheelCollisionState(mesh, 0);
-	car.body.acceleration = {};
-	car.vehicle->tick(car.body, car.ground, 1/30.0f, 0.8f);
-	CHECK(near(car.body.acceleration.y, 0));
-	CHECK(!car.vehicle->wheels()[0].contact);
-	CHECK(car.vehicle->wheels()[0].objectGround.count == 0);
+	for (const float expected : {rebound, 0.0f}) {
+		car.body.acceleration = {};
+		car.vehicle->tick(car.body, car.ground, 1/30.0f, 0.8f);
+		CHECK(near(car.body.acceleration.y, expected, 1e-3f));
+		CHECK(!car.vehicle->wheels()[0].contact);
+		CHECK(car.vehicle->wheels()[0].objectGround.count == 0);
+	}
 }
 
 #include "TitanLevel.h"

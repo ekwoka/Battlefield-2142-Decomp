@@ -699,6 +699,9 @@ float Vehicle::objectCompression(const Wheel& wheel, Vec3& normal) const
 	return std::clamp(physics::dot(g.push - g.rootPush, normal), 0.0f, 1.0f);
 }
 
+// The wheels' shape alone: their springs' nodes aren't told (nothing on the
+// wreck's way, 0x00654120 / 0x00651c60 / 0x006539f0, writes their displacement
+// +0x26c or first step +0x284), so one that loses the ground springs back damped.
 void Vehicle::setWheelCollisionState(const physics::CollisionMeshFile& mesh, size_t state)
 {
 	for (Wheel& wheel : m_wheels) {
@@ -719,10 +722,6 @@ void Vehicle::setWheelCollisionState(const physics::CollisionMeshFile& mesh, siz
 				wheel.radius = std::max(0.0f, -lod->boundsMin[1]);
 			}
 		}
-		wheel.contact = false;
-		wheel.compression = 0;
-		wheel.objectGround = {};
-		wheel.firstStep = true;
 	}
 }
 

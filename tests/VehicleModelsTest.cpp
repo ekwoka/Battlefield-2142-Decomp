@@ -6107,6 +6107,41 @@ TEST(Vehicles_WalkerWreckMeetsRaysAsItsWreckShape)
 	CHECK(wreck.hits >= 4);
 }
 
+// The death's event 0x18 (0x006542f9, down the tree: 0x0063ca60) switches the legs' response off (0x00650810, its
+// +0x14: the ground 0x006cf5c0, objects 0x006cec60, solve 0x006ce740 and drive 0x006cdca0 ask it first). So nothing
+// holds a walker's wreck at its legs' length: it falls at once and lies on its hull's wreck shape.
+TEST(Vehicles_WalkerWreckDropsOffItsLegs)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* name : {"us_heavy_mech", "as_heavy_mech"}) {
+			Garage g(gameDir(), mod);
+			CHECK(g.loaded);
+			if (!g.loaded) return;
+			const uint32_t mech = g.start(name, {0, 4, 0}, 4);
+			const float stood = g.position(mech).y;
+			CHECK(g.world->bodyAsleep(mech));
+			g.world->applyDamage(mech, 1e5f);
+			g.world->tick(1 / 30.0f); // its own blast wakes it, here at the latest
+			g.world->tick(1 / 30.0f);
+			const float fell = stood - g.position(mech).y;
+			g.run(4);
+			const world::Object* o = g.objects.find(mech);
+			const physics::Mat3 hull = physics::Mat3::fromYawPitchRoll({o->rotation().x, o->rotation().y, o->rotation().z});
+			float lowest = 100;
+			g.world->vehicleCollision(mech)->forEachFace([&](const physics::Vec3& a, const physics::Vec3& b, const physics::Vec3& c) {
+				for (const physics::Vec3& v : {a, b, c}) lowest = std::min(lowest, (g.position(mech) + hull.transform(v)).y);
+			});
+			std::fprintf(stderr, "  %s %s: stood at %.3f, fell %.3f m by the second tick, lies at %.3f, its hull %.3f over the ground\n", mod, name, stood, fell,
+				g.position(mech).y, lowest);
+			CHECK(fell > 0.01f);
+			CHECK(g.world->bodyAsleep(mech) && g.position(mech).y < stood - 0.02f);
+			CHECK(std::fabs(lowest) < 0.03f);
+		}
+	}
+}
+
 // A decal on a walker's leg (0x005a36d0: the hit object's own decal set
 // and mesh instance; the leg, a collisionPart child, is an object of its
 // own with both): it lies in the leg's space, clipped to the leg's faces,
@@ -12601,6 +12636,151 @@ TEST(Vehicles_WreckSuspensionSettlesBothMods)
 					for (const auto& wheel : g.world->vehicle(id)->wheels()) CHECK(!wheel.contact);
 				}
 			}
+		}
+	}
+}
+
+namespace {
+
+// The first ticks of a parked as_fav whose ground comes up by nearly a metre: its springs, pushed
+// to their limit, throw it, and with few hit points left the same tick wrecks it.
+struct SpringThrow {
+	float vy[3] = {};
+	float top = 0; // over the new ground
+	int died = 0;  // the tick, 0 if it lives
+};
+
+SpringThrow throwBuggy(const char* mod, float hitPoints)
+{
+	constexpr float kRise = 0.9365f;
+	SpringThrow thrown;
+	Garage g(gameDir(), mod);
+	CHECK(g.loaded);
+	if (!g.loaded) return thrown;
+	float rise = 0;
+	g.groundMaterial = 5; // grass
+	g.groundShape = [&rise](float, float) { return rise; };
+	g.templates.find("as_fav")->settings()["armor.explosionForce"] = "0"; // the springs alone: its own blast lifts a wreck too
+	const uint32_t car = g.start("as_fav", {0, 2, 0}, 5);
+	CHECK(g.world->bodyAsleep(car));
+	CHECK(g.world->vehicle(car)->wheels().size() == 4);
+	for (const auto& wheel : g.world->vehicle(car)->wheels()) {
+		CHECK(wheel.contactEnabled && !wheel.firstStep && wheel.compression > 0.05f && wheel.compression < 0.25f);
+	}
+	// A blast that hardly hurts or pushes wakes it.
+	world::ObjectTemplate* nudge = g.templates.create("GenericProjectile", "nudge");
+	nudge->components().push_back("DefaultDetonationComp");
+	nudge->settings()["detonation.explosionDamage"] = "0.01";
+	nudge->settings()["detonation.explosionRadius"] = "10";
+	nudge->settings()["detonation.explosionMaterial"] = "100";
+	nudge->settings()["detonation.explosionForce"] = "0.05";
+	physics::Vec3 from, at, v;
+	g.world->bodyMotion(car, from, v);
+	g.world->setHitPoints(car, hitPoints);
+	rise = kRise;
+	g.world->detonate("nudge", from + physics::Vec3 {3, 1, 0}, -1);
+	CHECK(!g.world->bodyAsleep(car));
+	for (int i = 1; i <= 60 && g.world->bodyMotion(car, at, v); ++i) {
+		g.world->tick(1 / 30.0f);
+		g.world->bodyMotion(car, at, v);
+		if (i <= 3) thrown.vy[i - 1] = v.y;
+		thrown.top = std::max(thrown.top, at.y - from.y - kRise);
+		if (thrown.died == 0 && g.world->hitPoints(car) <= 0) thrown.died = i;
+	}
+	std::fprintf(stderr, "  %s, %.0f hit points: %.2f, %.2f, %.2f m/s up, %.2f m high, died in tick %d\n", mod, hitPoints, thrown.vy[0], thrown.vy[1],
+		thrown.vy[2], thrown.top, thrown.died);
+	return thrown;
+}
+
+} // namespace
+
+// A wreck's springs still damp (0x006caef0 asks no contact, and the wreck leaves the node's +0x26c and
+// +0x284 alone): a buggy its own springs throw comes up about as high dead as alive.
+TEST(Vehicles_WrecksSpringsStillDamp)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		const SpringThrow lives = throwBuggy(mod, 1000), dies = throwBuggy(mod, 354);
+		CHECK(lives.died == 0 && dies.died == 1);
+		CHECK(lives.vy[0] > 25 && std::fabs(dies.vy[0] - lives.vy[0]) < 0.1f);
+		CHECK(lives.vy[2] < 6 && dies.vy[2] < 6);
+		CHECK(lives.top < 1.5f && dies.top < 1.5f);
+	}
+}
+
+// The wreck's shapes wait for the end of the tick (0x006e5df0 queues the instance, 0x006daa00 applies the queue
+// after the collisions): the tick that kills still meets the vehicle whole, hull and wheels, so a buggy its springs throw
+// is slowed the next one as a live one is. A hit from outside the tick likewise turns nothing until one has run.
+TEST(Vehicles_WreckTurnsAfterTheTicksCollisions)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		const SpringThrow lives = throwBuggy(mod, 1000), dies = throwBuggy(mod, 354);
+		CHECK(dies.died == 1);
+		for (int i = 0; i < 3; ++i) CHECK(std::fabs(dies.vy[i] - lives.vy[i]) < 0.2f);
+		Garage g(gameDir(), mod);
+		CHECK(g.loaded);
+		if (!g.loaded) return;
+		const uint32_t car = g.start("as_fav", {0, 2, 0}, 5);
+		const auto faces = [&] { return g.world->vehicleCollision(car)->triangles(); };
+		const auto touching = [&] {
+			const auto& wheels = g.world->vehicle(car)->wheels();
+			return std::count_if(wheels.begin(), wheels.end(), [](const auto& w) { return w.contactEnabled; });
+		};
+		const size_t whole = faces();
+		CHECK(touching() == 4);
+		g.world->applyDamage(car, 1e5f);
+		CHECK(g.world->hitPoints(car) <= 0 && faces() == whole && touching() == 4);
+		g.world->tick(1 / 30.0f);
+		CHECK(faces() != whole && touching() == 4); // the springs' next step still takes this tick's push
+		g.world->tick(1 / 30.0f);
+		CHECK(touching() == 0);
+	}
+}
+
+// Two vehicles that wreck each other inside the collision pass, and a third their blasts wreck: the pass meets them
+// whole to its end, with the meshes it began with, and all turn at the end of that same tick (the blasts' flush
+// 0x0059103e, then the queue 0x0059104c). The retail switch only changes an index (0x006e5e90); ours frees the old
+// meshes, so run this one with AddressSanitizer after touching either.
+TEST(Vehicles_WreckedInsideTheCollisionsTurnAtTheirEnd)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const auto& [first, second] : {std::pair {"as_fav", "eu_fav"}, {"eu_tank", "as_tank"}, {"us_heavy_mech", "as_heavy_mech"}, {"us_ag", "as_ag"}, {"eu_apc", "eu_tank"}}) {
+			Garage g(gameDir(), mod);
+			CHECK(g.loaded && g.templates.find(first) && g.templates.find(second));
+			if (!g.loaded || !g.templates.find(first) || !g.templates.find(second)) return;
+			constexpr float kHigh = 200; // off the ground: only each other to hit
+			const uint32_t b = g.objects.create(g.templates.find(second), {0, kHigh, 14}, {180, 0, 0})->id();
+			const uint32_t near = g.objects.create(g.templates.find("eu_fav"), {5, kHigh, 7}, {0, 0, 0})->id();
+			const uint32_t a = g.start(first, {0, kHigh, 0}, 1 / 30.0f);
+			const uint32_t all[] {a, b, near};
+			const auto faces = [&](uint32_t id) { return g.world->vehicleCollision(id)->triangles(); };
+			size_t whole[3];
+			int died[3] {};
+			for (int i = 0; i < 3; ++i) {
+				whole[i] = faces(all[i]);
+				g.world->setHitPoints(all[i], 1);
+			}
+			for (int tick = 1; tick <= 20; ++tick) { // under a second: with a hit point left they burn out then
+				for (int i = 0; i < 3; ++i) {
+					if (died[i] == 0) g.world->setBodyVelocity(all[i], {0, 0, i == 0 ? 15.0f : i == 1 ? -15.0f : 0.0f});
+				}
+				g.world->tick(1 / 30.0f);
+				for (int i = 0; i < 3; ++i) {
+					if (died[i] == 0 && g.world->hitPoints(all[i]) <= 0) {
+						died[i] = tick;
+						CHECK(faces(all[i]) != whole[i]);
+					}
+				}
+			}
+			std::fprintf(stderr, "  %s, %s into %s: wrecked in ticks %d and %d, the one beside them in %d\n", mod, first, second, died[0], died[1], died[2]);
+			CHECK(died[0] > 0 && died[1] > 0);
+			CHECK(died[2] == std::min(died[0], died[1]));
+			g.run(1);
 		}
 	}
 }

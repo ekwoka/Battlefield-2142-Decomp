@@ -1847,12 +1847,6 @@ void GameWorld::destroyVehicle(Body& body, int attacker)
 		body.hideChildren = true;
 		m_hiddenChildren.insert(body.object);
 	}
-	// The wreck's mesh instances (0x00654120: with wreckDelay, +0x160, at
-	// most 0.01 and no dontUseWreck, +0x169, 0x006539f0(object, 1) at once;
-	// a later delay posts event 0x27 for it, 0x00655320: stepVehicleDamage).
-	if (number(t, "armor.dontUseWreck", 0) == 0 && number(t, "armor.wreckDelay", 0) <= 0.01f) {
-		wreckCollision(body);
-	}
 	raise("VehicleDestroyed", {ScriptValue::object(body.object), ScriptValue::player(attacker)});
 	destroyedGameEvent(t);
 	if (body.vehicle) {
@@ -2384,7 +2378,10 @@ void GameWorld::stepVehicleDamage(float seconds)
 			body.wreckAge += seconds;
 			if (!body.collisionWrecked && number(t, "armor.dontUseWreck", 0) == 0
 				&& body.wreckAge >= number(t, "armor.wreckDelay", 0)) {
-				wreckCollision(body); // event 0x27 after wreckDelay (0x00655320 -> 0x006539f0)
+				// 0x006539f0, from the death itself (0x00654120, wreckDelay +0x160 at most 0.01) or event 0x27 after
+				// the delay (0x00655320). Either way the instances only queue (0x006e5df0) for the end of the tick
+				// (0x006daa00), after its collisions: here.
+				wreckCollision(body);
 			}
 			if (body.wreckTime < 0) {
 				// The wreck's armour has drained to -wreckHitPoints: its last
@@ -2748,7 +2745,7 @@ void GameWorld::stepLoneVehicle(LoneVehicle& lone, const VehicleInput& driver, f
 			b.legsResponse.solveLegs(b.body);
 		}
 		solveParts(b);
-		if (b.vehicle->legs()) {
+		if (walker(b)) {
 			b.vehicle->legsDrive(b.body);
 		}
 	}
@@ -17945,7 +17942,7 @@ bool GameWorld::stepBody(Body& b, float seconds)
 		}
 		return false;
 	}
-	const bool legs = b.vehicle && b.vehicle->legs();
+	const bool legs = walker(b); // a dead one's response is off (0x00650810's event 0x18): its hull lands
 	if (b.vehicle) {
 		// The terrain's material under the vehicle (the level's material
 		// map) against material 0; the other models' wheels against their
@@ -17970,6 +17967,11 @@ bool GameWorld::stepBody(Body& b, float seconds)
 			feetOnObjects(b);
 		}
 		b.vehicle->tick(body, m_ground, seconds, grip);
+		if (b.collisionWrecked) {
+			// Only now the wheels' shapes: 1.51's ground pass had met them whole before they turned with the
+			// hull's (wreckCollision), and here the springs' own step, above, is that pass.
+			b.vehicle->setWheelCollisionState(*b.meshFile, 1);
+		}
 	}
 	if (b.canopy) {
 		// The rider's input is set by stepParachutes; occupied while he
@@ -18168,7 +18170,7 @@ void GameWorld::stepPhysicsCollide(float seconds)
 		}
 		// The parts' after it, down its chain (0x006dd1b0, MeshCollision.cpp).
 		solveParts(b);
-		if (b.vehicle && b.vehicle->legs()) {
+		if (walker(b)) {
 			b.vehicle->legsDrive(b.body);
 		}
 		// A body thrown out of the world (a non-finite or absurd state) is

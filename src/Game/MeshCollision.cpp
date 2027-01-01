@@ -303,7 +303,6 @@ void GameWorld::collideBodies(float seconds)
 			}
 		}
 	}
-	m_retiredMeshes.clear();
 }
 
 void GameWorld::collideMover(Body& mover, size_t index, float seconds)
@@ -384,18 +383,8 @@ bool GameWorld::collideCandidates(Body& mover, size_t index, MeshActor& m, Colli
 	// destroyed (the helicopter exit).
 	const auto collide = [&](MeshActor& c, bool cRoot) {
 		const float ratio = c.radius > 0 ? m.radius / c.radius : 1e30f;
-		// A candidate the pair destroys gets its wreck's meshes (wreckCollision): `c` then points at freed ones.
-		const physics::CollisionWorld* was = c.body ? c.body->vehicleMesh.get() : nullptr;
-		const auto wrecked = [&] { return c.body && c.body->vehicleMesh.get() != was; };
-		const physics::CollisionWorld* own = mover.vehicleMesh.get();
 		if (ratio >= 0.25f) {
 			meshPair(c, m, seconds, false);
-			if (mover.vehicleMesh.get() != own) {
-				return false; // and the mover's likewise
-			}
-			if (wrecked()) {
-				return true;
-			}
 			if (ratio <= 4.0f) {
 				return meshPair(m, c, seconds, false);
 			}
@@ -408,7 +397,7 @@ bool GameWorld::collideCandidates(Body& mover, size_t index, MeshActor& m, Colli
 			return true;
 		}
 		const bool alive = meshPair(m, c, seconds, false);
-		if (mRoot && c.trunkFromTypeFour && !wrecked()) {
+		if (mRoot && c.trunkFromTypeFour) {
 			meshPair(c, m, seconds, true);
 		}
 		return alive;
@@ -482,11 +471,7 @@ bool GameWorld::collideCandidates(Body& mover, size_t index, MeshActor& m, Colli
 		// Its parts in their pose now (partActors), each a candidate with
 		// a response of its own.
 		partActors(other, parts);
-		const physics::CollisionWorld* was = other.vehicleMesh.get();
 		for (MeshActor& c : parts) {
-			if (other.vehicleMesh.get() != was) {
-				break; // destroyed by the pair before: its parts' actors are stale
-			}
 			if (moved && partMoves(other, c)) {
 				continue;
 			}
@@ -495,9 +480,6 @@ bool GameWorld::collideCandidates(Body& mover, size_t index, MeshActor& m, Colli
 					return false;
 				}
 				refresh();
-				if (other.vehicleMesh.get() != was) {
-					break;
-				}
 			}
 			if (ownWheels) {
 				wheelProbes(mover, c, seconds);
@@ -516,12 +498,10 @@ bool GameWorld::collideCandidates(Body& mover, size_t index, MeshActor& m, Colli
 			}
 			refresh();
 		}
-		if (other.vehicleMesh.get() == c.mesh) { // the pair may have wrecked the candidate
-			if (ownWheels) {
-				wheelProbes(mover, c, seconds);
-			} else if (mRoot && !asleep(other)) {
-				wheelProbes(other, m, seconds);
-			}
+		if (ownWheels) {
+			wheelProbes(mover, c, seconds);
+		} else if (mRoot && !asleep(other)) {
+			wheelProbes(other, m, seconds);
 		}
 	}
 	// The Titans' parts (their LODs, Titans.cpp: the one the mover's
