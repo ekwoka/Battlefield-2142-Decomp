@@ -717,6 +717,32 @@ TEST(Drones_JoinedClientHearsTheReconPulses)
 	CHECK(pulses(net.joined.world->takeWeaponSounds()) == 1);
 }
 
+// The client's copy of a drone flies on through a burst: each round, and the
+// siren's press, sounds where the drone is then.
+TEST(Drones_JoinedGunSoundFollowsItsDrone)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	world::Object* drone = field.objects.create(field.templates.find("unl_drone_sentry"), {0, 3, 0});
+	CHECK(drone != nullptr);
+	if (!drone) {
+		return;
+	}
+	field.world->remoteAutoFire(drone->id(), true, false);
+	for (int i = 0; i < 30; ++i) {
+		drone->setPosition({i * 0.5f, 3, 0});
+		if (i == 20) {
+			field.world->remoteAutoFire(drone->id(), true, true);
+		}
+		field.world->tick(1 / 30.0f);
+		for (const auto& e : field.world->takeWeaponSounds()) {
+			CHECK(physics::lengthSquared(e.position - field.at(drone->id())) < 1);
+		}
+	}
+}
+
 TEST(Drones_EmpSilencesTheSentry)
 {
 	// The sentry's gun is run by its auto controller (UAVDrone): the

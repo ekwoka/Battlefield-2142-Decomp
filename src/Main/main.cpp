@@ -7921,11 +7921,12 @@ int runGame(Options& options, Session& session)
 						return false;
 					}
 					const std::vector<game::GameWorld::SeatLayout> seats = round.vehicleSeats(vehicle->second);
-					if (o->part < 0 || static_cast<size_t>(o->part) >= seats.size()
-						|| static_cast<size_t>(index) >= seats[static_cast<size_t>(o->part)].weapons.size()) {
+					const int seat = o->part - round.firstSeatPart(vehicle->second);
+					if (seat < 0 || static_cast<size_t>(seat) >= seats.size()
+						|| static_cast<size_t>(index) >= seats[static_cast<size_t>(seat)].weapons.size()) {
 						return false;
 					}
-					firearm = templates.find(seats[static_cast<size_t>(o->part)].weapons[static_cast<size_t>(index)].weapon);
+					firearm = templates.find(seats[static_cast<size_t>(seat)].weapons[static_cast<size_t>(index)].weapon);
 				}
 				return firearm && net::firearmSendsHeat(*firearm);
 			});
@@ -8290,7 +8291,7 @@ int runGame(Options& options, Session& session)
 					me.soldier = seated->id();
 					me.soldierTemplate = seated->objectTemplate();
 					me.vehicle = vehicle->id();
-					me.seat = ghost->part;
+					me.seat = ghost->part - round.firstSeatPart(me.vehicle);
 					me.feet = {vehicle->position().x, vehicle->position().y, vehicle->position().z};
 					if (ghost->hasVelocity) {
 						me.velocity = {ghost->velocity.x, ghost->velocity.y, ghost->velocity.z};
@@ -9110,7 +9111,8 @@ int runGame(Options& options, Session& session)
 						if (seatGhost->hasOccupantState && (seatGhost->occupantState.mask & 2)) {
 							bodyYaw = seatGhost->occupantState.yaw;
 						}
-						round.animateRemoteSeated(found->second, vehicle->second, seatGhost->part, bodyYaw, 1.0f / 30.0f,
+						client::RemoteSeatGuns::Seat gunner = client::RemoteSeatGuns::seatOf(p, *seatGhost, vehicle->second, round);
+						round.animateRemoteSeated(found->second, vehicle->second, gunner.seat, bodyYaw, 1.0f / 30.0f,
 							seatGhost->seatDucking);
 						animated.insert(found->second);
 						seatedSoldierTick[ghost] = body->positionTick;
@@ -9125,7 +9127,7 @@ int runGame(Options& options, Session& session)
 								const world::Vec3 a = drawn->position(), b = carrier->position();
 								std::printf("seated %s%s: %s seat %d, soldier at %.1f/%.1f/%.1f%s, vehicle at %.1f/%.1f/%.1f (%.1f m)\n",
 									p.name.c_str(), p.local ? " (us)" : "",
-									carrier->objectTemplate() ? carrier->objectTemplate()->name().c_str() : "?", seatGhost->part, a.x,
+									carrier->objectTemplate() ? carrier->objectTemplate()->name().c_str() : "?", gunner.seat, a.x,
 									a.y, a.z, drawn->hidden() ? " hidden" : "", b.x, b.y, b.z,
 									std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)));
 							}
@@ -9134,17 +9136,6 @@ int runGame(Options& options, Session& session)
 						// client's 0x00590e10 -> 0x004cc7a0: the control
 						// object's input): their rounds' sound and muzzle
 						// effects (RemoteSeatGuns). Our own from the fire held.
-						client::RemoteSeatGuns::Seat gunner;
-						gunner.player = p.id;
-						gunner.vehicle = vehicle->second;
-						gunner.seat = seatGhost->part;
-						for (int g = 0; g < 3; ++g) {
-							gunner.firing[g] = p.fire[static_cast<size_t>(g)].on;
-							gunner.rounds[g] = p.fire[static_cast<size_t>(g)].on ? p.fire[static_cast<size_t>(g)].rounds : -1;
-							gunner.fireMode[g] = p.fire[static_cast<size_t>(g)].on ? p.fire[static_cast<size_t>(g)].fireMode : -1;
-							gunner.active[g] = seatGhost->seatWeapon[g];
-						}
-						gunner.presses = p.firePresses;
 						if (const net::RemoteObject* root = client.world().object(seatGhost->rootGhost ? seatGhost->rootGhost : p.vehicleGhost);
 							root && root->hasVelocity) {
 							gunner.velocity = {root->velocity.x, root->velocity.y, root->velocity.z};
@@ -9316,13 +9307,8 @@ int runGame(Options& options, Session& session)
 					}
 				}
 			}
+			client::takeAutoFires(client.world(), ghostObjects, round);
 			remoteSeatGuns.step(round, gunners, 1.0f / 30.0f);
-			// The server's drones and sentries (kEvAutoControllerFire, 0x00512ee0).
-			for (const net::AutoFireInfo& gun : client.world().takeAutoFires()) {
-				if (const auto object = ghostObjects.find(gun.object); object != ghostObjects.end()) {
-					round.remoteAutoFire(object->second, gun.fire, gun.altFire);
-				}
-			}
 			// The server's strikes (kEvArtillery kind 2, 0x0050eeb0): the
 			// asset's firearm fires here for its effects.
 			for (const net::StrikeFireInfo& strike : client.world().takeStrikeFires()) {

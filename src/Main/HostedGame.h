@@ -266,6 +266,9 @@ public:
 	void spotted(const net::SpottedInfo& spot, int reporter);
 	// Translate the host HUD's saved object into the same event as a client.
 	uint16_t ghostOfObject(uint32_t object, int part = 0) const;
+	// A seat's PlayerControlObject's own (-1: the object's): a Titan's root is
+	// one without a seat, so its hubs' ghosts come one after their seats.
+	uint16_t ghostOfSeat(uint32_t object, int seat) const;
 	// host.sgl_sendGameLogicEvent (0x00567d40): the game category's message
 	// `event` with the 4-byte data to `player`'s connection (the game's slot
 	// 0x98); false when no playing client has that player (the host's own).
@@ -617,7 +620,7 @@ private:
 	std::set<uint32_t> m_static;
 	std::map<uint32_t, std::unique_ptr<std::vector<net::GhostPartLayout>>> m_layouts; // by template id
 	std::map<uint32_t, Ghost> m_ghosts; // by object id
-	std::map<uint32_t, int> m_autoFires; // as last sent (sendAutoFires)
+	std::map<std::pair<uint32_t, int>, int> m_autoFires; // as last sent (sendAutoFires)
 	uint16_t m_nextGhost = kFirstGhost;
 	// Native allocation choice: reserve retail's 0x202..0x281 group range;
 	// T4 showed the retail allocator does not skip it automatically.

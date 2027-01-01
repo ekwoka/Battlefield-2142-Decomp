@@ -2451,6 +2451,7 @@ void GameWorld::registerSilo(world::Object& object)
 	}
 	silo.reloadTime = number(*firearm, "ammo.reloadTime", 120);
 	silo.launchDelay = number(*firearm, "fire.fireLaunchDelay", 0);
+	silo.fireTime = silo.launchDelay + 60 / std::max(1.0f, number(*firearm, "fire.roundsPerMinute", 600));
 	silo.velocity = number(*firearm, "velocity", 4);
 	if (const std::string* m = setting(*firearm, "radio.friendlyFireMessage")) {
 		silo.friendlyFire = *m;
@@ -2510,6 +2511,10 @@ void GameWorld::stepSilos(float seconds)
 			silo.captureDelay = kSiloCaptureDelay;
 			silo.reloadLeft = silo.loaded ? 0 : silo.reloadTime;
 			silo.launchIn = -1;
+			silo.firing = std::min(silo.firing, seconds); // let go below
+		}
+		if (silo.firing > 0 && (silo.firing -= seconds) <= 0) {
+			remoteAutoFire(silo.object, false, false);
 		}
 		const float reloadStep = std::max(0.0f, seconds - silo.captureDelay);
 		silo.captureDelay = std::max(0.0f, silo.captureDelay - seconds);
@@ -2578,6 +2583,9 @@ void GameWorld::stepSilos(float seconds)
 		// painter's, 0x005e1730).
 		radioMessage(-1, 13, silo.friendlyFire, silo.team);
 		radioMessage(-1, 13, silo.enemyFire, 3 - silo.team);
+		// Its firearm's effects (stepRemoteAutoGuns), here and on the clients.
+		remoteAutoFire(silo.object, true, false);
+		silo.firing = silo.fireTime;
 		silo.launchIn = silo.launchDelay;
 		if (silo.launchIn <= 0) {
 			silo.launchIn = -1;

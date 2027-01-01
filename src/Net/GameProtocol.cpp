@@ -1157,8 +1157,9 @@ bool parseStrikeFire(const GameEvent& e, StrikeFireInfo& out)
 
 GameEvent makeAutoFire(const AutoFireInfo& info)
 {
-	// Then the third group's trigger and sendFireWarning (the HUD's 0x42 /
-	// 0x43), which the rewrite's controllers don't give.
+	// Then whether the gun reloads (0x005d7650; the client's copy starts its
+	// own as this rises, 0x005c0f20) and sendFireWarning (the HUD's 0x42 /
+	// 0x43), which the rewrite doesn't send.
 	GameEvent e;
 	e.type = kEvAutoControllerFire;
 	e.values = {info.object, 0, info.fire ? 1u : 0u, info.altFire ? 1u : 0u, 0, 0};

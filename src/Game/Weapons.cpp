@@ -1104,7 +1104,9 @@ bool FireArm::fire(float seconds, bool trigger, bool soft)
 			return false;
 		}
 	}
-	// fireStartDelay: the spin-up (see FireArmSettings).
+	// fireStartDelay: the spin-up (see FireArmSettings). A press in a round's
+	// interval, the tick it ends included, is refused (0x005c50e0, busy by
+	// 0x005d3c40) and the held trigger fires on without one.
 	if (m_startDelay >= 0) {
 		if (!m_triggerWas) {
 			m_startDelay = -1; // released: dropped (0x005f1630)
@@ -1117,7 +1119,7 @@ bool FireArm::fire(float seconds, bool trigger, bool soft)
 			return false;
 		}
 		m_startDelay = -1; // through: the round goes (0x005f18b0)
-	} else if (pressed && trigger && m_settings.fireStartDelay.a != 0 && !m_settings.multiFire && m_cooldown <= 0
+	} else if (pressed && trigger && m_settings.fireStartDelay.a != 0 && !m_settings.multiFire && !inRoundInterval
 		&& (unlimited || m_rounds > 0) && (mode != kFireBurst || m_burstLeft >= std::max(m_settings.burstSize, 1))) {
 		const int ticks = static_cast<int>(std::nearbyint(30 * std::max(0.0f, m_settings.fireStartDelay.sample(m_startRandom))));
 		if (ticks > 0) {

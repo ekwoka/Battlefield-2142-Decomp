@@ -2412,7 +2412,7 @@ server sends the seated `+0x25c` / `+0x278` (PlayerInfo `seatBodyYaw`,
 `seatTwist`; no catch-up) in both, and its client poses the other
 players' seated soldiers by the seat's animation system
 (`GameWorld::animateRemoteSeated`, main.cpp's ghost loop: the seat
-ghost's part is the seat, its occupant state's yaw the body's turn, else
+ghost's part is the seat (a Titan's is one less), its occupant state's yaw the body's turn, else
 the soldier's own): Ry(+0x25c) × the seat's turn on the vehicle object's,
 at the ghost's place (the server's, which carries the seat's mount), the
 LookAroundTrigger at +0x25c / 360, hidden in a seat without
@@ -6216,7 +6216,13 @@ A ghost covers a subtree of objects (`0x0067c690`, cached per template):
   there, `0x0042b800`) or what makes no object anywhere (Sound's create
   slot `0x007ff0f0`, the particle systems). A vehicle is its driver's ghost
   and one per other seat (as_fav: the driver, AS_FAV_SecondPosition and
-  as_fav_openPosition).
+  as_fav_openPosition). A Titan's root is a PlayerControlObject nobody
+  sits in, so its seat N has ghost N + 1: EnterVehicle (`0x0050b820`, from
+  `0x004b1326`), the player's control record (`0x0057e8c0`), the ghost's
+  priority (`0x0057d560`) and the seat's state (`0x00605650`) all name the
+  control object's own. `GameWorld::firstSeatPart` is that difference
+  (`Titan_SeatsAmongTheVehiclesGhosts`,
+  `Titan_JoinedClientSeesPeopleInTheirOwnSeats`).
 - A ghost's objects are its root's subtree without other
   PlayerControlObjects' subtrees, in pre-order (`0x0067a5e0`), those with a
   networkable.
@@ -7049,7 +7055,10 @@ server is `src/Net/GameServer` (the protocol) and `src/Main/HostedGame`
   level (2) as soon as the client has joined; on its LoadComplete (6/2,
   `0x004a7c00`) the players (CreatePlayer, its own without the remote bit),
   every replicated object (CreateObject, one ghost per PlayerControlObject
-  of its tree), the soldiers held (HandlePickup), DatabaseComplete (6/4)
+  of its tree), the soldiers held (HandlePickup) and the
+  seats (EnterVehicle with the bit 0, `0x0057e3eb`;
+  `NetHost_LateJoinerKnowsWhoSits`, `Titan_LateJoinerKnowsTheGunners`),
+  DatabaseComplete (6/4)
   and the networkable checksum (6/5); on the echo of 6/4 (`0x004af710`)
   StartSimulation (6/3) and the game state (0/1), then BeginRound.
 - **A packet per client at its connection's rate** (see [ghost priorities
@@ -10903,9 +10912,14 @@ keep their own one-per-owner paths).
   wait (`+0x60`; `0x005f1650`: round(30 × max(0, sample)) ticks, its seed
   the owner's `+0x214` or the time + 0xcfb) and fire nothing; the update
   (`0x005f18b0`) lets the round go once past; a release (`0x005f1630`)
-  drops it. MultiFireComp's slot 36 (`0x005d6e10`) never starts it.
+  drops it. A press while a round's interval runs, the tick it ends
+  included, is refused (busy, `0x005d3c40`) and the held trigger fires on
+  without one (`Host_RemoteSeatGunsPressedAgainInTheInterval`).
+  MultiFireComp's slot 36 (`0x005d6e10`) never starts it.
   EU_AAcannon_Firearm_Barrel 0.6, the AT miniguns 0.5, US_AG_Cannon_fireArm
-  0.227 (the heavy mech's minigun's 0.5 is a MultiFireComp's). `FireArm::fire`.
+  0.227 (the heavy mech's minigun's 0.5 is a MultiFireComp's). `FireArm::fire`; a
+  joined client's copy of another's seat gun gets the press itself and waits
+  as long (`client::RemoteSeatGuns`, `Host_RemoteSeatGunsWaitForTheStartDelay`).
 - `fire.maximumVehicleTiltForFire` (`+0x7c`): every fire component's press
   (base `0x005f1370` through slot 74, Multi `0x005d5d50`, LP `0x005e3d20`,
   Thrown `0x005e4d80`) asks `0x005f1780`: 0 passes, else acos(the root
@@ -11411,18 +11425,41 @@ The drones' guns are run by auto controllers (`AI/AutoControllers.ai`):
       `0x00512ee0` on a client). The rewrite doesn't send the bit or show
       the icon yet.
 - **On joined clients:** the server's input filter (`0x005ca2e0`) sends
-  AutoControllerFire (`0x3b`; `0x00512c00`) as the gun's triggers change,
-  not each tick (the manager's slot `0x30`, `0x1004d410`, keeps the last
-  ones). The client's handler (`0x00512ee0` → `0x005b84e0`) gives its own
-  copy of the gun the press or the release (events 7, 9), which fires and
-  sounds as any gun's; on the server itself the event only posts the HUD
-  messages, so nothing sounds twice. Here: `GameWorld::autoFires`,
+  AutoControllerFire (`0x3b`; `0x00512c00`) as the gun's state changes, not
+  each tick (the manager's slot `0x30`, `0x1004d410`, keeps the last one,
+  by control object): for every control object whose template names an auto
+  controller (slot `0x110`), with that object's own ghost, whether its
+  PIFire gun's fire component is at work (`0x005c1b60`: slot `0xd8`, 0
+  idle, 1 the spin-up, 3 the launch delay, 4 a round's interval), whether
+  PIAltFire is down and whether the gun reloads (`0x005c1b40` ->
+  `0x005d7650`). The state goes back to 0 a round's interval after the last
+  round: the component's update (`0x005d4800`, `0x005d5d20`) flags the next
+  round of a burst or a held automatic as it drops it, and the weapon's
+  (`0x005c58a0`) fires that in the same tick, so a burst is one press and
+  one release. The auto controller's player isn't sent to clients
+  (`0x004a6040`, `0x004b0b90` with its last argument 1), so the event is all
+  they have of it. The client's handler (`0x00512ee0` → `0x005b84e0`) gives
+  its own copy of the gun the press or the release (events 7, 9), which
+  fires and sounds as any gun's, its rounds its own where the projectile has
+  no networkable (`0x005f2bb0`); on the server itself the event only posts
+  the HUD messages, so nothing sounds twice. Here: `GameWorld::autoFires`,
   `HostedGame::sendAutoFires`, `net::AutoFireInfo`,
-  `GameWorld::remoteAutoFire` (`Drones_JoinedClientHearsTheSentry`,
-  `Drones_JoinedClientHearsTheReconPulses`). The client's copy makes the
-  sound and the muzzle flash, no rounds or tracers; a client that joins in
-  mid-burst hears the next one. The silos' and the vehicles' auto
-  controllers aren't sent yet.
+  `client::takeAutoFires`, `GameWorld::remoteAutoFire`
+  (`Drones_JoinedClientHearsTheSentry`,
+  `Drones_JoinedClientHearsTheReconPulses`,
+  `Drones_JoinedGunSoundFollowsItsDrone`,
+  `Titan_JoinedClientFiresTheHubGuns`,
+  `Host_AutoControlledSeatFiresOncePerPress`). A hub's gun is
+  `client::RemoteSeatGuns`' to fire, with its visual rounds; a drone's or
+  sentry's copy makes the sound and the muzzle flash alone. The drones'
+  state sent is the trigger's, which ends up to a round's interval sooner
+  than 1.51's. A client that joins in mid-burst hears the next one. The
+  reload and the minimap icon's bit (sendFireWarning) go as 0 and aren't
+  read. 1.51 sends the event for a person in such a seat too; the rewrite
+  leaves it to the person's own fire state and skips it where a server
+  sends both. A silo's launch goes the same way, with the silo's ghost
+  (below). No shipped vehicle's seat names an auto controller: the lines are
+  commented out (Project Remaster's too).
 
 Under EMP above level 1 the sentry drone's auto controller (UAVDrone) has
 every input cut by the PlayerControlObject's filter (`0x005ca2e0`), the
@@ -14563,7 +14600,14 @@ an empty magazine reloads in `ammo.reloadTime` (120 s). A loaded silo
 with a target triggers without that reload. Its base slews towards the
 enemy Titan using the authored yaw axis and the barrel auto-rotates to its
 upright limit. After `fire.fireLaunchDelay` (1 s), the missile leaves the
-posed muzzle at the firearm's velocity (4 m/s). The missile (msilo_missile): from
+posed muzzle at the firearm's velocity (4 m/s). The firearm's children get
+event 0 at the press (`0x005d4d80`) and with the round (`0x005f31d0`): the
+vent's smoke and sound (e_muzz_mSilo_vent2; the v2 silo's own Fire3P is
+empty). The silo runs its copy of the gun for them (`remoteAutoFire`,
+`stepRemoteAutoGuns`), as a joined client does on the server's AutoControllerFire
+(`Titan_JoinedClientSeesTheSiloLaunch`); the missile (networkableInfo) is the
+server's ghost. A joined client keeps no silo state of its own
+(`missileSilos()` is empty there): no reload clock or countdown voices. The missile (msilo_missile): from
 `startDelay` (2.5 s) its `acceleration` (10) pushes it to `maxSpeed` (80);
 from seek.trackingDelay (3 s) it turns towards the locked Titan's middle
 (FixedTargetComp TTBeacon; DefaultFollowComp's follow.maxYaw 4 degrees a

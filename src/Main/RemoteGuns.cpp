@@ -4,6 +4,7 @@
 #include "World/ObjectTemplateManager.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <set>
 
@@ -24,9 +25,41 @@ const game::GameWorld::SeatWeapon* RemoteSeatGuns::groupWeapon(const game::GameW
 	return nullptr;
 }
 
-void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats, float seconds)
+RemoteSeatGuns::Seat RemoteSeatGuns::seatOf(const net::RemotePlayer& player, const net::RemoteObject& seat, uint32_t vehicle,
+	game::GameWorld& round)
 {
-	std::set<std::pair<int, int>> seen;
+	Seat gunner;
+	gunner.player = player.id;
+	gunner.vehicle = vehicle;
+	gunner.seat = seat.part - round.firstSeatPart(vehicle);
+	for (size_t g = 0; g < 3; ++g) {
+		gunner.firing[g] = player.fire[g].on;
+		gunner.rounds[g] = player.fire[g].on ? player.fire[g].rounds : -1;
+		gunner.fireMode[g] = player.fire[g].on ? player.fire[g].fireMode : -1;
+		gunner.active[g] = seat.seatWeapon[g];
+	}
+	gunner.presses = player.firePresses;
+	return gunner;
+}
+
+void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& players, float seconds)
+{
+	std::vector<Seat> seats = players;
+	for (const game::GameWorld::RemoteAutoSeat& gun : round.remoteAutoSeats()) {
+		// 1.51's server sends a person's firing there both ways (0x005ca2e0
+		// asks the seat's template alone): theirs is enough.
+		if (std::any_of(players.begin(), players.end(), [&](const Seat& s) { return s.vehicle == gun.vehicle && s.seat == gun.seat; })) {
+			continue;
+		}
+		Seat& s = seats.emplace_back();
+		s.vehicle = gun.vehicle;
+		s.seat = gun.seat;
+		s.firing[0] = gun.held;
+		s.presses = gun.presses;
+		physics::Vec3 at;
+		round.bodyMotion(gun.vehicle, at, s.velocity);
+	}
+	std::set<Key> seen;
 	for (const Seat& s : seats) {
 		const world::Object* vehicle = round.objects().find(s.vehicle);
 		if (!vehicle) {
@@ -41,7 +74,7 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 			if (!w) {
 				continue;
 			}
-			const std::pair<int, int> key {s.player, g};
+			const Key key {s.player, s.vehicle, s.seat, g};
 			seen.insert(key);
 			Gun& gun = m_guns[key];
 			if (gun.weapon != w->weapon) {
@@ -85,6 +118,7 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 			if (pressed && mode != game::kFireAutomatic) {
 				gun.burstLeft = mode == game::kFireBurst ? std::max(1, arm.burstSize) : 1;
 			}
+			const bool inRoundInterval = gun.nextRound > 0; // the tick it ends included, as FireArm's
 			gun.nextRound = std::max(0.0f, gun.nextRound - seconds);
 			if (gun.reloadLeft > 0) {
 				gun.reloadLeft -= seconds;
@@ -94,8 +128,19 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 				}
 				continue;
 			}
+			if (gun.startTicks > 0 && !s.firing[g]) {
+				gun.startTicks = gun.burstLeft = 0; // let go in the spin-up (0x005f1630)
+			}
 			if (gun.nextRound > 0 || gun.rounds == 0
 				|| !(mode == game::kFireAutomatic ? s.firing[g] : gun.burstLeft > 0)) {
+				continue;
+			}
+			// fire.fireStartDelay: this copy's own spin-up (0x005d4d80), as FireArm's.
+			if (pressed && !arm.multiFire && !inRoundInterval) {
+				gun.startTicks = static_cast<int>(std::nearbyint(30 * std::max(0.0f, arm.fireStartDelay.sample(m_random))));
+			}
+			if (gun.startTicks > 0) {
+				--gun.startTicks;
 				continue;
 			}
 			// A round: its projectiles from the muzzle, its sound there and
@@ -106,7 +151,7 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 				+ turn.transform(w->weaponPosition);
 			round.fireRemoteSeatRound(s.vehicle, s.seat, w->weapon, s.velocity, gun.barrel, gun.tracerCount, &at,
 				gun.hasDeviation ? &gun.deviation : nullptr, s.zoomed && g == 0);
-			round.remoteGunFired(s.vehicle, w->weapon, s.player, at, s.seat);
+			round.remoteGunFired(s.vehicle, w->weapon, s.player, at, s.seat, mode);
 			gun.nextRound = arm.roundsPerMinute > 0 ? 60.0f / static_cast<float>(arm.roundsPerMinute) : 0.1f;
 			gun.burstLeft = std::max(0, gun.burstLeft - 1);
 			if (arm.magSize > 0 && gun.rounds > 0) {
@@ -120,6 +165,21 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 	}
 	for (auto it = m_guns.begin(); it != m_guns.end();) {
 		it = seen.count(it->first) ? std::next(it) : m_guns.erase(it);
+	}
+}
+
+void takeAutoFires(net::RemoteWorld& remote, const std::map<uint16_t, uint32_t>& ghostObjects, game::GameWorld& round)
+{
+	for (const net::AutoFireInfo& gun : remote.takeAutoFires()) {
+		const net::RemoteObject* hub = remote.object(gun.object);
+		if (hub && hub->part == 0) {
+			hub = nullptr; // the object's own
+		}
+		const auto object = ghostObjects.find(hub ? hub->rootGhost : gun.object);
+		if (object == ghostObjects.end()) {
+			continue;
+		}
+		round.remoteAutoFire(object->second, gun.fire, gun.altFire, hub ? hub->part - round.firstSeatPart(object->second) : -1);
 	}
 }
 

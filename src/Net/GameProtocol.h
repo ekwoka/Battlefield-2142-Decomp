@@ -504,14 +504,15 @@ struct StrikeFireInfo {
 GameEvent makeStrikeFire(const StrikeFireInfo& info);
 bool parseStrikeFire(const GameEvent& e, StrikeFireInfo& out);
 // kEvAutoControllerFire (0x3b; written 0x00512c00, read 0x00512cd0): the
-// trigger of a gun an auto controller holds (a drone, a deployed sentry).
+// trigger of a gun an auto controller holds (a drone, a deployed sentry, a
+// Titan's hub by its seat's ghost).
 // The server's input filter (0x005ca2e0) sends it as its state changes (the
 // auto controllers' manager, AIDLL 0x1004d410); the client's handler
 // (0x00512ee0 -> 0x005b84e0) gives its own copy of the gun the press or the
 // release (events 7, 9), which then fires and sounds as any gun's. Parse
 // refuses the form that only reloads (the bit after the ghost).
 struct AutoFireInfo {
-	uint16_t object = 0; // the controlled object's ghost
+	uint16_t object = 0; // the control object's ghost
 	bool fire = false, altFire = false;
 };
 GameEvent makeAutoFire(const AutoFireInfo& info);

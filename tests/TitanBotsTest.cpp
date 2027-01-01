@@ -1,10 +1,15 @@
 #include "AI/NavMesh.h"
 #include "Game/Bots.h"
+#include "Game/GameLogic.h"
 #include "GunEars.h"
+#include "Main/HostedGame.h"
+#include "Main/RemoteGuns.h"
+#include "Net/GameClient.h"
 #include "TitanLevel.h"
 #include "World/TemplateFiles.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
 #include <vector>
 
 using namespace dice::hfe;
@@ -2233,6 +2239,13 @@ TEST(Titan_RemasterAAAutoControllerFiresAtTransport)
 		level.run(3);
 		CHECK(fired == 0);
 		CHECK(pilotAboard());
+		// His own fire isn't the auto controller's to send (HostedGame::sendAutoFires).
+		input = {};
+		input.fire = true;
+		level.world->setInput(gunner, input);
+		level.run(1);
+		CHECK(level.world->seatFireArm(titan, aa, 0) && level.world->seatFireArm(titan, aa, 0)->cycling());
+		CHECK(level.world->autoFires().empty());
 		// Out again: the auto controller takes the seat back and fires on.
 		level.world->setInput(gunner, use);
 		level.run(1 / 30.0f);
@@ -2281,6 +2294,222 @@ TEST(Titan_RemasterAAAutoControllerFiresAtTransport)
 		CHECK(fired > 0);
 		CHECK(hurt);
 	}
+}
+
+// A joined client fires its own copies of those guns (0x005ca2e0 sends each
+// change of a seat's fire state with the seat's own ghost, event 0x3b; the
+// client's 0x00512ee0 -> 0x005b84e0 presses its gun): as many rounds as the
+// server's, from the same seats, with one loop a press, that hurt nothing.
+TEST(Titan_JoinedClientFiresTheHubGuns)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	const char* mod = "mods/Project_Remaster_v17_Final";
+	if (!gameDir) return;
+	const std::string aaGun = "EU_AAcannon_Firearm_Barrel", aaRound = "eu_AACannon_Firearm_Projectile",
+					  groundRound = "eu_groundcanone3_GroundCannon_Projectile";
+	TitanLevel level(gameDir, "Highway_Tampa", 48, false, mod), joined(gameDir, "Highway_Tampa", 0, false, mod);
+	CHECK(level.loaded && joined.loaded);
+	if (!level.loaded || !joined.loaded) return;
+	game::BotSettings settings;
+	loadAircraftAi(level, settings);
+	game::BotManager bots(*level.world, settings);
+	level.world->startRound();
+	level.run(0.5f);
+	const uint32_t titan = level.world->titanOf(1);
+	world::Object* real = titan ? level.objects.find(titan) : nullptr;
+	CHECK(real != nullptr);
+	if (!real) return;
+	const auto seats = level.world->vehicleSeats(titan);
+
+	game::GameLogic logic;
+	logic.startRound();
+	host::HostSetup setup;
+	setup.level = "Highway_Tampa";
+	setup.gameMode = "gpm_ti";
+	setup.gamePort = setup.queryPort = 0;
+	host::HostedGame hosted(*level.world, logic, level.templates, setup);
+	net::GameClient client;
+	client.world().setGhostTemplates([&](uint32_t id) {
+		const world::ObjectTemplate* t = level.templates.findById(id);
+		return t ? net::ghostTemplateFrom(level.templates, *t) : net::GhostTemplateNode {};
+	});
+	net::GameClientOptions options;
+	options.playerName = "Listener";
+	net::UdpServerSocket relay; // between them (deliver, below)
+	net::UdpServerSocket::Address server, player;
+	CHECK(hosted.start() && relay.bind(0) && net::UdpServerSocket::resolve("127.0.0.1", hosted.gamePort(), server));
+	CHECK(client.connect("127.0.0.1", relay.port(), options));
+
+	// The client's copies: the Titan, and the transport its AA guns will fire at.
+	world::Object* copy = joined.objects.create(joined.templates.find(real->objectTemplate()->name()), real->position(), real->rotation());
+	world::Object *transport = nullptr, *victim = nullptr;
+	CHECK(copy != nullptr);
+	if (!copy) return;
+	joined.world->setRemotePartPose([&](uint32_t object, const std::string& part, world::Vec3& offset, world::Vec3& rotation) {
+		net::Vec3f o, r;
+		if (object != copy->id() || !client.world().partPose(hosted.ghostOfObject(titan), part, o, r)) {
+			return false;
+		}
+		offset = {o.x, o.y, o.z};
+		rotation = {r.x, r.y, r.z};
+		return true;
+	});
+	client::RemoteSeatGuns guns;
+	test::GunEars ears(*joined.world, joined.objects, joined.templates, {aaGun});
+	std::set<uint32_t> seenThere, seenHere;
+	std::map<std::string, int> there, here; // rounds by projectile
+	std::map<std::string, int> presses;     // by the seat's gun
+	std::set<int> held;
+	physics::Vec3 ear;
+	// The client has each packet in the tick the host sent it: the relay takes
+	// as many datagrams as the host sent, and the client reads until it has had
+	// every data packet handed on (Darwin hands the loopback's to an input
+	// thread, and no order holds between two sockets). A release that comes a
+	// tick later than its press did is a round more on the client, 1.51's too:
+	// its gun goes by its own clock until the event (0x00512ee0 -> 0x005b84e0,
+	// 0x005d4800).
+	size_t handedOn = 0;
+	bool lost = false; // one of them: failed once, and no more waiting for it
+	const auto deliver = [&](uint64_t due) {
+		std::vector<uint8_t> datagram;
+		net::UdpServerSocket::Address from;
+		while (relay.receiveFrom(datagram, from, due > 0 ? 2000 : 0) > 0) {
+			if (from == server) {
+				--due;
+				net::ConnectedPacket packet;
+				handedOn += net::readConnectedPacket(datagram, packet) && packet.type == net::PacketType::Data ? 1 : 0;
+			} else {
+				player = from;
+			}
+			CHECK(relay.sendTo(from == server ? player : server, datagram));
+		}
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(lost ? 0 : 2);
+		do {
+			client.update();
+		} while (client.packetsReceived() < handedOn && std::chrono::steady_clock::now() < deadline);
+		if (!lost) {
+			lost = due != 0 || client.packetsReceived() != handedOn;
+			CHECK(!lost);
+		}
+	};
+	const auto tick = [&] {
+		if (transport) {
+			level.world->setBodyVelocity(transport->id(), {});
+			joined.world->setBodyVelocity(victim->id(), {});
+		}
+		level.world->tick(1 / 30.0f);
+		const uint64_t sent = net::UdpServerSocket::datagramsSent();
+		hosted.tick();
+		deliver(net::UdpServerSocket::datagramsSent() - sent);
+		client.simulatedTick();
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		copy->setPosition(real->position());
+		copy->setRotation(real->rotation());
+		client::takeAutoFires(client.world(), {{hosted.ghostOfObject(titan), copy->id()}}, *joined.world);
+		guns.step(*joined.world, {}, 1 / 30.0f);
+		joined.world->tick(1 / 30.0f);
+		ears.tick({ear.x, ear.y, ear.z});
+		for (const auto& p : level.world->projectiles()) {
+			if (p.shooter == titan && p.player == -1 && p.settings && seenThere.insert(p.serial).second) ++there[p.settings->name];
+		}
+		for (const auto& p : joined.world->projectiles()) {
+			CHECK(p.visual && p.shooter == copy->id());
+			if (p.settings && seenHere.insert(p.serial).second) ++here[p.settings->name];
+		}
+		for (size_t i = 0; i < seats.size(); ++i) {
+			const int seat = static_cast<int>(i);
+			if (!joined.world->autoTriggerHeld(copy->id(), seat, false)) {
+				held.erase(seat);
+			} else if (held.insert(seat).second) {
+				++presses[seats[i].weapon];
+			}
+		}
+	};
+	const auto run = [&](float seconds) {
+		for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5f); ++i) tick();
+	};
+	for (int i = 0; i < 3000 && !(client.world().localPlayer() >= 0 && client.world().object(hosted.ghostOfObject(titan))); ++i) tick();
+	CHECK(client.world().localPlayer() >= 0 && client.world().object(hosted.ghostOfObject(titan)));
+	run(1);
+	CHECK(there.empty() && here.empty() && presses.empty());
+	// On the wire a hub is its own PlayerControlObject's ghost (the Titan's
+	// root, without a seat, has the first).
+	for (size_t i = 0; i < seats.size(); ++i) {
+		for (uint16_t ghost = hosted.ghostOfObject(titan); const net::RemoteObject* o = client.world().object(ghost); ++ghost) {
+			if (!o->parts.empty() && o->parts.front().name == seats[i].name) {
+				for (const bool press : {true, false}) {
+					client.world().apply(net::makeAutoFire({ghost, press, false}));
+					client::takeAutoFires(client.world(), {{hosted.ghostOfObject(titan), copy->id()}}, *joined.world);
+					CHECK(joined.world->autoTriggerHeld(copy->id(), static_cast<int>(i), false) == press);
+				}
+				break;
+			}
+		}
+	}
+
+	// Twice a transport manned 300 m off an AA gun (Titan_RemasterAA...).
+	int aa = -1, ground = -1;
+	for (size_t i = 0; i < seats.size(); ++i) {
+		if (aa < 0 && seats[i].name.find("aacannon") != std::string::npos) aa = static_cast<int>(i);
+		if (ground < 0 && seats[i].name.find("groundcanon") != std::string::npos) ground = static_cast<int>(i);
+	}
+	physics::Vec3 eye;
+	physics::Mat3 hull;
+	float yaw = 0, pitch = 0;
+	CHECK(aa >= 0 && ground >= 0 && level.world->gunFrame(titan, aa, eye, hull) && level.world->gunAim(titan, aa, yaw, pitch));
+	if (aa < 0 || ground < 0) return;
+	ear = eye;
+	const float up = 15 * 3.14159265f / 180, round = (yaw + 40) * 3.14159265f / 180;
+	const physics::Vec3 at = eye + hull.transform({std::sin(round) * std::cos(up), std::sin(up), std::cos(round) * std::cos(up)}) * 300.0f;
+	transport = level.objects.create(level.templates.find("eu_at"), {at.x, at.y, at.z});
+	victim = joined.objects.create(joined.templates.find("eu_at"), {at.x, at.y, at.z});
+	CHECK(transport && victim);
+	if (!transport || !victim) return;
+	transport->setTeam(2);
+	run(0.1f);
+	level.world->setHitPoints(transport->id(), 1e6f);
+	joined.world->setHitPoints(victim->id(), 1e6f);
+	game::GameWorld::PlayerInfo info;
+	for (int engagement = 1; engagement <= 2; ++engagement) {
+		const int pilot = level.world->addPlayer("Pilot", 2, false);
+		CHECK(level.world->spawnSoldier(pilot));
+		physics::Vec3 entry;
+		CHECK(level.world->entryPoint(transport->id(), entry) && level.world->playerInfo(pilot, info));
+		level.world->setSoldierPosition(info.soldier, {entry.x, entry.y - 1.0f, entry.z});
+		game::SoldierInput use;
+		use.use = true;
+		level.world->setInput(pilot, use);
+		run(1 / 30.0f);
+		level.world->setInput(pilot, {});
+		CHECK(level.world->playerInfo(pilot, info) && info.vehicle == transport->id());
+		run(4);
+		level.world->removePlayer(pilot);
+		run(2);
+		std::fprintf(stderr, "  AA, engagement %d: %d rounds on the server, %d on the client, %d presses, %d loops\n", engagement,
+			there[aaRound], here[aaRound], presses[aaGun], ears.started[aaGun]);
+		CHECK(there[aaRound] >= 10 * engagement && here[aaRound] == there[aaRound]);
+		CHECK(presses[aaGun] >= engagement && ears.started[aaGun] == presses[aaGun] && held.empty());
+	}
+	CHECK(level.world->hitPoints(transport->id()) < 1e6f && joined.world->hitPoints(victim->id()) == 1e6f);
+
+	// Two bursts of the ground cannons at a soldier below, a press each.
+	CHECK(level.world->gunFrame(titan, ground, eye, hull) && level.world->gunAim(titan, ground, yaw, pitch));
+	const game::GameWorld::SeatLayout& cannon = seats[static_cast<size_t>(ground)];
+	const float side = std::isfinite(cannon.minYaw) ? cannon.frameYaw + (cannon.minYaw + cannon.maxYaw) / 2 : yaw;
+	const physics::Vec3 out = hull.transform({std::sin(side * 3.14159265f / 180), 0, std::cos(side * 3.14159265f / 180)});
+	const float across = std::sqrt(out.x * out.x + out.z * out.z), x = eye.x + out.x / across * 200, z = eye.z + out.z / across * 200;
+	const int soldier = level.world->addPlayer("Infantry", 2, false);
+	CHECK(level.world->spawnSoldier(soldier) && level.world->playerInfo(soldier, info));
+	level.world->setHitPoints(info.soldier, 1e6f);
+	CHECK(level.world->setSoldierPosition(info.soldier, {x, level.world->terrainHeight(x, z) + 0.1f, z}));
+	run(14);
+	level.world->removePlayer(soldier);
+	run(2);
+	std::fprintf(stderr, "  ground cannons: %d rounds on the server, %d on the client, %d presses\n", there[groundRound], here[groundRound],
+		presses[cannon.weapon]);
+	CHECK(there[groundRound] >= 20 && here[groundRound] == there[groundRound]);
+	CHECK(presses[cannon.weapon] * 10 == there[groundRound] && held.empty());
 }
 
 // A server without bots runs the AI's multiplayer settings in place of

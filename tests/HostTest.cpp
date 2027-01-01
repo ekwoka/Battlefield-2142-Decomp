@@ -48,6 +48,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <thread>
 #include <tuple>
@@ -3200,6 +3201,143 @@ TEST(NetHost_JoinedPodOnTheMap)
 	client.disconnect();
 }
 
+// A client that joins later is told who sits where: after the objects, each
+// player's kit and then the seat he holds (0x0057dda0, EnterVehicle at
+// 0x0057e3eb with the bit 0), as the server has it then. Someone who gets
+// out while the client loads, or in the tick it is told, is on foot there.
+TEST(NetHost_LateJoinerKnowsWhoSits)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	HostGarage garage(gameDir, "eu_apc_pods", {0, 0, 12});
+	CHECK(garage.round != nullptr);
+	if (!garage.round) {
+		return;
+	}
+	dice::hfe::game::GameWorld& round = *garage.round;
+	host::HostSetup setup;
+	setup.level = "Garage";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, garage.logic, garage.templates, setup);
+	CHECK(hosted.start());
+	std::vector<int> crew;
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	const auto hostTick = [&] {
+		round.tick(1.0f / 30);
+		hosted.tick();
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	};
+	for (int i = 0; i < 10; ++i) { // the APC has its body after a tick
+		hostTick();
+	}
+	const auto board = [&](int seat) { // the next one spawns into the APC
+		crew.push_back(round.addPlayer("Crew" + std::to_string(crew.size()), 2, false));
+		round.setSpawnVehicle(crew.back(), garage.vehicle);
+		CHECK(round.spawnSoldier(crew.back()));
+		CHECK(round.playerInfo(crew.back(), info) && info.vehicle == garage.vehicle && info.seat == seat);
+	};
+	board(0);
+	board(1);
+	int neverIn = 0, inThenOut = 0;
+	// His tick: before the client has loaded (-3 to -1), from the packet that
+	// says so on (0 to 6, a race with the host's answer either may win), and
+	// once the client has been told he is in.
+	constexpr int kOnceTold = 7;
+	for (int leaves = -3; leaves <= kOnceTold; ++leaves) {
+		board(2);
+		const int leaver = crew.back();
+		for (int i = 0; i < 45; ++i) { // (the use key leaves after a second in the seat)
+			hostTick();
+		}
+		net::GameClient client;
+		client.answerLoadAfterLevel = true;
+		client.world().setGhostTemplates([&garage](uint32_t id) {
+			const dice::hfe::world::ObjectTemplate* t = garage.templates.findById(id);
+			return t ? net::ghostTemplateFrom(garage.templates, *t) : net::GhostTemplateNode {};
+		});
+		int told = 0, gone = 0;
+		client.onEvent = [&](const net::GameEvent& e) {
+			if (e.type == net::kEvExitVehicle && e.i(0) == leaver) {
+				CHECK(++gone <= told);
+			}
+			if (e.type != net::kEvEnterVehicle) {
+				return;
+			}
+			const net::RemotePlayer* who = client.world().player(e.i(0));
+			CHECK(client.world().object(static_cast<uint16_t>(e.u(1))) && who && who->soldierGhost); // both known by then
+			told += e.i(0) == leaver ? 1 : 0;
+		};
+		CHECK(client.connect("127.0.0.1", hosted.gamePort(), {}));
+		CHECK(pumpUntil([&] { client.update(); hostTick(); }, [&] { return client.world().hasLevel(); }));
+		const auto isOut = [&] { return round.playerInfo(leaver, info) && info.alive && info.vehicle == 0; };
+		int tick = -3;
+		std::optional<size_t> sent; // the client's packets as it had loaded: the next says so, by its own clock
+		const auto step = [&] {
+			if (tick == 0 && !sent) {
+				CHECK(isOut() == (leaves < 0));
+				client.levelLoaded();
+				sent = client.packetsSent();
+			}
+			client.update();
+			const bool counts = tick < 0 || client.packetsSent() > *sent;
+			dice::hfe::game::SoldierInput input;
+			input.use = leaves == kOnceTold ? told > 0 && !isOut() : counts && tick == leaves;
+			round.setInput(leaver, input);
+			tick += counts ? 1 : 0;
+			hostTick();
+		};
+		const bool settled = pumpUntil(step, [&] {
+			const net::RemotePlayer* there = client.world().player(leaver);
+			return tick >= kOnceTold && client.world().roundStarted() && isOut() && there && there->vehicleGhost == 0;
+		}, 8000);
+		CHECK(settled);
+		if (!settled) {
+			return;
+		}
+		for (int i = 0; i < 10; ++i) { // and it stays so
+			step();
+		}
+		CHECK(isOut() && told == gone && told <= 1);
+		CHECK((leaves >= 0 || told == 0) && (leaves < kOnceTold || told == 1));
+		(told ? inThenOut : neverIn) += 1;
+		const uint16_t root = hosted.ghostOfObject(garage.vehicle);
+		const std::vector<int> seated = round.vehicleOccupants(garage.vehicle);
+		CHECK(client.world().roundStarted() && seated.size() > 3);
+		for (const int player : crew) {
+			CHECK(round.playerInfo(player, info));
+			const net::RemotePlayer* there = client.world().player(player);
+			CHECK(there && there->alive && there->vehicleGhost == (info.vehicle ? root + info.seat : 0));
+		}
+		for (size_t seat = 0; seat < seated.size(); ++seat) {
+			const net::RemoteObject* there = client.world().object(static_cast<uint16_t>(root + seat));
+			CHECK(there && there->occupant == seated[seat]);
+		}
+		// The way out told before the vehicle's ghost is there: nobody is in it
+		// once it comes.
+		net::GameEvent in, out;
+		in.type = net::kEvEnterVehicle;
+		in.values = {static_cast<uint32_t>(crew[0]), 60000, 0};
+		out.type = net::kEvExitVehicle;
+		out.values = {static_cast<uint32_t>(crew[0]), 0};
+		net::CreateObjectInfo late;
+		late.templateId = round.objects().find(garage.vehicle)->objectTemplate()->id();
+		late.ghost = 60000;
+		late.count = 1;
+		for (const net::GameEvent& e : {in, out, net::makeCreateObject(late)}) {
+			client.world().apply(e);
+		}
+		CHECK(client.world().object(60000) && client.world().object(60000)->occupant == -1);
+		CHECK(client.world().player(crew[0])->vehicleGhost == 0);
+		client.disconnect();
+	}
+	std::fprintf(stderr, "  out before the client was told: %d times; told in, then out: %d\n", neverIn, inThenOut);
+	CHECK(neverIn > 0 && inThenOut > 0);
+}
+
 // A ducking seat seen from a joined client: the host's player in a bipod
 // (allowDucking) crouches, the seat ducks (0x005ca2e0 -> setDucking,
 // 0x005c7cf0), and the vehicle root's networkable carries it (SimpleObject
@@ -4646,6 +4784,192 @@ TEST(Host_RemoteSeatGunsFireFromTheFireState)
 		rounds += fires("tank_gun");
 	}
 	CHECK(rounds == 3);
+}
+
+// fire.fireStartDelay on a joined client: the client's copy of a seat's gun
+// gets the press as the server's does (0x00590e10 -> 0x004cc7a0) and its own
+// fire component (0x005d4d80) waits the spin-up out, a release within it
+// (0x005f1630) firing nothing; a MultiFireComp (0x005d6e10) starts none. So
+// its rounds leave on the ticks the server's FireArm has them.
+TEST(Host_RemoteSeatGunsWaitForTheStartDelay)
+{
+	namespace world = dice::hfe::world;
+	namespace game = dice::hfe::game;
+	namespace client = dice::hfe::client;
+	for (const int kind : {0, 1, 2}) { // automatic, burst, a MultiFireComp
+		const bool multi = kind == 2;
+		world::ObjectTemplateManager templates;
+		world::ObjectManager objects;
+		world::ObjectTemplate* tank = templates.create("PlayerControlObject", "tank");
+		tank->settings()["seatInformation"] = "tank 0/1/0 0/0/0";
+		tank->children().push_back({"tank_gun", {0, 2, 1}, {}});
+		world::ObjectTemplate* gun = templates.create("GenericFireArm", "tank_gun");
+		gun->components().push_back(multi ? "MultiFireComp" : "SingleFireComp");
+		gun->settings()["fire.roundsPerMinute"] = "600";
+		gun->settings()["fire.fireStartDelay"] = "CRD_NONE/0.6/0/0";
+		if (kind == 1) {
+			gun->settings()["fire.addFireRate.list"] = "1";
+			gun->settings()["fire.burstSize"] = "4";
+		}
+		gun->settings()["ammo.magSize"] = "-1";
+		client::RemoteSeatGuns::Seat seat;
+		seat.player = 3;
+		seat.vehicle = objects.create(tank, {10, 0, 10})->id();
+		game::GameWorld round(templates, objects);
+		client::RemoteSeatGuns guns;
+		game::FireArm server(game::FireArmSettings::fromTemplate(*gun));
+		std::vector<int> here, there;
+		for (int tick = 0; tick < 120; ++tick) {
+			// Let go within the spin-up, then two bursts.
+			seat.firing[0] = tick < 12 || (tick >= 20 && tick < 60) || (tick >= 70 && tick < 110);
+			guns.step(round, {seat}, 1 / 30.0f);
+			if (!round.takeWeaponSounds().empty()) here.push_back(tick);
+			if (server.tick(1 / 30.0f, seat.firing[0])) there.push_back(tick);
+		}
+		CHECK(here == there);
+		CHECK(!there.empty() && there.front() == (multi ? 0 : 38)); // 20 and 18 ticks' spin-up
+	}
+}
+
+// A press that comes while a round's interval runs, the tick it ends
+// included, is refused (0x005c50e0,
+// busy by 0x005d3c40) and the held trigger fires on without a spin-up (the
+// repeat 0x005b8a80 sends, 0x005f1370, 0x005d4d80); one after it waits the
+// spin-up out. The server's gun and the client's copies do the same. A release
+// that reaches the client a tick late is a round more there, and a press
+// within that round's interval starts no spin-up though the server's gun has
+// one: 1.51's client too, its event has no time or count (0x005b84e0).
+TEST(Host_RemoteSeatGunsPressedAgainInTheInterval)
+{
+	namespace world = dice::hfe::world;
+	namespace game = dice::hfe::game;
+	namespace client = dice::hfe::client;
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	world::ObjectTemplate* tank = templates.create("PlayerControlObject", "tank");
+	tank->settings()["seatInformation"] = "tank 0/1/0 0/0/0";
+	tank->children().push_back({"tank_gun", {0, 2, 1}, {}});
+	world::ObjectTemplate* gun = templates.create("GenericFireArm", "tank_gun");
+	gun->components().push_back("SingleFireComp");
+	gun->settings()["fire.roundsPerMinute"] = "600"; // every 3 ticks
+	gun->settings()["fire.fireStartDelay"] = "CRD_NONE/0.6/0/0"; // 18
+	gun->settings()["ammo.magSize"] = "-1";
+	struct Case {
+		int off, on, late;             // ticks after a round: let go, pressed again; the release's on the way
+		std::vector<int> there, here; // the rounds from that one on, the server's and the auto controlled copy's
+	};
+	for (const Case& c : std::vector<Case> {
+			 {1, 2, 0, {0, 3, 6}, {0, 3, 6}},
+			 {1, 3, 0, {0, 3, 6}, {0, 3, 6}}, // on the tick it ends
+			 {2, 3, 0, {0, 3, 6}, {0, 3, 6}},
+			 {1, 4, 0, {0, 22, 25}, {0, 22, 25}},
+			 {3, 4, 0, {0, 22, 25}, {0, 22, 25}},
+			 {3, 4, 1, {0, 22, 25}, {0, 3, 6}},
+			 {3, 6, 1, {0, 24, 27}, {0, 3, 6}},
+			 {3, 7, 1, {0, 25, 28}, {0, 3, 25}},
+		 }) {
+		const uint32_t manned = objects.create(tank, {10, 0, 10})->id(), hub = objects.create(tank, {40, 0, 10})->id();
+		game::GameWorld round(templates, objects);
+		client::RemoteSeatGuns guns;
+		client::RemoteSeatGuns::Seat seat;
+		seat.player = 3;
+		seat.vehicle = manned;
+		game::FireArm server(game::FireArmSettings::fromTemplate(*gun));
+		bool firing = false;
+		std::multimap<int, bool> wire; // the server's fire state as it changes, by the tick it arrives
+		std::vector<int> there, person, here;
+		for (int tick = 0; tick < 60; ++tick) {
+			const int since = tick - 18; // the first round's tick
+			seat.firing[0] = since < c.off || since >= c.on;
+			if (server.tick(1 / 30.0f, seat.firing[0])) there.push_back(since);
+			if (server.cycling() != firing) {
+				firing = !firing;
+				wire.emplace(tick + (firing ? 0 : c.late), firing);
+			}
+			for (auto [event, end] = wire.equal_range(tick); event != end; ++event) {
+				round.remoteAutoFire(hub, event->second, false, 0);
+			}
+			guns.step(round, {seat}, 1 / 30.0f);
+			for (const auto& e : round.takeWeaponSounds()) (e.object == hub ? here : person).push_back(since);
+		}
+		CHECK(person == there);
+		CHECK(c.late > 0 || here == there);
+		there.resize(3);
+		here.resize(3);
+		CHECK(there == c.there && here == c.here);
+	}
+}
+
+// A hub's gun the server's auto controller holds (GameWorld::remoteAutoFire,
+// event 0x3b): a burst a press, and no second gun where the event comes again
+// (the server sends it too as only the gun's reload changes) or where a
+// person fires the seat, whose own fire state has it already.
+TEST(Host_AutoControlledSeatFiresOncePerPress)
+{
+	namespace world = dice::hfe::world;
+	namespace game = dice::hfe::game;
+	namespace client = dice::hfe::client;
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	world::ObjectTemplate* ship = templates.create("PlayerControlObject", "ship");
+	ship->children().push_back({"ship_hub", {0, 2, 0}, {}});
+	world::ObjectTemplate* hub = templates.create("PlayerControlObject", "ship_hub");
+	hub->settings()["seatInformation"] = "hub 0/1/0 0/0/0";
+	hub->children().push_back({"hub_gun", {0, 0, 1}, {}});
+	world::ObjectTemplate* gun = templates.create("GenericFireArm", "hub_gun");
+	gun->components().push_back("MultiFireComp");
+	gun->settings()["fire.roundsPerMinute"] = "600";
+	gun->settings()["fire.burstSize"] = "10";
+	gun->settings()["fire.addFireRate.list"] = "1;0";
+	gun->settings()["ammo.magSize"] = "10";
+	gun->settings()["ammo.reloadTime"] = "2";
+	gun->settings()["ammo.autoReload"] = "1";
+	gun->settings()["projectileTemplate"] = "hub_shell";
+	templates.create("GenericProjectile", "hub_shell")->settings()["timeToLive"] = "5";
+	const uint32_t id = objects.create(ship, {10, 0, 10})->id();
+	game::GameWorld round(templates, objects);
+	CHECK(round.vehicleSeats(id).size() == 1 && round.vehicleSeats(id)[0].name == "ship_hub");
+	client::RemoteSeatGuns guns;
+	std::vector<client::RemoteSeatGuns::Seat> people;
+	const auto fired = [&](int ticks, int player) {
+		int n = 0;
+		for (int i = 0; i < ticks; ++i) {
+			guns.step(round, people, 1 / 30.0f);
+			for (const auto& e : round.takeWeaponSounds()) {
+				CHECK(e.player == player && e.object == id && e.weapon == "hub_gun");
+				CHECK(player >= 0 || (e.gun == 0 && e.fireMode == game::kFireBurst));
+				++n;
+			}
+		}
+		return n;
+	};
+	CHECK(fired(30, -1) == 0);
+	round.remoteAutoFire(id, true, false, 0);
+	CHECK(round.autoTriggerHeld(id, 0, false) && fired(10, -1) == 4);
+	round.remoteAutoFire(id, true, false, 0);
+	CHECK(fired(60, -1) == 6);
+	round.remoteAutoFire(id, false, false, 0);
+	CHECK(!round.autoTriggerHeld(id, 0, false) && fired(30, -1) == 0);
+	// The press and the release in one packet still make the burst.
+	round.remoteAutoFire(id, true, false, 0);
+	round.remoteAutoFire(id, false, false, 0);
+	CHECK(fired(60, -1) == 10);
+	for (const game::Projectile& p : round.projectiles()) {
+		CHECK(p.visual && p.shooter == id);
+	}
+	CHECK(round.projectiles().size() == 20);
+	// A person at the hub, whose firing 1.51's server sends both ways.
+	fired(60, -1);
+	people.resize(1);
+	people[0].player = 3;
+	people[0].vehicle = id;
+	people[0].firing[0] = true;
+	round.remoteAutoFire(id, true, false, 0);
+	CHECK(fired(60, 3) == 10);
+	// The hub's object gone: its gun goes with it.
+	objects.remove(id);
+	round.tick(1 / 30.0f);
+	CHECK(round.remoteAutoSeats().empty());
 }
 
 // The commander's strike on a joined client: the server's 0x005a0e50 sends

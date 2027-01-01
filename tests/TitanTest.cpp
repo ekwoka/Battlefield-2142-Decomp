@@ -24,6 +24,8 @@
 #include "SeatAim.h"
 #include "Game/GameLogic.h"
 #include "Main/HostedGame.h"
+#include "Main/HudWorld.h"
+#include "Main/RemoteGuns.h"
 #include "Net/GameClient.h"
 #include "Net/GhostLayout.h"
 #ifdef BF2142_RENDER_TESTS
@@ -369,6 +371,453 @@ TEST(Titan_SiloOwnershipAndReloadAppearInTopHud)
 		}
 		menu::updateTitanSiloHud(hud, {}, 1);
 		CHECK(iconColors().empty());
+	}
+}
+
+// A silo's launch (its auto controller's press, sent to clients as the other
+// guns' are, 0x005ca2e0 -> event 0x3b): the vent's smoke and sound under its
+// firearm start at the press and, fire.fireLaunchDelay later, again with the
+// missile (0x005d4d80, then the round's 0x005f31d0), on the server and on a
+// joined client's copy, whose missile is the server's ghost alone.
+TEST(Titan_JoinedClientSeesTheSiloLaunch)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		TitanLevel level(gameDir, "Highway_Tampa", 48, true, mod), joined(gameDir, "Highway_Tampa", 0, false, mod);
+		CHECK(level.loaded && joined.loaded && !level.world->missileSilos().empty());
+		if (!level.loaded || !joined.loaded || level.world->missileSilos().empty()) return;
+		const auto silo = level.world->missileSilos().front();
+		const world::Object* real = level.objects.find(silo.object);
+		game::GameLogic logic;
+		logic.startRound();
+		host::HostSetup setup;
+		setup.level = "Highway_Tampa";
+		setup.gameMode = "gpm_ti";
+		setup.gamePort = setup.queryPort = 0;
+		host::HostedGame hosted(*level.world, logic, level.templates, setup);
+		net::GameClient client;
+		client.world().setGhostTemplates([&](uint32_t id) {
+			const world::ObjectTemplate* t = level.templates.findById(id);
+			return t ? net::ghostTemplateFrom(level.templates, *t) : net::GhostTemplateNode {};
+		});
+		net::GameClientOptions options;
+		options.playerName = "Watcher";
+		CHECK(hosted.start() && client.connect("127.0.0.1", hosted.gamePort(), options));
+		world::Object* copy = joined.objects.create(joined.templates.find(real->objectTemplate()->name()), real->position(), real->rotation());
+		CHECK(copy != nullptr);
+		if (!copy) return;
+		effects::EffectManager manager(joined.templates);
+		effects::ObjectEffects vents(joined.templates);
+		effects::ObjectEffects::ObjectState state;
+		state.id = copy->id();
+		state.objectTemplate = copy->objectTemplate();
+		const auto bundles = effects::ObjectEffects::bundlesOf(joined.templates, *copy->objectTemplate());
+		int vent = -1;
+		for (size_t i = 0; i < bundles.size(); ++i) {
+			if (bundles[i].bundle->name() == "e_muzz_mSilo_vent2") vent = static_cast<int>(i);
+		}
+		CHECK(vent >= 0);
+		std::vector<int> there, here, smoke; // the ticks it fired on
+		int now = 0, launch = -1, ghosts = 0;
+		const auto tick = [&] {
+			++now;
+			level.world->tick(1 / 30.0f);
+			hosted.tick();
+			client.update();
+			client.simulatedTick();
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			client::takeAutoFires(client.world(), {{hosted.ghostOfObject(silo.object), copy->id()}}, *joined.world);
+			joined.world->tick(1 / 30.0f);
+			CHECK(joined.world->projectiles().empty());
+			there.insert(there.end(), level.world->takeObjectWeaponFires()[silo.object].size(), now);
+			state.firedWeapons.clear();
+			auto fires = joined.world->takeObjectWeaponFires();
+			for (const auto& fire : fires[copy->id()]) {
+				here.push_back(now);
+				state.firedWeapons.push_back({fire.weapon, fire.seat});
+			}
+			const size_t before = manager.emitters();
+			vents.update({state}, manager);
+			if (manager.emitters() > before) smoke.push_back(now);
+			if (launch < 0 && level.world->missileSilos().front().launched == 1) launch = now;
+			for (const auto& p : level.world->projectiles()) {
+				ghosts += p.settings && p.settings->name == "msilo_missile" && client.world().object(hosted.ghostOfObject(0x80000000u | p.serial));
+			}
+		};
+		for (int i = 0; i < 3000 && !(client.world().localPlayer() >= 0 && client.world().object(hosted.ghostOfObject(silo.object))); ++i) tick();
+		CHECK(client.world().localPlayer() >= 0 && client.world().object(hosted.ghostOfObject(silo.object)));
+		for (int i = 0; i < 30; ++i) tick();
+		CHECK(there.empty() && here.empty());
+		smoke.clear();
+		level.world->setControlPointTeam(silo.controlPoint, 1);
+		for (int i = 0; i < 9 * 30; ++i) tick();
+		const auto shown = [](const std::vector<int>& ticks) {
+			std::string s;
+			for (const int t : ticks) s += " " + std::to_string(t);
+			return s;
+		};
+		std::fprintf(stderr, "  %s: launched at %d; fired there%s, here%s, smoke%s; missile seen for %d ticks\n", mod + 5, launch,
+			shown(there).c_str(), shown(here).c_str(), shown(smoke).c_str(), ghosts);
+		CHECK(launch > 0 && there.size() == 2 && there[1] - there[0] == 30 && std::abs(there[1] - launch) <= 1);
+		CHECK(here.size() == 2 && here[1] - here[0] == 30 && here[0] >= there[0] && here[0] - there[0] < 10); // the wire's
+		CHECK(smoke == here && ghosts > 30);
+	}
+}
+
+// The ghosts of a vehicle count every PlayerControlObject of its tree, the
+// root first (0x0067a270): a seat's is its place among the seats, but a
+// Titan's root is no seat, which puts its seats one further.
+TEST(Titan_SeatsAmongTheVehiclesGhosts)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		TitanLevel level(gameDir, "Highway_Tampa", 0, false, mod);
+		CHECK(level.loaded);
+		if (!level.loaded) continue;
+		const auto ridden = [](const world::ObjectTemplate& t) { return t.typeName() == "PlayerControlObject" || t.typeName() == "Parachute"; };
+		std::set<std::string> children;
+		for (const auto& t : level.templates.templates()) {
+			if (!ridden(*t)) continue;
+			for (const auto& child : t->children()) children.insert(child.name);
+		}
+		int vehicles = 0, titans = 0, parachutes = 0;
+		for (const auto& t : level.templates.templates()) {
+			if (!ridden(*t) || !t->settings().count("networkableInfo") || children.count(t->name())) continue;
+			const world::Object* o = level.objects.create(level.templates.find(t->name()), {0, 500, 0});
+			if (!o) continue;
+			const auto seats = level.world->vehicleSeats(o->id());
+			const int first = level.world->firstSeatPart(o->id());
+			const auto ghosts = net::buildGhostLayout(net::ghostTemplateFrom(level.templates, *t));
+			level.objects.remove(o->id());
+			if (t->typeName() == "Parachute") {
+				++parachutes;
+				CHECK(first == 0 && !ghosts.empty()); // (a soldier's own has no seat in the layout: its rider is the root's)
+			}
+			if (seats.empty()) continue;
+			++vehicles;
+			const bool titan = t->name().find("_titan_") != std::string::npos;
+			titans += titan;
+			bool same = first == (titan ? 1 : 0);
+			for (size_t seat = 0; seat < seats.size(); ++seat) {
+				const size_t part = seat + static_cast<size_t>(first);
+				same &= part < ghosts.size() && ghosts[part].name == seats[seat].name;
+			}
+			if (!same) std::fprintf(stderr, "  %s %s: its seats aren't the ghosts from %d\n", mod + 5, t->name().c_str(), first);
+			CHECK(same);
+		}
+		std::fprintf(stderr, "  %s: %d vehicles, %d Titans, %d parachutes\n", mod + 5, vehicles, titans, parachutes);
+		CHECK(vehicles > 40 && titans >= 4 && parachutes > 0);
+	}
+}
+
+// People in a Titan's seats, to a joined client: the wire names the ghost of
+// the seat's own PlayerControlObject (EnterVehicle 0x0050b820, the control
+// record 0x0057e8c0), one past the seat's place. The player himself and a
+// team mate he watches, in every seat; each fires every gun, and where the
+// gun has an auto controller 1.51's server sends its press for a person too
+// (0x005ca2e0), which makes no second round.
+TEST(Titan_JoinedClientSeesPeopleInTheirOwnSeats)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		TitanLevel level(gameDir, "Highway_Tampa", 48, true, mod), joined(gameDir, "Highway_Tampa", 0, false, mod);
+		const uint32_t titan = level.loaded ? level.world->titanOf(1) : 0;
+		const world::Object* real = titan ? level.objects.find(titan) : nullptr;
+		CHECK(joined.loaded && real != nullptr);
+		if (!joined.loaded || !real) return;
+		const auto seats = level.world->vehicleSeats(titan);
+		game::GameLogic logic;
+		logic.startRound();
+		host::HostSetup setup;
+		setup.level = "Highway_Tampa";
+		setup.gameMode = "gpm_ti";
+		setup.gamePort = setup.queryPort = 0;
+		host::HostedGame hosted(*level.world, logic, level.templates, setup);
+		net::GameClient client;
+		client.world().setGhostTemplates([&](uint32_t id) {
+			const world::ObjectTemplate* t = level.templates.findById(id);
+			return t ? net::ghostTemplateFrom(level.templates, *t) : net::GhostTemplateNode {};
+		});
+		net::GameClientOptions options;
+		options.playerName = "Gunner";
+		CHECK(hosted.start() && client.connect("127.0.0.1", hosted.gamePort(), options));
+		world::Object* copy = joined.objects.create(joined.templates.find(real->objectTemplate()->name()), real->position(), real->rotation());
+		CHECK(copy != nullptr);
+		if (!copy) return;
+		hosted.tick(); // gives the objects their ghosts
+		const uint16_t root = hosted.ghostOfObject(titan);
+		CHECK(root != 0);
+		std::map<uint16_t, uint32_t> ghostObjects {{root, copy->id()}};
+		const host::RemoteHudWorld hud(client.world(), *joined.world, ghostObjects);
+		joined.world->setRemotePartPose([&](uint32_t object, const std::string& part, world::Vec3& offset, world::Vec3& rotation) {
+			net::Vec3f o, r;
+			if (object != copy->id() || !client.world().partPose(root, part, o, r)) return false;
+			offset = {o.x, o.y, o.z};
+			rotation = {r.x, r.y, r.z};
+			return true;
+		});
+		client::RemoteSeatGuns guns;
+		std::vector<physics::Vec3> there, here; // where the rounds left
+		std::set<uint32_t> seenThere, seenHere;
+		std::map<int, int> firedBy; // the client's shots, by player
+		bool firing = false;
+		const auto tick = [&] {
+			level.world->tick(1 / 30.0f);
+			hosted.tick();
+			client.update();
+			client.simulatedTick();
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			client::takeAutoFires(client.world(), ghostObjects, *joined.world);
+			std::vector<client::RemoteSeatGuns::Seat> gunners; // as the game's loop
+			for (const net::RemotePlayer& p : client.world().playerList()) {
+				const net::RemoteObject* seat = p.alive && p.vehicleGhost ? client.world().object(p.vehicleGhost) : nullptr;
+				if (!seat || seat->rootGhost != root) continue;
+				gunners.push_back(client::RemoteSeatGuns::seatOf(p, *seat, copy->id(), *joined.world));
+				if (p.local) {
+					gunners.back().firing[0] = firing;
+					gunners.back().firing[1] = gunners.back().firing[2] = false;
+					gunners.back().presses = -1;
+				}
+			}
+			guns.step(*joined.world, gunners, 1 / 30.0f);
+			joined.world->tick(1 / 30.0f);
+			for (const auto& p : level.world->projectiles()) {
+				if (p.shooter == titan && seenThere.insert(p.serial).second) there.push_back(p.origin);
+			}
+			for (const auto& p : joined.world->projectiles()) {
+				if (p.shooter == copy->id() && seenHere.insert(p.serial).second) here.push_back(p.origin);
+			}
+			for (const auto& e : joined.world->takeWeaponSounds()) {
+				if (e.kind == game::GameWorld::WeaponSoundEvent::Fire) ++firedBy[e.player];
+			}
+		};
+		const auto until = [&](const std::function<bool()>& done) {
+			for (int i = 0; i < 3000 && !done(); ++i) tick();
+			CHECK(done());
+			return done();
+		};
+		if (!until([&] { return client.world().localPlayer() >= 0 && client.world().object(root); })) return;
+		int problems = 0; // states the client can't read to their end, the player's own record among them
+		client.world().onProblem = [&](const std::string& what, const std::string& text) {
+			if (what.find("length") == std::string::npos && what.find("undecoded") == std::string::npos) return;
+			if (++problems < 5) std::fprintf(stderr, "  %s: %s\n", what.c_str(), text.c_str());
+		};
+		const int me = client.world().localPlayer(), mate = level.world->addPlayer("Mate", 1, false);
+		CHECK(level.world->setPlayerTeam(me, 1));
+		for (const int rider : {mate, me}) {
+			const bool own = rider == me;
+			CHECK(level.world->spawnSoldier(rider));
+			game::GameWorld::PlayerInfo info;
+			CHECK(level.world->playerInfo(rider, info));
+			const uint32_t soldier = info.soldier;
+			if (!until([&] { return client.world().object(hosted.ghostOfObject(soldier)) != nullptr; })) return;
+			const world::Object* body = level.objects.find(soldier);
+			world::Object* drawn = joined.objects.create(joined.templates.find(body->objectTemplate()->name()), body->position());
+			CHECK(drawn != nullptr);
+			if (!drawn) return;
+			ghostObjects[hosted.ghostOfObject(soldier)] = drawn->id();
+			const auto press = [&](const game::SoldierInput& in) { // one tick past the client's own input
+				level.world->setInput(rider, in);
+				level.world->tick(1 / 30.0f);
+				level.world->setInput(rider, {});
+			};
+			// In at the nearest gun, then from seat to seat.
+			physics::Vec3 entry;
+			float radius = 0;
+			int seat = -1;
+			CHECK(level.world->setSoldierPosition(soldier, level.titan(1)->position + physics::Vec3 {0, 11, -30}));
+			CHECK(level.world->titanGunEntry(rider, entry, radius, seat));
+			CHECK(level.world->setSoldierPosition(soldier, entry - physics::Vec3 {0, 1, 0}));
+			game::SoldierInput in;
+			in.use = true;
+			press(in);
+			// The wire, then what the client makes of it.
+			const auto seated = [&](int s) {
+				CHECK(level.world->playerInfo(rider, info) && info.vehicle == titan && info.seat == s);
+				for (int i = 0; i < 15; ++i) tick();
+				const uint16_t ghost = static_cast<uint16_t>(root + 1 + s);
+				const net::RemotePlayer* player = client.world().player(rider);
+				const net::RemoteObject* object = client.world().object(ghost);
+				const net::ControlObjectRecord& control = client.world().controlObject();
+				const bool wire = player && player->vehicleGhost == ghost && object && object->occupant == rider
+					&& client.world().object(root)->occupant == -1
+					&& (!own || (client.world().controlRecent() && control.ghost == ghost && control.vehicle == root));
+				game::GameWorld::PlayerInfo shown;
+				PlayerCamera::Remote view;
+				const bool shows = hud.playerInfo(rider, shown) && hud.followed(rider, view) && shown.vehicle == copy->id()
+					&& view.vehicle == copy->id() && shown.seat == s && view.seat == s && !shown.driving
+					&& hud.vehicleOccupants(copy->id()) == level.world->vehicleOccupants(titan);
+				if (!wire || !shows) {
+					std::fprintf(stderr, "  %s, %s in seat %d (%s, ghost %d): on the wire in %d, own record %d of %d; shown in %d, watched in %d\n", mod + 5,
+						own ? "himself" : "a mate", s, seats[static_cast<size_t>(s)].name.c_str(), ghost, player ? player->vehicleGhost : -1,
+						control.ghost, control.vehicle, shown.seat, view.seat);
+				}
+				CHECK(wire && shows);
+				if (!wire) return;
+				const auto gunner = client::RemoteSeatGuns::seatOf(*player, *object, copy->id(), *joined.world);
+				CHECK(gunner.seat == s);
+				for (int g = 0; g < 3 && !seats[static_cast<size_t>(s)].podLauncher; ++g) { // (a pod array sends no weapon)
+					CHECK(gunner.active[g] == level.world->seatWeaponIndex(titan, s, g));
+				}
+			};
+			int armed = 0;
+			for (int s = 0; s < static_cast<int>(seats.size()); ++s) {
+				const game::GameWorld::SeatLayout& place = seats[static_cast<size_t>(s)];
+				if (place.podLauncher) continue; // not by the seat keys
+				in = {};
+				in.switchSeat = s + 1;
+				press(in);
+				seated(s);
+				// A while on the trigger, with the auto controller's press
+				// as 1.51 sends it, and its release.
+				++armed;
+				const uint16_t ghost = static_cast<uint16_t>(root + 1 + s);
+				const world::ObjectTemplate* gun = level.templates.find(place.name);
+				const bool hub = gun && gun->settings().count("autoControllerTemplateName");
+				there.clear();
+				here.clear();
+				firedBy.clear();
+				in = {};
+				in.fire = true;
+				firing = true;
+				if (own) client.setInput(net::playerInputFrom(in));
+				else level.world->setInput(rider, in);
+				if (hub) client.world().apply(net::makeAutoFire({ghost, true, false}));
+				for (int i = 0; i < 120 && there.size() < 8; ++i) tick();
+				firing = false;
+				if (own) client.setInput({});
+				else level.world->setInput(rider, {});
+				if (hub) client.world().apply(net::makeAutoFire({ghost, false, false}));
+				for (int i = 0; i < 20; ++i) tick();
+				float furthest = 0;
+				for (const auto& a : here) {
+					float nearest = 1e9f;
+					for (const auto& b : there) nearest = std::min(nearest, std::sqrt(physics::lengthSquared(a - b)));
+					furthest = std::max(furthest, nearest);
+				}
+				std::fprintf(stderr, "  %s, %s fires seat %d %s%s: %zu rounds there, %zu here, %.2f m apart, %d shots not his\n", mod + 5,
+					own ? "himself" : "a mate", s, place.weapon.c_str(), hub ? " (auto)" : "", there.size(), here.size(), furthest, firedBy[-1]);
+				// (Not in step to the round: a few rounds' difference.)
+				CHECK(there.size() >= 8 && here.size() + 4 >= there.size() && here.size() <= there.size() + 4 && furthest < 3);
+				CHECK(firedBy[rider] > 0 && firedBy[-1] == 0);
+			}
+			CHECK(armed >= 4);
+			// Out, and into a pod array.
+			for (int i = 0; i < 30; ++i) tick();
+			in = {};
+			in.use = true;
+			press(in);
+			for (int i = 0; i < 30; ++i) tick();
+			CHECK(client.world().player(rider)->vehicleGhost == 0 && client.world().object(static_cast<uint16_t>(root + armed))->occupant == -1);
+			CHECK(level.world->titanPodEntry(rider, entry, radius) && level.world->setSoldierPosition(soldier, entry));
+			press(in);
+			CHECK(level.world->playerInfo(rider, info) && info.seat >= armed && seats[static_cast<size_t>(info.seat)].podLauncher);
+			seated(info.seat);
+			level.world->applyDamage(soldier, 1e6f, -1);
+			for (int i = 0; i < 30; ++i) tick();
+			const size_t quiet = here.size();
+			for (int i = 0; i < 30; ++i) tick();
+			CHECK(here.size() == quiet && hud.vehicleOccupants(copy->id()) == level.world->vehicleOccupants(titan));
+		}
+		CHECK(problems == 0);
+	}
+}
+
+// A client that joins with people in a Titan's guns already (the replay
+// 0x0057dda0) has each in his own gun, one ghost past the seat's place; one
+// who gets out while it loads is on foot there, and so is one who does later.
+TEST(Titan_LateJoinerKnowsTheGunners)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		TitanLevel level(gameDir, "Highway_Tampa", 48, true, mod);
+		const uint32_t titan = level.loaded ? level.world->titanOf(1) : 0;
+		CHECK(titan != 0);
+		if (!titan) return;
+		game::GameLogic logic;
+		logic.startRound();
+		host::HostSetup setup;
+		setup.level = "Highway_Tampa";
+		setup.gameMode = "gpm_ti";
+		setup.gamePort = setup.queryPort = 0;
+		host::HostedGame hosted(*level.world, logic, level.templates, setup);
+		CHECK(hosted.start());
+		const auto hostTick = [&] {
+			level.world->tick(1 / 30.0f);
+			hosted.tick();
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		};
+		const auto press = [&](int player, const game::SoldierInput& in) {
+			level.world->setInput(player, in);
+			hostTick();
+			level.world->setInput(player, {});
+			hostTick();
+		};
+		game::GameWorld::PlayerInfo info;
+		game::SoldierInput use;
+		use.use = true;
+		std::vector<int> gunners;
+		for (const int wanted : {1, 4}) {
+			const int player = level.world->addPlayer("Gunner", 1, false);
+			gunners.push_back(player);
+			CHECK(level.world->spawnSoldier(player) && level.world->playerInfo(player, info));
+			physics::Vec3 entry;
+			float radius = 0;
+			int seat = -1;
+			CHECK(level.world->setSoldierPosition(info.soldier, level.titan(1)->position + physics::Vec3 {0, 11, -30}));
+			CHECK(level.world->titanGunEntry(player, entry, radius, seat));
+			CHECK(level.world->setSoldierPosition(info.soldier, entry - physics::Vec3 {0, 1, 0}));
+			press(player, use);
+			game::SoldierInput over;
+			over.switchSeat = wanted + 1;
+			press(player, over);
+			CHECK(level.world->playerInfo(player, info) && info.vehicle == titan && info.seat == wanted);
+		}
+		for (int i = 0; i < 45; ++i) hostTick();
+		const int stays = gunners[0], leaves = gunners[1];
+		net::GameClient client;
+		client.answerLoadAfterLevel = true;
+		client.world().setGhostTemplates([&](uint32_t id) {
+			const world::ObjectTemplate* t = level.templates.findById(id);
+			return t ? net::ghostTemplateFrom(level.templates, *t) : net::GhostTemplateNode {};
+		});
+		CHECK(client.connect("127.0.0.1", hosted.gamePort(), {}));
+		for (int i = 0; i < 3000 && !client.world().hasLevel(); ++i) { client.update(); hostTick(); }
+		press(leaves, use);
+		CHECK(level.world->playerInfo(leaves, info) && info.alive && info.vehicle == 0);
+		client.levelLoaded();
+		const auto run = [&](int ticks) {
+			for (int i = 0; i < ticks; ++i) { client.update(); hostTick(); }
+		};
+		for (int i = 0; i < 3000 && !client.world().roundStarted(); ++i) run(1);
+		run(15);
+		const uint16_t root = hosted.ghostOfObject(titan);
+		const auto occupant = [&](int part) {
+			const net::RemoteObject* o = client.world().object(static_cast<uint16_t>(root + part));
+			return o ? o->occupant : -2;
+		};
+		const net::RemotePlayer *in = client.world().player(stays), *out = client.world().player(leaves);
+		CHECK(in && out && in->alive && out->alive);
+		if (!in || !out) return;
+		std::fprintf(stderr, "  %s: the gunner of seat 1 in ghost %+d, who left in %d; occupants %d %d %d, %d\n", mod + 5,
+			in->vehicleGhost - root, out->vehicleGhost, occupant(0), occupant(1), occupant(2), occupant(5));
+		CHECK(in->vehicleGhost == root + 2 && occupant(2) == stays && occupant(0) == -1 && occupant(1) == -1);
+		CHECK(out->vehicleGhost == 0 && occupant(5) == -1);
+		const std::map<uint16_t, uint32_t> ghostObjects {{root, titan}}; // (the host's Titan stands in for the client's)
+		const host::RemoteHudWorld hud(client.world(), *level.world, ghostObjects);
+		CHECK(hud.playerInfo(stays, info) && info.vehicle == titan && info.seat == 1 && !info.driving);
+		CHECK(hud.vehicleOccupants(titan) == level.world->vehicleOccupants(titan));
+		press(stays, use);
+		run(15);
+		CHECK(level.world->playerInfo(stays, info) && info.vehicle == 0 && in->vehicleGhost == 0 && occupant(2) == -1);
 	}
 }
 

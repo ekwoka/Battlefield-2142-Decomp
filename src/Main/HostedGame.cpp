@@ -1237,6 +1237,11 @@ void HostedGame::sendDatabase(int id)
 			sendTo(id, eventOf(net::kEvHandlePickup, {static_cast<uint32_t>(player) & 0xff, ghostOfObject(info.kit),
 				ghostOfObject(seen.soldier), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
 		}
+		// Then the seat he holds (0x0057e3eb), as the others were told: a
+		// change of this tick follows for everyone (trackPlayers).
+		if (const uint16_t seat = seen.vehicle ? ghostOfSeat(seen.vehicle, seen.seat) : 0) {
+			sendTo(id, eventOf(net::kEvEnterVehicle, {static_cast<uint32_t>(player) & 0xff, seat, 0}));
+		}
 	}
 	// The rounds stuck to an object (ServerConnection 0x0057dda0: those
 	// with a parent, +0x34).
@@ -1893,25 +1898,26 @@ void HostedGame::sendRadioSpots()
 	}
 }
 
-// The drones' and deployed sentries' triggers to every client, as they change
-// (0x005ca2e0 -> kEvAutoControllerFire): each fires its own copy of the gun.
+// The auto controllers' guns to every client, as they change (0x005ca2e0 ->
+// kEvAutoControllerFire, with the control object's own ghost: a hub's is its
+// seat's): each fires its own copy of the gun.
 void HostedGame::sendAutoFires()
 {
-	const std::map<uint32_t, int> held = m_round->autoFires();
-	const auto send = [this](uint32_t object, int triggers) {
-		if (const uint16_t ghost = ghostOfObject(object)) {
+	const std::map<std::pair<uint32_t, int>, int> held = m_round->autoFires();
+	const auto send = [this](const std::pair<uint32_t, int>& gun, int triggers) {
+		if (const uint16_t ghost = ghostOfSeat(gun.first, gun.second)) {
 			sendToPlaying(net::makeAutoFire({ghost, (triggers & 1) != 0, (triggers & 2) != 0}));
 		}
 	};
-	for (const auto& [object, triggers] : held) {
-		const auto was = m_autoFires.find(object);
+	for (const auto& [gun, triggers] : held) {
+		const auto was = m_autoFires.find(gun);
 		if (was == m_autoFires.end() || was->second != triggers) {
-			send(object, triggers);
+			send(gun, triggers);
 		}
 	}
-	for (const auto& [object, triggers] : m_autoFires) {
-		if (!held.count(object)) {
-			send(object, 0);
+	for (const auto& [gun, triggers] : m_autoFires) {
+		if (!held.count(gun)) {
+			send(gun, 0);
 		}
 	}
 	m_autoFires = held;
@@ -2351,6 +2357,11 @@ uint16_t HostedGame::ghostOfObject(uint32_t object, int part) const
 	return static_cast<uint16_t>(it->second.first + std::clamp(part, 0, parts - 1));
 }
 
+uint16_t HostedGame::ghostOfSeat(uint32_t object, int seat) const
+{
+	return ghostOfObject(object, seat < 0 ? 0 : seat + m_round->firstSeatPart(object));
+}
+
 void HostedGame::trackObjects()
 {
 	std::set<uint32_t> present;
@@ -2730,7 +2741,7 @@ void HostedGame::trackPlayers()
 		const uint32_t vehicle = p.alive ? p.vehicle : 0;
 		if (vehicle != s.vehicle || (vehicle && p.seat != s.seat)) {
 			if (vehicle) {
-				sendToPlaying(eventOf(net::kEvEnterVehicle, {static_cast<uint32_t>(p.id) & 0xff, ghostOfObject(vehicle, p.seat), 0}));
+				sendToPlaying(eventOf(net::kEvEnterVehicle, {static_cast<uint32_t>(p.id) & 0xff, ghostOfSeat(vehicle, p.seat), 0}));
 			} else {
 				sendToPlaying(eventOf(net::kEvExitVehicle, {static_cast<uint32_t>(p.id) & 0xff, 0}));
 			}
@@ -2993,7 +3004,7 @@ std::vector<net::NetworkableState> HostedGame::statesOf(const Ghost& ghost, size
 			// grips go, animateRemoteSeated).
 			if (h.kind == net::NetworkableKind::SimpleObject && h.inVehicle && !h.parachute) {
 				s.mask |= 0x100000;
-				s.ducking = m_round->seatDucking(ghost.object, 0);
+				s.ducking = m_round->firstSeatPart(ghost.object) == 0 && m_round->seatDucking(ghost.object, 0);
 			}
 			if (h.kind == net::NetworkableKind::SimpleObject && m_round->isTitan(ghost.object)) {
 				// A Titan (0x00561d90): the bit after the mask set, so no
@@ -3076,22 +3087,23 @@ std::vector<net::NetworkableState> HostedGame::statesOf(const Ghost& ghost, size
 			break;
 		case net::NetworkableKind::PlayerControlObject: {
 			// A seat (0x00605650): its occupant's soldier, or its weapons.
-			if (g != 0) {
+			const int seat = static_cast<int>(part) - m_round->firstSeatPart(ghost.object);
+			if (g != 0 || seat < 0) {
 				break;
 			}
 			const std::vector<int> occupants = m_round->vehicleOccupants(ghost.object);
-			const int player = part < occupants.size() ? occupants[part] : -1;
+			const int player = static_cast<size_t>(seat) < occupants.size() ? occupants[static_cast<size_t>(seat)] : -1;
 			if (h.seatCameras != 0) {
 				// Each group's active weapon (masks 1, 2, 4: its place in the
 				// group's list + 1, as 0x005a98b0's): the clients fire that
 				// one from the occupant's fire state (RemoteGuns.h).
 				const auto seats = m_round->vehicleSeats(ghost.object);
-				if (part >= seats.size()) {
+				if (static_cast<size_t>(seat) >= seats.size()) {
 					break;
 				}
-				const auto& weapons = seats[part].weapons;
+				const auto& weapons = seats[static_cast<size_t>(seat)].weapons;
 				for (int wg = 0; wg < 3; ++wg) {
-					const int active = m_round->seatWeaponIndex(ghost.object, static_cast<int>(part), wg);
+					const int active = m_round->seatWeaponIndex(ghost.object, seat, wg);
 					if (active < 0 || static_cast<size_t>(active) >= weapons.size()) {
 						continue;
 					}
@@ -3104,7 +3116,7 @@ std::vector<net::NetworkableState> HostedGame::statesOf(const Ghost& ghost, size
 				}
 				// Its ducking (8: PCO +0x18c, as the root's 0x100000).
 				s.mask |= 8;
-				s.seatDucking = m_round->seatDucking(ghost.object, static_cast<int>(part));
+				s.seatDucking = m_round->seatDucking(ghost.object, seat);
 				break;
 			}
 			game::GameWorld::PlayerInfo info;
@@ -3870,7 +3882,7 @@ net::GhostBlock HostedGame::ghostsFor(int id, size_t budgetBits)
 			control.position = {body->position().x, body->position().y + (me.vehicle ? 0.0f : net::kSoldierOriginHeight),
 				body->position().z};
 		}
-		control.ghost = me.vehicle ? ghostOfObject(me.vehicle, me.seat) : ghostOfObject(me.soldier);
+		control.ghost = me.vehicle ? ghostOfSeat(me.vehicle, me.seat) : ghostOfObject(me.soldier);
 		// The soldier's kit (0x00580830: the soldier's, seated or not).
 		control.kit = ghostOfObject(me.kit);
 		if (me.vehicle) {
@@ -4158,7 +4170,7 @@ void HostedGame::rescore(Client& client)
 		if (it == m_ghosts.end() || it->second.basePriority <= 0 || !client.created.count(it->second.first)) {
 			return;
 		}
-		g.setPriority(p.vehicle ? ghostOfObject(p.vehicle, p.seat) : it->second.first, priority, true);
+		g.setPriority(p.vehicle ? ghostOfSeat(p.vehicle, p.seat) : it->second.first, priority, true);
 	};
 	// Each living teammate's at least 0.03 (0x0057d560's end).
 	for (const auto& [player, seen] : m_players) {

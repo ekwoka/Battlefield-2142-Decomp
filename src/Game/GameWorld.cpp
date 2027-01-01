@@ -5865,6 +5865,7 @@ void GameWorld::resetRound()
 	m_drones.clear();
 	m_sentryGuns.clear();
 	m_remoteAutoGuns.clear();
+	m_remoteAutoSeats.clear();
 	m_seatControllers.clear();
 	for (const Pod& pod : m_pods) {
 		gone.push_back(pod.object);
@@ -14266,6 +14267,16 @@ std::vector<GameWorld::SeatLayout> GameWorld::vehicleSeats(uint32_t object)
 	return seats;
 }
 
+int GameWorld::firstSeatPart(uint32_t object)
+{
+	const world::Object* found = m_objects.find(object);
+	if (!found || !found->objectTemplate()) {
+		return 0;
+	}
+	const std::vector<SeatLayout>& seats = vehicleLayout(*found->objectTemplate()).seats;
+	return !seats.empty() && seats.front().name != found->objectTemplate()->name() ? 1 : 0;
+}
+
 int GameWorld::seatWeaponIndex(uint32_t vehicle, int seat, int group) const
 {
 	for (const Body& body : m_bodies) {
@@ -19201,12 +19212,14 @@ bool GameWorld::autoTriggerHeld(uint32_t object, int gun, bool altFire) const
 	}
 	return std::any_of(m_seatControllers.begin(), m_seatControllers.end(), [&](const SeatController& c) {
 		return c.vehicle == object && c.seat == gun && c.driving && c.tapped;
+	}) || std::any_of(m_remoteAutoSeats.begin(), m_remoteAutoSeats.end(), [&](const RemoteAutoSeat& s) {
+		return s.vehicle == object && s.seat == gun && s.held;
 	});
 }
 
-std::map<uint32_t, int> GameWorld::autoFires() const
+std::map<std::pair<uint32_t, int>, int> GameWorld::autoFires() const
 {
-	std::map<uint32_t, int> held;
+	std::map<std::pair<uint32_t, int>, int> held;
 	for (const std::vector<Drone>* list : {&m_drones, &m_sentryGuns}) {
 		for (const Drone& drone : *list) {
 			// A tap counts as its round goes (the fire component's state,
@@ -19214,15 +19227,40 @@ std::map<uint32_t, int> GameWorld::autoFires() const
 			const bool fire = drone.weapon && drone.tapped
 				&& (drone.weapon->fireMode() == kFireAutomatic || drone.weapon->firedThisTick());
 			if (fire || drone.altFireHeld) {
-				held[drone.object] = (fire ? 1 : 0) | (drone.altFireHeld ? 2 : 0);
+				held[{drone.object, -1}] = (fire ? 1 : 0) | (drone.altFireHeld ? 2 : 0);
 			}
+		}
+	}
+	for (const Drone& silo : m_remoteAutoGuns) {
+		if (silo.tapped) {
+			held[{silo.object, -1}] = 1;
+		}
+	}
+	for (const SeatController& c : m_seatControllers) {
+		// The fire component's state (0x005d5b90): up from the press, over
+		// the spin-up and a whole burst, to the last round's interval. A
+		// person in the seat has their own fire state on the wire.
+		const Body* body = c.driving ? findBody(c.vehicle) : nullptr;
+		const size_t seat = static_cast<size_t>(c.seat);
+		if (body && seat < body->guns.size() && body->guns[seat].weapon && body->guns[seat].weapon->cycling()) {
+			held[{c.vehicle, c.seat}] = 1;
 		}
 	}
 	return held;
 }
 
-void GameWorld::remoteAutoFire(uint32_t object, bool fire, bool altFire)
+void GameWorld::remoteAutoFire(uint32_t object, bool fire, bool altFire, int seat)
 {
+	if (seat >= 0) {
+		auto gun = std::find_if(m_remoteAutoSeats.begin(), m_remoteAutoSeats.end(),
+			[&](const RemoteAutoSeat& s) { return s.vehicle == object && s.seat == seat; });
+		if (gun == m_remoteAutoSeats.end()) {
+			gun = m_remoteAutoSeats.insert(gun, {object, seat});
+		}
+		gun->presses += fire && !gun->held;
+		gun->held = fire;
+		return;
+	}
 	auto it = std::find_if(m_remoteAutoGuns.begin(), m_remoteAutoGuns.end(), [object](const Drone& d) { return d.object == object; });
 	const world::Object* placed = m_objects.find(object);
 	float height = 0;
@@ -19233,8 +19271,9 @@ void GameWorld::remoteAutoFire(uint32_t object, bool fire, bool altFire)
 	if (it == m_remoteAutoGuns.end()) {
 		it = m_remoteAutoGuns.emplace(it);
 		it->object = object;
-		it->position = {placed->position().x, placed->position().y + height, placed->position().z};
+		it->gunHeight = height;
 	}
+	it->position = {placed->position().x, placed->position().y + height, placed->position().z};
 	if (fire && !it->tapped) {
 		it->pressed = true;
 		it->weapon = std::make_unique<FireArm>(FireArmSettings::fromTemplate(*gun)); // the server's was ready
@@ -19248,14 +19287,20 @@ void GameWorld::remoteAutoFire(uint32_t object, bool fire, bool altFire)
 
 void GameWorld::stepRemoteAutoGuns(float seconds)
 {
+	m_remoteAutoSeats.erase(std::remove_if(m_remoteAutoSeats.begin(), m_remoteAutoSeats.end(),
+		[this](const RemoteAutoSeat& s) { return !m_objects.find(s.vehicle); }), m_remoteAutoSeats.end());
 	for (auto it = m_remoteAutoGuns.begin(); it != m_remoteAutoGuns.end();) {
 		// A tap's press and release can come together: its round goes all the same.
 		const bool trigger = std::exchange(it->pressed, false) || it->tapped;
-		if (!m_objects.find(it->object) || (!trigger && !it->altFireHeld)) {
+		const world::Object* placed = m_objects.find(it->object);
+		if (!placed || (!trigger && !it->altFireHeld)) {
 			it = m_remoteAutoGuns.erase(it);
 			continue;
 		}
-		if (trigger && it->weapon->tick(seconds, true)) {
+		it->position = {placed->position().x, placed->position().y + it->gunHeight, placed->position().z}; // a drone flies on
+		// With a fire.fireLaunchDelay (a silo's) event 0 goes out at the press
+		// too (0x005d4d80), as the sound does, then with the round.
+		if (trigger && (it->weapon->tick(seconds, true) || it->weapon->fireSoundThisTick())) {
 			autoGunFired(*it);
 		}
 		++it;
