@@ -1439,12 +1439,16 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 		}
 	}
 	// The hit's spectacular flag (0x00656320 -> 0x006525f0, armour +0x250):
-	// for a hit with a giver (the rewrite: an attacker), else off.
+	// for a hit with a giver (the rewrite: an attacker), else off. One that
+	// takes nothing leaves it (0x00656339).
 	Body* hitBody = findBody(object);
-	if (hitBody && armoured(*hitBody)) {
+	if (amount != 0 && hitBody && armoured(*hitBody)) {
 		const world::Object* o = m_objects.find(object);
 		hitBody->spectacular = giver >= 0 && o && o->objectTemplate()
 			&& spectacularHit(object, left, now, armorEffectList(*o->objectTemplate()).hitPoints);
+		if (now > 0) { // set once the loss is done (0x006564ef): a death in it (0x006564c8) goes by the hit before
+			hitBody->struckSpectacular = hitBody->spectacular;
+		}
 	}
 	if (now > 0) {
 		return;
@@ -1795,13 +1799,17 @@ void GameWorld::destroyVehicle(Body& body, int attacker)
 	body.wreckAge = 0;
 	body.wreckDrain = drains ? stay / (wreckDrainsFast() ? 3.0f : 1.0f) : 0;
 	body.wreckTime = drains ? body.wreckDrain + after : 1e30f;
-	// A spectacular death (the killing hit's +0x250): with
+	// A spectacular death (+0x250 as the death finds it: a hit before the
+	// killing one, since the armour's last update): with
 	// destroyOnSpectacularDeath (+0x165) the armour's next update starts
-	// the level's effects and removes the object, no wreck (0x00654120 sets
-	// +0x251, 0x00654d80 -> 0x006549a0, 0x00651db0); with
+	// the level's effects and removes the object, no wreck and no blast
+	// (0x006541b2 sets +0x251 and returns, 0x00654d80 -> 0x006549a0,
+	// 0x00651db0); with
 	// hideChildrenOnSpectacularDeath (+0x164) the wreck's mesh shows its
 	// first part alone (0x00651c60: the other parts' matrices zero).
-	if (body.spectacular && number(t, "armor.destroyOnSpectacularDeath", 0) != 0) {
+	// shortcut: that one still goes by the killing hit; 0x00651d00 reads
+	// the same +0x250, to do with the effects' list (0x00655621).
+	if (body.struckSpectacular && number(t, "armor.destroyOnSpectacularDeath", 0) != 0) {
 		body.wreckTime = 0;
 		body.wreckDrain = 0;
 		body.destroyNow = true;
@@ -1832,7 +1840,7 @@ void GameWorld::destroyVehicle(Body& body, int attacker)
 	if (const auto effect = t.settings().find("armor.explosionEffect"); effect != t.settings().end()) {
 		blast.endEffect = effect->second;
 	}
-	if (blast.explosionRadius > 0) {
+	if (blast.explosionRadius > 0 && !body.destroyNow) {
 		explode(body.body.position, blast, attacker, 0, body.object);
 	}
 	// The UAV's wreck: 0x00654120 sends the object message 0x18 (slot
@@ -1870,15 +1878,16 @@ static int32_t engineHash(int32_t x)
 
 bool GameWorld::spectacularHit(uint32_t id, float before, float after, float hitPoints)
 {
+	const float amount = before - after;
 	const int32_t h = engineHash(static_cast<int32_t>(id & 0x7fffffffu));
 	const int32_t k = ((h | 0x80) >> 7) + 1;
 	if (static_cast<int>(std::ceil(static_cast<double>(k) * static_cast<double>(1.7881393e-07f))) != 3) {
 		return false;
 	}
-	if (std::fabs(before - after) > hitPoints * 0.2f) {
+	if (std::fabs(after - amount) > hitPoints * 0.2f) {
 		return true;
 	}
-	return hitPoints * 0.25f < after;
+	return hitPoints * 0.25f < amount;
 }
 
 int GameWorld::armorPercent(float hitPoints, float maxHitPoints, float wreckHitPoints)
@@ -2443,6 +2452,7 @@ void GameWorld::stepVehicleDamage(float seconds)
 		waterTick(inWater, body.waterTimer, "armor.waterDamageDelay", 3, "armor.hpLostWhileInWater");
 		waterTick(inWater && depth > number(t, "armor.deepWaterLevel", 1e9f), body.deepWaterTimer,
 			"armor.deepWaterDamageDelay", 1, "armor.hpLostWhileInDeepWater");
+		body.struckSpectacular = false; // 0x0065523d, the update's end
 	}
 }
 

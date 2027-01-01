@@ -7058,11 +7058,13 @@ TEST(GameWorld_ArmorEffectLevels)
 	CHECK(game::GameWorld::armorPercent(0.5f, 100, 50) == 1);
 	CHECK(game::GameWorld::armorPercent(-1e10f, 100, 50) == INT32_MIN); // the force field's loss: _ftol's 0x80000000
 	// Object 3 can die spectacularly (the generator gives 1891080048 for
-	// it), 1 and 2 never; for 3 a hit of over 20 % of armor.hitPoints is,
-	// or one leaving over 25 %.
+	// it), 1 and 2 never; for 3 a hit of over 25 % of armor.hitPoints is, or
+	// one with over 20 % between what it takes and what it leaves.
 	CHECK(game::GameWorld::spectacularHit(3, 10, -15, 100));
 	CHECK(!game::GameWorld::spectacularHit(3, 10, -5, 100));
 	CHECK(game::GameWorld::spectacularHit(3, 50, 40, 100));
+	CHECK(!game::GameWorld::spectacularHit(3, 50, 29, 100)); // 21 taken, 29 left
+	CHECK(game::GameWorld::spectacularHit(3, 24, 22.5f, 100));
 	CHECK(!game::GameWorld::spectacularHit(1, 10, -50, 100) && !game::GameWorld::spectacularHit(2, 10, -50, 100));
 }
 
@@ -7555,6 +7557,9 @@ TEST(GameWorld_SpectacularDeathDestroysOrHides)
 		const int me = range.world->addPlayer("Me", 2, false);
 		std::vector<anim::Matrix> parts(3, anim::Matrix {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
 		CHECK(!range.world->partTransforms(range.id, parts));
+		if (mode == 0) { // a spectacular hit before the killing one: GameWorld_SpectacularDeathSendsNoBlast
+			range.world->applyDamage(range.id, 30, me);
+		}
 		CHECK(range.world->detonate("shell", {0, 1, 41}, me));
 		range.world->tick(1 / 30.0f);
 		range.world->tick(1 / 30.0f);
@@ -7565,6 +7570,73 @@ TEST(GameWorld_SpectacularDeathDestroysOrHides)
 			CHECK(range.world->partTransforms(range.id, parts));
 			CHECK(parts[0][0] == 1 && parts[1] == anim::Matrix {} && parts[2] == anim::Matrix {});
 		}
+	}
+}
+
+// What a death with destroyOnSpectacularDeath goes by, as 1.51's own code does
+// run on stand-in objects (0x00656320, 0x00654120, 0x00654d80): the flag of the
+// hit before the killing one, if no update of the armour came between. Then the
+// object goes with neither blast nor wreck (0x006541b2); else it leaves both.
+TEST(GameWorld_SpectacularDeathSendsNoBlast)
+{
+	struct Step {
+		float amount; // kUpdate: a tick, no hit
+		bool giver = true;
+	};
+	constexpr float kUpdate = -1;
+	const struct {
+		const char* what;
+		std::vector<Step> steps;
+		bool gone;
+		bool setting = true, able = true;
+	} cases[] = {
+		{"one hit kills", {{500}}, false},
+		{"the second kills", {{30}, {500}}, true},
+		{"an update between them", {{30}, {kUpdate}, {500}}, false},
+		{"without the setting", {{30}, {500}}, false, false},
+		{"an object that can't", {{30}, {500}}, false, true, false},
+		{"the first is no one's", {{30, false}, {500}}, false},
+		{"the second is no one's", {{30}, {500, false}}, true},
+		{"then one that isn't", {{62}, {18}, {500}}, false},
+		{"first a hit of nothing", {{0}, {500}}, false},
+		{"then a hit of nothing", {{30}, {0}, {500}}, true},
+	};
+	for (const auto& c : cases) {
+		ExitRange range;
+		range.jeep->settings()["armor.maxHitPoints"] = "100";
+		range.jeep->settings()["armor.timeToStayAsWreck"] = "10";
+		range.jeep->settings()["armor.explosionDamage"] = "40";
+		range.jeep->settings()["armor.explosionRadius"] = "12";
+		range.jeep->settings()["armor.explosionMaterial"] = "69";
+		if (c.setting) range.jeep->settings()["armor.destroyOnSpectacularDeath"] = "1";
+		world::ObjectTemplate* filler = range.templates.create("SimpleObject", "filler");
+		uint32_t next = range.objects.create(filler, {500, 0, 500})->id() + 1;
+		for (int i = 0; i < 40 && game::GameWorld::spectacularHit(next, 100, 0, 100) != c.able; ++i) {
+			next = range.objects.create(filler, {500, 0, 500})->id() + 1;
+		}
+		range.id = range.objects.create(range.jeep, {0, 1, 40})->id();
+		CHECK(game::GameWorld::spectacularHit(range.id, 100, 0, 100) == c.able);
+		range.world->tick(1 / 30.0f);
+		const int me = range.world->addPlayer("Me", 2, false);
+		const int bot = range.world->addPlayer("Bot", 1, true);
+		CHECK(range.world->spawnSoldier(bot));
+		game::GameWorld::PlayerInfo info;
+		range.world->playerInfo(bot, info);
+		range.world->setSoldierPosition(info.soldier, {3, 0, 40});
+		for (const Step& step : c.steps) {
+			if (step.amount == kUpdate) {
+				range.world->tick(1 / 30.0f);
+			} else {
+				range.world->applyDamage(range.id, step.amount, step.giver ? me : -1);
+			}
+		}
+		range.world->tick(1 / 30.0f);
+		range.world->tick(1 / 30.0f);
+		const bool gone = !range.objects.find(range.id);
+		const float left = range.world->hitPoints(info.soldier);
+		std::fprintf(stderr, "  %s: %s, the soldier at 3 m has %.1f\n", c.what, gone ? "gone" : "a wreck", left);
+		CHECK(gone == c.gone);
+		CHECK(c.gone ? left == 100 : left < 100);
 	}
 }
 

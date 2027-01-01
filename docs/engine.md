@@ -2261,10 +2261,10 @@ picks the group as for the Titans (above); a hit with a giver sets the
 armour's `+0x250` by `0x006525f0`: the object's id (network id, else
 `+0x20`) & 0x7fffffff through the generator `0x0042b230` (two steps,
 ×0x5e30 and ×0x661f), h, gives ceil((((h | 0x80) >> 7) + 1) × 1.7881393e−7)
-= 3 for about a third of the objects; for them a hit taking over 0.2 ×
-armor.hitPoints (template slot `0x38`, `+0xc4`), or leaving over 0.25 ×,
-is spectacular, and the group started takes its spectacular list when it
-has one. Levels 0 and −100 are left in the world, the others follow the
+= 3 for about a third of the objects; for them a hit of over 0.25 ×
+armor.hitPoints (template slot `0x38`, `+0xc4`) is spectacular, or one with
+over 0.2 × between what it takes and what it leaves, and the group started
+takes its spectacular list when it has one. Levels 0 and −100 are left in the world, the others follow the
 vehicle. The wreck's hit points drain to −wreckHitPoints over
 timeToStayAsWreck (see the Titans), so the −1 … −99 groups (the aircraft's
 burning) start on the way and the −100 group as it goes. Rewritten for
@@ -2284,10 +2284,18 @@ gpm_sp or gpm_coop (AIDLL's slot 0x20 false: the level load's init,
 `0x004af290`) and the object mobile (as for the Titans); drained or its time up, it fades
 for timeToStayAfterDestroyed (`+0x15c`, 0) and goes (`0x00651db0`).
 canBeDestroyed 0 or a time of −1: it never drains. A spectacular death
-(the killing hit's `+0x250`): with destroyOnSpectacularDeath (`+0x165`)
-`0x00654120` sets `+0x251` instead of making a wreck, and the next update
+(`+0x250` as the death finds it): with destroyOnSpectacularDeath (`+0x165`)
+`0x00654120` sets `+0x251` and returns (`0x006541b2`): no wreck and no
+`armor.explosion*` blast; the next update
 (`0x00654d80`) starts the effects of the hit points now (`0x006549a0`) and
-removes the object; with hideChildrenOnSpectacularDeath (`+0x164`) the
+removes the object. The loss calls it (`0x006564c8`) before it sets its own
+hit's flag (`0x006564ef`), and the update ends by clearing it (`0x0065523d`),
+so it takes a spectacular hit before the killing one with no update between:
+as a rocket's hit and its own blast can be, not one hit alone, which leaves a
+wreck and its blast (`Body::struckSpectacular`). A hit of nothing leaves the flag as it is
+(`0x00656339`). The effects' list (`0x00655621`) and the hidden parts
+(`0x00651d00`) read the same flag; here they still go by the killing hit.
+With hideChildrenOnSpectacularDeath (`+0x164`) the
 wreck's render objects (`0x00651c60`, over the tree) give every mesh part
 after the first the zero matrix (`0x006ae320`): only the hull part shows
 (`GameWorld::partTransforms`). `addWreckArmorEffect` (template slot

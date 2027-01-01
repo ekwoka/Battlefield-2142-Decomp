@@ -1732,8 +1732,9 @@ public:
 	// object's id (its network id, else +0x20; the rewrite's object id) & 0x7fffffff
 	// through the engine's two-step generator (0x0042b230), h, gives
 	// ceil((((h | 0x80) >> 7) + 1) x 1.7881393e-07) = 3 for about a third
-	// of the objects; for them a hit taking more than 0.2 x armor.hitPoints
-	// (slot 0x38, +0xc4), or leaving more than 0.25 x armor.hitPoints, is.
+	// of the objects; for them a hit of more than 0.25 x armor.hitPoints
+	// (slot 0x38, +0xc4) is, or one with more than 0.2 x armor.hitPoints
+	// between what it takes and what it leaves.
 	// The group a spectacular level starts is its addArmorEffectSpectacular
 	// list when it has one (0x00652190 / 0x006521b0), else its
 	// addArmorEffect list.
@@ -3504,6 +3505,7 @@ private:
 		float effectHitPoints = 0;
 		int effectLevel = kNoArmorEffect;
 		bool spectacular = false;
+		bool struckSpectacular = false; // +0x250 as a death finds it: a hit's since the armour's last update, not the killing one's
 		bool effectsAttached = false;
 		bool effectsSeen = false; // effectHitPoints set (its first look: the template's armor.hitPoints)
 		// The vehicle LOD's edges (indices into `points`) of its faces
@@ -3520,7 +3522,7 @@ private:
 		// The dontClearTeamOnExit (template +0x34f, read by 0x005c95b0 as a
 		// seat is left) of the seat last left: emptied, it keeps its team.
 		bool dontClearTeam = false;
-		// The armour's spectacular death (+0x250 at the killing hit) with
+		// The armour's spectacular death (+0x250) with
 		// hideChildrenOnSpectacularDeath (template +0x164, 0x00651c60): the
 		// mesh's parts after the first are hidden (zero matrices).
 		bool hideChildren = false;
