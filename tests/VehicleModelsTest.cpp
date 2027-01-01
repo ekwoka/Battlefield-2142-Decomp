@@ -11285,6 +11285,7 @@ TEST(Vehicles_DeployedSentryGunFires)
 	bool firing = false, killed = false;
 	int shots = 0;
 	std::set<uint32_t> rounds;
+	std::vector<game::GameWorld::WeaponFire> fires;
 	g.world->takeWeaponSounds();
 	for (int i = 0; i < 450 && !killed; ++i) {
 		g.run(1 / 30.0f);
@@ -11295,6 +11296,8 @@ TEST(Vehicles_DeployedSentryGunFires)
 			shots += e.kind == game::GameWorld::WeaponSoundEvent::Fire && e.player == -1 && e.object == sentry
 				&& e.weapon == "eu_SentryGun_FireArm" ? 1 : 0;
 		}
+		auto all = g.world->takeObjectWeaponFires();
+		fires.insert(fires.end(), all[sentry].begin(), all[sentry].end());
 		const auto playing = g.world->objectAnimation(sentry);
 		firing = firing || std::find(playing.begin(), playing.end(), "fire") != playing.end();
 		game::GameWorld::PlayerInfo me;
@@ -11303,6 +11306,18 @@ TEST(Vehicles_DeployedSentryGunFires)
 	CHECK(killed);
 	CHECK(firing);
 	CHECK(!rounds.empty() && shots == static_cast<int>(rounds.size()));
+	// And its event 0 (FireComp 0x005f31d0) starts the barrel's e_muzz_sentry.
+	CHECK(fires.size() == rounds.size());
+	effects::EffectManager effects(g.templates);
+	effects::ObjectEffects bundles(g.templates);
+	effects::ObjectEffects::ObjectState state;
+	state.id = sentry;
+	state.objectTemplate = g.objects.find(sentry)->objectTemplate();
+	bundles.update({state}, effects);
+	const size_t before = effects.emitterList().size();
+	for (const auto& fire : fires) state.firedWeapons.push_back({fire.weapon, fire.seat});
+	bundles.update({state}, effects);
+	CHECK(effects.emitterList().size() > before);
 	// Its head is posed: the yaw bundle turns with the scan and the gun's
 	// pitch bundle tilts to the target, though the arms are bone parts.
 	world::Vec3 offset, yawed, pitched;

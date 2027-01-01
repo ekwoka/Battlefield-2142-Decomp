@@ -18866,7 +18866,8 @@ void GameWorld::autoGunSound(const Drone& drone, const std::string& weapon, int 
 }
 
 // Its gun's round (a recon drone's pulse too): the sound any firearm's makes,
-// whoever holds the trigger.
+// whoever holds the trigger, and the fire's event 0 to the gun's children
+// (0x005f31d0), its muzzle bundles.
 void GameWorld::autoGunFired(const Drone& drone)
 {
 	const world::Object* object = m_objects.find(drone.object);
@@ -18876,6 +18877,9 @@ void GameWorld::autoGunFired(const Drone& drone)
 	}
 	if (drone.weapon->fireSoundThisTick()) {
 		autoGunSound(drone, gun->name(), drone.weapon->fireMode());
+	}
+	if (auto& fires = m_objectWeaponFires[drone.object]; fires.size() < 8) {
+		fires.push_back({gun->name(), {}});
 	}
 }
 

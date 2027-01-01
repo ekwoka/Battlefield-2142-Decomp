@@ -436,7 +436,7 @@ TEST(Drones_SentryRoundsAreHeard)
 	const uint32_t drone = field.world->drone(leader);
 	CHECK(drone != 0);
 	std::set<uint32_t> rounds;
-	int shots = 0;
+	int shots = 0, flashes = 0;
 	const auto listen = [&](float seconds) {
 		for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5f); ++i) {
 			field.run(1 / 30.0f);
@@ -444,6 +444,10 @@ TEST(Drones_SentryRoundsAreHeard)
 				if (p.shooter == drone) {
 					rounds.insert(p.serial);
 				}
+			}
+			auto fires = field.world->takeObjectWeaponFires();
+			for (const auto& fire : fires[drone]) {
+				flashes += fire.weapon == "unl_drone_sentry_FireArm" ? 1 : 0;
 			}
 			for (const auto& e : field.world->takeWeaponSounds()) {
 				if (e.weapon == "unl_drone_sentry_FireArm") {
@@ -460,6 +464,7 @@ TEST(Drones_SentryRoundsAreHeard)
 	listen(2);
 	CHECK(rounds.size() > 15);
 	CHECK(shots == static_cast<int>(rounds.size()));
+	CHECK(flashes == shots); // its event 0 to the muzzle bundles too (0x005f31d0)
 }
 
 // A recon drone's pulse is its gun's round and sounds as one: 10 a minute.

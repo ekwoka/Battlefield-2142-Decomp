@@ -18132,7 +18132,8 @@ commander's EMP strike firearm. The rewrite does this in
 `ObjectEffects::groundTrigger` with the ground probe, which gives no
 normal, so the effect stands upright and faces the bundle's forward.
 Event 0 itself is done too: GameWorld lists each vehicle weapon that
-fired a round (`takeObjectWeaponFires`), and ObjectEffects starts the
+fired a round (`takeObjectWeaponFires`), a drone's or a deployed sentry's
+gun among them (`GameWorld::autoGunFired`: e_muzz_sentry), and ObjectEffects starts the
 bundles under that weapon whose startOnEffects is 0 (`0x0061a4e0`: the
 muzzle flash and smoke). FireComp's list is the weapon's own children
 (`0x005f25f0`, from MultiFireComp's init `0x005d7200`), and every object
