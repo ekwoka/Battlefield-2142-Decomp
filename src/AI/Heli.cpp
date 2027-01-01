@@ -120,17 +120,19 @@ void HeliPilot::holdHeight(float wantY)
 // 0x100e4a70 (its debug flag 0x1013954c is 0):
 //   tilted = |right.y| > 0.2 [0x1012ad84] or |forward.y| > 0.6
 //   s = max(4, forward . v); untilted, the probes every 5 m ahead, n = 2 +
-//   round(0.01 s^2), at least 5 (under 6: 5), give the highest terrain and
-//   the least clearance; nothing to do unless that is under 5 m at s > 4.
+//   the whole part of 0.05 s^2 x 0.2 [0x1012ad80, 0x1011b3f8], at least 5,
+//   give the highest terrain and the least clearance; nothing to do unless
+//   that is under 5 m at s > 4.
 // Taking over with the least clearance -10 [0x1012ad7c] or more, or
 // tilted: level the wings, brake (deadband 3 [0x1012ad64], scale 0.3
 // [0x1012ad68] x min(1, |fs| / 10 [0x1012ad6c]) going forward + 0.1
 // [0x1012ad60]) and with the nose up full collective. Otherwise (a wall
 // ahead): PIYaw 0.5, bank to the side with more room (0x100e0be0: 12 terrain
-// samples every 22 m along 0.7 forward +- 0.1 right each side, the larger
-// summed clearance) by attitude(2, -+0.2 [0x1012ad70], 0.5 [0x1012ad74],
-// 0.5 [0x1012ad78]); with that side's least clearance over -10, brake
-// (5, 0.3) and full collective.
+// samples from the hull on, 22 x (0.7 forward +- 0.1 right) apart each side,
+// the larger summed clearance, the left when they tie) by attitude(2, -+0.2
+// [0x1012ad70], 0.5 [0x1012ad74], 0.5 [0x1012ad78]); with that side's least
+// clearance over -10, brake (5, 0.3) and full collective, else the braking
+// of the first case (0x100e4d6f -> 0x100e4ec3).
 bool HeliPilot::terrainCheck(float& maxTerrain)
 {
 	maxTerrain = -99999;
@@ -139,10 +141,7 @@ bool HeliPilot::terrainCheck(float& maxTerrain)
 	const float s = std::max(4.0f, dot(f, m_sense.velocity));
 	float minClear = 1e9f;
 	if (!tilted) {
-		int n = 2 + static_cast<int>(std::lround(0.01f * s * s));
-		if (n < 6) {
-			n = 5;
-		}
+		const int n = std::max(5, 2 + static_cast<int>(0.05f * s * s * 0.2f));
 		for (int i = 0; i < n; ++i) {
 			const Vec3 p = m_sense.position + f * (5.0f * static_cast<float>(i));
 			const float t = m_sense.terrain ? m_sense.terrain(p.x, p.z) : 0.0f;
@@ -157,29 +156,28 @@ bool HeliPilot::terrainCheck(float& maxTerrain)
 	const float fs = dot(f, m_sense.velocity);
 	if (tilted || minClear >= -10) {
 		c.roll = -clamp1((0.5f * clamp1(-m_sense.right.y / 0.02f) - m_rate.z) / 0.5f);
-		brake(fs, 3, 0.3f * (fs > 0.1f ? std::min(1.0f, std::fabs(fs) / 10.0f) : 0.0f) + 0.1f);
-		if (f.y > 0) {
+	} else {
+		c.yaw = 0.5f;
+		float sum[2] = {}, least[2] = {1e9f, 1e9f};
+		for (int side = 0; side < 2; ++side) {
+			const Vec3 step = (f * 0.7f + m_sense.right * (side == 0 ? 0.1f : -0.1f)) * 22.0f;
+			for (int i = 0; i < 12; ++i) {
+				const Vec3 p = m_sense.position + step * static_cast<float>(i);
+				const float clear = p.y - (m_sense.terrain ? m_sense.terrain(p.x, p.z) : 0.0f);
+				sum[side] += clear;
+				least[side] = std::min(least[side], clear);
+			}
+		}
+		const int side = sum[0] > sum[1] ? 0 : 1; // 0: right
+		attitude(2, side == 0 ? -0.2f : 0.2f, 0.5f, 0.5f);
+		if (least[side] > -10) {
+			brake(fs, 5, 0.3f);
 			c.throttle = 1;
-		}
-		return true;
-	}
-	c.yaw = 0.5f;
-	float sum[2] = {}, least[2] = {1e9f, 1e9f};
-	for (int side = 0; side < 2; ++side) {
-		Vec3 d = f * 0.7f + m_sense.right * (side == 0 ? 0.1f : -0.1f);
-		d.y = 0;
-		const Vec3 step = flat(d) * 22.0f;
-		for (int i = 1; i <= 12; ++i) {
-			const Vec3 p = m_sense.position + step * static_cast<float>(i);
-			const float clear = p.y - (m_sense.terrain ? m_sense.terrain(p.x, p.z) : 0.0f);
-			sum[side] += clear;
-			least[side] = std::min(least[side], clear);
+			return true;
 		}
 	}
-	const int side = sum[0] >= sum[1] ? 0 : 1; // 0: right
-	attitude(2, side == 0 ? -0.2f : 0.2f, 0.5f, 0.5f);
-	if (least[side] > -10) {
-		brake(fs, 5, 0.3f);
+	brake(fs, 3, 0.3f * (fs > 0.1f ? std::min(1.0f, std::fabs(fs) / 10.0f) : 0.0f) + 0.1f);
+	if (f.y > 0) {
 		c.throttle = 1;
 	}
 	return true;

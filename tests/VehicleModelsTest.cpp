@@ -1825,6 +1825,54 @@ Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float 
 
 } // namespace
 
+// The look-ahead (0x100e4a70) towards a roof at 120 m from z = 48 on, 32 m
+// wide, with a tower at 400 m behind it on the right, from z = 192 on. What
+// it should do is what AIDLL.dll 1.51's own code did on the same ground (run
+// under an emulator): controls it doesn't set keep their value.
+TEST(Heli_LookAheadIsRetails)
+{
+	const auto ground = [](float x, float z) {
+		return z >= 192 && x >= 16 && x < 80 ? 400.0f : z >= 48 && x >= -16 && x < 16 ? 120.0f : 10.0f;
+	};
+	struct Row {
+		float x, y, z, speed, noseUp, wingUp;
+		bool takesOver;
+		float highest, yaw, pitch, roll, throttle;
+	};
+	const Row rows[] = {
+		{0, 200, 0, 31, 0, 0, false, 120, 0.11f, 0.22f, 0.33f, 0.44f}, // the roof far below
+		{0, 123, 0, 31, 0, 0, true, 120, 0.11f, -0.8f, 0, 0.44f}, // 3 m over it
+		{0, 115, 0, 31, 0, 0, true, 120, 0.11f, -0.8f, 0, 0.44f}, // 5 m under it: brakes level
+		{0, 60, 0, 31, 0, 0, true, 120, 0.5f, -0.8f, -0.5f, 0.44f}, // a wall, both sides alike: left, brakes
+		{0, 60, 0, 31, 0.1f, 0, true, 120, 0.5f, -0.8f, -0.5f, 1}, // the same with the nose up: climbs
+		{10, 60, 0, 31, 0, 0, true, 120, 0.5f, -0.6f, 0.5f, 1}, // room to the right, a tower beyond its reach
+		{-10, 60, 0, 31, 0, 0, true, 120, 0.5f, -0.6f, -0.5f, 1}, // room to the left
+		{0, 60, 6, 28, 0, 0, false, 10, 0.11f, 0.22f, 0.33f, 0.44f}, // 42 m off at 28 m/s: 40 m looked at
+		{0, 60, 40, 3, 0, 0, false, 120, 0.11f, 0.22f, 0.33f, 0.44f}, // slow: nothing
+		{0, 200, 0, 31, 0, 0.3f, true, -99999, 0.11f, -0.8f, 1, 0.44f}, // banked: levels
+	};
+	for (const Row& row : rows) {
+		ai::HeliSense sense;
+		sense.position = {row.x, row.y, row.z};
+		sense.forward = {0, row.noseUp, std::sqrt(1 - row.noseUp * row.noseUp)};
+		sense.right = {std::sqrt(1 - row.wingUp * row.wingUp), row.wingUp, 0};
+		sense.velocity = sense.forward * row.speed;
+		sense.terrain = ground;
+		ai::HeliState state;
+		state.controls = {0.11f, 0.22f, 0.33f, 0.44f};
+		float highest = 0;
+		const bool takesOver = ai::HeliPilot(state, sense).terrainCheck(highest);
+		const ai::HeliControls& c = state.controls;
+		const bool same = takesOver == row.takesOver && near(highest, row.highest) && near(c.yaw, row.yaw) && near(c.pitch, row.pitch)
+			&& near(c.roll, row.roll) && near(c.throttle, row.throttle);
+		if (!same) {
+			std::fprintf(stderr, "  from (%.0f, %.0f, %.0f): takes over %d, highest %.0f, yaw %.2f pitch %.2f roll %.2f throttle %.2f\n", row.x,
+				row.y, row.z, takesOver, highest, c.yaw, c.pitch, c.roll, c.throttle);
+		}
+		CHECK(same);
+	}
+}
+
 // The bots' flight (src/AI/Heli, AIDLL 0x100e50b0 and its primitives):
 // the transport (as_at, eu_at) and the gunships (as_ag, us_ag) take off
 // and fly 150 m to a point 25 m over the ground. The gunships stop and hover
