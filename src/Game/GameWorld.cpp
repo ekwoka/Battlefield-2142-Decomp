@@ -12735,7 +12735,9 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 				// ammo, 0x005d9560, and the camouflage's drain, 0x005d9030).
 				// An auto-controlled one loses every input above level 1 (see
 				// the sentry drone's gun).
+				const uint32_t aboard = player.vehicle;
 				stepGunner(player, *body, seconds);
+				if (player.vehicle != aboard) return; // off in a pod, whose body may have moved this one in m_bodies
 				if (isTitan(body->object) && (input.fire || input.altFire) && launchPod(player.id)) return;
 			}
 			stepSeatCamera(player, *body, seconds);
