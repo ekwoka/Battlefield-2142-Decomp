@@ -15292,7 +15292,10 @@ vehicle's riders as hit.
   the bots never toggle it; burst fire then takes a burst a tap). Anything else gets Trigger (0x1008f1e0, once):
   pressed on one plan execution, let go on the next. Fire rate and
   distance play no part. So the assault rifles, machine guns and the like
-  hold; pistols, shotguns, snipers, rockets and tank guns tap.
+  hold; pistols, shotguns, snipers, rockets and tank guns tap. A guided
+  weapon always taps, on a seat too (0x100784dd), automatic or not: the
+  walkers' rockets and `static_ap`. The press stays down over the turns the
+  bot is skipped.
 - **Heat** (0x100d9000, 0x100d9040): with `heatAddWhenFire` over 0, the
   trigger stops at heat 0.8 and starts again at 0.5. Only the simple plan
   (0x100777a0, at 0x10077acb) has the condition, on the chosen weapon's own

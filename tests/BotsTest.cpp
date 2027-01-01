@@ -8554,7 +8554,7 @@ TEST(Bots_HeldTriggerLetsGo)
 // Only the simple fire plan stops at heat 0.8 (0x100777a0, the condition 0x100d9000 on the chosen weapon); a guided
 // weapon's statements have no heat condition (0x1007a2e6, 0x1007cc27 -> 0x100781e0). So the walkers' rockets on
 // PIAltFire neither wait for the hot gun on PIFire nor spare themselves the overheat; nor does static_ap, whose one
-// guided gun is on PIFire.
+// guided gun is on PIFire. Their trigger is pressed on one turn and let go on the next (0x1008f751), the gun's is held.
 TEST(Bots_SeatRocketsIgnoreTheGunsHeat)
 {
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");
@@ -8644,16 +8644,18 @@ TEST(Bots_SeatRocketsIgnoreTheGunsHeat)
 		}
 		const float gunHeat = alone ? 0 : arm(0)->heat();
 		CHECK(b.seatWeapon == index && (alone || gunHeat > 0.55f));
-		int first = arm(index)->firedThisTick() ? 0 : -1, rockets = first + 1, overheated = -1;
+		int first = arm(index)->firedThisTick() ? 0 : -1, rockets = first + 1, overheated = -1, down = 0;
 		for (int tick = 1; tick <= 30 * 5 && overheated < 0; ++tick) {
 			field.ticks(1, &bots);
+			down += alone ? b.lastInput.fire : b.lastInput.altFire;
 			rockets += arm(index)->firedThisTick();
 			first = first < 0 && arm(index)->firedThisTick() ? tick : first;
 			overheated = arm(index)->overheated() ? tick : -1;
 		}
-		std::printf("  %d bots%s: gun at %.2f, the first rocket %d ticks after the choice, overheated after %d (%d rockets)\n", count, alone ? ", no other gun" : "", gunHeat, first, overheated, rockets);
+		std::printf("  %d bots%s: gun at %.2f, the first rocket %d ticks after the choice, overheated after %d (%d rockets), the trigger down for %d ticks\n", count, alone ? ", no other gun" : "", gunHeat, first, overheated, rockets, down);
 		CHECK(first >= 0 && first <= 10);
 		CHECK(overheated > 0 && !b.heatStop);
+		CHECK(down <= overheated / 2 + 3); // half the time, whatever the number of bots
 	}
 }
 

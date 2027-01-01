@@ -8140,6 +8140,10 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 		input.fire = ready && !bot.tapped;
 	} else if (weapon.type == WeaponAi::FireAndForget) {
 		input.fire = ready && !bot.firedLast;
+	} else if (automatic && guidanceKind(gun) != 0) {
+		// On a seat too (0x1007a2e6, 0x1007cc27 -> 0x100781e0), down over the turns skipped between. By this trigger's
+		// own state: a new plan's starts up, so the gun held before on the other one doesn't delay the walkers' rockets.
+		input.fire = ready && !(fireGroup == 1 ? bot.lastInput.altFire : bot.lastInput.fire);
 	} else if (automatic) {
 		input.fire = ready;
 	} else {
