@@ -9489,6 +9489,68 @@ TEST(GameWorld_WrecksBlastPushesInAChain)
 	CHECK(std::fabs(gained - range.after(range.push(30, 16, d))) < 0.05f);
 }
 
+// What a blast pushes by (0x005a66e0), a wreck's or a round's: a wreck goes by
+// armor.wreckExplosionForceMod / Max (0x00652090, 0x006520b0), though its hit
+// points are spent, and someone in a seat isn't pushed (0x005a66f7), nor thrown
+// by it once he gets out.
+TEST(GameWorld_BlastPushesWrecksAndNobodySeated)
+{
+	const struct {
+		const char* mod;
+		const char* most;
+		float push;
+	} cases[] = {{"8", "5000", 12.5f}, {"1", "10", 1.5625f}, {"8", "60", 10}, {nullptr, nullptr, 1.5625f}}; // not 10000 / mass
+	for (const bool round : {false, true}) {
+		for (const auto& c : cases) {
+			HangingRange range("15");
+			range.explosive("150", "12");
+			world::ObjectTemplate* jeep = range.templates.find("jeep");
+			physics::CollisionMeshFile mesh = solidBoxMesh(1);
+			mesh.geometries[0].subGeometries.push_back(mesh.geometries[0].subGeometries[0]); // the wreck's: the ray to it meets it first
+			range.collisionTemplates.add("wreck_mesh", mesh);
+			jeep->settings()["collisionMesh"] = "wreck_mesh";
+			jeep->settings()["armor.dontUseWreck"] = "0";
+			if (c.mod) jeep->settings()["armor.wreckExplosionForceMod"] = c.mod;
+			if (c.most) jeep->settings()["armor.wreckExplosionForceMax"] = c.most;
+			world::ObjectTemplate* same = range.templates.create("GenericProjectile", "same");
+			same->components().push_back("DefaultDetonationComp");
+			same->settings()["detonation.explosionDamage"] = "1";
+			same->settings()["detonation.explosionRadius"] = "12";
+			same->settings()["detonation.explosionForce"] = "15";
+			same->settings()["detonation.explosionMaterial"] = "69";
+			const uint32_t first = range.hang(0, 0), next = range.hang(6, 0);
+			if (!round) range.world->setHitPoints(next, 50); // the first's blast wrecks it, and its own pushes the first back
+			range.world->applyDamage(first, 1000, range.a);
+			if (round) CHECK(range.world->detonate("same", {0, 200, 46}, range.a));
+			const world::Vec3 v = range.speeds({first})[0];
+			const float away = round ? -v.z : -v.x;
+			std::fprintf(stderr, "  a wreck of mod %s, max %s by %s: %.3f m/s\n", c.mod ? c.mod : "-", c.most ? c.most : "-", round ? "a round" : "the next one's blast", away);
+			CHECK(std::fabs(away - range.after(c.push)) < 0.005f);
+		}
+	}
+	float out[2] {};
+	for (const bool on : {false, true}) {
+		HangingRange range(on ? "15" : "0");
+		range.templates.find("jeep")->settings()["gravityModifier"] = "1";
+		range.park({6, 1, 40}, 1, {range.b});
+		range.world->applyDamage(range.car, 1000, range.a);
+		CHECK(range.world->hitPoints(range.info(range.b).soldier) < 100);
+		range.run(60);
+		game::SoldierInput use;
+		use.use = true;
+		range.world->setInput(range.b, use);
+		range.run(1);
+		range.world->setInput(range.b, {});
+		range.run(1);
+		CHECK(range.info(range.b).vehicle == 0);
+		const physics::Vec3 from = range.info(range.b).position;
+		range.run(1);
+		out[on] = range.info(range.b).position.x - from.x;
+		std::fprintf(stderr, "  force %d: out of his seat he goes %.3f m in a tick\n", on ? 15 : 0, out[on]);
+	}
+	CHECK(std::fabs(out[1] - out[0]) < 1e-3f);
+}
+
 // The camera shake of a wreck's own blast (0x005a6e70): a tenth of a round's,
 // whoever gave it, for it names no instigator (0x00654340, 0x005a70eb).
 TEST(GameWorld_WrecksBlastShakes)

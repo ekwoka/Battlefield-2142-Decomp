@@ -3599,7 +3599,9 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		// is under a fifth of the blast's (*0x00a6ab24 = 5).
 		float share = 1;
 		uint32_t first = 0;
-		if (firstHit(at, position, first, exclude) && (first != body.object || hitPoints(body.object) < 0)) {
+		// A wreck's hit points are below 0 and it keeps its armour (+0x15 set).
+		const bool armoured = hitPoints(body.object) >= 0 || body.wreckTime >= 0;
+		if (firstHit(at, position, first, exclude) && (first != body.object || !armoured)) {
 			if (body.objectRadius < radius / 5) {
 				continue;
 			}
@@ -3623,7 +3625,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		blast.line.y *= yMod;
 		blast.axes = body.body.rotation;
 		blast.falloff = falloff(distance);
-		if (hitPoints(body.object) < 0) {
+		if (!armoured) {
 			blast.forceMod = 10000.0f / std::max(body.mass, 100.0f);
 			blast.forceMax = 500;
 		} else if (body.wreckTime >= 0) {
@@ -3746,6 +3748,9 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		}
 		const float amount = falloff(distance) * share * settings.explosionDamage;
 		hits.push_back({target.object, amount});
+		if (target.vehicle) {
+			continue; // no push on what has a parent (0x005a66f7), or it would throw him once he is out
+		}
 		// The push (0x005a66e0): kept for the ragdoll (0x005ee4d0) and given
 		// to the soldier's node (slot 0xa4 -> 0x7c: its acceleration).
 		const world::ObjectTemplate* t = soldier->objectTemplate();

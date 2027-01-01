@@ -10187,9 +10187,10 @@ Rewritten in `GameWorld::explode`, `blastShare` and `empBlast`;
   geometry its `collisionPart` names). `Body::objectRadius`.
 - **The push on objects** (`0x005a66e0`): roots with a node that are not
   major actors (slot `0x1c4`), the blast's own object excepted (its
-  armour, `param_6`). Without armour the mod is 10000 / max(mass, 100) and
+  armour, `param_6`); nobody in a seat, who has a parent (`0x005a66f7`). Without armour the mod is 10000 / max(mass, 100) and
   the most 500; a wreck uses `wreckExplosionForceMod` / `Max` (`+0x124`,
-  `+0x128`, defaults 1 and 100). The rays pass the blast's own object
+  `+0x128`, defaults 1 and 100; the armour's slots `0x98` / `0x9c`,
+  `0x00652090` / `0x006520b0`, by its `+0x15`). The rays pass the blast's own object
   (the rewrite's reading of `0x006f2d20`'s object argument: a vehicle's or
   wreck's blast starts inside its hull).
 - **The wreck's own blast** (`0x00654120`): its armour at or below
