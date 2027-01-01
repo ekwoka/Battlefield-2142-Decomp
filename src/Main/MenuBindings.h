@@ -166,7 +166,7 @@ struct GameSetup {
 	int spawnTime = 15;          // seconds
 	int timeLimit = 0;           // minutes, 0 for none
 	int scoreLimit = 0;
-	bool friendlyFire = true;
+	std::optional<bool> friendlyFire; // what the page's setFriendlyFire gave; none: the settings files' (loadLocalFriendlyFire)
 	int roundsPerMap = 3;
 	std::string serverName; // the create page's ServerSettings.setServerName / setPassword
 	std::string password;

@@ -7385,7 +7385,7 @@ and map list (`DAT_00a21940`, `MapList.cpp`) outlive the levels:
   `manDownTime`, `roundsPerMap`, `endDelay` (seconds from a round's end
   to the next map; ServerSettingsDesc.csv: "between when a round ends and
   a new round begins"), `adminScript`, `botSkill`, and the Python keys
-  below. The friendly-fire percentages, `startDelay`,
+  below, the friendly-fire percentages (Server rules, below). `startDelay`,
   `notEnoughPlayersRestartDelay`, `endOfRoundDelay`, the demo and sponsor
   settings, PunkBuster and `internet` are kept but not acted on.
 - **`GameServerSettings.*`** (45, `0x0041655b..0x00419112`), the menu's
@@ -7527,7 +7527,19 @@ seconds over all its maps.
   is × the percentage / 100: sv.soldierFriendlyFire /
   soldierSplashFriendlyFire for soldiers, vehicleFriendlyFire /
   vehicleSplashFriendlyFire for anything else (setters 0..100, under 1 as
-  0). `GameWorld::setFriendlyFire`. The victim's factor f applies to
+  0). `GameWorld::setFriendlyFire`. A round started without `--host` (the
+  menu, `+level`) takes them and friendlyFireWithMines in the original's
+  order (`host::loadLocalFriendlyFire`): the settings file (`0x00409950`;
+  the menu's page object starts from the mod's, `0x00499430`), the open
+  profile's ServerSettings.con (`0x0048f490` runs it at `0x0048f823`, not
+  Default's), then the menu's own setFriendlyFire (SwiffPlayer
+  `0x10054a40`: all four at 100 or 0; the singleplayer page's start always
+  calls it with true, the create page only when its box is clicked, the
+  command line's start never), and last the rewrite's `+sv.*`. The rewrite
+  writes no profile ServerSettings.con, so a page's choice lasts until the
+  game quits or a profile is opened. After a menu start the original's
+  friendlyFireWithMines is a byte nothing fills (page `+0x1f4`, `0x00499150`
+  copies it); here it stays the file's, 1 by default. The victim's factor f applies to
   all damage, friendly or not: its PlayerControlObject's slot 0xec
   (`0x005c6af0`) counts per ability type n the crew aboard whose kit lists
   the vehicle (kit template `+0x308`, entering `0x0058cf00` and leaving

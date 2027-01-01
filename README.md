@@ -368,7 +368,7 @@ pushing a stick. A gamepad reads as an Xbox 360 pad.
 | `--host` | Serve the level to other `bf2142` clients (port 17567). |
 | `--dedicated` / `+dedicated 1` | A dedicated server: no window, no sound. Runs the map list until Ctrl+C or an rcon `quit`. |
 | `+port <n>` / `--query-port <n>` | The game port / the LAN query port (default 29900; 0 for none). |
-| `+config <file>` / `+mapList <file>` | Server settings (default `mods/bf2142/Settings/ServerSettings.con`) / map list (default `maplist.con`). |
+| `+config <file>` / `+mapList <file>` | Server settings (default `mods/bf2142/Settings/ServerSettings.con`; a round without `--host` takes only its friendly fire and `friendlyFireWithMines`) / map list (default `maplist.con`). |
 | `+overlayPath <dir/>` | Read `Settings/` and `admin/default.cfg` from that folder instead. |
 | `--maps level[:mode[:size]],…` | A playlist for `--host`, replacing the map list. |
 | `--time-limit <s>` | The round's time limit. |
@@ -396,7 +396,7 @@ pushing a stick. A gamepad reads as an Xbox 360 pad.
 | `--demo-first-person` | With `--demo` and `--enhanced` (`enhanced.followFirstPerson`): the followed player is shown in his own first person, as he saw the game: his first-person arms and weapon, animated from what the demo carries (the weapon in hand, the fire, the reloads, the zoom, his movement), his weapon's zoom, and in a vehicle his seat's camera and cockpit. **J** (or `--follow-hud`) shows his HUD: health, the weapon and the rounds in its magazine, the item list, the crosshair, the minimap and the vehicle HUD. A demo doesn't carry another player's magazines (no clip count is shown), his ability battery, his exact shots (the held fire fires at the weapon's rate) nor, in a big round, every vehicle he rides (then the view falls back to the follow camera). The console's `demo.toggleFirstPerson` switches it while the demo plays. |
 | `--record-demo <name>` | Record the round from its start, as `demo.recordDemo <name>` does: `./Demos/<name>.bf2142demo` (and its camera file with a local player; with `--director`, or `--enhanced` in `--simulate`, the camera file films the bots: see `enhanced.demoCamera`). Works in singleplayer, with `--simulate` and with `--host`. |
 | `--demo-stats <file>` | Print a demo's ghost update rates (each soldier's updates a second and the gaps between them), its bandwidth and its size a minute, then quit. |
-| `+sv.<setting> <value>` | Set a server setting at start-up, over the config file, e.g. `+sv.demoQuality 10` or `+sv.autoRecord 1`. A local round (singleplayer, `--simulate`) has its own `sv.*` for its demo recorder. |
+| `+sv.<setting> <value>` | Set a server setting at start-up, over the config file, e.g. `+sv.demoQuality 10` or `+sv.autoRecord 1`. A local round (singleplayer, `--simulate`) has its own `sv.*` for its demo recorder and its friendly fire. |
 
 **Network diagnostics**
 

@@ -1049,6 +1049,40 @@ TEST(MenuBindings_StartGame)
 			&& started->maps[0].size == 32);
 		CHECK(started->ticketRatio == 200 && started->bots == 8 && started->botSkill == 0.75f);
 	}
+
+	// Friendly fire: the box starts ticked (it shows tkPunishEnabled,
+	// 0x10055ef0), but until setFriendlyFire the percentages are the
+	// settings files'; reset (0x100549b0) goes back to them.
+	const auto friendlyFire = [&]() -> std::optional<bool> {
+		started.reset();
+		call(vm, natives, "dice.bf2.Multiplay", "createServer");
+		return started ? started->friendlyFire : std::nullopt;
+	};
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.ServerSettings", "getFriendlyFire")));
+	CHECK(!friendlyFire() && started);
+	call(vm, natives, "dice.bf2.ServerSettings", "setFriendlyFire", {avm1::Value(false)});
+	CHECK(!avm1::toBoolean(call(vm, natives, "dice.bf2.ServerSettings", "getFriendlyFire")));
+	CHECK(friendlyFire() == false);
+	call(vm, natives, "dice.bf2.ServerSettings", "cancel"); // not applied
+	CHECK(!friendlyFire() && started);
+	call(vm, natives, "dice.bf2.ServerSettings", "setFriendlyFire", {avm1::Value(true)});
+	call(vm, natives, "dice.bf2.ServerSettings", "apply");
+	call(vm, natives, "dice.bf2.ServerSettings", "cancel");
+	CHECK(friendlyFire() == true);
+	call(vm, natives, "dice.bf2.ServerSettings", "reset");
+	CHECK(!friendlyFire() && started);
+	call(vm, natives, "dice.bf2.ServerSettings", "setFriendlyFire", {avm1::Value(true)});
+	call(vm, natives, "dice.bf2.ServerSettings", "apply");
+	CHECK(friendlyFire() == true);
+	const auto scratch = std::filesystem::temp_directory_path() / "bf2142-friendly-fire-profiles-test";
+	std::filesystem::remove_all(scratch);
+	menu::SettingsObjects objects;
+	menu::LocalProfileManager profiles(objects);
+	profiles.setDirectory(scratch.string());
+	bindings.setLocalProfiles(&profiles);
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Profile", "createOfflineAccount", {avm1::Value("Other")}))); // 0x0048f7ce
+	CHECK(!friendlyFire() && started);
+	std::filesystem::remove_all(scratch);
 }
 
 // enhanced.singleplayAllModes: the singleplayer page lists every mode and
@@ -1369,6 +1403,7 @@ TEST(MenuBindings_InstantAction)
 	}
 	if (started) {
 		CHECK(started->bots == 16 && started->botsIncludeHumans && started->ticketRatio == 200 && started->spawnTime == 15);
+		CHECK(started->friendlyFire == true); // the page's setFriendlyFire(true)
 	}
 	bool disconnected = false;
 	bindings.onDisconnect = [&] { disconnected = true; };
@@ -1479,6 +1514,7 @@ TEST(MenuBindings_DirectStartSignIn)
 	start.bots = 5;
 	CHECK(bindings.startLevel(start));
 	CHECK(started && !started->maps.empty() && started->maps[0].level == "Cerbere_Landing");
+	CHECK(started && !started->friendlyFire); // the page's script hasn't run its setFriendlyFire
 	menu::updateMenuGameState(menu.player, bindings, true);
 	menu.run(1);
 	CHECK(!menu.click("singleplay.mc_singleplayer.btnInstantAction"));

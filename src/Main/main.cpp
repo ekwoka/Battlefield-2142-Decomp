@@ -3103,7 +3103,8 @@ struct Session {
 	// (ServerAdmin.h, AdminScript.h); the installed maps the map list names.
 	std::unique_ptr<host::ServerAdmin> admin;
 	// A local round's sv.* (retail's singleplayer is a local gameServer):
-	// sv.demoQuality and sv.autoRecord for its demo recorder.
+	// sv.demoQuality and sv.autoRecord for its demo recorder, and its
+	// friendly fire (loadLocalFriendlyFire).
 	net::ServerSettings localSettings;
 #if BF2142_HAS_PYTHON
 	host::AdminScript adminScript;
@@ -3151,6 +3152,9 @@ int runMovieCommand(const Options& options);
 int runOpenSpyEmulator(const Options& options);
 // --host: the server's settings and map list, and its playlist from them.
 bool setupServer(Options& options, Session& session);
+// Without --host: the friendly fire of the game about to start, from the
+// settings file, the open profile and the menu's page (ServerAdmin.h).
+void loadLocalFriendlyFire(const Options& options, Session& session);
 // A map list entry as a level to load: the level folder's own name and a
 // size its mode has (none for a level that isn't installed).
 std::optional<dice::hfe::menu::MenuMap> serverMap(const Session& session, const net::MapListEntry& entry);
@@ -3757,6 +3761,17 @@ std::optional<dice::hfe::menu::MenuMap> serverMap(const Session& session, const 
 	return found;
 }
 
+void loadLocalFriendlyFire(const Options& options, Session& session)
+{
+	// 0x0048f490 runs a named profile's file, not Default's (sv.save's own).
+	std::string profileFile;
+	if (const std::string& dir = session.settings.directory(); !dir.empty() && session.settings.profile() != "Default") {
+		profileFile = dir + "/" + session.settings.profile() + "/ServerSettings.con";
+	}
+	host::loadLocalFriendlyFire(session.localSettings, options.configFile, options.gameDir + "/" + options.modPath, options.overlayPath,
+		profileFile, session.startedGame ? session.startedGame->friendlyFire : std::nullopt);
+}
+
 bool setupServer(Options& options, Session& session)
 {
 	// The files (0x00409950): +config / +mapList, else the mod's
@@ -4144,10 +4159,13 @@ int runGame(Options& options, Session& session)
 	} else {
 		host::registerServerSettingsConsole(console, session.localSettings);
 	}
-	for (const std::string& line : options.serverSettings) { // +sv.<setting> <value>
-		std::string output;
-		console.execute(line, output);
-	}
+	const auto commandLineSettings = [&options, &console] { // +sv.<setting> <value>
+		for (const std::string& line : options.serverSettings) {
+			std::string output;
+			console.execute(line, output);
+		}
+	};
+	commandLineSettings();
 	// The settings and profile objects (after the systems that bind some of
 	// their methods themselves: help pop-ups, bloom, shadows).
 	session.settings.registerConsole(console);
@@ -4312,6 +4330,8 @@ int runGame(Options& options, Session& session)
 				session.settings.setDirectory(dir, folder);
 			}
 			session.profiles.onLoad(folder);
+			loadLocalFriendlyFire(options, session); // +level's; a game the menu starts takes it again
+			commandLineSettings();
 		} else {
 			if (controls.maps().empty()) {
 				loadControls(profileControls(session.settings.profile()));
@@ -4816,6 +4836,8 @@ int runGame(Options& options, Session& session)
 		// singleplayer page's game; any other mode is the Multiplay create
 		// page's, a server other machines join.
 		options.host = map.gameMode != "gpm_sp";
+		loadLocalFriendlyFire(options, session);
+		commandLineSettings(); // still over the files and the page
 		showMenu = false;
 		gameLogic.mapSize = options.mapSize;
 		std::printf("starting %s (%s, %d) with %d bots\n", options.level.c_str(), options.gameMode.c_str(), options.mapSize,
@@ -5485,12 +5507,18 @@ int runGame(Options& options, Session& session)
 		round.setGameMode(options.gameMode);
 		round.setCombatAreas(&combatAreas);
 		round.setPassengerWeapons(&enhancedSettings.enabled, &enhancedSettings.passengerWeapons);
-		if (session.admin) {
-			const net::ServerSettings& sv = session.admin->settings;
+		if (session.admin || !session.client) {
+			// Whoever runs the round: 0x005b7290 reads sv +0x128..+0x134 and
+			// the mines +0x288 without asking for the role.
+			const net::ServerSettings& sv = session.admin ? session.admin->settings : session.localSettings;
 			round.setFriendlyFire({static_cast<float>(sv.soldierFriendlyFire), static_cast<float>(sv.vehicleFriendlyFire),
 				static_cast<float>(sv.soldierSplashFriendlyFire), static_cast<float>(sv.vehicleSplashFriendlyFire)});
 			round.setFriendlyFireWithMines(sv.friendlyFireWithMines);
-			round.setHitIndicatorEnabled(sv.hitIndicator);
+			std::printf("friendly fire: soldiers %d %%, vehicles %d %%, blasts %d / %d %%, mines %d\n", sv.soldierFriendlyFire,
+				sv.vehicleFriendlyFire, sv.soldierSplashFriendlyFire, sv.vehicleSplashFriendlyFire, sv.friendlyFireWithMines);
+		}
+		if (session.admin) {
+			round.setHitIndicatorEnabled(session.admin->settings.hitIndicator);
 		}
 		// The bots see as far as the level's fog lets them (AIDLL 0x10056b20).
 		botSettings.levelFog = lights.fogStartEndAndBase;
@@ -7597,6 +7625,8 @@ int runGame(Options& options, Session& session)
 				setup.serverName = startedGame->serverName.empty() ? setup.serverName : startedGame->serverName;
 				setup.password = startedGame->password;
 			}
+			setup.soldierFriendlyFire = session.localSettings.soldierFriendlyFire;
+			setup.friendlyFireWithMines = session.localSettings.friendlyFireWithMines;
 			setup.contentRoot = options.gameDir; // pure with the mod's std_archive.md5 (Net/ContentCheck.h)
 			setup.modDirectory = options.modPath;
 			if (options.requireLogin) {

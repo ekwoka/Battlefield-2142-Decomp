@@ -227,6 +227,14 @@ TEST(NetHost_ReportedRules)
 	CHECK(report.keys["bf2142_friendlyfire"] == "0" && report.keys["bf2142_ticketratio"] == "100");
 	CHECK(std::atof(report.keys["bf2142_spawntime"].c_str()) == 15.0 && std::atof(report.keys["bf2142_teamratio"].c_str()) == 100.0);
 
+	// Without settings (the menu's server): the round's own friendly fire.
+	setup.settings = nullptr;
+	for (const int percent : {100, 25}) {
+		setup.soldierFriendlyFire = percent;
+		host::HostedGame local(round, logic, templates, setup);
+		CHECK(local.report().keys["bf2142_friendlyfire"] == (percent == 100 ? "1" : "0"));
+	}
+
 	// The keys travel: the game's own ids (0x005785b0) by name, asked by the LAN search.
 	CHECK(net::qr2KeyId("bf2142_friendlyfire") == 0x3b && net::qr2KeyId("bf2142_allow_spectators") == 0x51);
 	CHECK(net::qr2KeyId("") == -1);
@@ -348,6 +356,7 @@ TEST(NetHost_HostedGameJoin)
 	CHECK(pumpUntil(step, [&] { return client.world().hasLevel(); }));
 	CHECK(client.world().level().mapName == "Camp_Gibraltar" && client.world().level().gameMode == "gpm_cq");
 	CHECK(client.world().serverName() == setup.serverName && client.world().mapList().size() == 1);
+	CHECK(client.world().settings().friendlyFireWithMines); // no server settings: the round's own (HostSetup)
 	// The client answers the level with LoadComplete (GameClient's autoAnswer).
 	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().roundStarted(); }));
 	CHECK(client.world().localPlayer() >= 0 && client.world().playerList().size() == 2);

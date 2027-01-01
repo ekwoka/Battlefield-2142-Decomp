@@ -19,6 +19,7 @@
 #include "Net/ServerSettings.h"
 
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace dice::hfe {
@@ -94,6 +95,18 @@ public:
 	int roundsOnMap = 0;
 	net::MapListEntry nextRound();
 };
+
+// The friendly fire of a round started without --host (the menu, +level):
+// the four percentages and friendlyFireWithMines, in 1.51's order. First
+// the settings file: `configFile` (+config), else the mod's or the
+// overlay's (0x00409950; the menu's page starts from it, 0x00499430). Then
+// the open profile's ServerSettings.con, GameServerSettings.* lines
+// (0x0048f490, run at 0x0048f823). Then `page`, what the menu's
+// setFriendlyFire gave: all four at 100 or 0 (SwiffPlayer 0x10054a40). The
+// files' other settings (ports, voice, the recorder, the admin script) are
+// not taken: such a round has never had them.
+void loadLocalFriendlyFire(net::ServerSettings& settings, const std::string& configFile, const std::string& modDirectory,
+	const std::string& overlay, const std::string& profileFile, std::optional<bool> page);
 
 // A file's path with its name matched without case (the exe opens
 // "serversettings.con"; the install has "ServerSettings.con"): the

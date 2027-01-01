@@ -563,7 +563,8 @@ net::ServerReport HostedGame::report() const
 // ratio of 100 (0x00430fc0). A game without settings reports the defaults.
 void HostedGame::addRuleKeys(net::ServerReport& r) const
 {
-	const net::ServerSettings defaults;
+	net::ServerSettings defaults;
+	defaults.soldierFriendlyFire = m_setup.soldierFriendlyFire;
 	const net::ServerSettings& sv = m_setup.settings ? *m_setup.settings : defaults;
 	const auto decimal = [](int value) { return std::to_string(value); };
 	const auto real = [](float value) {
@@ -732,6 +733,7 @@ void HostedGame::sendSettings(int id)
 	settings.radioSpamInterval = defaults.radioSpamInterval;
 	settings.radioMaxSpamFlagCount = defaults.radioMaxSpamFlagCount;
 	settings.radioBlockedDurationTime = defaults.radioBlockedDurationTime;
+	settings.friendlyFireWithMines = m_setup.friendlyFireWithMines;
 	if (const net::ServerSettings* sv = m_setup.settings) {
 		// 0x00515bc0's fields from the sv settings (the welcome message in
 		// up to three 256-byte pieces).

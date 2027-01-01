@@ -103,6 +103,10 @@ struct HostSetup {
 	// settings block's fields, the whole map list (block 5, with the map
 	// running), the query's keys, and the bans checked on connecting.
 	const net::ServerSettings* settings = nullptr;
+	// Without them (the menu's server): the round's own friendly fire, for
+	// the query's key (0x006423d0) and the settings block (0x00515bc0).
+	int soldierFriendlyFire = 100;
+	bool friendlyFireWithMines = true;
 	const net::MapList* maps = nullptr;
 	const net::BanList* bans = nullptr;
 	// reservedSlots.* (with sv.numReservedSlots): a listed nick joining a

@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -77,6 +78,62 @@ TEST(ServerAdmin_SettingsAndSave)
 	CHECK(saved.size() > last.size() && saved.compare(saved.size() - last.size(), last.size(), last) == 0);
 	sv.ranked = true;
 	CHECK(sv.save().find("sv.useGlobalUnlocks 1\nsv.ranked 1\nsv.minUnlockLevel 0\n") != std::string::npos);
+}
+
+// A round without --host (the menu, +level): 1.51's order for its friendly
+// fire and mines, the settings file, the profile's, the page's; and nothing
+// else of the files.
+TEST(ServerAdmin_LocalFriendlyFireOrder)
+{
+	const std::filesystem::path root = std::filesystem::temp_directory_path() / "bf2142-local-friendly-fire-test";
+	std::filesystem::remove_all(root);
+	const auto write = [&root](const std::string& name, const std::string& text) {
+		std::filesystem::create_directories((root / name).parent_path());
+		std::ofstream(root / name) << text;
+		return (root / name).string();
+	};
+	const auto values = [](const net::ServerSettings& sv) {
+		return std::vector<int> {sv.soldierFriendlyFire, sv.vehicleFriendlyFire, sv.soldierSplashFriendlyFire, sv.vehicleSplashFriendlyFire,
+			sv.friendlyFireWithMines};
+	};
+	using V = std::vector<int>;
+	const std::string mod = (root / "mod").string();
+	net::ServerSettings sv;
+	host::loadLocalFriendlyFire(sv, "", mod, "", "", std::nullopt); // no file: the constructor's (0x004312a0)
+	CHECK(values(sv) == (V {100, 100, 100, 100, 1}));
+
+	write("mod/Settings/ServerSettings.con",
+		"sv.serverName \"Mod\"\nsv.serverPort 1234\nsv.autoRecord 1\nsv.adminScript \"other\"\nsv.soldierFriendlyFire 25\n"
+		"sv.vehicleFriendlyFire 30\nsv.soldierSplashFriendlyFire 35\nsv.vehicleSplashFriendlyFire 40\nsv.friendlyFireWithMines 0\n");
+	host::loadLocalFriendlyFire(sv, "", mod, "", (root / "no such profile.con").string(), std::nullopt);
+	CHECK(values(sv) == (V {25, 30, 35, 40, 0}));
+	const net::ServerSettings defaults;
+	CHECK(sv.serverName == defaults.serverName && sv.serverPort == defaults.serverPort && !sv.autoRecord
+		&& sv.adminScript == defaults.adminScript);
+
+	// The profile's lines (the writer 0x00499be0) over it, where it has any.
+	const std::string profile = write("Profiles/0001/ServerSettings.con",
+		"GameServerSettings.setServerName \"Mine\"\nGameServerSettings.setSoldierFF 60\nGameServerSettings.setSoldierSplashFF 70\n");
+	host::loadLocalFriendlyFire(sv, "", mod, "", profile, std::nullopt);
+	CHECK(values(sv) == (V {60, 30, 70, 40, 0}) && sv.serverName == defaults.serverName);
+
+	// The page's choice over both: all four, not the mines.
+	host::loadLocalFriendlyFire(sv, "", mod, "", profile, true);
+	CHECK(values(sv) == (V {100, 100, 100, 100, 0}));
+	host::loadLocalFriendlyFire(sv, "", mod, "", profile, false);
+	CHECK(values(sv) == (V {0, 0, 0, 0, 0}));
+	// The next game without one: the files' again.
+	host::loadLocalFriendlyFire(sv, "", mod, "", "", std::nullopt);
+	CHECK(values(sv) == (V {25, 30, 35, 40, 0}));
+
+	// The overlay's file in the mod's place, +config's before both.
+	write("overlay/Settings/serversettings.con", "sv.soldierFriendlyFire 50\n");
+	host::loadLocalFriendlyFire(sv, "", mod, (root / "overlay").string() + "/", "", std::nullopt);
+	CHECK(values(sv) == (V {50, 100, 100, 100, 1}));
+	const std::string config = write("own.con", "sv.vehicleFriendlyFire 10\n");
+	host::loadLocalFriendlyFire(sv, config, mod, (root / "overlay").string() + "/", "", std::nullopt);
+	CHECK(values(sv) == (V {100, 10, 100, 100, 1}));
+	std::filesystem::remove_all(root);
 }
 
 TEST(ServerAdmin_MapListRotationAndBans)

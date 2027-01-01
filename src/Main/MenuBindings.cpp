@@ -54,6 +54,7 @@ constexpr const char* kGeneralSettings = "dice.bf2.GeneralSettings";
 constexpr const char* kAudioSettings = "dice.bf2.AudioSettings";
 constexpr const char* kVideoSettings = "dice.bf2.VideoSettings";
 constexpr const char* kControlSettings = "dice.bf2.ControlSettings";
+constexpr const char* kFriendlyFire = "ServerSettings.FriendlyFire"; // the page's setting
 constexpr const char* kSettingsObjects[] = {kServerSettings, kGeneralSettings, kAudioSettings, kVideoSettings, kControlSettings};
 
 constexpr const char* kModVersion = "1.51";
@@ -1487,6 +1488,8 @@ void MenuBindings::takeProfile(const std::string& account, const std::string& so
 
 void MenuBindings::profileLoaded()
 {
+	// 0x0048f7ce: a profile opened puts the server page back to the files' values.
+	m_settings[kFriendlyFire] = m_appliedSettings[kFriendlyFire] = Value();
 	if (m_objects) {
 		setSettingsObjects(m_objects);
 	}
@@ -2423,7 +2426,7 @@ void MenuBindings::bindServerSettings()
 		{"ServerSettings.TicketRatio", Value(sv.ticketRatio)},
 		{"ServerSettings.TeamRatio", Value(sv.teamRatioPercent)},
 		{"ServerSettings.SpawnTime", Value(sv.spawnTime)},
-		{"ServerSettings.FriendlyFire", Value(sv.soldierFriendlyFire > 0)},
+		{kFriendlyFire, Value()}, // undefined until setFriendlyFire: the settings files' percentages
 		{"ServerSettings.AutoBalanceTeam", Value(sv.autoBalanceTeam)},
 		{"ServerSettings.ServerName", Value(sv.serverName)},
 		{"ServerSettings.Password", Value(sv.password)}, // "": not 0, which the masked box shows as "*"
@@ -2658,6 +2661,12 @@ void MenuBindings::bindServerSettings()
 	// 0x1005d2d0: the display mode in use, as the displayModes list writes it.
 	n.setFunction(kVideoSettings, "getSelectedResolution", [this](Interpreter&, const Args&) {
 		return m_settings.count("VideoSettings.Resolution") ? m_settings.at("VideoSettings.Resolution") : Value("");
+	});
+	// 0x10055ef0: the friendly fire box shows tkPunishEnabled (slot 0xb0), which
+	// setFriendlyFire (0x10054a40) sets along with the four percentages.
+	n.setFunction(kServerSettings, "getFriendlyFire", [this](Interpreter&, const Args&) {
+		const Value& set = m_settings[kFriendlyFire];
+		return set.isUndefined() ? Value(net::ServerSettings().tkPunishEnabled) : set;
 	});
 	// setGameModeIndex (0x10057870): the create-server page's choice by its
 	// row in the game modes' box (sp1 and gpm_sp left out). The mode becomes
@@ -3273,7 +3282,9 @@ GameSetup MenuBindings::gameSetup() const
 	setup.spawnTime = static_cast<int>(setting("ServerSettings.SpawnTime", 15));
 	setup.timeLimit = static_cast<int>(setting("ServerSettings.TimeLimit", 0));
 	setup.scoreLimit = static_cast<int>(setting("ServerSettings.ScoreLimit", 0));
-	setup.friendlyFire = setting("ServerSettings.FriendlyFire", 1) != 0;
+	if (const auto it = m_settings.find(kFriendlyFire); it != m_settings.end() && !it->second.isUndefined()) {
+		setup.friendlyFire = avm1::toBoolean(it->second);
+	}
 	setup.roundsPerMap = std::max(1, static_cast<int>(setting("ServerSettings.RoundsPerMap", 3)));
 	for (auto [name, field] : {std::pair {"ServerSettings.ServerName", &setup.serverName}, {"ServerSettings.Password", &setup.password}}) {
 		if (const auto it = m_settings.find(name); it != m_settings.end() && it->second.isString()) {

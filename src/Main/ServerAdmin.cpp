@@ -172,6 +172,27 @@ bool ServerAdmin::saveSettings() const { return writeText(settings.configFile, s
 bool ServerAdmin::saveMapList() const { return writeText(maps.configFile, maps.save()); }
 bool ServerAdmin::saveBanList() const { return writeText(banListFile, bans.save()); }
 
+void loadLocalFriendlyFire(net::ServerSettings& settings, const std::string& configFile, const std::string& modDirectory,
+	const std::string& overlay, const std::string& profileFile, std::optional<bool> page)
+{
+	ServerAdmin files;
+	files.settings.configFile = configFile;
+	files.setDefaultFiles(modDirectory, overlay);
+	Console console;
+	files.registerConsole(console);
+	files.loadSettings(console);
+	runFile(console, profileFile);
+	net::ServerSettings& sv = files.settings;
+	if (page) {
+		sv.soldierFriendlyFire = sv.vehicleFriendlyFire = sv.soldierSplashFriendlyFire = sv.vehicleSplashFriendlyFire = *page ? 100 : 0;
+	}
+	settings.soldierFriendlyFire = sv.soldierFriendlyFire;
+	settings.vehicleFriendlyFire = sv.vehicleFriendlyFire;
+	settings.soldierSplashFriendlyFire = sv.soldierSplashFriendlyFire;
+	settings.vehicleSplashFriendlyFire = sv.vehicleSplashFriendlyFire;
+	settings.friendlyFireWithMines = sv.friendlyFireWithMines;
+}
+
 std::string ServerAdmin::listPlayers() const
 {
 	// 0x004a86b0
