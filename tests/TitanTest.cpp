@@ -2475,6 +2475,140 @@ TEST(Titan_ApcPodLandsAndDisappearsOnDeck)
 	}
 }
 
+namespace {
+// A Remaster soldier with the Madlock MGL in hand on Suez_Canal.
+struct MadlockShooter {
+	TitanLevel level;
+	int id = -1;
+
+	MadlockShooter(const char* gameDir, int team)
+		: level(gameDir, "Suez_Canal", 48, true, "mods/Project_Remaster_v17_Final", true)
+	{
+		game::GameWorld& w = *level.world;
+		id = w.joinPlayer(team);
+		w.setKit(id, "EU_Anti-Vehicle", "us_light_soldier");
+		w.setUnlocks(id, {"UnlockEU_Anti-VehiclePlayer1"});
+		w.setSpawnTitan(id, level.titan(team)->object);
+		CHECK(w.spawnSoldier(id));
+		game::SoldierInput in;
+		in.selectItem = 3;
+		w.setInput(id, in);
+		level.run(0.1f);
+		w.setInput(id, {});
+		level.run(3);
+	}
+	void place(const physics::Vec3& feet, float yaw)
+	{
+		game::GameWorld::PlayerInfo me;
+		level.world->playerInfo(id, me);
+		level.world->setSoldierPosition(me.soldier, feet);
+		for (int i = 0; i < 45; ++i) {
+			level.world->playerInfo(id, me);
+			game::SoldierInput in;
+			in.turn = std::clamp(std::remainder(yaw - me.yaw, 360.0f), -30.0f, 30.0f);
+			level.world->setInput(id, in);
+			level.run(1 / 30.0f);
+		}
+	}
+	// How long the MGL round in the air lives, in seconds.
+	float life()
+	{
+		const auto flying = [&] {
+			const auto& all = level.world->projectiles();
+			return std::any_of(all.begin(), all.end(), [](const game::Projectile& p) { return p.alive && p.settings && p.settings->name == "magnetic_ammo"; });
+		};
+		CHECK(flying());
+		int ticks = 0;
+		while (ticks < 200 && flying()) {
+			level.run(1 / 30.0f);
+			++ticks;
+		}
+		return ticks / 30.0f;
+	}
+	float fire(float pitch)
+	{
+		game::SoldierInput in;
+		in.aimPitch = pitch;
+		in.fire = true;
+		level.world->setInput(id, in);
+		level.run(1 / 30.0f);
+		level.world->setInput(id, {});
+		return life();
+	}
+};
+} // namespace
+
+// The Madlock MGL's rounds (magnetic_ammo: radiusDetonateWithAirVehicles
+// 0.25, which 1.51 reads as off) fired over a Titan's own deck went off at
+// the radius trigger's first poll, some 10 m out: the Titan counted as a
+// vehicle on the ground. They fly their 5 s timeToLive.
+TEST(Titan_RemasterMadlockFliesOverTheDeck)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const int team : {1, 2}) {
+		MadlockShooter shooter(gameDir, team);
+		for (const bool moving : {false, true}) {
+			if (moving) {
+				const auto at = shooter.level.titan(team)->position;
+				CHECK(shooter.level.world->moveTitan(team, at.x * 0.2f, at.z) == game::GameWorld::TitanMove::Accepted);
+				shooter.level.run(12);
+			}
+			const auto titan = *shooter.level.titan(team);
+			CHECK((std::sqrt(physics::lengthSquared(titan.velocity)) > 0.5f) == moving);
+			const auto turn = shooter.level.objects.find(titan.object)->rotation();
+			const physics::Vec3 foredeck {0, team == 2 ? 8.7f : 10.6f, -5};
+			shooter.place(titan.position + physics::Mat3::fromYawPitchRoll({turn.x, turn.y, turn.z}).transform(foredeck), turn.x + 180);
+			const float lived = shooter.fire(0);
+			std::fprintf(stderr, "  MGL over Titan %d, %s: %.2f s\n", team, moving ? "moving" : "still", lived);
+			CHECK(lived > 4.9f && lived < 5.2f);
+		}
+	}
+}
+
+// The same rounds still take a vehicle on the ground. A walker on terrain
+// counts as airborne: its feet have no vehicle LOD to meet the ground with
+// (0x006ba2e0) and the legs' own ground pass (0x006cf5c0) doesn't clear the
+// root's +0x249.
+TEST(Titan_RemasterMadlockTakesGroundedVehicles)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	MadlockShooter shooter(gameDir, 2);
+	TitanLevel& level = shooter.level;
+	const auto on = [&](float x, float z) { return physics::Vec3 {x, level.heightmaps.primary()->heightAt(x, z), z}; };
+	const auto park = [&](const char* kind) {
+		const physics::Vec3 at = on(60, -128);
+		const world::Object* vehicle = level.objects.create(level.templates.find(kind), {at.x, at.y + 1.5f, at.z});
+		level.run(5);
+		return vehicle;
+	};
+	const uint32_t tank = park("eu_tank")->id();
+	shooter.place(on(60, -150), 0);
+	const float shot = shooter.fire(4);
+	std::fprintf(stderr, "  MGL at a parked tank: %.2f s\n", shot);
+	CHECK(shot > 0.3f && shot < 1.5f); // past the first poll in the open, gone by the tank
+	level.objects.remove(tank);
+	for (const auto& [kind, taken] : {std::pair {"as_tank", true}, {"eu_apc", true}, {"eu_fav", true}, {"us_heavy_mech", false}, {"as_heavy_mech", false}}) {
+		const world::Object* vehicle = park(kind);
+		physics::Vec3 low, high;
+		CHECK(level.world->objectBox(vehicle->id(), low, high));
+		const auto& at = vehicle->position();
+		CHECK(level.world->launchProjectile("magnetic_ammo", {at.x, at.y + high.y - 0.1f, at.z}, {0, 0.1f, 0}));
+		const float lived = shooter.life();
+		std::fprintf(stderr, "  MGL set on a parked %s: %.2f s\n", kind, lived);
+		CHECK(taken ? lived < 0.5f : lived > 4.9f);
+		level.objects.remove(vehicle->id());
+		level.run(0.2f);
+	}
+}
+
 // A parachute opened inside a Titan (its hangar, 14 m over the deck) comes
 // down on the deck: the parachute (otherCollisionLod 2) meets each of the
 // Titan's parts at its soldier LOD (Titan::VehiclePart::lod), as the mobile
@@ -5779,6 +5913,100 @@ TEST(Titan_ThrownSupplyHubsLandOnDeck)
 	}
 }
 
+namespace {
+// Rounds with the Madlock MGL's radius trigger (0.5 m, MTYVehicle, any
+// speed, no radiusDetonateWithAirVehicles) set down at the points: how many
+// go off within two polls.
+int radiusTriggered(TitanLevel& level, const std::vector<physics::Vec3>& points)
+{
+	if (!level.templates.find("trigger_probe")) {
+		auto& s = level.templates.create("GenericProjectile", "trigger_probe")->settings();
+		s["detonation.explosionDamage"] = "0";
+		s["detonation.triggerRadius"] = "0.5";
+		s["detonation.triggerType"] = "MTYVehicle";
+		s["gravityModifier"] = "0";
+		s["timeToLive"] = "CRD_NONE/1/0/0";
+	}
+	for (const physics::Vec3& at : points) {
+		CHECK(level.world->launchProjectile("trigger_probe", at, {0, 0.001f, 0}));
+	}
+	level.run(0.6f);
+	const int left = static_cast<int>(level.world->projectilesInFlight());
+	level.run(0.6f); // the rest's timeToLive
+	CHECK(level.world->projectilesInFlight() == 0);
+	return static_cast<int>(points.size()) - left;
+}
+} // namespace
+
+// A walker counts as airborne on terrain, but not on a static object: the
+// legs' object pass clears the root's +0x249 against a non-mobile response
+// (0x006cf20b), and its sleep keeps that (0x006c9290). On Suez_Canal's
+// industrial bridge (-512/47/-36) a radius trigger without
+// radiusDetonateWithAirVehicles takes it, settling and asleep.
+TEST(Titan_RadiusTriggerTakesAWalkerOnABridge)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	TitanLevel level(gameDir, "Suez_Canal", 48, true, nullptr, true);
+	const float ground = level.heightmaps.primary()->heightAt(60, -128);
+	for (const char* kind : {"us_heavy_mech", "as_heavy_mech"}) {
+		for (const bool bridge : {true, false}) {
+			const uint32_t mech = level.objects.create(level.templates.find(kind),
+				bridge ? world::Vec3 {-512, 51, -36} : world::Vec3 {60, ground + 4, -128})->id();
+			level.run(0.5f);
+			for (const bool asleep : {false, true}) {
+				CHECK(level.world->bodyAsleep(mech) == asleep);
+				physics::Vec3 low, high;
+				CHECK(level.world->objectBox(mech, low, high));
+				const auto& at = level.objects.find(mech)->position();
+				CHECK(!bridge || at.y > 53); // on the deck, 18 m over the terrain
+				CHECK(radiusTriggered(level, {{at.x, at.y + high.y - 0.1f, at.z}}) == (bridge ? 1 : 0));
+				level.run(3);
+			}
+			level.objects.remove(mech);
+			level.run(0.2f);
+		}
+	}
+}
+
+// The trigger's sphere query (0x005ea14e) asks for the flags 0x1000108, all
+// of them (0x006f4bd0): 8 is a mobile node's (0x005f6cf0). A static gun or a
+// bipod (hasMobilePhysics 0) is no candidate, wherever the round lies; a
+// sentry gun is.
+TEST(Titan_RadiusTriggerLeavesStationaryGuns)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	TitanLevel level(gameDir, "Suez_Canal", 48);
+	const float ground = level.heightmaps.primary()->heightAt(60, -128);
+	for (const auto& [kind, mobile] : {std::pair {"static_aa", false}, {"static_ap", false}, {"static_av", false},
+			 {"eu_bipod", false}, {"as_bipod", false}, {"eu_sentrygun", true}}) {
+		const world::Object* gun = level.objects.create(level.templates.find(kind), {60, ground, -128});
+		level.run(3);
+		physics::Vec3 low, high;
+		CHECK(level.world->objectBox(gun->id(), low, high));
+		const auto& at = gun->position();
+		std::vector<physics::Vec3> points; // in its box and 0.3 m round it
+		for (int i = 0; i < 343; ++i) {
+			const physics::Vec3 p {at.x + low.x - 0.3f + (high.x - low.x + 0.6f) * (i % 7) / 6,
+				at.y + low.y + (high.y - low.y + 0.3f) * (i / 7 % 7) / 6, at.z + low.z - 0.3f + (high.z - low.z + 0.6f) * (i / 49) / 6};
+			if (p.y > level.heightmaps.primary()->heightAt(p.x, p.z) + 0.05f) {
+				points.push_back(p);
+			}
+		}
+		const int taken = radiusTriggered(level, points);
+		std::fprintf(stderr, "  %s: %d of %zu rounds went off\n", kind, taken, points.size());
+		CHECK(points.size() > 200);
+		CHECK(mobile ? taken > 200 : taken == 0);
+		level.objects.remove(gun->id());
+		level.run(0.2f);
+	}
+}
+
 // Suez_Canal's EU Titan: a soldier walking out of its spawn room crosses
 // the deck's seams, a centimetre or two down, and spends a tick in the air
 // at each. The Soldier asks for no velocity in the air (0x00588420) and the
@@ -7081,6 +7309,51 @@ static int ridersOnAMovingDeck(const char* map, int team, bool move)
 	CHECK(travelled > 5); // it moved under them
 	CHECK(level.world->bodyAsleep(titan.object));
 	return deaths;
+}
+
+// The radius trigger's target test (0x005e8e35): without
+// radiusDetonateWithAirVehicles it refuses a target whose node touches
+// nothing (slot 0x1b8), and a Titan's never does; a tank on the ground sets
+// off a round with the flag or without.
+TEST(Titan_RadiusTriggerTakesATitanAsAirborne)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	TitanLevel level(gameDir, "Suez_Canal", 48);
+	for (const char* flag : {"0", "1"}) {
+		auto& s = level.templates.create("GenericProjectile", std::string("trigger_") + flag)->settings();
+		s["detonation.explosionDamage"] = "0";
+		s["detonation.triggerRadius"] = "0.5";
+		s["detonation.triggerType"] = "MTYVehicle";
+		s["detonation.radiusDetonateWithAirVehicles"] = flag;
+		s["gravityModifier"] = "0";
+		s["timeToLive"] = "CRD_NONE/5/0/0";
+	}
+	const auto goesOff = [&](const char* round, const physics::Vec3& at) {
+		CHECK(level.world->launchProjectile(round, at, {0, 0.01f, 0}));
+		const auto serial = level.world->projectiles().back().serial;
+		level.run(0.6f); // two polls
+		const auto& all = level.world->projectiles();
+		return std::none_of(all.begin(), all.end(), [&](const game::Projectile& p) { return p.alive && p.serial == serial; });
+	};
+	for (const int team : {1, 2}) {
+		const auto titan = *level.titan(team);
+		const auto turn = level.objects.find(titan.object)->rotation();
+		const physics::Vec3 overDeck = titan.position
+			+ physics::Mat3::fromYawPitchRoll({turn.x, turn.y, turn.z}).transform({0, team == 2 ? 10.3f : 12.2f, -5});
+		CHECK(!goesOff("trigger_0", overDeck));
+		CHECK(goesOff("trigger_1", overDeck));
+	}
+	const float ground = level.heightmaps.primary()->heightAt(60, -128);
+	const world::Object* tank = level.objects.create(level.templates.find("eu_tank"), {60, ground + 1, -128});
+	level.run(4);
+	physics::Vec3 low, high;
+	CHECK(level.world->objectBox(tank->id(), low, high));
+	const physics::Vec3 onTank {tank->position().x, tank->position().y + high.y - 0.1f, tank->position().z};
+	CHECK(goesOff("trigger_0", onTank));
+	CHECK(goesOff("trigger_1", onTank));
 }
 
 TEST(Titan_RidersSurviveAMovingDeck)

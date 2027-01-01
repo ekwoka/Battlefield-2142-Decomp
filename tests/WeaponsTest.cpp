@@ -836,6 +836,20 @@ TEST(Weapons_ProjectileKinds)
 	CHECK(!m.remote && m.triggerRadius == 3 && m.explosionRadius == 8);
 }
 
+// A bool setting as 1.51's istringstream reads it (0x004f43e2): the digits
+// ahead of the point. Project Remaster's magnetic_ammo has 0.25.
+TEST(Weapons_RadiusDetonateWithAirVehiclesIsABool)
+{
+	world::ObjectTemplateManager templates;
+	templates.registerType(1, "GenericProjectile");
+	world::ObjectTemplate* round = templates.create("GenericProjectile", "round");
+	CHECK(!game::ProjectileSettings::fromTemplate(*round).radiusDetonateWithAirVehicles);
+	for (const auto& [text, on] : {std::pair {"0", false}, {"0.25", false}, {"0.99", false}, {"1", true}, {"1.5", true}, {"3000000000", false}, {"nan", false}}) {
+		round->settings()["detonation.radiusDetonateWithAirVehicles"] = text;
+		CHECK(game::ProjectileSettings::fromTemplate(*round).radiusDetonateWithAirVehicles == on);
+	}
+}
+
 TEST(Weapons_ExplosionFalloffAndEmpSteps)
 {
 	// 0x005a61a0: full within a fifth of the radius, then linear.

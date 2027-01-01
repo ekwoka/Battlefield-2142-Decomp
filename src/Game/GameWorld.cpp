@@ -5141,6 +5141,10 @@ void GameWorld::stepProjectiles(float seconds)
 					if (physics::lengthSquared(body.body.position - p.position) > bound * bound) {
 						continue;
 					}
+					// Its flag 8 (0x005ea14e): mobile objects only, no static gun or bipod.
+					if (!flag(*vehicle->objectTemplate(), "hasMobilePhysics", false)) {
+						continue;
+					}
 					TriggerCandidate c;
 					c.origin = body.body.position;
 					c.rotation = body.body.rotation;
@@ -18133,8 +18137,14 @@ void GameWorld::stepPhysicsCollide(float seconds)
 	stepDeployableAnimations(seconds);
 	collideBodies(seconds);
 	for (Body& b : m_bodies) {
+		if (isTitan(b.object) || isRemoteTitan(b.object)) {
+			// Moved by its sync, asleep or not: its node's +0x249 is on from
+			// the constructor (0x006c7342) and no contact here clears it.
+			b.inAir = true;
+			continue;
+		}
 		world::Object* object = m_objects.find(b.object);
-		if (!object || isCommanderUav(b.object) || findDrone(b.object) || isTitan(b.object) || isRemoteTitan(b.object) || asleep(b) || b.fixed) {
+		if (!object || isCommanderUav(b.object) || findDrone(b.object) || asleep(b) || b.fixed) {
 			continue;
 		}
 		// The physics node's +0x249 (slot 0x1b8): set at its step, cleared

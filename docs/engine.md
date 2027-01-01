@@ -10698,9 +10698,11 @@ HUD's object markers (`Bf2ObjectMarkerNode`) show the state.
   its driver; a mine whose owner has gone spares nobody. The trigger runs
   every `weapon-detonationTriggerFreq` (0.25 s, `0x008e7260`) of the
   detonation component's update (`0x005e9f60`), in flight too: everyone
-  with a control object within `triggerRadius` (a sphere query) is
-  tested, and the test's shape (`game::radiusTriggerShape`) depends on
-  `triggerAngle` (`+0x78`, 0 by default):
+  with a mobile control object within `triggerRadius` (a sphere query,
+  `0x005ea14e`, asking for flag 8: soldiers and `hasMobilePhysics`, so no
+  static gun or bipod) is tested, and the test's shape
+  (`game::radiusTriggerShape`) depends on `triggerAngle` (`+0x78`, 0 by
+  default):
   - 0 or less (the EMP and motion mines): soldiers pass as they are; any
     other object passes when the point `min(distance, triggerRadius)`
     from the mine towards its origin lies in its box (slot `0x9c`, in

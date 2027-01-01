@@ -273,7 +273,8 @@ ProjectileSettings ProjectileSettings::fromTemplate(const world::ObjectTemplate&
 	s.allowLiquidPenetration = number(t, "penetrate.allowLiquidPenetration", 1) != 0;
 	s.triggerRadius = number(t, "detonation.triggerRadius", 0);
 	s.triggerAngle = number(t, "detonation.triggerAngle", 0); // 0x005e9df0
-	s.radiusDetonateWithAirVehicles = number(t, "detonation.radiusDetonateWithAirVehicles", 0) != 0;
+	// A bool (0x004f43e2): 1.51 reads the digits ahead of the point, as 0 or 1.
+	s.radiusDetonateWithAirVehicles = std::trunc(number(t, "detonation.radiusDetonateWithAirVehicles", 0)) == 1;
 	s.triggerMinSpeed = number(t, "detonation.triggerVictimMinSpeed", 0);
 	if (const auto type = t.settings().find("detonation.triggerType"); type != t.settings().end()) {
 		static const char* const kTypes[] = {"MTYNone", "MTYPersonnel", "MTYVehicle", "MTYPco"};
