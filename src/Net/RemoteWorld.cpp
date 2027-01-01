@@ -330,6 +330,17 @@ bool RemoteWorld::apply(const GameEvent& event)
 		}
 		return true;
 	}
+	case kEvAutoControllerFire: {
+		AutoFireInfo info;
+		if (!parseAutoFire(event, info)) {
+			return false;
+		}
+		m_autoFires.push_back(info);
+		if (m_autoFires.size() > 256) {
+			m_autoFires.erase(m_autoFires.begin());
+		}
+		return true;
+	}
 	case kEvStickyProjectile: {
 		StickyProjectileInfo info;
 		if (!parseStickyProjectile(event, info) || !info.projectile) {

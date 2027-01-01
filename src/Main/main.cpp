@@ -9310,6 +9310,12 @@ int runGame(Options& options, Session& session)
 				}
 			}
 			remoteSeatGuns.step(round, gunners, 1.0f / 30.0f);
+			// The server's drones and sentries (kEvAutoControllerFire, 0x00512ee0).
+			for (const net::AutoFireInfo& gun : client.world().takeAutoFires()) {
+				if (const auto object = ghostObjects.find(gun.object); object != ghostObjects.end()) {
+					round.remoteAutoFire(object->second, gun.fire, gun.altFire);
+				}
+			}
 			// The server's strikes (kEvArtillery kind 2, 0x0050eeb0): the
 			// asset's firearm fires here for its effects.
 			for (const net::StrikeFireInfo& strike : client.world().takeStrikeFires()) {

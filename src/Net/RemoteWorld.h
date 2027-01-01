@@ -540,6 +540,8 @@ public:
 	// the client's handler 0x0050eeb0): the client fires the asset's
 	// firearm there itself, for its effects (client::RemoteStrikes).
 	std::vector<StrikeFireInfo> takeStrikeFires() { return std::exchange(m_strikeFires, {}); }
+	// The auto-controlled guns' triggers as the server gives them (0x00512ee0).
+	std::vector<AutoFireInfo> takeAutoFires() { return std::exchange(m_autoFires, {}); }
 	std::vector<KickInfo> takeKicks() { return std::exchange(m_kicks, {}); }
 
 	// The teams' networkable (ghost kTeamStateGhost, Networkables.h): each
@@ -681,6 +683,7 @@ private:
 	std::vector<GameEvent> m_unhandled;
 	std::vector<KickInfo> m_kicks;
 	std::vector<StrikeFireInfo> m_strikeFires;
+	std::vector<AutoFireInfo> m_autoFires;
 	PlayerInput m_input;
 	TeamNetState m_teamState;
 	std::map<int, SpawnGroupInfo> m_spawnGroups;

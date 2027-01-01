@@ -1155,6 +1155,28 @@ bool parseStrikeFire(const GameEvent& e, StrikeFireInfo& out)
 	return true;
 }
 
+GameEvent makeAutoFire(const AutoFireInfo& info)
+{
+	// Then the third group's trigger and sendFireWarning (the HUD's 0x42 /
+	// 0x43), which the rewrite's controllers don't give.
+	GameEvent e;
+	e.type = kEvAutoControllerFire;
+	e.values = {info.object, 0, info.fire ? 1u : 0u, info.altFire ? 1u : 0u, 0, 0};
+	return e;
+}
+
+bool parseAutoFire(const GameEvent& e, AutoFireInfo& out)
+{
+	out = {};
+	if (e.type != kEvAutoControllerFire || e.values.size() < 6 || e.u(1)) {
+		return false;
+	}
+	out.object = static_cast<uint16_t>(e.u(0));
+	out.fire = e.u(2) != 0;
+	out.altFire = e.u(3) != 0;
+	return true;
+}
+
 GameEvent makeUavUse(int team, float x, float z, bool satellite)
 {
 	GameEvent e;

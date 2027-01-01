@@ -3,9 +3,12 @@
 // drone (unl_drone_sentry) and their detonators from Weapons_server.zip.
 #include "Console/Console.h"
 #include "Game/Bots.h"
+#include "Game/GameLogic.h"
 #include "Game/GameWorld.h"
 #include "GunEars.h"
 #include "IO/File/FileManager.h"
+#include "Main/HostedGame.h"
+#include "Net/GameClient.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "TestMain.h"
 #include "World/Object.h"
@@ -13,10 +16,12 @@
 #include "World/WorldConsole.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <set>
+#include <thread>
 
 using namespace dice::hfe;
 
@@ -54,7 +59,7 @@ struct Field {
 				"projectileTemplate", "itemIndex", "pulse.fov", "pulse.viewDistance", "pulse.revealTime", "damage",
 				"minDamage", "distToStartLoseDamage", "distToMinDamage", "timeToLive", "material", "deviation.minDev",
 				"autoControllerTemplateName", "maxSpeed", "targetType", "minRotation", "maxRotation", "acceleration",
-				"startAutoRotateOnEnter"});
+				"startAutoRotateOnEnter", "networkableInfo", "fire.addFireRate"});
 		std::string out;
 		// The sentry drone's siren (Vehicles_server.zip's Car_horn_Alt, a
 		// root child of unl_drone_sentry before its gun): a GenericFireArm
@@ -576,6 +581,140 @@ TEST(Drones_SentrySirenIsHeldBesideItsGun)
 	}
 	CHECK(both >= 20 && both <= 30);
 	CHECK(last == 1 && ears.started["Car_horn_Alt"] == 1 && ears.started["unl_drone_sentry_FireArm"] == 1);
+}
+
+// A joined client hears them: the server sends each change of their triggers
+// (0x005ca2e0 -> event 0x3b) and the client's own copy of the gun fires
+// (0x00512ee0 -> 0x005b84e0), here without rounds.
+struct JoinedField {
+	Field host, joined;
+	game::GameLogic logic;
+	std::unique_ptr<host::HostedGame> hosted;
+	net::GameClient client;
+	uint32_t drone = 0, copy = 0;
+	int events = 0; // the triggers' changes the client got
+	bool connect()
+	{
+		logic.startRound();
+		host::HostSetup setup;
+		setup.level = "Field";
+		setup.gameMode = "gpm_cq";
+		setup.gamePort = setup.queryPort = 0;
+		hosted = std::make_unique<host::HostedGame>(*host.world, logic, host.templates, setup);
+		client.world().setGhostTemplates([this](uint32_t id) {
+			const world::ObjectTemplate* t = host.templates.findById(id);
+			return t ? net::ghostTemplateFrom(host.templates, *t) : net::GhostTemplateNode {};
+		});
+		net::GameClientOptions options;
+		options.playerName = "Listener";
+		if (!hosted->start() || !client.connect("127.0.0.1", hosted->gamePort(), options)) {
+			return false;
+		}
+		for (int i = 0; i < 3000 && client.world().localPlayer() < 0; ++i) {
+			tick();
+		}
+		return client.world().localPlayer() >= 0;
+	}
+	// Both rounds' next tick. main.cpp maps the event's ghost to the client's object.
+	void tick()
+	{
+		host.run(1 / 30.0f);
+		hosted->tick();
+		client.update();
+		client.simulatedTick();
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		for (const net::AutoFireInfo& gun : client.world().takeAutoFires()) {
+			++events;
+			CHECK(gun.object != 0 && (!hosted->ghostOfObject(drone) || gun.object == hosted->ghostOfObject(drone)));
+			joined.world->remoteAutoFire(copy, gun.fire, gun.altFire);
+		}
+		joined.world->tick(1 / 30.0f);
+	}
+	// The host's drone and the client's copy of it.
+	bool launch(int leader, const char* name)
+	{
+		host.launch();
+		drone = host.world->drone(leader);
+		world::Object* placed = joined.objects.create(joined.templates.find(name), {0, 3, 0});
+		copy = placed ? placed->id() : 0;
+		return drone && copy;
+	}
+};
+
+TEST(Drones_JoinedClientHearsTheSentry)
+{
+	JoinedField net;
+	if (!net.host.loaded || !net.joined.loaded) {
+		return;
+	}
+	const std::string gun = "unl_drone_sentry_FireArm", siren = "Car_horn_Alt";
+	const int leader = net.host.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = net.host.world->addPlayer("Pac", 1, true);
+	CHECK(net.host.world->spawnSoldier(enemy));
+	net.host.world->setHitPoints(me(net.host, enemy).soldier, 1e9f);
+	CHECK(net.connect());
+	CHECK(net.launch(leader, "unl_drone_sentry"));
+	test::GunEars ears(*net.joined.world, net.joined.objects, net.joined.templates, {gun, siren});
+	int playing = 0;
+	const auto run = [&](int ticks) {
+		int most = 0;
+		for (int i = 0; i < ticks; ++i) {
+			net.tick();
+			playing = ears.tick();
+			most = std::max(most, playing);
+		}
+		return most;
+	};
+	CHECK(run(45) == 0 && net.events == 0 && net.hosted->ghostOfObject(net.drone) != 0);
+	for (int burst = 1; burst <= 2; ++burst) {
+		net.events = 0;
+		net.host.world->reportBattlefieldObjects(leader, {enemy});
+		CHECK(run(75) == 2); // the siren's second beside the gun
+		CHECK(playing == 1 && ears.started[gun] == burst && ears.started[siren] == burst);
+		CHECK(net.events >= 2 && net.events <= 3); // its changes, not its rounds
+		CHECK(net.joined.world->projectiles().empty());
+		net.host.world->setHitPoints(me(net.host, enemy).soldier, 0);
+		run(15);
+		CHECK(playing == 0);
+		CHECK(net.host.world->spawnSoldier(enemy));
+		net.host.world->setHitPoints(me(net.host, enemy).soldier, 1e9f);
+	}
+	// The drone gone in mid-burst: no release comes, its copy just goes.
+	net.host.world->reportBattlefieldObjects(leader, {enemy});
+	run(75);
+	CHECK(playing == 1);
+	net.joined.objects.remove(net.copy);
+	run(1);
+	CHECK(playing == 0);
+}
+
+TEST(Drones_JoinedClientHearsTheReconPulses)
+{
+	JoinedField net;
+	if (!net.host.loaded || !net.joined.loaded) {
+		return;
+	}
+	const int leader = net.host.spawnLeader("unl_drone_recon_detonator");
+	CHECK(net.connect());
+	CHECK(net.launch(leader, "unl_drone_recon"));
+	net.host.world->takeWeaponSounds();
+	net.joined.world->takeWeaponSounds();
+	for (int i = 0; i < 15 * 30; ++i) {
+		net.tick();
+	}
+	const auto pulses = [](const std::vector<game::GameWorld::WeaponSoundEvent>& heard) {
+		return std::count_if(heard.begin(), heard.end(), [](const auto& e) { return e.weapon == "unl_drone_recon_FireArm"; });
+	};
+	CHECK(net.hosted->ghostOfObject(net.drone) != 0);
+	const auto there = pulses(net.host.world->takeWeaponSounds()), here = pulses(net.joined.world->takeWeaponSounds());
+	CHECK(there >= 2 && here == there);
+	// The press and the release in one packet still make the round, and only it.
+	net.joined.world->remoteAutoFire(net.copy, true, false);
+	net.joined.world->remoteAutoFire(net.copy, false, false);
+	for (int i = 0; i < 30; ++i) {
+		net.joined.world->tick(1 / 30.0f);
+	}
+	CHECK(pulses(net.joined.world->takeWeaponSounds()) == 1);
 }
 
 TEST(Drones_EmpSilencesTheSentry)

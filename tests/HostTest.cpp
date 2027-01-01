@@ -4713,6 +4713,29 @@ TEST(Host_StrikeFireEventAndRemoteStrikes)
 	CHECK(rounds.step(1 / 30.0f).empty());
 }
 
+// kEvAutoControllerFire: the ghost and the two triggers there and back; the
+// form that only reloads (the bit after the ghost) is no trigger.
+TEST(Host_AutoControllerFireEvent)
+{
+	for (int triggers = 0; triggers < 4; ++triggers) {
+		net::BitWriter out;
+		CHECK(net::writeGameEvent(out, net::makeAutoFire({913, (triggers & 1) != 0, (triggers & 2) != 0})));
+		net::BitReader in(out.data().data(), out.data().size());
+		net::GameEvent read;
+		net::RemoteWorld remote;
+		CHECK(net::readGameEvent(in, read) && remote.apply(read));
+		const auto fires = remote.takeAutoFires();
+		CHECK(fires.size() == 1 && fires[0].object == 913 && fires[0].fire == ((triggers & 1) != 0)
+			&& fires[0].altFire == ((triggers & 2) != 0) && remote.takeAutoFires().empty());
+	}
+	net::GameEvent reload;
+	reload.type = net::kEvAutoControllerFire;
+	reload.values = {913, 1};
+	net::RemoteWorld remote;
+	remote.apply(reload);
+	CHECK(remote.takeAutoFires().empty());
+}
+
 // The rounds of those guns on the client (GameWorld::fireRemoteSeatRound):
 // FireComp's 0x005f2bb0 makes a round without networkable info on every
 // machine, from the muzzle as the client's copy of the vehicle has it: the

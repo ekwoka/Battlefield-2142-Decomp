@@ -547,6 +547,12 @@ public:
 	// Whether an auto controller holds that gun's trigger: its fire sound
 	// loops till it is let go (0x005c1010 -> 0x005db6c0).
 	bool autoTriggerHeld(uint32_t object, int gun, bool altFire) const;
+	// The drones and deployed sentries whose trigger is down, by object:
+	// PIFire 1, PIAltFire 2 (net::AutoFireInfo, a host's to its clients).
+	std::map<uint32_t, int> autoFires() const;
+	// A joined client's: the server's press or release, for its own copy of
+	// that object's gun, which sounds and flashes here (no rounds).
+	void remoteAutoFire(uint32_t object, bool fire, bool altFire);
 	std::vector<WeaponSoundEvent> takeWeaponSounds() { return std::exchange(m_weaponSounds, {}); }
 
 	RoundState state() const { return m_state; }
@@ -4976,6 +4982,7 @@ private:
 		// (fire mode 2), else a tap, pressed on one execution and let go on
 		// the next (autoTrigger).
 		bool tapped = false;
+		bool pressed = false; // remoteAutoFire's press, until the next step
 		const ProjectileSettings* projectile = nullptr;
 		bool pulse = false;
 		float pulseDistance = 0; // pulse.viewDistance
@@ -4987,6 +4994,8 @@ private:
 	// The deployed sentry guns (a deployable with the SentryGun auto
 	// controller), by their deployed object.
 	std::vector<Drone> m_sentryGuns;
+	// A joined client's, while the server holds their triggers (remoteAutoFire).
+	std::vector<Drone> m_remoteAutoGuns;
 	// A vehicle seat whose PlayerControlObject names an auto controller (the
 	// spawn's 0x004a98c0 hands the root's seats to the manager, AIDLL
 	// 0x1004dba0): an AIDLL bot with its own AI player sits in it
@@ -5281,6 +5290,7 @@ private:
 	static void stepDroneParts(Drone& drone, float seconds);
 	physics::Vec3 carrierTargetOffset(const world::ObjectTemplate& carrier) const;
 	void stepSentryGuns(float seconds);
+	void stepRemoteAutoGuns(float seconds);
 	void registerSeatControllers(const world::Object& vehicle);
 	void stepSeatControllers(float seconds);
 	bool teammateInLineOfFire(const physics::Vec3& from, const physics::Vec3& to, int team, float discoverCloaked,

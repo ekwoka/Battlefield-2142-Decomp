@@ -1893,6 +1893,30 @@ void HostedGame::sendRadioSpots()
 	}
 }
 
+// The drones' and deployed sentries' triggers to every client, as they change
+// (0x005ca2e0 -> kEvAutoControllerFire): each fires its own copy of the gun.
+void HostedGame::sendAutoFires()
+{
+	const std::map<uint32_t, int> held = m_round->autoFires();
+	const auto send = [this](uint32_t object, int triggers) {
+		if (const uint16_t ghost = ghostOfObject(object)) {
+			sendToPlaying(net::makeAutoFire({ghost, (triggers & 1) != 0, (triggers & 2) != 0}));
+		}
+	};
+	for (const auto& [object, triggers] : held) {
+		const auto was = m_autoFires.find(object);
+		if (was == m_autoFires.end() || was->second != triggers) {
+			send(object, triggers);
+		}
+	}
+	for (const auto& [object, triggers] : m_autoFires) {
+		if (!held.count(object)) {
+			send(object, 0);
+		}
+	}
+	m_autoFires = held;
+}
+
 int HostedGame::playerOfGhost(uint32_t id) const
 {
 	for (const auto& [object, ghost] : m_ghosts) {
@@ -4342,6 +4366,7 @@ void HostedGame::tick()
 	}
 	sendBattlefieldReports();
 	sendRadioSpots();
+	sendAutoFires();
 	{ TP("host.trackPlayers"); trackPlayers(); }
 	{ TP("host.trackSpawnGroups"); trackSpawnGroups(); }
 	trackRequests();

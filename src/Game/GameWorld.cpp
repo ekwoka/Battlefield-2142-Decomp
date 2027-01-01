@@ -1027,6 +1027,7 @@ void GameWorld::tick(float seconds)
 	{ TP("w.stepSilos"); stepSilos(seconds); }
 	{ TP("w.stepDrones"); stepDrones(seconds); }
 	{ TP("w.stepSentryGuns"); stepSentryGuns(seconds); }
+	stepRemoteAutoGuns(seconds);
 	{ TP("w.stepSeatControllers"); stepSeatControllers(seconds); }
 	{ TP("w.stepCommander"); stepCommander(seconds); }
 	{ TP("w.stepTitans"); stepTitans(seconds); }
@@ -5789,6 +5790,7 @@ void GameWorld::resetRound()
 	}
 	m_drones.clear();
 	m_sentryGuns.clear();
+	m_remoteAutoGuns.clear();
 	m_seatControllers.clear();
 	for (const Pod& pod : m_pods) {
 		gone.push_back(pod.object);
@@ -18141,10 +18143,8 @@ const world::ObjectTemplate* findInTree(const world::ObjectTemplateManager& temp
 // for the deployed eu_sentrygun, its yaw EU_Sentrygun_rotation's
 // setMaxSpeed 1500 x maxTrackingInput 1 (neverAttackDeployer and
 // onlyAttackNetworkBattlefieldObjects unset). Both have useSiren and
-// reportEnemiesToTeam; their sendFireWarning (+0, "will add flashing icon
-// to minimap when firing", the script says) has no reader: AIDLL reads the
-// template only through the bot's slot 0x288 (0x100a3970, +0x268), and no
-// such read takes +0, so it does nothing in the shipped game.
+// reportEnemiesToTeam; their sendFireWarning (+0, a flashing icon on the
+// clients' minimap, by kEvAutoControllerFire) isn't done yet.
 constexpr GameWorld::AutoControl kUavDrone {100, 8, 90, 0.13f, 0.25f, 0, 250, true, true, true, 0, true, true};
 constexpr GameWorld::AutoControl kSentryGun {63, 5, 30, 0.03f, 0.05f, 1, 1500, false, false, true, 0.25f, true, true};
 constexpr float kSquadKnowledgeTime = 3.0f;         // 0x100bea30
@@ -19112,7 +19112,7 @@ void GameWorld::fireSentry(Drone& drone, float seconds)
 
 bool GameWorld::autoTriggerHeld(uint32_t object, int gun, bool altFire) const
 {
-	for (const std::vector<Drone>* list : {&m_drones, &m_sentryGuns}) {
+	for (const std::vector<Drone>* list : {&m_drones, &m_sentryGuns, &m_remoteAutoGuns}) {
 		for (const Drone& drone : *list) {
 			if (drone.object == object) {
 				return altFire ? drone.altFireHeld : drone.tapped;
@@ -19122,6 +19122,64 @@ bool GameWorld::autoTriggerHeld(uint32_t object, int gun, bool altFire) const
 	return std::any_of(m_seatControllers.begin(), m_seatControllers.end(), [&](const SeatController& c) {
 		return c.vehicle == object && c.seat == gun && c.driving && c.tapped;
 	});
+}
+
+std::map<uint32_t, int> GameWorld::autoFires() const
+{
+	std::map<uint32_t, int> held;
+	for (const std::vector<Drone>* list : {&m_drones, &m_sentryGuns}) {
+		for (const Drone& drone : *list) {
+			// A tap counts as its round goes (the fire component's state,
+			// 0x005c1b60), not each try between the rounds.
+			const bool fire = drone.weapon && drone.tapped
+				&& (drone.weapon->fireMode() == kFireAutomatic || drone.weapon->firedThisTick());
+			if (fire || drone.altFireHeld) {
+				held[drone.object] = (fire ? 1 : 0) | (drone.altFireHeld ? 2 : 0);
+			}
+		}
+	}
+	return held;
+}
+
+void GameWorld::remoteAutoFire(uint32_t object, bool fire, bool altFire)
+{
+	auto it = std::find_if(m_remoteAutoGuns.begin(), m_remoteAutoGuns.end(), [object](const Drone& d) { return d.object == object; });
+	const world::Object* placed = m_objects.find(object);
+	float height = 0;
+	const world::ObjectTemplate* gun = placed ? autoControlledGun(*placed->objectTemplate(), &height) : nullptr;
+	if (!gun) {
+		return;
+	}
+	if (it == m_remoteAutoGuns.end()) {
+		it = m_remoteAutoGuns.emplace(it);
+		it->object = object;
+		it->position = {placed->position().x, placed->position().y + height, placed->position().z};
+	}
+	if (fire && !it->tapped) {
+		it->pressed = true;
+		it->weapon = std::make_unique<FireArm>(FireArmSettings::fromTemplate(*gun)); // the server's was ready
+	}
+	if (altFire && !it->altFireHeld) {
+		autoControllerSiren(*it);
+	}
+	it->tapped = fire;
+	it->altFireHeld = altFire;
+}
+
+void GameWorld::stepRemoteAutoGuns(float seconds)
+{
+	for (auto it = m_remoteAutoGuns.begin(); it != m_remoteAutoGuns.end();) {
+		// A tap's press and release can come together: its round goes all the same.
+		const bool trigger = std::exchange(it->pressed, false) || it->tapped;
+		if (!m_objects.find(it->object) || (!trigger && !it->altFireHeld)) {
+			it = m_remoteAutoGuns.erase(it);
+			continue;
+		}
+		if (trigger && it->weapon->tick(seconds, true)) {
+			autoGunFired(*it);
+		}
+		++it;
+	}
 }
 
 // checkLineOfFire's test (0x100dad90): a teammate's soldier on foot, not

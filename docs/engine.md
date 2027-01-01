@@ -11373,10 +11373,25 @@ The drones' guns are run by auto controllers (`AI/AutoControllers.ai`):
       `Drones_SentrySirenAndReport`). A joined client hears it with no
       sender (the RadioMessage's sender 0xff), as the player isn't sent.
     - **sendFireWarning** (`+0`, "will add flashing icon to minimap when
-      firing", AutoControllers.ai says): nothing reads it. AIDLL reads the
-      template only through the bot's slot `0x288` (`0x100a3970`,
-      `+0x268`), and none of its 21 calls reads `+0`; BF2142.exe never
-      sees the template. It does nothing in the shipped game.
+      firing", AutoControllers.ai says): the auto controllers' manager
+      hands it out (slot `0x20`, `0x1004d360`) for the last bit of the
+      event below; with it the HUD gets `0x42` as a gun of the player's own
+      team starts and `0x43` as it stops (`0x00512e10` on the server,
+      `0x00512ee0` on a client). The rewrite doesn't send the bit or show
+      the icon yet.
+- **On joined clients:** the server's input filter (`0x005ca2e0`) sends
+  AutoControllerFire (`0x3b`; `0x00512c00`) as the gun's triggers change,
+  not each tick (the manager's slot `0x30`, `0x1004d410`, keeps the last
+  ones). The client's handler (`0x00512ee0` → `0x005b84e0`) gives its own
+  copy of the gun the press or the release (events 7, 9), which fires and
+  sounds as any gun's; on the server itself the event only posts the HUD
+  messages, so nothing sounds twice. Here: `GameWorld::autoFires`,
+  `HostedGame::sendAutoFires`, `net::AutoFireInfo`,
+  `GameWorld::remoteAutoFire` (`Drones_JoinedClientHearsTheSentry`,
+  `Drones_JoinedClientHearsTheReconPulses`). The client's copy makes the
+  sound and the muzzle flash, no rounds or tracers; a client that joins in
+  mid-burst hears the next one. The silos' and the vehicles' auto
+  controllers aren't sent yet.
 
 Under EMP above level 1 the sentry drone's auto controller (UAVDrone) has
 every input cut by the PlayerControlObject's filter (`0x005ca2e0`), the

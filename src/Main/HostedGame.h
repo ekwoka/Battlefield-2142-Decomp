@@ -372,6 +372,7 @@ private:
 	float m_terrainExtent[2] {};
 	void sendBattlefieldReports();
 	void sendRadioSpots();
+	void sendAutoFires();
 	const game::Projectile* projectileOf(const Ghost& ghost) const;
 	struct Client {
 		int player = -1;
@@ -616,6 +617,7 @@ private:
 	std::set<uint32_t> m_static;
 	std::map<uint32_t, std::unique_ptr<std::vector<net::GhostPartLayout>>> m_layouts; // by template id
 	std::map<uint32_t, Ghost> m_ghosts; // by object id
+	std::map<uint32_t, int> m_autoFires; // as last sent (sendAutoFires)
 	uint16_t m_nextGhost = kFirstGhost;
 	// Native allocation choice: reserve retail's 0x202..0x281 group range;
 	// T4 showed the retail allocator does not skip it automatically.
