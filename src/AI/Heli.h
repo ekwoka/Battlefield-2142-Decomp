@@ -19,7 +19,10 @@
 
 #include "AI/NavMesh.h"
 
+#include <cstdint>
 #include <functional>
+#include <optional>
+#include <vector>
 
 namespace dice::hfe::ai {
 
@@ -29,6 +32,24 @@ struct HeliControls {
 	float roll = 0;     // PIRoll
 	float throttle = 0; // PIThrottle
 };
+
+// The level's flight heights, AIPathFinding/AerialHeighMap.ahm (constructor
+// 0x10031800, loader 0x10031900 at ai.init: f32 cell, i32 width, i32 depth,
+// f32 x, f32 z, then u16 [z * width + x]): the highest of the terrain and what
+// stands on it (buildings, bridges, the sea) per 16 m cell, in whole metres,
+// as createHeightMap's rays found it (0x10031ba0).
+struct AerialHeights {
+	float cell = 16;
+	int32_t width = 0, depth = 0;
+	float originX = 0, originZ = 0;
+	std::vector<uint16_t> heights;
+	// 0x10031760: the cell's height, unblended. None outside the grid, where
+	// the original reads past it.
+	std::optional<float> at(float x, float z) const;
+};
+
+// None for a short file or a size that makes no grid.
+std::optional<AerialHeights> parseAerialHeights(const std::vector<uint8_t>& data);
 
 // What the AI object gives the controllers (AIDLL vtbl 0x101187d0 and its
 // Mobile part): the hull's frame, its motion, and the terrain. (The AI
@@ -41,11 +62,8 @@ struct HeliSense {
 	Vec3 angularVelocity; // Mobile slot 0x20, rad/s, world
 	Vec3 forward, right, up;
 	Vec3 acceleration;    // (v - the last v) / dt, which the interpreters keep
-	// The terrain's height (0x10031a50's heightmap read). The original's
-	// grid is the level's AIPathFinding/AerialHeighMap.ahm (constructor
-	// 0x10031800: 16 m cells; loader 0x10031900 at ai.init; u16 heights
-	// read by 0x10031760 / 0x10031a10, 9999 without the file); the
-	// rewrite reads the terrain itself.
+	// The height to clear at a point (0x10031a50's read of AerialHeights,
+	// 9999 without the file; the rewrite then has the terrain's own).
 	std::function<float(float x, float z)> terrain;
 	// Not the original's (the enhanced bot flight, Bots.cpp fly): holdHeight
 	// presses the collective down (S) to sink as fast as it climbs, and adds

@@ -1825,6 +1825,47 @@ Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float 
 
 } // namespace
 
+// AerialHeighMap.ahm: the cells by x, then by z, read unblended.
+TEST(Heli_AerialHeights)
+{
+	struct {
+		float cell = 16;
+		int32_t width = 3, depth = 2;
+		float x = -32, z = -16;
+		uint16_t heights[6] = {10, 11, 12, 20, 21, 65535};
+	} file;
+	static_assert(sizeof file == 32);
+	const auto bytes = [&file](size_t size) {
+		const auto* p = reinterpret_cast<const uint8_t*>(&file);
+		return std::vector<uint8_t>(p, p + size);
+	};
+	const auto grid = ai::parseAerialHeights(bytes(sizeof file));
+	CHECK(grid.has_value());
+	if (grid) {
+		CHECK(grid->at(-32, -16) == 10.0f && grid->at(-16.01f, -0.01f) == 10.0f && grid->at(-16, -16) == 11.0f);
+		CHECK(grid->at(0, -16) == 12.0f && grid->at(-32, 0) == 20.0f && grid->at(15.9f, 15.9f) == 65535.0f);
+		CHECK(!grid->at(16, 0) && !grid->at(0, 16) && !grid->at(-32.1f, 0) && !grid->at(0, -16.1f) && !grid->at(std::nanf(""), 0));
+	}
+	CHECK(!ai::parseAerialHeights({}) && !ai::parseAerialHeights(bytes(19)) && !ai::parseAerialHeights(bytes(sizeof file - 1)));
+	file.width = -3;
+	CHECK(!ai::parseAerialHeights(bytes(sizeof file)));
+	file.width = file.depth = 0x10000; // 2^32 cells
+	CHECK(!ai::parseAerialHeights(bytes(sizeof file)));
+	file.width = 3, file.depth = 2, file.cell = 0;
+	CHECK(!ai::parseAerialHeights(bytes(sizeof file)));
+	// Suez's highest cell, a building 129 m up, as AIDLL.dll 1.51's own code reads it from the file.
+	if (!gameDir()) return;
+	io::FileManager files;
+	files.setRootPath(gameDir());
+	files.addSearchPath("mods/bf2142");
+	files.setMountingAllowed(true);
+	CHECK(files.mountArchive("Levels/Suez_Canal/server.zip", "Levels/Suez_Canal/"));
+	std::vector<uint8_t> shipped;
+	CHECK(files.readFile("Levels/Suez_Canal/AIPathFinding/AerialHeighMap.ahm", shipped));
+	const auto suez = ai::parseAerialHeights(shipped);
+	CHECK(suez && suez->at(-456, 40) == 129.0f && suez->at(40, -456) == 51.0f);
+}
+
 // The look-ahead (0x100e4a70) towards a roof at 120 m from z = 48 on, 32 m
 // wide, with a tower at 400 m behind it on the right, from z = 192 on. What
 // it should do is what AIDLL.dll 1.51's own code did on the same ground (run
@@ -1941,12 +1982,14 @@ TEST(Vehicles_BotPilotsDescendToALowerHeight)
 // 60 / round(0.88 x 150) s at skill 0.85). Vanilla only: a soldier can't
 // fight a helicopter (battle strength 0), so BBFire3d scores him x 0.01
 // (0x1007d6c0) and whether Fire beats MoveTo rests on the mod's weights;
-// Remaster's Fire 5.0 loses here.
+// Remaster's Fire 5.0 loses here. With roofs 80 m up all over the level's
+// flight heights the same attack is flown over them, not 40..50 m up.
 TEST(Vehicles_BotGunshipPilotFiresOnTheFirstApproach)
 {
 	if (!gameDir()) return;
+	const ai::AerialHeights roofs {16, 64, 64, -512, -512, std::vector<uint16_t>(64 * 64, 80)};
 	for (const char* mod : {"mods/bf2142"}) {
-		for (const char* name : {"us_ag", "as_ag"}) {
+		for (const auto& [name, overRoofs] : {std::pair {"us_ag", false}, std::pair {"as_ag", false}, std::pair {"us_ag", true}, std::pair {"as_ag", true}}) {
 			Garage g(gameDir(), mod);
 			if (!g.loaded) return;
 			game::BotSettings settings;
@@ -1984,10 +2027,11 @@ TEST(Vehicles_BotGunshipPilotFiresOnTheFirstApproach)
 			g.world->playerInfo(enemy, e);
 			g.world->setSoldierPosition(e.soldier, {at.x, 0, at.z + 180}); // ahead (+z), inside maxRange (200 / 250 m)
 			game::BotManager bots(*g.world, settings);
-			float closest = 1e9f, firstShotAt = -1;
+			bots.setAerialHeights(overRoofs ? &roofs : nullptr);
+			float closest = 1e9f, firstShotAt = -1, highest = 0;
 			uint32_t shots = 0;
 			bool fought = false;
-			for (int tick = 0; tick < 30 * 15; ++tick) {
+			for (int tick = 0; tick < 30 * (overRoofs ? 40 : 15); ++tick) {
 				bots.update(1 / 30.0f);
 				g.world->setInput(bot, bots.lastInputFor(bot));
 				g.world->tick(1 / 30.0f);
@@ -1996,15 +2040,18 @@ TEST(Vehicles_BotGunshipPilotFiresOnTheFirstApproach)
 				g.world->playerInfo(enemy, e);
 				const physics::Vec3 p = g.position(v);
 				closest = std::min(closest, std::sqrt((p.x - e.position.x) * (p.x - e.position.x) + (p.z - e.position.z) * (p.z - e.position.z)));
+				highest = std::max(highest, p.y);
 				fought = fought || bots.behaviour(bot) == "Fire";
 				if (info.gunShots > shots && firstShotAt < 0) {
 					firstShotAt = closest;
 				}
 				shots = info.gunShots;
 			}
-			std::fprintf(stderr, "  %s %s: fought %d, first shot with the target %.0f m off at the closest, %u rounds, target %s\n",
-				mod, name, fought, firstShotAt, shots, e.alive ? "alive" : "killed");
+			std::fprintf(stderr, "  %s %s: fought %d, first shot with the target %.0f m off at the closest, %u rounds, target %s, %.0f m up at most\n",
+				mod, name, fought, firstShotAt, shots, e.alive ? "alive" : "killed", highest);
 			CHECK(fought);
+			CHECK((highest > 75) == overRoofs);
+			if (overRoofs) continue;
 			CHECK(firstShotAt > 30);
 			CHECK(shots >= 5 || !e.alive);
 		}

@@ -7088,6 +7088,7 @@ int runGame(Options& options, Session& session)
 		};
 		// The bots' navigation mesh (coop and single-player levels have one).
 		std::optional<ai::NavMesh> navMesh, vehicleNavMesh;
+		std::optional<ai::AerialHeights> aerialHeights;
 		if (options.bots > 0) {
 			std::vector<uint8_t> qtr, clb;
 			const std::string base = "Levels/" + aiLevel + "/AIPathFinding/Infantry";
@@ -7104,6 +7105,12 @@ int runGame(Options& options, Session& session)
 				vehicleNavMesh = ai::parseNavMesh(qtr, clb);
 			}
 			bots.setVehicleNavMesh(vehicleNavMesh ? &*vehicleNavMesh : nullptr);
+			std::vector<uint8_t> ahm;
+			if (files.readFile("Levels/" + aiLevel + "/AIPathFinding/AerialHeighMap.ahm", ahm)) {
+				aerialHeights = ai::parseAerialHeights(ahm);
+			}
+			std::printf("flight heights: %s\n", aerialHeights ? "loaded" : "none for this level, the terrain's");
+			bots.setAerialHeights(aerialHeights ? &*aerialHeights : nullptr);
 		}
 		// Animation systems are built by their scripts when a soldier or
 		// weapon first needs one, after the global value holders.

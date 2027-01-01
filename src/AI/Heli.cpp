@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace dice::hfe::ai {
 
@@ -25,6 +26,37 @@ Vec3 flat(const Vec3& v)
 }
 
 } // namespace
+
+std::optional<float> AerialHeights::at(float x, float z) const
+{
+	const float column = (x - originX) / cell, row = (z - originZ) / cell;
+	if (!(column >= 0 && row >= 0 && column < static_cast<float>(width) && row < static_cast<float>(depth))) {
+		return std::nullopt;
+	}
+	return static_cast<float>(heights[static_cast<size_t>(row) * static_cast<size_t>(width) + static_cast<size_t>(column)]);
+}
+
+std::optional<AerialHeights> parseAerialHeights(const std::vector<uint8_t>& data)
+{
+	constexpr size_t kHeader = 20;
+	if (data.size() < kHeader) {
+		return std::nullopt;
+	}
+	AerialHeights out;
+	std::memcpy(&out.cell, data.data(), 4);
+	std::memcpy(&out.width, data.data() + 4, 4);
+	std::memcpy(&out.depth, data.data() + 8, 4);
+	std::memcpy(&out.originX, data.data() + 12, 4);
+	std::memcpy(&out.originZ, data.data() + 16, 4);
+	const size_t there = (data.size() - kHeader) / 2;
+	if (!(out.cell > 0) || out.width <= 0 || out.depth <= 0
+		|| static_cast<size_t>(out.width) > there / static_cast<size_t>(out.depth)) {
+		return std::nullopt;
+	}
+	out.heights.resize(static_cast<size_t>(out.width) * static_cast<size_t>(out.depth));
+	std::memcpy(out.heights.data(), data.data() + kHeader, out.heights.size() * 2);
+	return out;
+}
 
 HeliPilot::HeliPilot(HeliState& state, const HeliSense& sense) : m_state(state), m_sense(sense)
 {

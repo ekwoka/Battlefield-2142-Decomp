@@ -3971,6 +3971,12 @@ physics::Vec3 flatUnit(const physics::Vec3& v)
 }
 } // namespace
 
+float BotManager::flightGround(float x, float z) const
+{
+	const std::optional<float> height = m_aerialHeights ? m_aerialHeights->at(x, z) : std::nullopt;
+	return height ? *height : m_world.terrainHeight(x, z);
+}
+
 // The pilot's plans (AIDLL; the controllers in src/AI/Heli):
 //  - BBPGotoWaypoint3d (0x10067690): no mesh, no path, no strategic
 //    waypoints: straight to the goal, hovering 25 m over the highest of it
@@ -4091,7 +4097,7 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 	}
 	const auto hover = [&](const physics::Vec3& spot) {
 		physics::Vec3 p = spot;
-		p.y = m_world.terrainHeight(spot.x, spot.z) + 25;
+		p.y = flightGround(spot.x, spot.z) + 25; // 0x1006b045
 		pilot.flyTo(toAi(p), 25);
 	};
 
@@ -4106,6 +4112,11 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 	const bool own = !titanMode && armed && self.seat == 0 && !waiting && !breaking && m_settings.pilotsHunt();
 	const bool evading = own && (bot.heli.airborne || hag > 5) && evade(bot, self, *vehicle, pilot);
 	const bool hunting = evading || (own && hunt(bot, self, *vehicle, pilot, rootAi, dt, seconds, input));
+	// The original's plans clear what the level's flight heights hold, buildings too. The enhanced flight (the hunt,
+	// the break-off, the Titan's sorties) goes by the bare terrain.
+	if (!hunting && !breaking && !titanMode) {
+		sense.terrain = [this](float x, float z) { return flightGround(x, z); };
+	}
 	if (breaking) {
 		bot.flyState = "break off";
 		pilot.flyTo(toAi(at + bot.airBreak * 150.0f + physics::Vec3 {0, sense.climb, 0}), 25);
@@ -4197,8 +4208,7 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 			bot.heliPlanned = true;
 			bot.heliGoal = bot.goal;
 			bot.heliHover = bot.goal;
-			bot.heliHover.y = ai::heliHoverHeight(toAi(bot.goal),
-								  [this](float x, float z) { return m_world.terrainHeight(x, z); })
+			bot.heliHover.y = ai::heliHoverHeight(toAi(bot.goal), [this](float x, float z) { return flightGround(x, z); })
 				+ 25;
 			bot.heliWaitUntil = bot.heli.airborne ? -1.0f : m_time + 10;
 		}

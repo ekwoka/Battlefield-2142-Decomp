@@ -877,6 +877,8 @@ public:
 	bool enabled() const { return !m_noNavMesh; }
 	// The vehicles' (AIPathFinding/Vehicle.qtr), for driving bots.
 	void setVehicleNavMesh(const ai::NavMesh* mesh) { m_vehicleNavMesh = mesh; }
+	// The level's flight heights (AIPathFinding/AerialHeighMap.ahm), for flying bots.
+	void setAerialHeights(const ai::AerialHeights* heights) { m_aerialHeights = heights; }
 	// enhanced.botTitan in gpm_ti: makes the Titans' walking grids now, at the
 	// level's load (a second or two of rays each, else spent mid-round).
 	// With `titanObject`, that Titan's only (both teams' grids on it; the tests).
@@ -2036,6 +2038,7 @@ private:
 
 	const ai::NavMesh* m_navMesh = nullptr;
 	const ai::NavMesh* m_vehicleNavMesh = nullptr;
+	const ai::AerialHeights* m_aerialHeights = nullptr;
 	BotSettings* m_source = nullptr;
 	std::map<int, ai::Goal> m_goals; // the scripted goals by player
 	std::map<int, std::string> m_orders; // ai.botGiveOrder's refused orders, "behaviour set"
@@ -2236,6 +2239,8 @@ private:
 	// enhanced.botPilots or botTitan (BotsPilot.cpp): metres a bot pilot adds to the height it holds to pass
 	// another aircraft above or under it (0: none in its way).
 	float avoidAircraft(Bot& bot, const GameWorld::VehicleInfo& own);
+	// What a pilot has to clear at a point: the level's flight heights, the terrain without them or outside them.
+	float flightGround(float x, float z) const;
 	// $BF2142_BOT_STATS's engagements: seconds a bot ran Fire with a
 	// target, by where it sat, the target's CombatStrengthType and range;
 	// and of those on foot, the seconds zoomed in.
