@@ -8122,29 +8122,33 @@ TEST(Bots_TeamKillSaysSorry)
 	}
 }
 
+// An assault kit with a defibrillator for the EU side.
+static void defibrillatorKit(Field& f)
+{
+	f.templates.registerType(6, "Kit");
+	world::ObjectTemplate* defib = f.templates.create("GenericFireArm", "unl_defibrillator");
+	defib->settings()["itemIndex"] = "5";
+	defib->settings()["projectileTemplate"] = "shock";
+	defib->settings()["velocity"] = "60";
+	defib->settings()["ammo.magSize"] = "1";
+	defib->settings()["ammo.reloadTime"] = "0.6";
+	world::ObjectTemplate* shock = f.templates.create("GenericProjectile", "shock");
+	shock->settings()["damage"] = "1000";
+	shock->settings()["damageMandownSoldiers"] = "1";
+	shock->settings()["collision.resurrectDamage"] = "20000";
+	shock->settings()["collision.restoreHP"] = "120";
+	shock->settings()["timeToLive"] = "CRD_NONE/0.05/0/0";
+	world::ObjectTemplate* kit = f.templates.create("Kit", "EU_Assault");
+	kit->children().push_back({"eu_ar_rifle", {}, {}});
+	kit->children().push_back({"unl_defibrillator", {}, {}});
+}
+
 // Game event 7 (the soldier's revive, 0x00587b90 event 0x19 ->
 // 0x100c5f00): the revived bot says "thankyou" (8, channel 6) a second
 // later.
 TEST(Bots_RevivedBotSaysThankYou)
 {
-	Field field([](Field& f) {
-		f.templates.registerType(6, "Kit");
-		world::ObjectTemplate* defib = f.templates.create("GenericFireArm", "unl_defibrillator");
-		defib->settings()["itemIndex"] = "5";
-		defib->settings()["projectileTemplate"] = "shock";
-		defib->settings()["velocity"] = "60";
-		defib->settings()["ammo.magSize"] = "1";
-		defib->settings()["ammo.reloadTime"] = "0.6";
-		world::ObjectTemplate* shock = f.templates.create("GenericProjectile", "shock");
-		shock->settings()["damage"] = "1000";
-		shock->settings()["damageMandownSoldiers"] = "1";
-		shock->settings()["collision.resurrectDamage"] = "20000";
-		shock->settings()["collision.restoreHP"] = "120";
-		shock->settings()["timeToLive"] = "CRD_NONE/0.05/0/0";
-		world::ObjectTemplate* kit = f.templates.create("Kit", "EU_Assault");
-		kit->children().push_back({"eu_ar_rifle", {}, {}});
-		kit->children().push_back({"unl_defibrillator", {}, {}});
-	});
+	Field field(defibrillatorKit);
 	game::BotSettings settings;
 	game::BotManager bots(*field.world, settings);
 	CHECK(field.world->spawnPlayer(2) != nullptr);
@@ -8187,6 +8191,64 @@ TEST(Bots_RevivedBotSaysThankYou)
 	}
 	CHECK(thanks);
 	std::printf("  thankyou at %.2f s\n", at);
+}
+
+// A dead or downed bot keeps its place in the plan execution's round robin and its turn is used up, so the
+// others' turns stay where they were, and so are its own once it is revived (AIDLL 0x100c9204: the count is
+// the whole list's; 0x100c79f0, 0x100c5ea0: neither a death nor a man down takes the entry out; 0x100c9586:
+// a dead one is passed over, the cursor and the turns spent moving on).
+TEST(Bots_DeadBotKeepsItsTurn)
+{
+	enum Fate { Lives, Dies, GoesDown };
+	const auto turns = [](Fate fate) { // per frame, which of five bots executed; the middle one falls at frame 10
+		Field field(defibrillatorKit);
+		field.world->setManDownTime(fate == Dies ? 0.0f : 15.0f);
+		field.world->setSpawnTime(30);
+		game::BotSettings settings;
+		game::BotManager bots(*field.world, settings);
+		CHECK(field.world->spawnPlayer(2) != nullptr);
+		game::GameWorld::PlayerInfo info, me;
+		field.world->playerInfo(field.world->localPlayer(), me);
+		std::vector<int> ids;
+		for (int i = 0; i < 5; ++i) {
+			ids.push_back(field.soldier(2, true, me.position.x + (i == 2 ? 0 : 40.0f + 5 * i), me.position.z + 1));
+		}
+		std::vector<std::string> frames;
+		for (int frame = 0; frame < 60; ++frame) {
+			field.world->playerInfo(ids[2], info);
+			if (frame == 10 && fate != Lives) {
+				field.world->setHitPoints(info.soldier, 0);
+			}
+			game::SoldierInput input; // the medic: the paddles out, then a shock down at the body
+			input.selectItem = frame == 30 ? 5 : 0;
+			input.fire = frame > 30 && fate == GoesDown && !info.alive;
+			input.aimPitch = -58;
+			field.world->setPlayerInput(input);
+			field.world->tick(1 / 30.0f);
+			bots.update(1 / 30.0f);
+			std::string executed;
+			for (const int id : ids) {
+				field.world->playerInfo(id, info);
+				executed += !info.alive ? '-' : game::BotManagerTestAccess::bot(bots, id).skips == 0 ? 'x' : '.';
+			}
+			frames.push_back(executed);
+		}
+		return frames;
+	};
+	const auto lives = turns(Lives);
+	for (const Fate fate : {Dies, GoesDown}) {
+		const auto falls = turns(fate);
+		int away = 0, shifted = 0;
+		for (size_t frame = 0; frame < lives.size(); ++frame) {
+			away += falls[frame][2] == '-';
+			for (size_t i = 0; i < 5; ++i) {
+				shifted += falls[frame][i] != '-' && falls[frame][i] != lives[frame][i];
+			}
+		}
+		std::printf("  %s: away %d frames, %d turns shifted\n", fate == Dies ? "dead" : "down, revived", away, shifted);
+		CHECK(shifted == 0);
+		CHECK(fate == Dies ? away == 50 : away > 20 && falls.back()[2] != '-');
+	}
 }
 
 // AIMain's kick on a human's join (slot 7, 0x10056110): over the server's

@@ -2039,6 +2039,10 @@ void BotManager::update(float seconds)
 			// The SAI's choice of spawn point and kit (step 4 0x100a1a80 ->
 			// 0x100f0590), once a death (BotsSquad.cpp).
 			chooseRespawn(self);
+			// Its place and turn stay taken: a dead one is passed over (0x100c9586), a downed one stays in
+			// the list (0x100c5ea0), where retail runs its ManDown plan: the controls held at 0. Retail also
+			// gives a downed one its turns in the sense and think queues, which isn't done here.
+			bots.push_back(nullptr);
 			continue;
 		}
 		if (bot.spawnedAt < 0) {
@@ -2138,6 +2142,9 @@ void BotManager::update(float seconds)
 	}
 	std::vector<const GameWorld::PlayerInfo*> executed;
 	for (size_t i = 0; i < n; ++i) {
+		if (!bots[(m_cursor + i) % n]) {
+			continue;
+		}
 		const GameWorld::PlayerInfo& self = *bots[(m_cursor + i) % n];
 		Bot& bot = m_bots[self.id];
 		if (i < count) {

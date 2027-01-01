@@ -14809,7 +14809,9 @@ each slice to its count, as a machine on which no budget runs out would:
 
 - **Plan execution** (0x100c91c0): about half the bots a frame, round
   robin: N/2 + 1 and N/2 on alternate frames for an odd N, N/2 + 1 for an
-  even one. A bot skipped while moving keeps its last input for up to 15
+  even one. N is every bot on the list: a dead one is passed over and its
+  turn is spent (0x100c9586), a downed one keeps its place (0x100c5ea0).
+  A bot skipped while moving keeps its last input for up to 15
   more frames, but for PIFire, PIAltFire, PIReload and PILie (0x10098c00);
   after that, or standing, 0x10097e60 clears the movement, the look and
   the buttons, and a driver brakes (PIThrottle −clamp(0.5 v·forward,
