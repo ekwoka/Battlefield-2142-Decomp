@@ -1406,10 +1406,12 @@ bool BotManager::podLanding(Bot& bot, const GameWorld::PlayerInfo& self, physics
 		// The way there clear of the ground: a pod's arc runs over the line from its launcher down to the
 		// spot, and a hill rising over that line from half way to 90 % takes it (Molokai's ridge, 70 m
 		// short of a silo). A low launcher's line runs just over a flat beach (Wake's Titan, 30 m up).
+		// A transport's pods (no launcher), dropped 65 m off from 100 m up, clear of roofs too (Molokai's house by
+		// the silo at -165/0); an array's arc runs well over its line, and clears the roofs this would refuse.
 		const auto overGround = [&] {
 			for (int i = 10; i <= 18; ++i) {
 				const physics::Vec3 q = origin + (p - origin) * (0.05f * static_cast<float>(i));
-				if (m_world.terrainHeight(q.x, q.z) > q.y) {
+				if (m_world.terrainHeight(q.x, q.z) > q.y || (!launcher && m_world.staticOver(q))) {
 					return false;
 				}
 			}
