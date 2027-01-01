@@ -9,6 +9,7 @@
 #include "Sound/SoundEngine/Sound.h"
 #include "Sound/SoundEngine/SoundFile.h"
 #include "Sound/SoundEngine/WavFileFormat.h"
+#include "SilentWav.h"
 #include "TestMain.h"
 
 #include <algorithm>
@@ -498,4 +499,169 @@ TEST(SoundEngine_DetachedOcclusionAtTheMatrixTranslation)
 	snd::shutdownSoundEngine();
 	std::error_code ignored;
 	std::filesystem::remove(wavPath, ignored);
+}
+
+namespace {
+
+// Four voices on the null device and two seconds of silence to play on them.
+struct FewVoices {
+	std::filesystem::path wav = test::silentWav(2);
+	snd::ISoundEngine* engine = nullptr;
+	std::vector<snd::ISoundTemplate*> templates;
+	std::vector<snd::ISound*> sounds;
+	FewVoices()
+	{
+		test::setEnv("ALSOFT_DRIVERS", "null");
+		engine = snd::getSoundEngine();
+		CHECK(engine->initialize(0, "Software Audio", 4) == 0);
+	}
+	~FewVoices()
+	{
+		for (snd::ISound* sound : sounds) {
+			sound->stopImmediately();
+			sound->release();
+		}
+		for (snd::ISoundTemplate* templ : templates) {
+			templ->release();
+		}
+		engine->shutdown();
+		snd::shutdownSoundEngine();
+		std::error_code ignored;
+		std::filesystem::remove(wav, ignored);
+	}
+	// At the listener: its priority is its volume, or 2 for a 2D sound. It
+	// loops until stopped and then plays its pass out, as a rifle's shot.
+	snd::ISound* play(float volume, bool is3d = true)
+	{
+		snd::ISoundTemplate* templ = engine->createTemplate();
+		templ->setSoundFilename(wav.string().c_str());
+		templ->setIs3dSound(is3d);
+		templ->setVolume(volume);
+		templ->setLoopCount(0);
+		templ->setStopType(1);
+		templates.push_back(templ);
+		sounds.push_back(templ->createSound());
+		engine->reloadSoundFiles();
+		sounds.back()->play();
+		return sounds.back();
+	}
+	void tick(int count = 1)
+	{
+		for (int i = 0; i < count; ++i) {
+			engine->update(1);
+		}
+	}
+	int playing() { return engine->statistics()->playingSamples; }
+	int waiting() { return engine->statistics()->virtualSamples; }
+	// Those that lost their voice, until they ask again five ticks later.
+	int stolen() { return engine->statistics()->pendingSamples; }
+	// Whether the sound has a voice: a waiting one leaves `playing` as it is.
+	bool hasVoice(snd::ISound* sound)
+	{
+		const int before = playing();
+		sound->stopImmediately();
+		return playing() == before - 1;
+	}
+};
+
+} // namespace
+
+// With every voice taken, the loudest waiting sound is measured against the
+// back of the playing list (BF2142Audio 0x100073ee), the quietest; one just
+// started joins the front (0x10005f3e), so the next is not measured against
+// it. A shot left waiting when its trigger is let go is never heard.
+TEST(SoundEngine_TwoLoudSoundsInOneTickBothTakeAVoice)
+{
+	FewVoices v;
+	for (int i = 0; i < 4; ++i) {
+		v.play(0.2f);
+	}
+	v.tick();
+	CHECK(v.playing() == 4 && v.waiting() == 0);
+	snd::ISound* first = v.play(0.9f);
+	snd::ISound* second = v.play(0.8f);
+	v.tick();
+	CHECK(v.playing() == 4 && v.waiting() == 0 && v.stolen() == 2);
+	first->stop();
+	second->stop();
+	v.tick();
+	CHECK(first->isPlaying() && second->isPlaying()); // both shots play out
+}
+
+// Equal priority: only a newer sound takes the voice (0x10007406), and the
+// older ones it took them from don't take them back.
+TEST(SoundEngine_EqualSoundTakesOnlyAnOlderVoice)
+{
+	FewVoices v;
+	for (int i = 0; i < 5; ++i) {
+		v.play(0.5f);
+	}
+	v.tick();
+	CHECK(v.playing() == 4 && v.waiting() == 1 && v.stolen() == 0);
+	snd::ISound* first = v.play(0.5f);
+	snd::ISound* second = v.play(0.5f);
+	v.tick();
+	CHECK(v.playing() == 4 && v.waiting() == 1 && v.stolen() == 2);
+	v.tick(10);
+	CHECK(v.playing() == 4 && v.waiting() == 3 && v.stolen() == 0);
+	CHECK(v.hasVoice(first) && v.hasVoice(second));
+}
+
+// Stopping a sound that waits for a voice ends it (0x100063c0..0x100063d3).
+TEST(SoundEngine_SoundStoppedWhileWaitingNeverStarts)
+{
+	FewVoices v;
+	snd::ISound* loud = nullptr;
+	for (int i = 0; i < 4; ++i) {
+		loud = v.play(0.9f);
+	}
+	snd::ISound* quiet = v.play(0.2f);
+	v.tick();
+	CHECK(v.playing() == 4 && v.waiting() == 1 && quiet->isPlaying());
+	quiet->stop();
+	CHECK(v.waiting() == 0 && !quiet->isPlaying());
+	loud->stopImmediately();
+	v.tick(10);
+	CHECK(v.playing() == 3 && v.waiting() == 0 && v.stolen() == 0);
+}
+
+// The wound's voice (S_Injury, 2D) and the shots of the same tick all sound,
+// and no later shot takes the wound's.
+TEST(SoundEngine_WoundVoiceKeepsItsVoiceAmongShots)
+{
+	FewVoices v;
+	for (int i = 0; i < 4; ++i) {
+		v.play(0.2f);
+	}
+	v.tick();
+	snd::ISound* wound = v.play(1.0f, false);
+	v.play(0.8f);
+	v.play(0.8f);
+	v.tick();
+	CHECK(v.playing() == 4 && v.waiting() == 0 && v.stolen() == 3);
+	for (int i = 0; i < 4; ++i) {
+		v.play(1.0f);
+	}
+	v.tick();
+	CHECK(v.playing() == 4 && v.waiting() == 1 && v.stolen() == 6);
+	CHECK(v.hasVoice(wound));
+}
+
+// However many come in one tick, they take the quieter voices and no more.
+TEST(SoundEngine_LouderVoicesAreNotStolen)
+{
+	FewVoices v;
+	snd::ISound* loud = v.play(0.9f);
+	snd::ISound* louder = v.play(1.0f);
+	v.play(0.2f);
+	v.play(0.2f);
+	v.tick();
+	for (int i = 0; i < 4; ++i) {
+		v.play(0.5f);
+	}
+	v.tick();
+	CHECK(v.playing() == 4 && v.waiting() == 2 && v.stolen() == 2);
+	v.tick(10);
+	CHECK(v.playing() == 4 && v.waiting() == 4 && v.stolen() == 0);
+	CHECK(v.hasVoice(loud) && v.hasVoice(louder));
 }
