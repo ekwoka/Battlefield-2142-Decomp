@@ -948,6 +948,32 @@ TEST(SoldierControl_SprintStaminaRunsOut)
 	CHECK(!stamina.sprinting());
 }
 
+TEST(SoldierPhysics_SolveFiltersTheOtherSoldiersGroup)
+{
+	const float dt = 1 / 30.0f;
+	const auto touches = [&](uint32_t own, uint32_t other, bool passed) {
+		physics::SoldierBody a, b;
+		a.position = {0, 1, 0};
+		b.position = {0.3f, 1, 0};
+		a.collisionGroups = own;
+		b.collisionGroups = other;
+		// A stamped neighbour without a queued push isolates the solve.
+		bool contact = false;
+		b.frictionOf = [&](uint32_t, uint32_t) {
+			contact = true;
+			return 1.0f;
+		};
+		a.soldiers = {{&b, passed}};
+		a.step(dt, slope(0));
+		return contact;
+	};
+	CHECK(touches(16, 16, false));
+	CHECK(!touches(16, 16, true));
+	CHECK(!touches(0, 24, true));
+	CHECK(touches(16, 0, true));
+	CHECK(touches(8, 8, true));
+}
+
 // Two soldiers closer than two radii push each other apart (0x006c2620):
 // one contact, in the pass of the soldier that comes first, gives both
 // their push; the second's pass leaves the pair alone.

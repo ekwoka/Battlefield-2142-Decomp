@@ -167,7 +167,8 @@ public:
 	std::vector<Mover> movers;
 	// Other soldiers near it on foot (0x006c2620): each contact pushes both.
 	// In the pass, only those whose own pass is still to come (0x006dcce0
-	// skips a soldier stamped this frame); in the solve's passes, all.
+	// skips a soldier stamped this frame). Solve skips neighbours with bit 0x10.
+	uint32_t collisionGroups = 0; // the soldier response's slot 0x50
 	struct Neighbour {
 		SoldierBody* body = nullptr;
 		bool passed = false;

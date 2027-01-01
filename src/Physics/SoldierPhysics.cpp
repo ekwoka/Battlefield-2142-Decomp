@@ -220,7 +220,10 @@ void SoldierBody::collideWithSoldiers(float scale, bool pass)
 	const float top = position.y - 1.0f + soldier::stanceHeight(stance);
 	for (const Neighbour& neighbour : soldiers) {
 		SoldierBody& other = *neighbour.body;
-		if (pass && neighbour.passed) {
+		// The first pass admits other soldiers even with overlapping masks
+		// (0x006dce87). Solve tests the candidate's bit before type dispatch
+		// (0x006c4b48), independently of the stamp and our own mask.
+		if (pass ? neighbour.passed : (neighbour.body->collisionGroups & 0x10) != 0) {
 			continue;
 		}
 		const float otherTop = other.position.y - 1.0f + soldier::stanceHeight(other.stance);

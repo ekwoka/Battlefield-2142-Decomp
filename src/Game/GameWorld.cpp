@@ -8973,6 +8973,7 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	// mesh's lowest point is at -1); the mesh's origin is at the feet.
 	player.body.position = {where.x, where.y + 1.0f, where.z};
 	player.body.yawDegrees = facing;
+	player.body.collisionGroups = static_cast<uint32_t>(integer(*soldier, "collisionGroups", 0));
 	player.control.reset();
 	if (player.spawnedProne && !player.ai) { // bots ask their pose held, not by a toggle
 		player.control.holdProne();
