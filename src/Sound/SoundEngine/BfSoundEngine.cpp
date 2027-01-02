@@ -803,7 +803,8 @@ bool BfSoundEngine::startVirtualSample()
 	}
 	switch (sample->start(startFrame, loopsLeft)) {
 	case Sample::StartResult::Started:
-		m_playing.push_back(sample);
+		// 0x10005f3e: at the front; the steal loop measures the next one against the back, the quietest.
+		m_playing.push_front(sample);
 		sample->started = true;
 		return true;
 	case Sample::StartResult::NoVoice:

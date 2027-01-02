@@ -361,6 +361,59 @@ void SquadMenu::squadMessage(int id, int value)
 		onJoinRequest(value, fill(text("HUD_HUD_SQUAD_HAS_ASKED_TO_JOIN"), "#PLAYERNAME#", asking.name));
 		break;
 	}
+	case 0x14: { // kicked (0x00756b60 case 0x14): ours says so with the menu's "kicked", the others' name
+		game::GameWorld::PlayerInfo kicked;
+		if (!playerInfo(value, kicked)) {
+			break;
+		}
+		if (value == me.id) {
+			if (onLine) {
+				onLine(text("HUD_HUD_SQUAD_IS_KICKED"));
+			}
+			if (onSound) {
+				onSound("kicked");
+			}
+		} else if (onLine) {
+			onLine(fill(text("HUD_SQUAD_PLAYERKICKEDFROMSQUAD"), "#PLAYERNAME#", kicked.name));
+		}
+		break;
+	}
+	case 0x15: // the leaver's cleanup (0x00757ed1), the others' line while we are in a squad (0x00757e91)
+	case 0x16: { // joined: the same line for the others (0x00756b60 case 0x16), ours opens the squad (update())
+		game::GameWorld::PlayerInfo other;
+		if (value == me.id) {
+			if (id == 0x15 && onLeftSquad) {
+				onLeftSquad();
+			}
+		} else if (playerInfo(value, other) && me.squad != 0 && other.team == me.team && onLine) {
+			onLine(fill(text(id == 0x15 ? "HUD_HUD_SQUAD_HAS_LEFT" : "HUD_HUD_SQUAD_HAS_JOINED"), "#PLAYERNAME#", other.name));
+		}
+		break;
+	}
+	case 0x18: { // the new leader (0x00758033): ours says so to the squad, the others get his name
+		game::GameWorld::PlayerInfo leader;
+		if (!playerInfo(value, leader)) {
+			break;
+		}
+		if (value == me.id) {
+			const auto members = playerList();
+			const auto count = std::count_if(members.begin(), members.end(), [&](const game::GameWorld::PlayerInfo& p) {
+				return p.team == leader.team && p.squad == leader.squad && leader.squad != 0;
+			});
+			if (count > 1 && onNewLeaderRadio) {
+				onNewLeaderRadio();
+			}
+			say("HUD_HUD_SQUAD_SQUADLEADER");
+		} else if (onLine) {
+			onLine(fill(text("HUD_HUD_SQUAD_NEW_SQUADLEADER"), "#PLAYERNAME#", leader.name));
+		}
+		break;
+	}
+	case 0x24: // the HUD asks only the player it names (0x00756b60)
+		if (value == localPlayer() && onLeaderOffer) {
+			onLeaderOffer();
+		}
+		break;
 	default:
 		break;
 	}
@@ -494,7 +547,7 @@ void SquadMenu::applyInviteList(int player)
 					m_remote.kick(id, me.squad); // LeaveSquad with the member (squad manager slot 0x38)
 				}
 			} else {
-				m_round.joinSquad(id, 0);
+				m_round.joinSquad(id, 0, true);
 			}
 		}
 	}
@@ -857,15 +910,42 @@ void sendRequestForOrder(const std::function<void(int channel, const std::string
 	}
 }
 
-bool issueSquadRequest(bool armed, const std::function<bool(float& x, float& z)>& rosePoint,
-	const std::function<void(float x, float z)>& place)
+RoseOrder prepareRoseOrder(bool hasPoint, float x, float z, bool hasTag, int tagTeam, float tagX, float tagZ, int team,
+	uint32_t tagObject)
 {
-	float x = 0, z = 0;
-	if (!armed || !place || !rosePoint || !rosePoint(x, z)) {
+	RoseOrder order;
+	if (hasTag) {
+		// 0x00753b40: the tag's position; its team (+0x74) against the player's (0xf8) picks 5 / 6.
+		order.valid = true;
+		order.x = tagX;
+		order.z = tagZ;
+		order.object = tagObject;
+		order.kind = tagTeam < 0 ? 4 : (tagTeam == team ? 6 : 5);
+	} else if (hasPoint) {
+		order.valid = true;
+		order.x = x;
+		order.z = z;
+	}
+	return order;
+}
+
+bool issueSquadRequest(const RoseOrder& order, const std::function<void(int kind, float x, float z, uint32_t object)>& place)
+{
+	if (!order.valid || !place) {
 		return false;
 	}
-	place(x, z);
+	place(order.kind, order.x, order.z, order.object);
 	return true;
+}
+
+const char* leaderOrderVoice(int kind, bool object)
+{
+	switch (kind) {
+	case 5: return object ? "attack_object" : "attack_position";
+	case 6: return "defend";
+	case 7: return "repair";
+	default: return "move";
+	}
 }
 
 void CommanderMenu::deselect()
@@ -1014,12 +1094,26 @@ void CommanderMenu::update(int player)
 	tabs.apply(m_hud);
 }
 
+bool RequestIconBlink::update(bool any, float seconds)
+{
+	if (!any) {
+		return m_on = false;
+	}
+	m_timer -= seconds;
+	if (m_timer <= 0) {
+		m_on = !m_on;
+		m_timer = 1.0f;
+	}
+	return m_on;
+}
+
 std::string CommanderMenu::orderPicture(int team, int squad) const
 {
-	// 0x007ab790: the squad's requests first (orderNew, +0x1a0: any of its
-	// four kinds, the squad's slot 0x18), else the commander's order by its
-	// kind (+0x174 + 4 kind: none for 0..3 and 8.., Move, Attack, Defend,
-	// Repair for 4..7, 0x007a8770's textures).
+	// 0x007ab790: the squad's requests first (orderNew, +0x1a0: any of its four kinds, the
+	// squad's slot 0x18); else the squad's own order, the leader's (squad slot 0x10, not the
+	// commander's 0x14) by its type (the table 0x00a0c594: 4 Move, 5 Attack, 6 Defend, 7 Repair,
+	// the first four Defend, 0x007a8770's textures); with no order of its own, orderNew while
+	// the map node's state for it is 1 (a leader asking for orders, 2/0x19).
 	for (int kind = 0; kind < game::GameWorld::kRequestKinds; ++kind) {
 		if (m_world) {
 			for (const auto& request : m_world->squadRequests(team)) {
@@ -1031,13 +1125,20 @@ std::string CommanderMenu::orderPicture(int team, int squad) const
 			return "Ingame/Commander/Orders/orderNew.tga";
 		}
 	}
-	const game::GameWorld::SquadOrder* order = m_round.squadOrder(team, squad);
-	game::GameWorld::SquadOrder remote;
+	game::GameWorld::SquadOrder own;
+	const game::GameWorld::SquadOrder* order = m_round.squadLeaderOrder(team, squad);
 	if (m_world) {
-		order = m_world->squadOrder(team, squad, true, remote) ? &remote : nullptr;
+		order = m_world->squadOrder(team, squad, false, own) ? &own : nullptr;
+	}
+	if (!order || order->type == game::GameWorld::OrderType::None) {
+		const int state = m_world ? m_world->squadOrderState(team, squad) : m_round.squadOrderState(team, squad);
+		return state == 1 ? "Ingame/Commander/Orders/orderNew.tga" : std::string();
 	}
 	static const char* const kPictures[] = {"orderMove", "orderAttack", "orderDefend", "orderRepair"};
-	const int kind = order ? static_cast<int>(order->type) : -1;
+	const int kind = static_cast<int>(order->type);
+	if (kind >= 0 && kind < 4) {
+		return "Ingame/Commander/Orders/orderDefend.tga";
+	}
 	return kind >= 4 && kind <= 7 ? std::string("Ingame/Commander/Orders/") + kPictures[kind - 4] + ".tga" : std::string();
 }
 
@@ -1218,7 +1319,7 @@ bool SquadRequests::send(int player, int kind, float x, float z)
 		return false;
 	}
 	const int commander = m_round.commander(me.team);
-	if (!noCommanderNeeded && commander < 0) {
+	if (!noCommanderNeeded && commander < 0 && !m_round.virtualCommander(me.team)) { // the virtual commander answers (BotsTitan.cpp)
 		m_round.hearRadio(player, 2, "no_commander_available");
 		return false;
 	}
@@ -1227,20 +1328,29 @@ bool SquadRequests::send(int player, int kind, float x, float z)
 		return false;
 	}
 	// 2/0x1e to the leader: his line and his radio to the commander
-	// (0x007c7690, TCPlayer 0xe with the commander as the value).
-	static const char* const kVoices[] = {"req_artillery", "PLAYER_REQUEST_TM_requestforcestrike", "PLAYER_REQUEST_requestuav",
-		"PLAYER_REQUEST_requestsupplies"};
+	// (0x007c7690, TCPlayer 0xe with the commander as the value; with none
+	// the value stays 0 and it still goes, the leader hearing his own).
 	if (player == localPlayer && onPersonal) {
 		onPersonal(text("HUD_HUD_SQUAD_REQUEST_TO_COMMANDER"));
 	}
-	if (commander >= 0) {
-		m_round.radioMessage(player, 14, kVoices[kind], commander);
+	const int to = commander >= 0 ? commander : 0;
+	if (leaderRadio) {
+		leaderRadio(requestVoice(kind), to);
+	} else {
+		m_round.radioMessage(player, 14, requestVoice(kind), to); // no HUD (tests): the send without the echo
 	}
 	// 2/0x1d to the commander (0x007c8f10).
 	if (commander >= 0 && commander == localPlayer) {
 		received(me.team, me.squad, kind);
 	}
 	return true;
+}
+
+const char* SquadRequests::requestVoice(int kind)
+{
+	static const char* const kVoices[] = {"req_artillery", "PLAYER_REQUEST_TM_requestforcestrike", "PLAYER_REQUEST_requestuav",
+		"PLAYER_REQUEST_requestsupplies"};
+	return kVoices[kind >= 0 && kind < 4 ? kind : 0];
 }
 
 bool SquadRequests::count()
@@ -1274,7 +1384,7 @@ void SquadRequests::received(int team, int squad, int kind)
 {
 	// 0x007c8f10: with the tool usable (0x007c7880) the line, else the 4 s
 	// wait (0x007c8c00).
-	const auto state = m_round.abilityState(team, game::GameWorld::requestAbility(kind));
+	const auto state = m_round.commanderInterfaceState(team, game::GameWorld::requestAbility(kind));
 	if (state.available && state.ready) {
 		if (onInfo) {
 			onInfo(receivedLine(squad, kind));
@@ -1304,7 +1414,7 @@ SquadRequests::Answer SquadRequests::answer(int commander, int squad, int kind, 
 		return Answer::Denied;
 	}
 	const physics::Vec3 at = request->position;
-	if (!m_round.commanderAction(me.team, game::GameWorld::requestAbility(kind), at.x, at.z)) {
+	if (!m_round.useCommanderAbility(me.team, game::GameWorld::requestAbility(kind), at.x, at.z)) {
 		m_round.hearRadio(commander, 2, tool + "_unavailable");
 		return Answer::Unavailable;
 	}

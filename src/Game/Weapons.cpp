@@ -112,18 +112,23 @@ bool radiusTriggerShape(const ProjectileSettings& mine, const physics::Vec3& min
 				return false;
 			}
 		}
-	} else {
-		const physics::Vec3 local = mineFrame.untransform(c.origin - minePosition);
-		if (local.z < 0) {
-			return false; // behind it
-		}
-		const float reach = std::fabs(std::tan(mine.triggerAngle * 0.017453292f) * local.z); // DAT_00a02d70
-		if (std::fabs(local.x) - (c.boxMax.x - c.boxMin.x) * 0.5f >= reach
-			|| std::fabs(local.y) - (c.boxMax.y - c.boxMin.y) * 0.5f >= reach) {
-			return false;
-		}
+	} else if (!blastConeReaches(mine.triggerAngle, mineFrame.untransform(c.origin - minePosition), c.boxMax.x - c.boxMin.x,
+				   c.boxMax.y - c.boxMin.y)) {
+		return false; // 0x005e8cea, 0x005e8d2d: the cone's own comparisons
 	}
 	return std::sqrt(physics::lengthSquared(c.velocity)) >= mine.triggerMinSpeed; // the node's slot 100
+}
+
+bool blastConeReaches(float coneAngle, const physics::Vec3& local, float boxWidth, float boxHeight)
+{
+	if (coneAngle <= 0) {
+		return true;
+	}
+	if (local.z < 0) {
+		return false;
+	}
+	const float reach = std::tan(coneAngle * 0.017453292f) * local.z; // across, past 90 degrees, its sign counts
+	return std::fabs(local.x) - boxWidth * 0.5f <= reach && std::fabs(local.y) - boxHeight * 0.5f <= std::fabs(reach);
 }
 
 physics::Mat3 stuckFrame(const physics::Mat3& before, const physics::Vec3& normal)
@@ -268,7 +273,8 @@ ProjectileSettings ProjectileSettings::fromTemplate(const world::ObjectTemplate&
 	s.allowLiquidPenetration = number(t, "penetrate.allowLiquidPenetration", 1) != 0;
 	s.triggerRadius = number(t, "detonation.triggerRadius", 0);
 	s.triggerAngle = number(t, "detonation.triggerAngle", 0); // 0x005e9df0
-	s.radiusDetonateWithAirVehicles = number(t, "detonation.radiusDetonateWithAirVehicles", 0) != 0;
+	// A bool (0x004f43e2): 1.51 reads the digits ahead of the point, as 0 or 1.
+	s.radiusDetonateWithAirVehicles = std::trunc(number(t, "detonation.radiusDetonateWithAirVehicles", 0)) == 1;
 	s.triggerMinSpeed = number(t, "detonation.triggerVictimMinSpeed", 0);
 	if (const auto type = t.settings().find("detonation.triggerType"); type != t.settings().end()) {
 		static const char* const kTypes[] = {"MTYNone", "MTYPersonnel", "MTYVehicle", "MTYPco"};
@@ -294,6 +300,7 @@ ProjectileSettings ProjectileSettings::fromTemplate(const world::ObjectTemplate&
 	s.detonateDistanceToTarget = number(t, "detonation.detonateDistanceToTarget", 0);
 	// The node's type (physicsType RotationalPoint, as every shipped round
 	// that sets the offset names it).
+	s.subGeometry = static_cast<int>(number(t, "projectileSubGeom", -1));
 	if (const auto type = t.settings().find("physicsType");
 		type != t.settings().end() && (sameText(type->second, "RotationalPoint") || type->second == "2")) {
 		s.collisionOffset = vector3(t, "centerOfCollisionOffset");
@@ -540,7 +547,8 @@ FireArmSettings FireArmSettings::fromTemplate(const world::ObjectTemplate& t)
 }
 
 FireArm::FireArm(FireArmSettings settings)
-	: m_settings(std::move(settings)), m_rounds(m_settings.magSize), m_mags(m_settings.nrOfMags)
+	: m_settings(std::move(settings)), m_rounds(m_settings.magSize),
+	  m_mags(m_settings.spareMagazines())
 {
 	m_mode = m_settings.fireRates.empty() ? kFireAutomatic : m_settings.fireRates.front();
 }
@@ -621,7 +629,7 @@ void FireArm::beginReload()
 		if (m_settings.nrOfMags >= 0) {
 			m_reloadRoundsLeft = std::min(m_reloadRoundsLeft, m_mags);
 		}
-		const float reloadTime = static_cast<int>(m_settings.reloadTime * 30) / 30.0f;
+		const float reloadTime = reloadStageTicks() / 30.0f;
 		const float firstExtra = static_cast<int>(m_settings.firstShotExtraTime * 30) / 30.0f;
 		const float lastExtra = static_cast<int>(m_settings.lastShotExtraTime * 30) / 30.0f;
 		m_reloadStageLeft = reloadTime + firstExtra;
@@ -629,14 +637,14 @@ void FireArm::beginReload()
 		m_reloadSoundEvent = 4;
 	} else {
 		m_reloadStageLeft = 0;
-		m_reloadLeft = m_settings.reloadTime;
+		m_reloadLeft = m_settings.reloadSeconds();
 		m_reloadSoundEvent = 3;
 	}
 }
 
 void FireArm::shareMagazine(const FireArm& from, bool mags)
 {
-	if (mags && m_settings.nrOfMags >= 0 && from.m_mags <= m_settings.nrOfMags) {
+	if (mags && m_settings.nrOfMags >= 0 && from.m_mags >= 0 && from.m_mags + 1 <= m_settings.nrOfMags) {
 		m_mags = from.m_mags; // slot 0xac (0x005c4900): refused above its limit
 	}
 	m_rounds = m_settings.magSize >= 0 ? std::min(from.m_rounds, m_settings.magSize) : from.m_rounds; // slot 0x50
@@ -657,7 +665,7 @@ bool FireArm::startReload()
 	if (m_settings.autoReload || m_readyIn > 0 || m_reloadLeft > 0 || m_launchIn >= 0 || (m_settings.thrown && m_reloadIn > 0)
 		|| m_busyUntilRelease || m_shiftIn > 0 || m_settings.magSize < 0
 		|| (m_rounds >= m_settings.magSize && !m_settings.allowReloadWithFullMag)
-		|| (m_mags <= 0 && m_settings.nrOfMags >= 0) || m_settings.reloadTime <= 0 || !batteryAllowsReload()) {
+		|| (m_mags <= 0 && m_settings.nrOfMags >= 0) || !batteryAllowsReload()) {
 		return false;
 	}
 	beginReload();
@@ -858,27 +866,12 @@ std::vector<ProjectileRenderState> projectileRenderStates(const world::ObjectTem
 	return out;
 }
 
-bool FireArm::addMagazine()
-{
-	if (m_settings.magSize < 0 || m_mags >= m_settings.nrOfMags) {
-		return false;
-	}
-	++m_mags;
-	if (m_rounds <= 0 && m_reloadLeft <= 0) {
-		m_rounds = m_settings.reloadAmount > 0 ? 1 : m_settings.magSize;
-		--m_mags;
-	}
-	return true;
-}
-
 bool FireArm::resupply(float percent, uint32_t now)
 {
 	const int size = m_settings.magSize;
 	const int mags = m_settings.nrOfMags;
-	const bool rounds = mags == 1 || mags == -1; // the load is the magazine's rounds
-	// slot 0x9c (0x005f4520): magSize -1 takes nothing; the magazine not full,
-	// or a spare missing (native counts spares, not the loaded magazine).
-	if (size < 0 || (rounds ? m_rounds >= size : m_mags >= mags)) {
+	const bool rounds = roundsAreLoad();
+	if (!canReplenish()) {
 		return false;
 	}
 	if (m_resupplyTick + 30 < now) {
@@ -892,7 +885,7 @@ bool FireArm::resupply(float percent, uint32_t now)
 		if (rounds) {
 			m_rounds = std::min(size, m_rounds + n);
 		} else {
-			m_mags = std::min(mags, m_mags + n);
+			m_mags = std::min(spareLimit(), m_mags + n);
 		}
 	}
 	if (delta > 0) {
@@ -981,9 +974,14 @@ bool FireArm::fire(float seconds, bool trigger, bool soft)
 	const bool pressed = trigger && !m_triggerWas;
 	m_triggerWas = trigger;
 	const int mode = m_useModes ? m_mode : kFireAutomatic;
-	if (mode == kFireSingle && pressed) {
+	// A MultiFireComp keeps no press: its press (slot 13, 0x005d5d50) sets
+	// +0x1a4, which nothing reads, so a click while the round's interval
+	// runs, the tick it ends included, is lost. Retail's Talon rockets
+	// spammed land 6 ticks apart, 4 at the closest (2026-11-25 capture).
+	const bool takesPress = !m_settings.multiFire || m_cooldown <= 0;
+	if (mode == kFireSingle && pressed && takesPress) {
 		m_pending = true;
-	} else if (mode == kFireBurst && pressed && m_burstLeft <= 0) {
+	} else if (mode == kFireBurst && pressed && takesPress && m_burstLeft <= 0) {
 		m_burstLeft = std::max(m_settings.burstSize, 1);
 	}
 	// The heat cools only while the fire component is idle: the weapon update
@@ -1039,7 +1037,7 @@ bool FireArm::fire(float seconds, bool trigger, bool soft)
 		if (m_settings.reloadAmount > 0) {
 			if (m_reloadStageLeft > 0) {
 				m_reloadStageLeft -= seconds;
-				const int reloadTicks = static_cast<int>(m_settings.reloadTime * 30);
+				const int reloadTicks = reloadStageTicks();
 				const float swapRemaining = (reloadTicks - static_cast<int>(reloadTicks * std::clamp(m_settings.changeMagAt, 0.0f, 1.0f))) / 30.0f;
 				if (!m_reloadFilled && m_reloadStageLeft <= swapRemaining + 1e-4f
 					&& m_rounds < m_settings.magSize && (m_mags > 0 || m_settings.nrOfMags < 0)) {
@@ -1107,12 +1105,14 @@ bool FireArm::fire(float seconds, bool trigger, bool soft)
 		// reload (0x005c0f40). A magazine given to an empty gun (a resupply)
 		// is so taken in.
 		if (m_settings.autoReload && m_cooldown <= 0 && m_reloadIn <= 0 && m_launchIn < 0 && (m_mags > 0 || m_settings.nrOfMags < 0)
-			&& m_settings.reloadTime > 0 && batteryAllowsReload()) {
+			&& batteryAllowsReload()) {
 			beginReload();
 			return false;
 		}
 	}
-	// fireStartDelay: the spin-up (see FireArmSettings).
+	// fireStartDelay: the spin-up (see FireArmSettings). A press in a round's
+	// interval, the tick it ends included, is refused (0x005c50e0, busy by
+	// 0x005d3c40) and the held trigger fires on without one.
 	if (m_startDelay >= 0) {
 		if (!m_triggerWas) {
 			m_startDelay = -1; // released: dropped (0x005f1630)
@@ -1125,7 +1125,7 @@ bool FireArm::fire(float seconds, bool trigger, bool soft)
 			return false;
 		}
 		m_startDelay = -1; // through: the round goes (0x005f18b0)
-	} else if (pressed && trigger && m_settings.fireStartDelay.a != 0 && !m_settings.multiFire && m_cooldown <= 0
+	} else if (pressed && trigger && m_settings.fireStartDelay.a != 0 && !m_settings.multiFire && !inRoundInterval
 		&& (unlimited || m_rounds > 0) && (mode != kFireBurst || m_burstLeft >= std::max(m_settings.burstSize, 1))) {
 		const int ticks = static_cast<int>(std::nearbyint(30 * std::max(0.0f, m_settings.fireStartDelay.sample(m_startRandom))));
 		if (ticks > 0) {

@@ -2,6 +2,7 @@
 
 #include "HudWorld.h"
 
+#include "Game/Bots.h"
 #include "Game/GameWorld.h"
 #include "Render/RenderMath.h"
 #include "World/Object.h"
@@ -150,6 +151,20 @@ bool PlayerCamera::kitSeat(const Me& me) const
 	return static_cast<size_t>(me.seat) < seats.size() && m_round.passengerWeapon(seats[static_cast<size_t>(me.seat)]);
 }
 
+// Whether the soldier's own first-person systems run (arms and the weapon in
+// hand). Retail's soldier update (0x0058d350) puts the local soldier in his
+// first-person view (+0x2f0 = 0, 0x005f0f20) whenever the player looks
+// through the Inside view (player slot 0x1bc, 0x00591510); being seated
+// doesn't change that. It hides him altogether (updateFlags(0, 2)) only
+// with no item in hand, a disabled one, a weapon put away (+0x3e9) or a
+// GenericFireArm with setHideFirstPerson (template +0x2c4). So a rider
+// under his own parachute keeps his weapon in view. The rewrite runs them
+// on foot, in a passenger-weapon seat and under a soldier's parachute.
+bool PlayerCamera::soldierFirstPerson(const Me& me) const
+{
+	return !me.vehicle || kitSeat(me) || soldierParachute(m_round, me.vehicle);
+}
+
 bool PlayerCamera::current(Me& me) const
 {
 	if (m_remote) {
@@ -169,6 +184,7 @@ bool PlayerCamera::current(Me& me) const
 		me.aimPitch = remote.aimPitch;
 		me.stance = remote.stance;
 		me.firing = remote.firing;
+		me.reloading = remote.reloading;
 		me.vehicle = remote.vehicle;
 		me.seat = remote.seat;
 		me.zoomLevel = remote.zoomLevel;
@@ -176,7 +192,6 @@ bool PlayerCamera::current(Me& me) const
 		if (remote.weaponRun) {
 			me.shotsKnown = true;
 			me.shots = remote.shots;
-			me.reloading = remote.reloading;
 			me.rounds = remote.rounds;
 		}
 		return true;
@@ -205,6 +220,14 @@ bool PlayerCamera::current(Me& me) const
 	me.soldierTemplate = soldier->objectTemplate();
 	const world::Object* weapon = info.weapon ? m_round.objects().find(info.weapon) : nullptr;
 	me.weaponTemplate = weapon ? weapon->objectTemplate() : nullptr;
+	if (info.detonatorDrawn && me.weaponTemplate) {
+		if (const auto det = me.weaponTemplate->settings().find("fire.detonatorObject");
+			det != me.weaponTemplate->settings().end()) {
+			if (const world::ObjectTemplate* detonator = m_round.templates().find(det->second)) {
+				me.weaponTemplate = detonator;
+			}
+		}
+	}
 	me.origin = {body->position.x, body->position.y, body->position.z};
 	// The first-person systems see what the third-person ones do: the
 	// measured movement (GameWorld::stepAnimation).
@@ -238,6 +261,7 @@ void PlayerCamera::resetSoldier()
 	m_seatGun = nullptr;
 	m_inSeat = false;
 	m_roundsWas = -1;
+	m_shotsWasKnown = false;
 	m_reloadingWas = m_zoomMessageWas = m_reloadPulseNext = false;
 	m_springState = {};
 	m_springOffset = {};
@@ -518,8 +542,8 @@ bool PlayerCamera::insideView() const
 	if (!m_alive) {
 		return false;
 	}
-	game::GameWorld::PlayerInfo me;
-	if (!m_remote && m_round.playerInfo(self(), me) && me.vehicle) {
+	game::GameWorld::PlayerHandles me;
+	if (!m_remote && m_round.playerHandles(self(), me) && me.vehicle) {
 		game::GameWorld::ProjectileCamera round;
 		return m_mode == game::camera::Mode::Inside || m_round.projectileCamera(self(), round);
 	}
@@ -700,6 +724,35 @@ void PlayerCamera::stepViews(float seconds)
 		// A joined game's views stay the first person and the chase; a
 		// spectator flies the free camera (following another needs the
 		// ghosts' players, which the remote view doesn't take).
+		if (!spectator && m_players) {
+			// Our own death, as the local round's: the death camera on the object we controlled
+			// (the exe's PlayerDead handler runs on the client too: 0x004b6630 case 10 -> 0x004cd390).
+			game::GameWorld::PlayerInfo own;
+			if (m_players->playerInfo(m_players->localPlayer(), own)) {
+				if (own.alive) {
+					m_lastControlObject = own.vehicle ? own.vehicle : own.soldier;
+					m_spectating = Spectating::None;
+				} else if (m_lastControlObject) {
+					const world::Object* o = m_round.objects().find(m_lastControlObject);
+					if (m_spectating != Spectating::Death) {
+						const float yaw = own.yaw * kDegrees, pitch = own.aimPitch * kDegrees;
+						const Vec3 at = o ? Vec3 {o->position().x, o->position().y, o->position().z} : own.position;
+						deathStart(m_death, at, {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)},
+							radiusOf(m_round, m_lastControlObject));
+						m_spectating = Spectating::Death;
+					}
+					Vec3 body;
+					if (o) {
+						body = {o->position().x, o->position().y, o->position().z};
+					}
+					m_external = death(m_death, o ? &body : nullptr, nullptr, seconds, ground());
+					m_lastLook = m_external;
+					m_externalFov = m_baseFov;
+					m_hasExternal = true;
+					return;
+				}
+			}
+		}
 		Remote r;
 		if (spectator && !(m_remote(r) && r.alive) && m_spectating == Spectating::Follow && m_players) {
 			// Following another player: his ghost's place and look, as the
@@ -937,36 +990,6 @@ bool PlayerCamera::externalView(View& view, float aspect) const
 	return true;
 }
 
-namespace {
-
-// A weapon's DefaultZoomComp (template defaults 0x005dacc0), none without one.
-anim::ZoomSettings zoomSettings(const world::ObjectTemplate& weapon)
-{
-	anim::ZoomSettings zoom;
-	const auto& components = weapon.components();
-	if (std::find(components.begin(), components.end(), "DefaultZoomComp") == components.end()) {
-		return zoom;
-	}
-	std::istringstream factors(text(weapon, "zoom.addZoomFactor.list"));
-	for (float f; factors >> f;) {
-		if (std::find(zoom.factors.begin(), zoom.factors.end(), f) == zoom.factors.end()) {
-			zoom.factors.push_back(f); // duplicates skipped (0x005dae50)
-		}
-	}
-	zoom.delay = number(weapon, "zoom.zoomDelay", 0.5f);
-	zoom.lod = static_cast<int>(number(weapon, "zoom.zoomLod", 0));
-	zoom.disableMuzzle = number(weapon, "zoom.disableMuzzleWhenZoomed", 0) != 0;
-	zoom.mouseSpeedMod = number(weapon, "zoom.mouseSpeedMod", 1);
-	zoom.zoomOutOnReload = number(weapon, "zoom.zoomOutOnReload", 1) != 0;
-	zoom.useFineTuning = number(weapon, "zoom.useZoomFineTuning", 0) != 0;
-	zoom.fineTuneSteps = static_cast<int>(number(weapon, "zoom.zoomFineTuneSteps", 1));
-	zoom.fineTuningNeedsUnlock = number(weapon, "zoom.zoomFineTuningNeedsUnlock", 1) != 0;
-	zoom.zoomWhenBusy = number(weapon, "zoom.zoomWhenBusy", 0) != 0;
-	zoom.allowZoomOnHeat = number(weapon, "allowZoomOnHeat", 0) != 0; // 0x004e1f2f, +0x2d0
-	return zoom;
-}
-
-} // namespace
 
 void PlayerCamera::stepSeatZoom(const Me& me, bool altPressed, float seconds)
 {
@@ -987,12 +1010,17 @@ void PlayerCamera::stepSeatZoom(const Me& me, bool altPressed, float seconds)
 	if (gun != m_seatGun) {
 		// Another seat, gun or none: a new zoom component at level 0.
 		m_seatGun = gun;
-		m_seatZoom.reset(gun ? zoomSettings(*gun) : anim::ZoomSettings {}, base);
+		m_seatZoom.reset(game::zoomSettingsOf(gun), base);
 	}
 	const game::FireArm* firearm = gun ? m_round.gun(me.vehicle, me.seat) : nullptr;
 	const bool looking = m_mode == game::camera::Mode::Inside || m_mode == game::camera::Mode::Nose;
-	m_seatZoom.step(altPressed && !duckingDisablesInput(), firearm && firearm->reloading(), looking, base, seconds,
+	const int levelWas = m_seatZoom.state.level();
+	const bool pressed = altPressed && !duckingDisablesInput();
+	m_seatZoom.step(pressed, firearm && firearm->reloading(), looking, base, seconds,
 		firearm && firearm->overheated(), firearm && firearm->zoomBusy());
+	if (pressed && gun && m_seatZoom.state.level() != levelWas) {
+		m_round.zoomSound(m_round.localPlayer(), gun->name()); // 0x005c0da0; a reload's zoom-out is silent
+	}
 }
 
 void PlayerCamera::tick(float seconds)
@@ -1046,12 +1074,11 @@ void PlayerCamera::tick(float seconds)
 				m_eye.poses[pose] = p[1]; // x and z are dropped (0x005c0c70)
 			}
 		}
-		m_baseFov = 1.1f; // the camera template's default (0x00610fd0)
+		m_baseFov = game::soldierCameraFov(m_round.templates(), soldierTemplate);
 		m_cameraStart = 0;
 		for (const world::ChildTemplate& child : soldierTemplate->children()) {
 			const world::ObjectTemplate* t = m_round.templates().find(child.name);
 			if (t && isCamera(*t)) {
-				m_baseFov = number(*t, "insideFOV", 1.1f);
 				m_cameraStart = child.position.y;
 				break;
 			}
@@ -1070,6 +1097,7 @@ void PlayerCamera::tick(float seconds)
 	const world::ObjectTemplate* weaponTemplate = me.weaponTemplate;
 	if (weaponTemplate != m_weaponTemplate) {
 		m_reloadingWas = m_zoomMessageWas = m_reloadPulseNext = false;
+		m_shotsWasKnown = false;
 		m_weaponTemplate = weaponTemplate;
 		const std::string systemPath = weaponTemplate ? text(*weaponTemplate, "animationSystem1P") : std::string();
 		if (m_rig) {
@@ -1122,7 +1150,7 @@ void PlayerCamera::tick(float seconds)
 					}
 				};
 			bundles(*weaponTemplate, {0, 0, 0}, 0);
-			m_zoomSettings = zoomSettings(*weaponTemplate);
+			m_zoomSettings = game::zoomSettingsOf(weaponTemplate);
 			m_muzzles = game::fireBundles(m_round.templates(), *weaponTemplate);
 			m_zoomMuzzles = game::fireBundles(m_round.templates(), *weaponTemplate, true);
 		}
@@ -1188,8 +1216,12 @@ void PlayerCamera::tick(float seconds)
 				m_fov.set(factor > 0 ? factor : m_baseFov, m_zoomSettings.delay);
 			}
 		} else if (altPressed && m_zoomSettings.takesPress(reloading || me.zoomBusy, me.overheated)) { // 0x005c50e0, 0x005d3c40
+			const int levelWas = m_zoom.level();
 			const float factor = m_zoom.cycle(m_zoomSettings);
 			m_fov.set(factor > 0 ? factor : m_baseFov, m_zoomSettings.delay);
+			if (weaponTemplate && m_zoom.level() != levelWas) {
+				m_round.zoomSound(m_round.localPlayer(), weaponTemplate->name()); // 0x005c0da0
+			}
 		} else if (step != 0 && m_zoom.level() > 0 && !m_remote
 			&& m_zoom.fineTune(m_zoomSettings, step, m_round.zoomUpgrade(self()))) {
 			// The wheel's fine tuning (0x005da890): the new field of view at
@@ -1213,19 +1245,24 @@ void PlayerCamera::tick(float seconds)
 	const int pose = me.vehicle ? 1 : me.stance >= 0 && me.stance < 3 ? me.stance : 0;
 	m_eye.tick(pose);
 	m_eyePose = pose;
-	if (!m_rig || (me.vehicle && !kitSeat(me))) {
+	if (!m_rig || !soldierFirstPerson(me)) {
 		m_lastYaw = me.yaw;
 		m_lastPitch = me.aimPitch;
 		return;
 	}
-	// The first-person systems see what the third-person ones do (pose,
-	// movement in the soldier's frame, fire and reload), and the zoom
-	// (message 4).
+	// The first-person systems see pose, movement in the soldier's frame,
+	// fire, reload, and zoom (message 4). Retail 0x005ef56a scales speed in
+	// first person (+0x2f0 == 0) for crouch (x1.7) and prone (x3.0) because
+	// 1p uses 1p_move rather than separate crouch/prone value holders.
 	anim::AnimationInput input;
 	const physics::Vec3 v {me.velocity[0], me.velocity[1], me.velocity[2]};
 	const float speed = me.vehicle ? 0.0f : std::sqrt(v.x * v.x + v.z * v.z); // a seat's ride is not a walk
 	const float yaw = me.bodyYaw * kDegrees;
-	input.speed = speed;
+	const auto stancePose = me.stance == 1 ? game::SoldierPose::Crouch
+		: me.stance == 2 ? game::SoldierPose::Prone
+		: me.stance == 3 ? game::SoldierPose::Swim
+		: game::SoldierPose::Stand;
+	input.speed = me.vehicle ? 0.0f : game::soldierAnimationSpeed(speed, stancePose, mouseScale());
 	if (speed > 0.01f) {
 		input.forward = (v.x * std::sin(yaw) + v.z * std::cos(yaw)) / speed;
 		input.side = (v.x * std::cos(yaw) - v.z * std::sin(yaw)) / speed;
@@ -1266,6 +1303,13 @@ void PlayerCamera::tick(float seconds)
 	}
 	std::vector<anim::FirstPersonRig::Event> events;
 	m_rig->update(input, seconds, &events);
+	if (m_subject < 0 && !m_remote && firstPerson && !me.vehicle) {
+		// The local soldier seen in first person steps by these systems (0x005ef7f0, view 0);
+		// a followed one keeps his third-person cycle (following only reads the round).
+		float length = -1, time = -1;
+		m_rig->walkCycle(length, time);
+		m_round.setFirstPersonWalkCycle(m_round.localPlayer(), length, time);
+	}
 	if (kInputTrace && (reloadStarted || (reloading && m_tick % 15 == 0))) {
 		std::printf("reload-animation tick=%d pulse=%d playing", m_tick, reloadStarted);
 		for (const auto& name : m_rig->playing()) std::printf(" %s", name.c_str());
@@ -1420,11 +1464,26 @@ bool PlayerCamera::view(View& view, float aspect, bool cameraBone) const
 	// The soldier camera: its local position is (0, eye, 0) in the body's
 	// frame, turned by the look (the body's yaw plus the head's twist) and
 	// the aim's pitch (0x005890a0: Rx(pitch) x Ry(yaw), slot 0xe8).
-	view.position = {me.origin[0], me.origin[1] + m_eye.current, me.origin[2]};
+	// Under a parachute the rider is seated (0x005c7cb0 -> 0x005890a0, seated
+	// is pose 1): the eye sits at the seat (body less its 1 m) plus pose 1's,
+	// as in the camera-less seats above, not the standing eye 1 m higher.
+	const bool chute = me.vehicle != 0;
+	const float eye = chute ? m_eye.poses[1] - 1.0f : m_eye.current;
+	view.position = {me.origin[0], me.origin[1] + eye, me.origin[2]};
 	view.yaw = me.yaw * kDegrees;
 	view.pitch = std::clamp(me.aimPitch, -85.0f, 85.0f) * kDegrees;
 	view.fovY = aspectFov(m_fov.current, aspect);
 	view.roll = 0;
+	// The soldier camera is only a local pitch x yaw (0x005890a0) under the
+	// soldier, who sits on the chute's seat: the view banks and pitches with
+	// the canopy as it is steered.
+	if (const world::Object* canopy = chute ? m_round.objects().find(me.vehicle) : nullptr) {
+		const world::Vec3 turn = canopy->rotation();
+		const render::Mat4 frame = render::Mat4::yawPitchRoll(me.yaw - turn.x, -std::clamp(me.aimPitch, -85.0f, 85.0f), 0)
+			* render::Mat4::yawPitchRoll(turn.x, turn.y, turn.z);
+		anglesOf(frame, view.yaw, view.pitch);
+		view.roll = rollOf(frame);
+	}
 	// GSCameraShake: the view rides the animated camera bone (0x005edeb0).
 	// Retail rides it under a parachute too (first person in the Inside
 	// view); the rewrite doesn't pose the rig there.
@@ -1434,8 +1493,8 @@ bool PlayerCamera::view(View& view, float aspect, bool cameraBone) const
 	}
 	view.roll += (m_hitShake + m_rumble) * kDegrees; // the SoldierCamera's hit shake and rumble, rolled after (0x00610745)
 	view.soldierEye = true;
-	view.eyeHeight = m_eye.current;
-	view.eyeTarget = m_eye.poses[m_eyePose];
+	view.eyeHeight = chute ? m_eye.poses[1] : m_eye.current;
+	view.eyeTarget = chute ? m_eye.poses[1] : m_eye.poses[m_eyePose];
 	return true;
 }
 
@@ -1673,7 +1732,7 @@ std::vector<PlayerCamera::Model> PlayerCamera::models() const
 	std::vector<Model> out;
 	View eye;
 	Me me;
-	if (!m_rig || !view(eye, 4.0f / 3.0f, false) || !current(me) || (me.vehicle && !kitSeat(me))) {
+	if (!m_rig || !view(eye, 4.0f / 3.0f, false) || !current(me) || !soldierFirstPerson(me)) {
 		return out;
 	}
 	// On a ladder the weapon is put away (0x005878b0) and the first-person
@@ -1723,6 +1782,15 @@ bool PlayerCamera::hides(uint32_t object) const
 	}
 	if (!insideView() || object == 0) {
 		return false;
+	}
+	if (!m_remote) {
+		// current()'s handles (the followed player's while following), without its
+		// full PlayerInfo (asked per object per frame).
+		game::GameWorld::PlayerHandles me;
+		if (!m_round.playerHandles(self(), me) || !me.alive || !m_round.objects().find(me.soldier)) {
+			return false;
+		}
+		return object == me.soldier || object == me.weapon || object == me.kit;
 	}
 	Me me;
 	if (!current(me) || !me.alive) {

@@ -320,10 +320,24 @@ void PathFollower::reset()
 	m_planned = false;
 	m_failed = false;
 	m_stuck = false;
+	m_lost = false;
+	m_search = Search::None;
+	m_reroute = false;
+	m_steerMesh = nullptr;
 	m_waypoints.clear();
 	m_current = 0;
 	m_blocked = false;
 	m_jump = false;
+}
+
+void PathFollower::restartClocks(float now)
+{
+	m_lastProgress = now;
+	m_lastInput = 0;
+	m_progressAt = {};
+	if (m_stuck) {
+		m_stuck = m_failed = false;
+	}
 }
 
 bool updateMapSpot(const NavMesh& mesh, MapSpot& spot, const Vec3& position, float heightTolerance,
@@ -350,9 +364,27 @@ void PathFollower::requestFrom(const NavMesh& mesh, const MapSpot& start, const 
 	float now, const Vec3* position)
 {
 	m_spot = start;
-	if (m_planned && !m_failed && distance2XZ(to, m_goal) < 1e-4f && std::fabs(to.y - m_goal.y) < 1e-2f) {
-		return; // the same goal: keep following (0x10095fc0)
+	const bool sameGoal = m_steerMesh == &mesh && distance2XZ(to, m_goal) < 1e-4f && std::fabs(to.y - m_goal.y) < 1e-2f;
+	if (sameGoal && m_planned && (!m_failed || (m_stuck && !settings.soldier))) {
+		// The same goal: keep following, a stuck vehicle too (0x10095fc0):
+		// while a search runs, on the current waypoint's polygon or on the
+		// path. Off it with more than one waypoint the search goes on from
+		// here; a single one is planned anew.
+		if (settings.soldier || m_search != Search::None
+			|| (m_current < m_waypoints.size() && m_waypoints[m_current].polygon == start.polygon)) {
+			return;
+		}
+		if (m_waypoints.size() > 1) {
+			if (!resync(mesh, position ? *position : start.point) && !reroute(mesh, position ? *position : start.point, now)) {
+				lose();
+			}
+			return;
+		}
 	}
+	if (!settings.soldier && !sameGoal) {
+		restartClocks(now); // 0x10096048
+	}
+	m_steerMesh = &mesh;
 	m_settings = settings;
 	m_goal = to;
 	plan(mesh, start, now, position ? *position : start.point);
@@ -363,6 +395,9 @@ void PathFollower::request(const NavMesh& mesh, const Vec3& from, const Vec3& to
 	MapSpot start;
 	updateMapSpot(mesh, start, from, settings.options.heightTolerance, &settings.options.profile);
 	requestFrom(mesh, start, to, settings, now, &from);
+	while (searching()) {
+		search(from, now);
+	}
 }
 
 void PathFollower::plan(const NavMesh& mesh, const MapSpot& spot, float now, const Vec3& position)
@@ -371,16 +406,22 @@ void PathFollower::plan(const NavMesh& mesh, const MapSpot& spot, float now, con
 	m_planned = true;
 	m_failed = false;
 	m_stuck = false;
+	m_lost = false;
+	m_search = Search::None;
+	m_reroute = false;
 	m_blocked = false;
 	m_current = 0;
 	m_waypoints.clear();
 	m_clusterPath.clear();
 	m_cursor = 0;
-	// Timers (0x100923a0).
-	m_lastInput = m_lastProgress = now;
-	m_progressAt = from;
+	if (m_settings.soldier) {
+		m_lastInput = m_lastProgress = now;
+		m_progressAt = from;
+		m_lastClear = now;
+	} else {
+		m_lastClear = 0; // 0x1009520b
+	}
 	m_bendAt = -100;
-	m_lastClear = now;
 	const Vec3 d = m_goal - from;
 	const float distance2 = d.x * d.x + d.y * d.y + d.z * d.z;
 	const CostProfile* profile = &m_settings.options.profile;
@@ -406,7 +447,12 @@ void PathFollower::plan(const NavMesh& mesh, const MapSpot& spot, float now, con
 		return;
 	}
 	// Over 100 m (+0x8c): the cluster search first (0x10095620).
-	if (distance2 > 10000 && m_settings.options.useClusters && !mesh.clusters.empty()) {
+	const bool clusters = distance2 > 10000 && m_settings.options.useClusters && !mesh.clusters.empty();
+	if (!m_settings.soldier) {
+		m_search = clusters ? Search::Clusters : Search::Started; // search()
+		return;
+	}
+	if (clusters) {
 		m_clusterPath = findClusterRoute(mesh, static_cast<uint32_t>(start), from, static_cast<uint32_t>(goal), m_goal,
 			m_settings.options);
 		if (m_clusterPath.empty()) {
@@ -415,6 +461,38 @@ void PathFollower::plan(const NavMesh& mesh, const MapSpot& spot, float now, con
 		}
 	}
 	planSegment(mesh, position, now);
+}
+
+// The search pass's three stages (0x100c6ee0): a fresh request's search is
+// started (+0x150), the searches run, then each bot's result is taken and
+// its next search started. So a search asked for by a move or by the
+// cluster search's end starts in this pass's last stage and is run by the
+// next one.
+void PathFollower::search(const Vec3& position, float now)
+{
+	const NavMesh& mesh = *m_steerMesh;
+	switch (m_search) {
+	case Search::None:
+		return;
+	case Search::Clusters:
+		m_clusterPath = findClusterRoute(mesh, static_cast<uint32_t>(m_startPolygon), m_requestFrom,
+			static_cast<uint32_t>(m_goalPolygon), m_goal, m_settings.options);
+		m_failed = m_clusterPath.empty();
+		m_search = m_failed ? Search::None : Search::Segment;
+		return;
+	case Search::Segment:
+		if (m_reroute) { // the old path goes only now (0x100967b1)
+			m_reroute = false;
+			m_waypoints.clear();
+			m_current = 0;
+		}
+		m_search = Search::Started;
+		return;
+	case Search::Started:
+		m_search = Search::None;
+		planSegment(mesh, position, now);
+		return;
+	}
 }
 
 // One polygon search (0x100962e0, its result taken by 0x10095b20): from
@@ -450,6 +528,7 @@ bool PathFollower::planSegment(const NavMesh& mesh, const Vec3& position, float 
 	}
 	if (fromPolygon < 0 || toPolygon < 0) {
 		m_failed = true;
+		m_stuck = false;
 		return false;
 	}
 	// The whole mesh (see above). A failed search fails the move (the
@@ -458,8 +537,10 @@ bool PathFollower::planSegment(const NavMesh& mesh, const Vec3& position, float 
 		static_cast<uint32_t>(toPolygon), to, m_settings.options);
 	if (steps.empty()) {
 		m_failed = true;
+		m_stuck = false; // no path: not the progress test's to clear
 		return false;
 	}
+	m_stuck = m_failed = false; // a segment found clears the flag (0x1009664c)
 	std::vector<Waypoint> segment = pathWaypoints(mesh, steps, to);
 	segment.pop_back(); // the segment's end point: the goal only on the last
 	Waypoint first;
@@ -485,6 +566,7 @@ bool PathFollower::planSegment(const NavMesh& mesh, const Vec3& position, float 
 	smoothWaypoints(m_waypoints, position, m_settings.radius);
 	lookAhead(mesh, position, now);
 	lookAhead(mesh, position, now);
+	m_left = pathLeft(position); // 0x10096685
 	return true;
 }
 
@@ -558,9 +640,95 @@ void PathFollower::lookAhead(const NavMesh& mesh, const Vec3& position, float no
 	(void)now;
 }
 
-void PathFollower::refresh(const Vec3& position, float now)
+void PathFollower::refresh(const Vec3& position, float now, float input, const MapSpot* spot)
 {
-	lookAhead(*m_steerMesh, position, now);
+	if (m_settings.soldier) {
+		lookAhead(*m_steerMesh, position, now);
+		return;
+	}
+	if (spot) {
+		m_spot = *spot;
+	}
+	const bool following = m_search != Search::Started; // +0x38 is 2
+	if (following) {
+		lookAhead(*m_steerMesh, position, now);
+	}
+	m_left = pathLeft(position);
+	if (following) {
+		progress(position, input, now);
+	}
+}
+
+// The next segment while the cluster path goes on (0x10095720): the
+// waypoints cut to ten past the current one and the search from the last.
+// Not while 30 m or more of path (+0x14c, 3-D from the bot, 0x10093e50: a
+// vehicle's as its last refresh or search left it) and more than ten
+// waypoints are left, unless the current waypoint lies in the cluster at
+// the cursor (or, as the original compares a cluster id with the cursor's
+// index too, one numbered as the cursor): the segments follow the bot, so
+// the cluster path is still there when it is blocked. False when a
+// soldier's search, run at once, failed.
+bool PathFollower::nextSegment(const NavMesh& mesh, const Vec3& position, float now)
+{
+	if (m_search != Search::None || m_clusterPath.empty() || m_cursor + 1 > m_clusterPath.size()) {
+		return true;
+	}
+	if ((m_settings.soldier ? pathLeft(position) : m_left) >= 30 && m_current + 10 < m_waypoints.size()) {
+		const int32_t polygon = m_waypoints[m_current].polygon;
+		const uint32_t cluster = polygon >= 0 ? mesh.polygons[static_cast<size_t>(polygon)].cluster : 0xffffu;
+		const uint32_t atCursor = m_cursor < m_clusterPath.size() ? m_clusterPath[m_cursor].cluster : 0xffffu;
+		if (cluster != m_cursor && cluster != atCursor) {
+			return true;
+		}
+	}
+	m_waypoints.resize(std::min(m_waypoints.size(), m_current + 10));
+	if (m_settings.soldier) {
+		return planSegment(mesh, position, now);
+	}
+	m_search = Search::Segment;
+	return true;
+}
+
+// Reached (0x10094050): on to the next waypoint; true on the last one.
+bool PathFollower::reached(const Vec3& position, float now)
+{
+	const Waypoint& w = m_waypoints[m_current];
+	const bool last = m_current + 1 == m_waypoints.size();
+	float r = 0.5f; // 0x101287ac
+	if (!m_settings.soldier) {
+		r = std::max(1.0f, m_settings.approach);
+		if (last) {
+			r = std::max(r, m_settings.radius);
+		}
+	}
+	const float height = m_settings.soldier ? 3.0f : 5.0f;
+	if (std::fabs(position.y - w.p.y) > height || distance2XZ(position, w.p) >= r * r) {
+		return false;
+	}
+	if (!last) {
+		++m_current;
+		return false;
+	}
+	if (m_settings.soldier) {
+		m_lastInput = m_lastProgress = now;
+	} else {
+		restartClocks(now); // 0x100958e9
+	}
+	m_lastSteer = -100; // arrived: no more refreshes (0x100958d1)
+	return true;
+}
+
+// 0x10095120, for a vehicle whose reroute found no way: the path is gone,
+// the goal and the progress clocks stay.
+void PathFollower::lose()
+{
+	m_planned = false;
+	m_failed = m_stuck = false;
+	m_lost = true;
+	m_blocked = false;
+	m_waypoints.clear();
+	m_clusterPath.clear();
+	m_current = 0;
 }
 
 PathFollower::Steer PathFollower::steer(const NavMesh& mesh, const Vec3& position, float now, const MapSpot* spot)
@@ -572,70 +740,65 @@ PathFollower::Steer PathFollower::steer(const NavMesh& mesh, const Vec3& positio
 		updateMapSpot(mesh, m_spot, position, m_settings.options.heightTolerance, &m_settings.options.profile);
 	}
 	Steer out;
-	if (!m_planned || m_failed || m_waypoints.empty()) {
+	if (!m_planned || m_failed || (m_waypoints.empty() && !searching())) {
 		return out;
 	}
 	m_lastSteer = now; // +0x110 (0x1009573d)
 	m_steerMesh = &mesh;
-	// Back onto the path (0x10093a20). getSteer ignores what it answers:
-	// a bot off its path keeps steering for the current waypoint, and the
-	// blocked test below takes over when it can't be reached.
-	resync(mesh, position);
-	// The next segment while the cluster path goes on (0x10095720): the
-	// waypoints cut to ten past the current one and the search from the
-	// last (at once here; the original's searches are time-sliced). Not
-	// while 30 m or more of path (+0x14c, 3-D from the bot, 0x10093e50) and
-	// more than ten waypoints are left, unless the current waypoint lies in
-	// the cluster at the cursor (or, as the original compares a cluster id
-	// with the cursor's index too, one numbered as the cursor): the
-	// segments follow the bot, so the cluster path is still there when it
-	// is blocked.
-	if (!m_clusterPath.empty() && m_cursor + 1 <= m_clusterPath.size()) {
-		bool wait = false;
-		if (pathLeft(position) >= 30 && m_current + 10 < m_waypoints.size()) {
-			const int32_t polygon = m_waypoints[m_current].polygon;
-			const uint32_t cluster = polygon >= 0 ? mesh.polygons[static_cast<size_t>(polygon)].cluster : 0xffffu;
-			const uint32_t atCursor = m_cursor < m_clusterPath.size() ? m_clusterPath[m_cursor].cluster : 0xffffu;
-			wait = cluster != m_cursor && cluster != atCursor;
-		}
-		if (!wait) {
-			m_waypoints.resize(std::min(m_waypoints.size(), m_current + 10));
-			if (!planSegment(mesh, position, now)) {
-				return out;
-			}
-		}
-	}
-	// Reached (0x10094050).
-	const Waypoint& w = m_waypoints[m_current];
-	const bool last = m_current + 1 == m_waypoints.size();
-	float r = 0.5f; // 0x101287ac
-	if (!m_settings.soldier) {
-		r = std::max(1.0f, m_settings.approach);
-		if (last) {
-			r = std::max(r, m_settings.radius);
-		}
-	}
-	const float height = m_settings.soldier ? 3.0f : 5.0f;
-	if (std::fabs(position.y - w.p.y) <= height && distance2XZ(position, w.p) < r * r) {
-		if (last) {
-			out.ok = true;
-			out.arrived = true;
-			out.point = w.p;
-			m_lastInput = m_lastProgress = now;
-			m_lastSteer = -100; // arrived: no more refreshes (0x100958d1)
+	if (m_settings.soldier) {
+		// Back onto the path (0x10093a20). getSteer ignores what it answers:
+		// a bot off its path keeps steering for the current waypoint, and the
+		// blocked test below takes over when it can't be reached.
+		resync(mesh, position);
+		if (!nextSegment(mesh, position, now)) {
 			return out;
 		}
-		++m_current;
+		if (reached(position, now)) {
+			out.ok = out.arrived = true;
+			out.point = m_waypoints[m_current].p;
+			return out;
+		}
+	} else {
+		if (m_search == Search::Started || (searching() && m_waypoints.empty())) {
+			m_lastSteer = -100; // no refresh while the path is searched (0x10095771)
+		}
+		// Wait for the cluster search, a reroute, or the next segment once
+		// the waypoints are used up (0x1009577d..0x100957b0).
+		if (m_search == Search::Clusters || m_reroute || (searching() && m_current >= m_waypoints.size())) {
+			out.ok = out.wait = true;
+			return out;
+		}
+		// The original's order (0x100958ad..0x10095a1d): reached, the next
+		// segment, back onto the path.
+		if (reached(position, now)) {
+			out.ok = out.arrived = true;
+			out.point = m_waypoints[m_current].p;
+			return out;
+		}
+		nextSegment(mesh, position, now);
+		resync(mesh, position);
 	}
 	// Blocked too long (0x10095720 -> 0x10095470): the search goes on from
 	// the bot's own cluster on the cluster path, or else the move fails.
 	// The timer (+0xb8) runs only while the flag is down (0x10095a22 /
 	// 0x10095a8f), so once a refresh raised it, clear rays later don't
-	// hold the reroute off.
+	// hold the reroute off. The original doesn't restart it at the reroute
+	// (0x10095a55) and steers this tick for the old waypoint still; without
+	// a way, for the path's first one, and the next step asks again.
 	if (!m_blocked) {
 		m_lastClear = now;
 	} else if (now - m_lastClear > (m_settings.soldier ? 2.0f : 0.5f)) {
 		m_blocked = false;
+		if (!m_settings.soldier) {
+			const Vec3 first = m_waypoints.front().p;
+			const bool found = reroute(mesh, position, now);
+			out.ok = true;
+			out.point = found ? m_waypoints[m_current].p : first;
+			if (!found) {
+				lose();
+			}
+			return out;
+		}
 		m_lastClear = now;
 		if (!reroute(mesh, position, now)) {
 			m_failed = true;
@@ -678,7 +841,8 @@ PathFollower::Steer PathFollower::steer(const NavMesh& mesh, const Vec3& positio
 // 0x100a46c0), and the cursor on the first of the path's steps (all but
 // the last) that is the bot's cluster, else on the first a link of the
 // bot's cluster leads into (0x1003f7a0 -> 0x100b0810); the next segment's
-// search then runs from there (+0xdb, 0x10096780; at once here). Without
+// search then runs from there (+0xdb, 0x10096780; a soldier's at once here,
+// which drops the waypoints here too, a vehicle's in search()). Without
 // a cluster path (a trip of 100 m or less, or once the last segment was
 // planned and the path cleared), or with the bot's cluster neither on nor
 // next to it, the follower is reset (0x10095120: +0xd9 cleared), so the
@@ -698,8 +862,10 @@ bool PathFollower::reroute(const NavMesh& mesh, const Vec3& position, float now)
 		return false;
 	}
 	m_cursor = 0;
-	m_waypoints.clear();
-	m_current = 0;
+	if (m_settings.soldier) {
+		m_waypoints.clear();
+		m_current = 0;
+	}
 	m_startPolygon = polygon;
 	m_requestFrom = m_spot.polygon >= 0 ? m_spot.point : position;
 	const uint16_t cluster = mesh.polygons[static_cast<size_t>(polygon)].cluster;
@@ -730,18 +896,30 @@ bool PathFollower::reroute(const NavMesh& mesh, const Vec3& position, float now)
 	if (!found) {
 		return false;
 	}
+	if (!m_settings.soldier) {
+		m_search = Search::Segment;
+		m_reroute = true;
+		return true;
+	}
 	return planSegment(mesh, position, now);
 }
 
 void PathFollower::progress(const Vec3& position, float input, float now)
 {
-	if (!m_planned || m_failed || m_waypoints.empty()) {
+	const bool soldier = m_settings.soldier;
+	if (!m_planned || (m_failed && (soldier || !m_stuck)) || m_waypoints.empty()) {
 		return;
 	}
 	m_inputLevel = input;
+	const auto going = [&] { // the clock from now; a vehicle's flag down (0x10092dc6)
+		m_lastProgress = now;
+		if (m_stuck) {
+			m_stuck = m_failed = false;
+		}
+	};
 	if (input <= 0.1f) {
 		if (now - m_lastInput > (m_settings.soldier ? 0.1f : 0.5f)) {
-			m_lastProgress = now; // not trying to move: not stuck
+			going(); // not trying to move: not stuck
 			return;
 		}
 	} else {
@@ -750,7 +928,7 @@ void PathFollower::progress(const Vec3& position, float input, float now)
 	const float r = m_settings.soldier ? 2.0f : 4.0f;
 	if (distance2XZ(position, m_progressAt) + (position.y - m_progressAt.y) * (position.y - m_progressAt.y) > r * r) {
 		m_progressAt = position;
-		m_lastProgress = now;
+		going();
 		return;
 	}
 	if (m_settings.soldier && now - m_lastProgress > 0.5f && now - m_jumpAt > 2.0f) {

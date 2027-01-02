@@ -48,6 +48,7 @@ const char* disconnectReason(uint32_t code)
 {
 	switch (code) {
 	case 0: return "the connection was closed";
+	case kDisconnectTimedOut: return "no word from the server for 30 s";
 	case 0xd: return "left"; // what a client leaving says (0x004b3890); a ranked server's kick of a player without a profile id (0x004ae6a0)
 	case 0x16: return "banned";
 	// 0x004aec40's kick of a client whose content fingerprint differs, and
@@ -424,6 +425,14 @@ bool GameConnection::poll(const std::function<void(const ConnectedPacket&)>& onD
 			break;
 		}
 		handleDatagram(datagram, onData);
+	}
+	// Native addition: a server gone without its disconnect packet (lost, or
+	// the process ended) would leave us connected for good. 30 s, as the
+	// native server's limit for a silent client, past a host's level load.
+	const auto heard = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(m_lastHeard.load()));
+	if (m_connected && !m_replay && std::chrono::steady_clock::now() - heard > silenceLimit) {
+		m_connected = false;
+		m_disconnectReason = kDisconnectTimedOut;
 	}
 	return m_connected;
 }

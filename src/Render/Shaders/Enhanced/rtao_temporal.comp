@@ -1,0 +1,249 @@
+#version 450
+// RTAO's temporal accumulation (enhanced.rtao; not retail): each pixel's
+// new AO (rtao.comp, one blue-noise ray or a few) averaged with what the
+// same surface point had last frame. The point is reprojected into the
+// previous view; the history's four texels around it count where their
+// depth matches (else it was hidden, or another surface: start over). The
+// history holds the running mean, the depth it was for, and how many frames
+// it averages (up to size.z: an exponential average after that, so a
+// change shows within a few frames).
+//
+// The adaptive history (enhanced.rtaoHistory 1, edges.w 1) adds:
+// - a texel counts only if its point lies on this pixel's plane (within
+//   kPlaneAgree of the depth along this pixel's normal), so a surface at
+//   the same depth but another (across a crease, a thin object before a
+//   wall) doesn't hand its AO over. A plane test rather than comparing the
+//   normals: the G-buffer's normals come from the depth and swing at
+//   creases from frame to frame, which reset 1 to 3% of the pixels a frame
+//   while walking and flickered;
+// - where only some of the four texels count (an edge coming into view, a
+//   silhouette), the history is believed for fewer frames: at most
+//   kFewestFrames when one barely counts, up to size.z when all do;
+// - a camera cut (RtGpu.h kRtaoCutDistance, kRtaoCutTurn) starts the
+//   history over (size.z 0), where depths that happen to agree across the
+//   cut would otherwise carry the other view's AO.
+// Both read only what the old one does: no more rays and no more passes.
+//
+// With the motion vectors (enhanced.rtaoMotion 1, motionGrid.w 1) the point
+// is found in the previous frame by the prepass's motion (gbuffer.frag for
+// what holds still, motion.vert for the moving meshes: their parts, bones
+// and placement; uv now less uv last frame, both unjittered) instead of by
+// the camera alone, read at this texel's full-size pixel; the jitters are
+// put back to land on last frame's texels, and at half size the full uv is
+// taken to the half grid. The motion is 2D: the depth a history texel must
+// match is still where the camera puts this point, so a mesh moving along
+// the view by more than the tolerance a frame starts over (noise, not a
+// ghost), and the adaptive history's plane test is left to what holds
+// still (a moving mesh's texel was elsewhere). A moving texel's history is
+// believed for at most kMovingFrames: its AO changes as it passes the
+// static occluders. The first person's flag (motion.frag) falls back to
+// the camera.
+//
+// The local history (enhanced.rtaoGhost 1, edges.w's bit 2) takes on the
+// ghosts moving occluders leave on what holds still (a vehicle that drives
+// off or is destroyed leaves its shade on the ground for 32 frames, a
+// soldier along a wall a dark trail), there alone:
+// - a fast history beside the slow one (the texel's w, less 1; 0 none):
+//   this frame's rays' mean over the 3 x 3 texels at this pixel's depth,
+//   averaged over kFastFrames frames. Noisy for one frame, a few frames of
+//   nine texels tell a change from chance;
+// - the slow history's mean over the same 3 x 3 (reprojected), so both
+//   blur the same and an AO gradient (a corner, a contact shade) is no news;
+// - where they lie further apart than such a fast history strays by
+//   chance, kGhostSigmas of its spread (the rays' AO is in [0, 1], so a
+//   texel's spread is at most m (1 - m) about its mean m) and kGhostSlack,
+//   the pixel's history is moved toward the fast one by the excess and
+//   believed for at most kGhostFrames; from kGhostSoft of that reach to
+//   the reach, for fewer frames the further off it is.
+// (RayTracing_GpuGhosting: a vehicle that drives off or is destroyed, a
+// soldier along a wall, occluders crossing: 90% of the change in 4 to 6
+// frames, 95% in 7 to 14, medians; still, the same SSIM.)
+// Nothing else changes: no more rays and no more passes.
+
+#extension GL_GOOGLE_include_directive : require
+#include "rt_layout.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+RT_BIND(0, 0, 0) uniform sampler2D normalDepth;
+RT_BIND(0, 1, 1) uniform sampler2D raw;     // .x: this frame's AO
+RT_BIND(0, 2, 2) uniform sampler2D history; // last frame's: the AO, the depth, the frames
+RT_BIND(0, 3, 3) uniform sampler2D motionMap; // .xy: uv now less uv last frame (full size)
+RT_BIND(1, 0, 4) uniform writeonly image2D historyOut;
+#include "rt_denoise.glsl"
+
+// A history texel's point within this share of the depth off this pixel's plane.
+const float kPlaneAgree = 0.02;
+// The frames a history is believed for when hardly any of its texels count.
+const float kFewestFrames = 4.0;
+// motion.frag's first-person flag is 8 (taa.frag's kFirstPerson: above 4).
+const float kFirstPerson = 4.0;
+// A texel whose motion lands this far (in texels) from the camera's is moving.
+const float kStill = 0.25;
+// A moving mesh's AO changes as it passes the static occluders: its
+// history is believed for at most this many frames.
+const float kMovingFrames = 8.0;
+// The local history: the fast history's frames; how far the slow one may
+// lie off it (in the fast one's spreads, and as AO); the frames the slow
+// one is believed for where it lay further.
+const float kFastFrames = 2.0;
+const float kGhostSigmas = 3.0;
+const float kGhostSlack = 0.01;
+const float kGhostFrames = 1.0;
+const float kGhostSoft = 0.5;
+
+// The history is half floats where the device has them (RtGpu.cpp
+// ensureDenoise), and an exponential average's step, (ao - previous) /
+// frames, rounds to nothing there once it is small: near 1 (halves 2^-11
+// apart) and over size.z 32 frames, within 0.008 of what the rays see, or
+// twice that where the store rounds toward zero. A darkening that went away
+// (an occluder that moved off, or was switched off) then stayed for good.
+// So the average is rounded to a half here, where the store can't round it
+// again, and a step that rounds to nothing moves one half toward ao (AO is
+// never negative, where a half's bits order as its value). A device without
+// halves keeps 32-bit floats with no more than a half's precision.
+float towardInHalf(float previous, float next, float ao)
+{
+	uint was = packHalf2x16(vec2(previous, 0.0)) & 0xffffu;
+	uint now = packHalf2x16(vec2(next, 0.0)) & 0xffffu;
+	if (now == was && (packHalf2x16(vec2(ao, 0.0)) & 0xffffu) != was) {
+		now = ao > previous ? was + 1u : was - 1u;
+	}
+	return unpackHalf2x16(now).x;
+}
+
+// The previous view's world position of history texel `tap` at its depth.
+vec3 previousWorld(ivec2 tap, float depth)
+{
+	vec2 uv = (vec2(tap) + 0.5) / vec2(size.xy);
+	vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0) - prevProjection.zw;
+	vec2 v = ndc / prevProjection.xy * depth;
+	return prevEye.xyz + prevRight.xyz * v.x + prevUp.xyz * v.y + prevForward.xyz * depth;
+}
+
+void main()
+{
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
+		return;
+	}
+	vec4 c = texelFetch(normalDepth, pixel, 0);
+	float ao = texelFetch(raw, pixel, 0).x;
+	if (c.w >= up.w) {
+		imageStore(historyOut, pixel, vec4(1.0, c.w, 0.0, 0.0));
+		return;
+	}
+	uint flags = uint(edges.w + 0.5);
+	bool adaptive = (flags & 1u) != 0u;
+	bool local = (flags & 2u) != 0u;
+	float previous = ao, frames = 0.0;
+	float fast = -1.0, slow = -1.0; // the local history's, when it has them
+	if (size.z != 0u) {
+		vec3 n = normalize(c.xyz);
+		vec3 normal = normalize(right.xyz * n.x + up.xyz * n.y + forward.xyz * n.z);
+		vec3 v = rtViewPosition(pixel, c.w);
+		vec3 world = eye.xyz + right.xyz * v.x + up.xyz * v.y + forward.xyz * v.z;
+		vec3 q = world - prevEye.xyz;
+		float z = dot(q, prevForward.xyz);
+		if (z > 0.0) {
+			vec2 ndc = vec2(dot(q, prevRight.xyz), dot(q, prevUp.xyz)) * prevProjection.xy / z + prevProjection.zw;
+			vec2 at = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * vec2(size.xy) - 0.5;
+			bool moving = false;
+			if (motionGrid.w != 0u) {
+				ivec2 full = min(pixel * int(motionGrid.z), ivec2(motionGrid.xy) - 1);
+				vec2 m = texelFetch(motionMap, full, 0).xy;
+				if (m.x <= kFirstPerson) {
+					vec2 uv = (vec2(full) + 0.5) / vec2(motionGrid.xy);
+					vec2 was = (uv - motion.xy - m + motion.zw) * vec2(motionGrid.xy) - 0.5;
+					was /= float(motionGrid.z);
+					moving = distance(was, at) > kStill;
+					at = was;
+				}
+			}
+			ivec2 base = ivec2(floor(at));
+			vec2 f = at - vec2(base);
+			float weight = 0.0, fastWeight = 0.0, fastSum = 0.0;
+			vec2 sum = vec2(0.0);
+			for (int k = 0; k < 4; ++k) {
+				ivec2 o = ivec2(k & 1, k >> 1);
+				ivec2 tap = base + o;
+				if (tap.x < 0 || tap.y < 0 || tap.x >= int(size.x) || tap.y >= int(size.y)) {
+					continue;
+				}
+				vec4 h = texelFetch(history, tap, 0);
+				float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+				bool agrees = h.z > 0.0 && abs(h.y - z) <= edges.x * z;
+				if (agrees && adaptive && !moving) {
+					agrees = abs(dot(normal, previousWorld(tap, h.y) - world)) <= kPlaneAgree * c.w;
+				}
+				if (agrees) {
+					weight += w;
+					sum += w * h.xz;
+					if (h.w > 0.5) {
+						fastWeight += w;
+						fastSum += w * (h.w - 1.0);
+					}
+				}
+			}
+			if (weight > 1e-3) {
+				previous = sum.x / weight;
+				frames = sum.y / weight;
+				if (adaptive) {
+					frames = min(frames, mix(kFewestFrames, float(size.z), weight));
+				}
+				if (moving) {
+					frames = min(frames, kMovingFrames);
+				}
+				if (local && !moving && fastWeight > 1e-3) {
+					fast = fastSum / fastWeight;
+					// The slow history's mean over the 3 x 3 the rays' mean takes.
+					ivec2 centre = ivec2(floor(at + 0.5));
+					float slowSum = 0.0, slowN = 0.0;
+					for (int k = 0; k < 9; ++k) {
+						ivec2 tap = centre + ivec2(k % 3 - 1, k / 3 - 1);
+						if (tap.x < 0 || tap.y < 0 || tap.x >= int(size.x) || tap.y >= int(size.y)) {
+							continue;
+						}
+						vec4 h = texelFetch(history, tap, 0);
+						if (h.z > 0.0 && abs(h.y - z) <= edges.x * z) {
+							slowSum += h.x;
+							slowN += 1.0;
+						}
+					}
+					slow = slowN > 0.0 ? slowSum / slowN : previous;
+				}
+			}
+		}
+	}
+	float stored = 0.0;
+	if (local) {
+		// This frame's rays' mean over the 3 x 3 texels at this pixel's depth.
+		float sum = 0.0, n = 0.0;
+		for (int k = 0; k < 9; ++k) {
+			ivec2 tap = clamp(pixel + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), ivec2(size.xy) - 1);
+			if (abs(texelFetch(normalDepth, tap, 0).w - c.w) <= edges.x * c.w) {
+				sum += texelFetch(raw, tap, 0).x;
+				n += 1.0;
+			}
+		}
+		float mean = sum / n;
+		float share = 1.0 / min(frames + 1.0, kFastFrames);
+		fast = fast >= 0.0 ? mix(fast, mean, share) : mean;
+		if (slow >= 0.0) {
+			// An average of `share` over means of n texels strays by about
+			// sqrt(m (1 - m) / n * share / (2 - share)).
+			float reach = kGhostSigmas * sqrt(fast * (1.0 - fast) / n * share / (2.0 - share)) + kGhostSlack;
+			float off = slow - fast;
+			if (abs(off) > reach) {
+				previous = clamp(previous - sign(off) * (abs(off) - reach), 0.0, 1.0);
+			}
+			// Believed for kGhostFrames past the reach, for all its frames
+			// within kGhostSoft of it, and in between from one to the other.
+			float past = clamp((abs(off) - kGhostSoft * reach) / ((1.0 - kGhostSoft) * reach), 0.0, 1.0);
+			frames = min(frames, mix(float(size.z), kGhostFrames, past));
+		}
+		stored = fast + 1.0;
+	}
+	frames = min(frames + 1.0, float(max(size.z, 1u)));
+	imageStore(historyOut, pixel, vec4(towardInHalf(previous, mix(previous, ao, 1.0 / frames), ao), c.w, frames, stored));
+}

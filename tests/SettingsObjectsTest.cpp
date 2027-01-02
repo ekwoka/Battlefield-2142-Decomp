@@ -115,13 +115,16 @@ TEST(SettingsObjects_Console)
 
 // GeneralSettings' defaults of its slot 0x28 (0x0049a170, called by the
 // constructor 0x0049bd20): auto reload and the reversed item selection on,
-// connection type 5.
+// connection type 5; and of slot 0x2c (0x0049a1a0): the message filters 1.
 TEST(SettingsObjects_GeneralDefaults)
 {
 	menu::SettingsObjects settings;
 	CHECK(settings.get("GeneralSettings.AutoReload") == "1");
 	CHECK(settings.get("GeneralSettings.ItemSelectionReverseItems") == "1");
 	CHECK(settings.get("GeneralSettings.ConnectionType") == "5");
+	CHECK(settings.get("GeneralSettings.KillMessagesFilter") == "1");
+	CHECK(settings.get("GeneralSettings.RadioMessagesFilter") == "1");
+	CHECK(settings.get("GeneralSettings.ChatMessagesFilter") == "1");
 }
 
 TEST(SettingsObjects_MenuPages)

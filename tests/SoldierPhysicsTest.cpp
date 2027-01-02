@@ -72,6 +72,79 @@ TEST(SoldierPhysics_RunsAtThePoseSpeed)
 	CHECK(std::fabs(body.velocity.z) < 0.2f);
 }
 
+// The gate (0x004ce000) for either input, PISprint or PIAltSprint.
+static void checkSprintRequiresForwardInput(bool game::SoldierInput::*key)
+{
+	physics::SoldierBody body;
+	game::SoldierControl control;
+	control.stamina().configure(12, 17, 0.1f);
+	game::SoldierInput input;
+	input.*key = true;
+
+	const auto checkNoSprint = [&](float throttle, float strafe) {
+		input.throttle = throttle;
+		input.strafe = strafe;
+		for (int tick = 0; tick < 30; ++tick) {
+			control.update(input, body);
+		}
+		CHECK(!control.stamina().sprinting());
+		CHECK(control.stamina().stamina() == 1);
+	};
+	checkNoSprint(0, 0);
+	checkNoSprint(-1, 0);
+	checkNoSprint(0, 1);
+
+	input.throttle = 1;
+	input.strafe = 0;
+	control.update(input, body);
+	CHECK(control.stamina().sprinting());
+	control.update(input, body);
+	const float sprintingStamina = control.stamina().stamina();
+	CHECK(sprintingStamina < 1);
+
+	input.throttle = 0;
+	control.update(input, body);
+	CHECK(!control.stamina().sprinting());
+	const float stoppedStamina = control.stamina().stamina();
+	CHECK(stoppedStamina < sprintingStamina); // retail drains once before clearing the flag
+	control.update(input, body);
+	CHECK(control.stamina().stamina() > stoppedStamina);
+
+	input.throttle = 1;
+	control.update(input, body);
+	CHECK(control.stamina().sprinting());
+	input.*key = false;
+	control.update(input, body);
+	CHECK(!control.stamina().sprinting());
+}
+
+TEST(SoldierControl_SprintRequiresForwardInput)
+{
+	checkSprintRequiresForwardInput(&game::SoldierInput::sprint);
+	checkSprintRequiresForwardInput(&game::SoldierInput::altSprint);
+}
+
+// The alternate sprint for one tick (a delay of 10000 on forward's key):
+// the sprint ends with the next, the forward key still held.
+TEST(SoldierControl_AltSprintPulseDoesNotLast)
+{
+	physics::SoldierBody body;
+	game::SoldierControl control;
+	control.stamina().configure(12, 17, 0.1f);
+	game::SoldierInput input;
+	input.throttle = 1;
+	input.altSprint = true;
+	control.update(input, body);
+	CHECK(control.stamina().sprinting());
+	input.altSprint = false;
+	control.update(input, body);
+	CHECK(!control.stamina().sprinting() && control.stamina().stamina() > 0.99f);
+	for (int tick = 0; tick < 5; ++tick) {
+		control.update(input, body);
+	}
+	CHECK(!control.stamina().sprinting() && control.stamina().stamina() == 1);
+}
+
 TEST(SoldierPhysics_ADSAndSprintAreMutuallyExclusiveAcrossTransitions)
 {
 	physics::SoldierBody body;
@@ -566,24 +639,38 @@ TEST(SoldierControl_HeadTwistsBeforeTheBodyTurns)
 	CHECK(body.yawDegrees == 0 && control.twist() == 30); // within the limit it stays twisted
 	look.turn = 15; // 45: past the limit
 	control.update(look, body);
-	// The body takes the turn and 4, the head stays at the limit (0x005890a0
-	// clamps the twist; T4's server records: -40.00): the look moves 29 for
-	// the turn's 15, as the server's soldier does.
+	// The turn and 4; the camera holds the twist at 40 (0x005890a0).
 	CHECK(std::fabs(body.yawDegrees - 19) < 1e-4f && std::fabs(control.twist() - 40) < 1e-4f);
 	for (int i = 0; i < 20; ++i) {
 		control.update(still, body);
 	}
-	// All caught up into the body: 59, the clamp's degree lost (the next
-	// tick finds the head at the limit and catches up its 40 afresh).
+	// At the limit the next tick catches up the held 40, not the 41.
 	CHECK(std::fabs(control.twist()) < 1e-4f && std::fabs(body.yawDegrees - 59) < 1e-4f);
+	// Turning on past the limit: the look moves the turn and 4 a tick, the twist stays at 40.
+	control.reset();
+	body.yawDegrees = 0;
+	look.turn = 10;
+	for (int i = 0; i < 5; ++i) {
+		control.update(look, body); // 36 after the first catch-up, then held at 40
+	}
+	CHECK(std::fabs(control.twist() - 40) < 1e-4f);
+	float before = body.yawDegrees + control.twist();
+	for (int i = 0; i < 10; ++i) {
+		control.update(look, body);
+		const float after = body.yawDegrees + control.twist();
+		CHECK(std::fabs(after - before - 14) < 1e-4f && std::fabs(control.twist() - 40) < 1e-4f);
+		before = after;
+	}
+	control.reset();
+	body.yawDegrees = 60;
 	// Twisted, then walking forward: caught up at 4 a tick.
 	look.turn = 20;
 	control.update(look, body);
-	CHECK(std::fabs(body.yawDegrees - 59) < 1e-4f && std::fabs(control.twist() - 20) < 1e-4f);
+	CHECK(std::fabs(body.yawDegrees - 60) < 1e-4f && std::fabs(control.twist() - 20) < 1e-4f);
 	game::SoldierInput walk;
 	walk.throttle = 1;
 	control.update(walk, body);
-	CHECK(std::fabs(body.yawDegrees - 63) < 1e-4f && std::fabs(control.twist() - 16) < 1e-4f);
+	CHECK(std::fabs(body.yawDegrees - 64) < 1e-4f && std::fabs(control.twist() - 16) < 1e-4f);
 	game::SoldierInput strafe;
 	strafe.strafe = 1;
 	control.reset();
@@ -861,6 +948,32 @@ TEST(SoldierControl_SprintStaminaRunsOut)
 	CHECK(!stamina.sprinting());
 }
 
+TEST(SoldierPhysics_SolveFiltersTheOtherSoldiersGroup)
+{
+	const float dt = 1 / 30.0f;
+	const auto touches = [&](uint32_t own, uint32_t other, bool passed) {
+		physics::SoldierBody a, b;
+		a.position = {0, 1, 0};
+		b.position = {0.3f, 1, 0};
+		a.collisionGroups = own;
+		b.collisionGroups = other;
+		// A stamped neighbour without a queued push isolates the solve.
+		bool contact = false;
+		b.frictionOf = [&](uint32_t, uint32_t) {
+			contact = true;
+			return 1.0f;
+		};
+		a.soldiers = {{&b, passed}};
+		a.step(dt, slope(0));
+		return contact;
+	};
+	CHECK(touches(16, 16, false));
+	CHECK(!touches(16, 16, true));
+	CHECK(!touches(0, 24, true));
+	CHECK(touches(16, 0, true));
+	CHECK(touches(8, 8, true));
+}
+
 // Two soldiers closer than two radii push each other apart (0x006c2620):
 // one contact, in the pass of the soldier that comes first, gives both
 // their push; the second's pass leaves the pair alone.
@@ -891,6 +1004,39 @@ TEST(SoldierPhysics_SoldiersPushApart)
 	c.step(dt, slope(0));
 	CHECK(std::fabs(c.position.x) < 1e-4f);
 	CHECK(std::fabs(d.position.x - 0.3f) < 1e-4f);
+}
+
+// A soldier's update clears the contacts its last solve didn't take
+// (0x0058dc9b: slot 0x1c, 0x006c1ad0): here a pass with no solve after it
+// (killed between the two), with the floor's contact and another's push.
+// Revived, it moves like one that met nothing.
+TEST(SoldierPhysics_ContactsDontOutliveTheTick)
+{
+	const float dt = 1 / 30.0f;
+	physics::SoldierBody downed, other;
+	downed.position = {0, 1, 0};
+	for (int i = 0; i < 3; ++i) { // walking: the mean contact velocity counts
+		downed.setDesiredVelocity({0, 0, 4});
+		downed.step(dt, slope(0));
+	}
+	physics::SoldierBody control = downed;
+	downed.position.y -= 0.1f;
+	downed.velocity = {2, -3, 0};
+	downed.pass(dt, slope(0));
+	other.position = {0.3f, 1, 0};
+	other.soldiers = {{&downed, false}};
+	other.pass(dt, slope(0));
+	downed.position = control.position;
+	downed.velocity = control.velocity;
+	for (int i = 0; i < 2; ++i) {
+		for (physics::SoldierBody* s : {&downed, &control}) {
+			s->setDesiredVelocity({0, 0, 4});
+			s->step(dt, slope(0));
+		}
+		CHECK(physics::lengthSquared(downed.position - control.position) == 0);
+		CHECK(physics::lengthSquared(downed.velocity - control.velocity) == 0);
+		CHECK(physics::lengthSquared(downed.impulse - control.impulse) == 0);
+	}
 }
 
 namespace {
@@ -1035,25 +1181,85 @@ TEST(SoldierPhysics_RunOver)
 	CHECK(by == 0);
 }
 
-// The server's segment test (0x006c48c0): the origin's way crossing a face
-// of a soldier LOD from the front kills, even where the spheres pass (a
-// prone soldier under a wall 0.6 m up).
-TEST(SoldierPhysics_SegmentThroughAMeshKills)
+// A prone soldier can crawl below geometry that crosses the standing
+// origin. The same geometry must block a request to stand underneath it.
+TEST(SoldierPhysics_ProneClearsOverhang)
+{
+	for (const bool movingMesh : {false, true}) {
+		physics::CollisionWorld mesh;
+		mesh.addMesh(boxMesh({-2, 0.6f, 3}, {2, 1.5f, 5}), physics::CollisionUser::Soldier, {}, {});
+		physics::SoldierBody body;
+		body.position = {0, 1, 2.8f};
+		body.stance = 2;
+		if (movingMesh) {
+			physics::SoldierBody::Mover mover;
+			mover.mesh = &mesh;
+			mover.asleep = true;
+			body.movers = {mover};
+		} else {
+			body.world = &mesh;
+		}
+		body.step(1 / 30.0f, slope(0));
+		int killed = 0;
+		body.onCrushed = [&](uint32_t) { ++killed; };
+		body.velocity = {0, 0, 10};
+		for (int i = 0; i < 4; ++i) {
+			body.step(1 / 30.0f, slope(0));
+		}
+		CHECK(killed == 0);
+		CHECK(body.position.z > 3.5f && body.position.z < 4.5f);
+		CHECK(!body.hasStanceClearance(0));
+		body.position.z = 6;
+		CHECK(body.hasStanceClearance(0));
+	}
+}
+
+// The server's segment test (0x006c48c0's end) only tests the Titans'
+// hulls (the object manager's query 0x006feec0 returns the two Titans).
+// A thrown medic pack still in its launcher-ignore window doesn't hold the
+// soldier, who walks through it in a tick: no kill (the native test once
+// killed for it, 1000 uncredited). The same crossing of a Titan's own
+// soldier LOD kills; of a Titan's collisionPart child, not.
+TEST(SoldierPhysics_SegmentTestOnlyTitans)
+{
+	physics::CollisionWorld plate;
+	plate.addMesh(boxMesh({-2, 0, 0.5f}, {2, 3, 0.52f}), physics::CollisionUser::Soldier, {}, {});
+	enum class Kind { Pack, Titan, TitanPart };
+	for (const Kind kind : {Kind::Pack, Kind::Titan, Kind::TitanPart}) {
+		physics::SoldierBody body;
+		body.position = {0, 1, 0};
+		body.step(1 / 30.0f, slope(0));
+		physics::SoldierBody::Mover mover;
+		mover.mesh = &plate;
+		mover.owner = 9;
+		mover.mass = kind == Kind::Pack ? 50.0f : 100000.0f;
+		mover.titan = kind != Kind::Pack;
+		mover.part = kind == Kind::TitanPart;
+		mover.ignoring = mover.ignoresThis = true; // its contacts don't hold the soldier
+		body.movers = {mover};
+		int killed = 0;
+		body.onCrushed = [&](uint32_t by) { killed += by == 0; };
+		body.velocity = {0, 0, 30}; // a metre a tick
+		body.step(1 / 30.0f, slope(0));
+		CHECK(body.position.z > 0.6f); // it did cross the plate
+		CHECK(killed == (kind == Kind::Titan ? 1 : 0));
+	}
+}
+
+// A wall that reaches the prone sphere still stops a fast crawl.
+TEST(SoldierPhysics_ProneStopsAtSolidWall)
 {
 	physics::CollisionWorld world;
-	world.addMesh(wallFrom(0.6f), physics::CollisionUser::Soldier, {}, {});
+	world.addMesh(wallFrom(0), physics::CollisionUser::Soldier, {}, {});
 	physics::SoldierBody body;
-	body.position = {0, 1, 2.8f};
+	body.position = {0, 1, 2};
 	body.stance = 2;
 	body.world = &world;
-	body.step(1 / 30.0f, slope(0));
-	int killed = 0;
-	body.onCrushed = [&killed](uint32_t by) { killed += by == 0 ? 1 : 100; };
 	body.velocity = {0, 0, 10};
-	for (int i = 0; i < 10 && killed == 0; ++i) {
+	for (int i = 0; i < 10; ++i) {
 		body.step(1 / 30.0f, slope(0));
 	}
-	CHECK(killed == 1);
+	CHECK(body.position.z < 3);
 }
 
 // The run-over check's team filter (0x006c2e50's start): the soldier's
@@ -1406,4 +1612,27 @@ TEST(SoldierPhysics_ProneSpawnHoldsUntilTheToggleAsks)
 	CHECK(tick(jumped, Pose::Stand, true) == Pose::Stand);
 	jumped.reset();
 	CHECK(tick(jumped, Pose::Stand) == Pose::Stand);
+}
+
+// 0x00588420: sprinting (slot 0x100) the strafe is dropped and the soldier
+// sprints straight ahead; enhanced.sprintStrafe keeps it (diagonal sprint).
+TEST(SoldierControl_SprintDropsStrafe)
+{
+	for (const bool keep : {false, true}) {
+		physics::SoldierBody body;
+		body.position = {0, 1, 0};
+		game::SoldierControl control;
+		control.sprintStrafe = keep;
+		game::SoldierInput input;
+		input.throttle = 1;
+		input.strafe = 1;
+		input.sprint = true;
+		for (int tick = 0; tick < 90; ++tick) {
+			control.update(input, body);
+			body.step(1 / 30.0f, slope(0));
+		}
+		CHECK(control.stamina().sprinting() || !control.stamina().configured());
+		CHECK(keep ? body.velocity.x > 3.0f : std::fabs(body.velocity.x) < 0.05f);
+		CHECK(body.velocity.z > (keep ? 3.0f : 6.0f));
+	}
 }

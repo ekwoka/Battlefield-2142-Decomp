@@ -42,6 +42,7 @@ namespace dice::hfe::game {
 // Drives the real BotManager goal and act paths with deterministic snapshots.
 struct BotManagerTestAccess {
 	static void idleSquad(BotManager& m, int state = 0) { m.m_squads[{2, 1}].state = state; }
+	static void squadArea(BotManager& m, int area) { m.m_squads[{2, 1}].area = area; }
 	static auto& bot(BotManager& manager, int id) { return manager.m_bots[id]; }
 	static void vehicles(BotManager& manager, const std::vector<GameWorld::VehicleInfo>& v) { manager.m_vehicles = v; }
 	static void players(BotManager& manager, const std::vector<GameWorld::PlayerInfo>& p) { manager.m_players = p; }
@@ -59,6 +60,34 @@ struct BotManagerTestAccess {
 		return manager.seatValue(bot(manager, self.id), self, vehicle, 0, true);
 	}
 	static void time(BotManager& manager, float t) { manager.m_time = t; }
+	static bool repick(BotManager& manager, int id, const ai::BehaviourSetup& b, float u, size_t i) {
+		return manager.repickFlag(bot(manager, id), b, u, i);
+	}
+	static void newPlan(BotManager& manager, const GameWorld::PlayerInfo& self, const std::string& last, bool done, int64_t choice) {
+		manager.newPlan(bot(manager, self.id), self, last, done, choice);
+	}
+	static float idle(BotManager& manager, const GameWorld::PlayerInfo& self) {
+		return manager.idleUrgency(bot(manager, self.id), self, 1, manager.m_players);
+	}
+	static void think(BotManager& manager, const GameWorld::PlayerInfo& self) {
+		manager.think(bot(manager, self.id), self, manager.m_players);
+	}
+	static void heard(BotManager& manager, int id, int type, int sender) {
+		BotManager::Bot::Radio radio;
+		radio.type = type;
+		radio.sender = sender;
+		radio.at = manager.m_time;
+		bot(manager, id).radio.push_back(radio);
+	}
+	// A get-in plan for a seat made by the bot, as think makes it on a new choice.
+	static void plan(BotManager& manager, const GameWorld::PlayerInfo& self, uint32_t vehicle, int seat) {
+		auto& b = bot(manager, self.id);
+		const std::string last = b.pattern;
+		b.pattern = "BBPChange";
+		b.vehicleTarget = vehicle;
+		b.seatTarget = seat;
+		manager.newPlan(b, self, last, false, (static_cast<int64_t>(vehicle) << 8) | (seat + 2));
+	}
 	static bool flare(BotManager& manager, const GameWorld::PlayerInfo& self) {
 		SoldierInput input;
 		manager.useFlareOnLock(bot(manager, self.id), self, input);
@@ -100,6 +129,18 @@ struct BotManagerTestAccess {
 		auto& b = bot(manager, self.id);
 		SoldierInput input;
 		manager.drive(b, self, b.goal, b.followId, 1.0f / 30, input);
+		b.lastInput = input;
+	}
+	// The frame's follower refresh and search pass, for these players.
+	static size_t refresh(BotManager& manager, const std::vector<GameWorld::PlayerInfo>& players) {
+		manager.m_players = players;
+		manager.m_playerIndex.clear();
+		for (size_t i = 0; i < players.size(); ++i) {
+			manager.m_playerIndex[players[i].id] = i;
+		}
+		manager.refreshFollowers();
+		manager.searchFollowers();
+		return manager.m_refreshCursor;
 	}
 };
 }
@@ -280,6 +321,31 @@ TEST(Bots_ForgottenMineLeavesAtOnce)
 	CHECK(Access::mines(bots) == 2);
 	Access::forget(bots, 7);
 	CHECK(Access::mines(bots) == 1);
+}
+
+TEST(Bots_ConsoleSkillUpdatesRunningManager)
+{
+	Field field;
+	Console console;
+	game::BotSettings settings;
+	game::registerBotConsoleMethods(console, settings);
+	std::string output;
+	console.execute("aiSettings.setBotSkill 0.5", output);
+	CHECK(near(settings.skill, 0.5f));
+	{
+		game::BotManager bots(*field.world, settings);
+		bots.attach(settings);
+		CHECK(near(bots.settings().skill, 0.5f));
+
+		console.execute("aiSettings.setBotSkill 2", output);
+		CHECK(near(bots.settings().skill, 1.0f));
+		CHECK(near(settings.skill, 1.0f));
+
+		console.execute("aiSettings.setBotSkill -1", output);
+		CHECK(near(bots.settings().skill, 0.0f));
+		CHECK(near(settings.skill, 0.0f));
+	}
+	CHECK(settings.manager == nullptr);
 }
 
 // A driver's order at an area's Vehicle order position, far from its
@@ -582,6 +648,7 @@ TEST(Bots_EnhancedWedgedDriverGetsOutAcrossRequests)
 			}
 			game::BotManagerTestAccess::time(bots, tick / 30.0f);
 			game::BotManagerTestAccess::drive(bots, self); // the hull never moves
+			game::BotManagerTestAccess::refresh(bots, {self});
 			CHECK(!bot.follower.stuck());
 			if (bot.stuckExit == vehicle) {
 				exitAt = tick / 30.0f;
@@ -590,6 +657,136 @@ TEST(Bots_EnhancedWedgedDriverGetsOutAcrossRequests)
 		std::fprintf(stderr, "  botRecovery %d: exit at %.1f s\n", on, exitAt);
 		CHECK(on ? exitAt >= 20 && exitAt < 21 : exitAt < 0);
 	}
+}
+
+// The refresh's round robin (0x100c6cc0): a bot that isn't due moves the
+// cursor but doesn't count, and a frame looks at each bot once at most.
+TEST(Bots_FollowerRefreshCountsOnlyTheRefreshed)
+{
+	Field field;
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	CHECK(game::BotManagerTestAccess::refresh(bots, {}) == 0); // no bots
+	const auto mesh = goalTestMesh({{-40, -10, 40, 10}});
+	std::vector<game::GameWorld::PlayerInfo> players(32);
+	for (int i = 0; i < 32; ++i) {
+		players[static_cast<size_t>(i)].id = 100 + i;
+		game::BotManagerTestAccess::bot(bots, 100 + i);
+	}
+	// None due: every bot looked at, the cursor back where it was.
+	CHECK(game::BotManagerTestAccess::refresh(bots, players) == 0);
+	ai::FollowerSettings driver;
+	driver.soldier = false; driver.options.vehicle = true;
+	const auto route = [&](int id) {
+		auto& follower = game::BotManagerTestAccess::bot(bots, id).follower;
+		follower.request(mesh, {-30, 0, 0}, {30, 0, 0}, driver, 0);
+		follower.steer(mesh, {-30, 0, 0}, 0);
+	};
+	const auto refreshed = [&] { // whose progress clock ran out: stuck at 21 s, input held
+		int n = 0;
+		for (int i = 0; i < 32; ++i) {
+			n += game::BotManagerTestAccess::bot(bots, 100 + i).follower.stuck();
+		}
+		return n;
+	};
+	const auto wind = [&](int id) { // one refresh from being flagged
+		auto& bot = game::BotManagerTestAccess::bot(bots, id);
+		bot.follower.reset();
+		route(id);
+		bot.follower.progress({0, 0, 1}, 1, 0);
+		bot.follower.steer(mesh, {0, 0, 1}, 21);
+		bot.lastInput.throttle = 1;
+		players[static_cast<size_t>(id - 100)].position = {0, 0, 1};
+	};
+	game::BotManagerTestAccess::time(bots, 21);
+	wind(117); // one of 32 under way: refreshed at the next frame, wherever the cursor is
+	CHECK(refreshed() == 0);
+	game::BotManagerTestAccess::refresh(bots, players);
+	CHECK(refreshed() == 1);
+	// All 32 under way: 32 / 16 + 1 a frame, each once.
+	for (int i = 0; i < 32; ++i) {
+		wind(100 + i);
+	}
+	for (int frame = 1; frame <= 10; ++frame) {
+		game::BotManagerTestAccess::refresh(bots, players);
+		CHECK(refreshed() == 3 * frame);
+	}
+	// Soldiers under way take turns too: of 16 vehicles and 16 soldiers, in
+	// turn, a vehicle or two a frame, and all 16 after 32 / 3 frames.
+	for (int i = 0; i < 32; ++i) {
+		wind(100 + i);
+		if (i % 2) {
+			auto& soldier = game::BotManagerTestAccess::bot(bots, 100 + i).follower;
+			soldier.reset();
+			soldier.request(mesh, {-30, 0, 0}, {30, 0, 0}, ai::FollowerSettings(), 21);
+			soldier.steer(mesh, {-30, 0, 0}, 21);
+			CHECK(soldier.refreshDue(21));
+		}
+	}
+	for (int frame = 1; frame <= 11; ++frame) {
+		const int before = refreshed();
+		game::BotManagerTestAccess::refresh(bots, players);
+		CHECK(refreshed() - before <= 2);
+	}
+	CHECK(refreshed() == 16);
+	// A player gone from the game doesn't count either.
+	for (int i = 0; i < 32; ++i) {
+		wind(100 + i);
+	}
+	game::BotManagerTestAccess::refresh(bots, {players[5]});
+	CHECK(refreshed() == 1);
+}
+
+// enhanced.botRecovery and the progress clocks that now outlive a request:
+// a driver flagged stuck gets out before the refresh clears the flag; one
+// that halted 25 s for its goal and drives on isn't put out for it; one
+// back at the wheel for the same goal starts with a new clock.
+TEST(Bots_EnhancedRecoverySeesStuckOnce)
+{
+	Field field;
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	const int id = field.soldier(2, true, -30, 0);
+	auto* car = field.templates.create("PlayerControlObject", "clock_test_car");
+	car->settings()["seatInformation"] = "clock_test_car 0/0/0 0/0/0";
+	const uint32_t vehicle = field.objects.create(car, {-30, 0, 0})->id();
+	game::GameWorld::PlayerInfo self;
+	CHECK(field.world->playerInfo(id, self));
+	self.vehicle = vehicle; self.driving = true; self.seat = 0; self.position = {-30, 0, 0};
+	game::GameWorld::VehicleInfo v {};
+	v.object = vehicle; v.position = self.position; v.working = true; v.forward = {1, 0, 0};
+	v.boxMin = {-1, -1, -2}; v.boxMax = {1, 1, 2};
+	game::BotManagerTestAccess::vehicles(bots, {v});
+	auto vehicles = goalTestMesh({{-40, -10, 0, 10}});
+	bots.setVehicleNavMesh(&vehicles);
+	bool enhanced = true, recovery = true;
+	bots.liveSettings().enhanced = &enhanced;
+	bots.liveSettings().botRecovery = &recovery;
+	auto& bot = game::BotManagerTestAccess::bot(bots, id);
+	bot.goal = {-5, 0, 0};
+	bot.followId = 1000;
+	float now = 0;
+	const auto drive = [&](float seconds) { // on every other frame, as the bots run
+		for (const float end = now + seconds; now < end && bot.stuckExit == 0;) {
+			now += 2 / 30.0f;
+			game::BotManagerTestAccess::time(bots, now);
+			bot.wedgedSince = -1; // the other watch aside
+			game::BotManagerTestAccess::drive(bots, self);
+			game::BotManagerTestAccess::refresh(bots, {self});
+		}
+	};
+	drive(1);
+	now += 25; // halted
+	drive(5);
+	CHECK(bot.stuckExit == 0 && !bot.follower.stuck());
+	const float from = now;
+	drive(30);
+	CHECK(bot.stuckExit == vehicle);
+	CHECK(now - from > 14 && now - from < 21);
+	bot.stuckExit = 0; // out and in again, for the same goal
+	bot.followId = 1000;
+	drive(5);
+	CHECK(bot.stuckExit == 0 && !bot.follower.stuck());
 }
 
 // A vehicle move whose follower failed the no-progress test (0x10092bc0):
@@ -1139,6 +1336,117 @@ TEST(Bots_ArbiterHysteresis)
 	CHECK(ai::urgencyChanged(0, 0) == false && ai::urgencyChanged(0, 0.1f) && ai::urgencyChanged(0.1f, 0));
 }
 
+// A behaviour's re-pick flag (the BB's +0x18, slot 0x10 0x100ccdb0) picks
+// anew within the hysteresis band (0x100f7030); the pick (0x100f6f10)
+// latches every urgency and leaves the flags to the next urgencies.
+TEST(Bots_ArbiterRepickFlag)
+{
+	ai::Arbitration state;
+	state.urgency = {0, 1.0f, 0.95f, 0};
+	CHECK(ai::arbitrate(state, 2) == 1 && state.picked);
+	state.urgency = {0, 0.9f, 1.0f, 0}; // both within [0.87, 1.15] of their latched values
+	CHECK(ai::arbitrate(state, 2) == 1 && !state.picked);
+	state.force = {0, 0, 1, 0};
+	CHECK(ai::arbitrate(state, 2) == 2 && state.picked && near(state.latched[1], 0.9f));
+	CHECK(ai::arbitrate(state, 2) == 2 && state.picked); // the flag stays until an urgency rewrites it
+	state.force = {0, 0, 0, 0};
+	CHECK(ai::arbitrate(state, 2) == 2 && !state.picked);
+}
+
+// The urgencies' flags and the plans built anew on a pick (each pattern's
+// maker through 0x100cd090).
+TEST(Bots_RepickFlagsAndNewPlans)
+{
+	Field field;
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	using BotManagerTestAccess = game::BotManagerTestAccess;
+	game::GameWorld::PlayerInfo self;
+	self.id = 7;
+	self.team = 2;
+	auto& bot = BotManagerTestAccess::bot(bots, self.id);
+	bot.arbitration.choice.assign(4, ai::Arbitration::kNoChoice);
+	ai::BehaviourSetup change, move, avoid, fire;
+	change.pattern = "BBPChange";
+	move.pattern = "BBPGotoWaypointInfantery";
+	avoid.pattern = "BBPAvoidCollisionInfantery";
+	fire.pattern = "BBPFireInfantery";
+	// BBChange: a new choice (0x1006d45e) or one dropped (0x1006c797).
+	bot.vehicleTarget = 40;
+	bot.seatTarget = -1;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, change, 5, 0));
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, change, 5, 0));
+	bot.vehicleTarget = 41;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, change, 5, 0));
+	bot.seatTarget = 1; // another seat of it
+	CHECK(BotManagerTestAccess::repick(bots, self.id, change, 5, 0));
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, change, 5, 0));
+	CHECK(BotManagerTestAccess::repick(bots, self.id, change, 0, 0));
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, change, 0, 0));
+	// BBMoveTo: the order's changed mark while it has an urgency
+	// (0x10066c88), its goal dropped otherwise (0x10066c42).
+	bot.orderChanged = true;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, move, 1, 1));
+	bot.orderChanged = false;
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, move, 1, 1));
+	CHECK(BotManagerTestAccess::repick(bots, self.id, move, 0, 1));
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, move, 0, 1));
+	// BBAvoid: another object to avoid (0x10065173).
+	bot.avoidObject = 12;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, avoid, 100, 2));
+	bot.avoidObject = -1;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, avoid, 1000, 2));
+	// BBFire: what its urgency set (no kept target).
+	bot.forcePick = true;
+	CHECK(BotManagerTestAccess::repick(bots, self.id, fire, 0, 3));
+	bot.forcePick = false;
+	CHECK(!BotManagerTestAccess::repick(bots, self.id, fire, 50, 3));
+
+	// Avoid builds anew on every pick: a new spot to step to.
+	bot.pattern = avoid.pattern;
+	bot.avoidUntil = 100;
+	BotManagerTestAccess::newPlan(bots, self, avoid.pattern, false, 12);
+	CHECK(bot.avoidUntil < 0);
+	// The get-in plan: req_pickup again for a new choice or a new plan, not
+	// for its own plan kept.
+	bot.pattern = change.pattern;
+	bot.pickupAsked = true;
+	BotManagerTestAccess::newPlan(bots, self, "BBPIdleInfantery", false, 5);
+	CHECK(!bot.pickupAsked);
+	bot.pickupAsked = true;
+	BotManagerTestAccess::newPlan(bots, self, change.pattern, false, 5);
+	CHECK(bot.pickupAsked);
+	BotManagerTestAccess::newPlan(bots, self, change.pattern, false, 6);
+	CHECK(!bot.pickupAsked);
+	bot.pickupAsked = true;
+	BotManagerTestAccess::newPlan(bots, self, change.pattern, true, 6); // its plan done
+	CHECK(!bot.pickupAsked);
+	// Revive: a fresh crouch-then-fire for another body.
+	bot.pattern = "BBPRevive";
+	BotManagerTestAccess::newPlan(bots, self, "BBPRevive", false, 3);
+	bot.reviveShock = true;
+	bot.target = 9; // Fire's target, not Revive's body
+	BotManagerTestAccess::newPlan(bots, self, "BBPRevive", false, 3);
+	CHECK(bot.reviveShock);
+	BotManagerTestAccess::newPlan(bots, self, "BBPRevive", false, 4);
+	CHECK(!bot.reviveShock);
+	// MoveTo: a new plan looks at the goal; its own plan on a new order
+	// only when the goal moved past 4 x the member's speed (no squad: 0).
+	bot.pattern = move.pattern;
+	bot.goal = {10, 0, 0};
+	bot.look.pattern = move.pattern;
+	BotManagerTestAccess::newPlan(bots, self, "BBPIdleInfantery", false, 1);
+	CHECK(bot.look.pattern.empty() && bot.turnGoal.x == 10);
+	bot.look.pattern = move.pattern;
+	bot.orderChanged = true;
+	BotManagerTestAccess::newPlan(bots, self, move.pattern, false, 1);
+	CHECK(!bot.orderChanged && bot.look.pattern == move.pattern); // the same goal: kept
+	bot.goal = {11, 0, 0};
+	bot.orderChanged = true;
+	BotManagerTestAccess::newPlan(bots, self, move.pattern, false, 1);
+	CHECK(!bot.orderChanged && bot.look.pattern.empty() && bot.turnGoal.x == 11);
+}
+
 TEST(Bots_GotoUrgency)
 {
 	// 0x1008aaa0: r = max(ceil(radius), bot radius + 1); 0 inside r; else
@@ -1204,8 +1512,8 @@ TEST(Bots_StrategyConditionsAndValues)
 	// The pick sticks while no weight moves by 17 % down or 20 % up.
 	CHECK(!ai::strategyWeightsChanged({40, 0}, {40, 0}) && !ai::strategyWeightsChanged({40, 0}, {35, 0}));
 	CHECK(ai::strategyWeightsChanged({40, 0}, {48.5f, 0}) && ai::strategyWeightsChanged({40, 0}, {0, 4}));
-	// Required strength: 2 x max(enemies, 1), x1.25 for areas not owned.
-	CHECK(ai::requiredStrength(0, true) == 2 && ai::requiredStrength(3, true) == 6 && ai::requiredStrength(0, false) == 3);
+	// Required strength: 2 x max(enemies, 1), x1.25 for areas not owned, the fraction dropped (0x1005f947: 2.5 is 2).
+	CHECK(ai::requiredStrength(0, true) == 2 && ai::requiredStrength(3, true) == 6 && ai::requiredStrength(0, false) == 2);
 	// basicAttackEnemy's modifiers: hostile points x10, neutral x12.
 	const ai::Strategy& attack = s.strategies.at("basicAttackEnemy");
 	CHECK(ai::modifiedTemperature(attack, 50, ai::AreaStatus::Hostile, true, false) == 500);
@@ -1232,6 +1540,8 @@ TEST(Bots_StrategyConditionsAndValues)
 	// The best n, then up to 2n with 0.8 of the n-th's value.
 	const std::vector<int> picked = ai::selectAreas({{10, 0}, {100, 1}, {85, 2}, {50, 3}, {60, 4}}, 2, 0.8f);
 	CHECK((picked == std::vector<int> {1, 2}));
+	// Of equal values the later area comes first (0x100a1f20, then turned round by 0x100a11a0).
+	CHECK(ai::selectAreas({{50, 0}, {50, 1}, {50, 2}}, 1, 0.8f) == std::vector<int>({2, 1}));
 	const std::vector<int> more = ai::selectAreas({{10, 0}, {100, 1}, {85, 2}, {70, 3}, {69, 4}}, 2, 0.8f);
 	CHECK((more == std::vector<int> {1, 2, 3, 4}));
 }
@@ -1363,7 +1673,7 @@ TEST(Bots_StrengthsAndKitTemplates)
 	// Owned: 2 x max(sum, 1); not owned: (2 - S(share)) x max(sum, 1) x 1.25.
 	CHECK(ai::requiredStrength(4, true, 0.9f) == 8);
 	CHECK(ai::requiredStrength(4, false, 0) == 10 && ai::requiredStrength(4, false, 1) == 5);
-	CHECK(ai::requiredStrength(4, false, 0.5f) == 8); // (2 - 0.5) x 4 x 1.25 = 7.5
+	CHECK(ai::requiredStrength(4, false, 0.5f) == 7); // (2 - 0.5) x 4 x 1.25 = 7.5, cut (0x1005f947)
 }
 
 // The view distance (AIDLL 0x10056b20, BF2142.exe 0x008959f0): set by the
@@ -2059,7 +2369,8 @@ TEST(Bots_AddBotMovesTheLastJoinedAsRetail)
 		field.world->setSquadPrivate(1, 1, true);
 		const int bot = bots.addBot("", 1);
 		CHECK(squadOf(*field.world, bot).first == 0);
-		const auto messages = field.world->takeSquadMessages(human);
+		auto messages = field.world->takeSquadMessages(human);
+		messages.erase(messages.begin()); // his own join's 2/0x16
 		CHECK(messages.size() == 1 && messages.front().id == 0x11 && messages.front().value == bot);
 	}
 }
@@ -2530,13 +2841,15 @@ TEST(Bots_StrategyOrdersSquadsToAttack)
 	settle(bots, 1);
 	CHECK(bots.strategy(2) == "basicAttackEnemy");
 	for (int squad = 1; squad <= 2; ++squad) {
-		// The SAI's order stays the AI's: no commander order in the game
-		// (nothing for the HUD to show), but the bot leader taking it
-		// orders its squad (the leader's map attack, 0x008968d0).
+		// The SAI posts its order as the game's commander order to the
+		// bot-led squads too (0x10062b80 -> 0x004c5530), and the bot leader
+		// taking it orders its squad (the leader's map attack, 0x008968d0).
 		const game::GameWorld::SquadOrder* order = bots.squadOrder(2, squad);
 		CHECK(order && order->type == game::GameWorld::OrderType::Attack);
 		CHECK(order && (near(order->position.z, 60) || near(order->position.x, 100)));
-		CHECK(!field.world->squadOrder(2, squad));
+		const game::GameWorld::SquadOrder* posted = field.world->squadOrder(2, squad);
+		CHECK(posted && posted->type == game::GameWorld::OrderType::MapAttack && posted->fromCommander);
+		CHECK(posted && order && near(posted->position.x, order->position.x) && near(posted->position.z, order->position.z));
 		const game::GameWorld::SquadOrder* leader = field.world->squadLeaderOrder(2, squad);
 		CHECK(leader && leader->type == game::GameWorld::OrderType::MapAttack && !leader->fromCommander);
 		CHECK(leader && order && near(leader->position.x, order->position.x) && near(leader->position.z, order->position.z));
@@ -2557,6 +2870,137 @@ TEST(Bots_StrategyOrdersSquadsToAttack)
 		closer += info.position.z > 10 || info.position.x > 10;
 	}
 	CHECK(closer == 4);
+}
+
+// The SAI posts its order through IBFCommander (AIDLL 0x100ccc70 /
+// 0x100cccb0 -> 0x00897120 -> squad manager slot 0x4c, 0x004c5530), whose
+// 2/0x1a asks a human squad leader to accept it: the game's commander order
+// (a map attack or defend) for every squad it picks, bot-led ones too.
+TEST(Bots_StrategyOrdersAHumanLeadersSquadThroughTheCommander)
+{
+	Field field;
+	world::ObjectTemplate* neutral = field.templates.create("ControlPoint", "cp_mid");
+	neutral->settings()["controlPointId"] = "3";
+	neutral->settings()["team"] = "0";
+	neutral->settings()["radius"] = "10";
+	field.objects.create(neutral, {0, 0, 60});
+	field.world = std::make_unique<game::GameWorld>(field.templates, field.objects);
+	field.world->enablePhysics(field.files, field.collisionTemplates,
+		{[](float, float) { return 0.0f; }, [](float, float, physics::Vec3& normal) {
+			 normal = {0, 1, 0};
+			 return 0.0f;
+		 }});
+	field.world->autoRespawn = false;
+	field.world->startRound();
+	Console console;
+	game::BotSettings settings = scriptedSettings(console);
+	game::BotManager bots(*field.world, settings);
+	const int human = field.world->addPlayer("Me", 2, false);
+	field.world->joinSquad(human, 1);
+	field.world->spawnSoldier(human);
+	for (int i = 0; i < 3; ++i) {
+		const int id = field.world->addPlayer("Eu", 2, true);
+		field.world->joinSquad(id, i < 1 ? 1 : 2);
+		field.world->spawnSoldier(id);
+	}
+	settle(bots, 1);
+	const game::GameWorld::SquadOrder* order = field.world->squadOrder(2, 1);
+	CHECK(order && order->type == game::GameWorld::OrderType::MapAttack && order->serial > 0 && !order->accepted);
+	const game::GameWorld::SquadOrder* botLed = field.world->squadOrder(2, 2);
+	CHECK(botLed && botLed->type == game::GameWorld::OrderType::MapAttack && botLed->fromCommander);
+	CHECK(bots.squadOrder(2, 1) && bots.squadOrder(2, 2));
+	// The human turns it down: it goes.
+	field.world->acceptOrder(human, false);
+	CHECK(!field.world->squadOrder(2, 1));
+}
+
+// 0x10062b80 skips the post when the picked squad already has the area
+// (0x100c0f40) and its leader member has no bot (0x100bf510): a new strategy
+// re-picks every squad for the one area, the bot-led squad is posted it
+// again, the human leader is not asked a second time.
+TEST(Bots_StrategyDoesNotRepostTheSameAreaToAHumanLeader)
+{
+	Field field;
+	world::ObjectTemplate* neutral = field.templates.create("ControlPoint", "cp_mid");
+	neutral->settings()["controlPointId"] = "3";
+	neutral->settings()["team"] = "0";
+	neutral->settings()["radius"] = "10";
+	field.objects.create(neutral, {0, 0, 60});
+	field.world = std::make_unique<game::GameWorld>(field.templates, field.objects);
+	field.world->enablePhysics(field.files, field.collisionTemplates,
+		{[](float, float) { return 0.0f; }, [](float, float, physics::Vec3& normal) {
+			 normal = {0, 1, 0};
+			 return 0.0f;
+		 }});
+	field.world->autoRespawn = false;
+	field.world->startRound();
+	Console console;
+	game::BotSettings settings = scriptedSettings(console);
+	std::string out;
+	for (const char* line : {"aiStrategy.createStrategy first", "aiStrategy.NumberOfAttacks 1", "aiStrategy.createStrategy second",
+			 "aiStrategy.NumberOfAttacks 1", "ai.addSAIStrategy 2 first", "ai.addSAIStrategy 2 second",
+			 "aiStrategy.forceStrategy first 2"}) {
+		console.execute(line, out);
+	}
+	game::BotManager bots(*field.world, settings);
+	bots.attach(settings);
+	const int human = field.world->addPlayer("Me", 2, false);
+	field.world->joinSquad(human, 1);
+	field.world->spawnSoldier(human);
+	for (int i = 0; i < 3; ++i) {
+		const int id = field.world->addPlayer("Eu", 2, true);
+		field.world->joinSquad(id, i < 1 ? 1 : 2);
+		field.world->spawnSoldier(id);
+	}
+	settle(bots, 1);
+	const game::GameWorld::SquadOrder* mine = field.world->squadOrder(2, 1);
+	const game::GameWorld::SquadOrder* theirs = field.world->squadOrder(2, 2);
+	CHECK(mine && theirs);
+	const uint32_t mineSerial = mine ? mine->serial : 0;
+	const uint32_t theirSerial = theirs ? theirs->serial : 0;
+	console.execute("aiStrategy.forceStrategy second 2", out);
+	settle(bots, 1);
+	mine = field.world->squadOrder(2, 1);
+	theirs = field.world->squadOrder(2, 2);
+	CHECK(mine && mine->serial == mineSerial);
+	CHECK(theirs && theirs->serial > theirSerial);
+}
+
+// No bot commander exists while a human commands (AIDLL 0x10089fa0's check of
+// the SAI's human-commander flag): the same field posts no order to the human
+// leader's squad.
+TEST(Bots_HumanCommanderGetsNoSaiOrderPosted)
+{
+	Field field;
+	world::ObjectTemplate* neutral = field.templates.create("ControlPoint", "cp_mid");
+	neutral->settings()["controlPointId"] = "3";
+	neutral->settings()["team"] = "0";
+	neutral->settings()["radius"] = "10";
+	field.objects.create(neutral, {0, 0, 60});
+	field.world = std::make_unique<game::GameWorld>(field.templates, field.objects);
+	field.world->enablePhysics(field.files, field.collisionTemplates,
+		{[](float, float) { return 0.0f; }, [](float, float, physics::Vec3& normal) {
+			 normal = {0, 1, 0};
+			 return 0.0f;
+		 }});
+	field.world->autoRespawn = false;
+	field.world->startRound();
+	field.world->setCommanderEnabled(true);
+	Console console;
+	game::BotSettings settings = scriptedSettings(console);
+	game::BotManager bots(*field.world, settings);
+	const int boss = field.world->addPlayer("Boss", 2, false);
+	CHECK(field.world->setCommander(2, boss));
+	const int human = field.world->addPlayer("Me", 2, false);
+	field.world->joinSquad(human, 1);
+	field.world->spawnSoldier(human);
+	for (int i = 0; i < 2; ++i) {
+		const int id = field.world->addPlayer("Eu", 2, true);
+		field.world->joinSquad(id, 1);
+		field.world->spawnSoldier(id);
+	}
+	settle(bots, 1);
+	CHECK(!field.world->squadOrder(2, 1));
 }
 
 namespace {
@@ -4528,6 +4972,85 @@ TEST(Bots_ChangeLeavesAVehicleInAStrikeSpot)
 	CHECK(leftAt > 30 * 4); // not before 4 s in the spot
 }
 
+// The same test on foot (0x1006c726 leaves out ITAir objects only, 0x1006cd2c skips the other vehicles): in the spot he
+// weighs none, neither the one he got out of nor an aircraft; the strike over, he gets in. Every mode, Enhanced or not.
+TEST(Bots_SoldierInAStrikeSpotTakesNoVehicle)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mode : {"gpm_cq", "gpm_ti"}) {
+		for (const bool on : {false, true}) {
+			for (const bool aircraft : {false, true}) {
+				CarField field(gameDir);
+				field.world->setGameMode(mode);
+				field.settings.enhanced = field.settings.botTitan = field.settings.botLoneSeat = &on;
+				std::string out;
+				if (aircraft) {
+					field.console.execute("aiTemplate.active TestCar", out);
+					for (const char* type : {"ITAir", "ITHelicopter"}) field.console.execute(std::string("aiTemplate.addType ") + type, out);
+					CHECK(field.settings.typeFlags("TestCar") & game::kITAir);
+				}
+				const uint32_t car = field.car("car", 3, 0);
+				const int bot = field.soldier("Bot", true, 0, 0);
+				field.ticks(90);
+				if (!aircraft) field.board(bot, 0);
+				game::BotManager bots(*field.world, field.settings);
+				if (aircraft) field.world->setSoldierPosition(field.info(bot).soldier, {-20, 0, 0});
+				field.ticks(1, &bots);
+				bots.noteStrike(2, field.info(bot).position);
+				int returns = 0, exits = 0;
+				uint32_t last = field.info(bot).vehicle;
+				CHECK(last == (aircraft ? 0 : car));
+				const auto run = [&](int ticks) {
+					for (int tick = 0; tick < ticks; ++tick) {
+						// He would run out of the spot, or reach the aircraft before the 4 s are over.
+						if (aircraft && bots.time() < 5) field.world->setSoldierPosition(field.info(bot).soldier, {-20, 0, 0});
+						field.ticks(1, &bots);
+						const uint32_t now = field.info(bot).vehicle;
+						returns += now && !last;
+						exits += !now && last;
+						last = now;
+					}
+				};
+				run(30 * 24); // the spot lasts 25 s
+				CHECK(exits == (aircraft ? 0 : 1) && returns == 0);
+				run(30 * 10);
+				CHECK(returns == 1 && last == car);
+			}
+		}
+	}
+}
+
+// An ITAir object isn't tested (0x1006c726): its pilot stays through a strike a car's driver gets out of.
+TEST(Bots_PilotStaysInAStrikeSpot)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mode : {"gpm_cq", "gpm_ti"}) {
+		for (const bool on : {false, true}) {
+			CarField field(gameDir);
+			field.world->setGameMode(mode);
+			field.settings.enhanced = field.settings.botTitan = &on;
+			std::string out;
+			field.console.execute("aiTemplate.active TestCar", out);
+			field.console.execute("aiTemplate.addType ITAir", out);
+			CHECK(field.settings.typeFlags("TestCar") & game::kITAir);
+			const uint32_t car = field.car("car", 3, 0);
+			const int bot = field.soldier("Bot", true, 0, 0);
+			field.ticks(90);
+			field.board(bot, 0);
+			game::BotManager bots(*field.world, field.settings);
+			field.ticks(1, &bots);
+			bots.noteStrike(2, field.info(bot).position);
+			for (int tick = 0; tick < 30 * 24; ++tick) {
+				field.ticks(1, &bots);
+				CHECK(field.info(bot).vehicle == car);
+				if (field.info(bot).vehicle != car) return;
+			}
+		}
+	}
+}
+
 // Avoid (0x10064850): a wreck within reach adds 100, x2 in the level's
 // first 5 s (the comm's +0x78 stamp at 0 against the game's clock).
 TEST(Bots_AvoidDoubledInTheFirstFiveSeconds)
@@ -4876,6 +5399,55 @@ TEST(Bots_OnTargetWaitsForTheClosestApproach)
 	CHECK(!fired[0] && !fired[1] && !fired[2] && fired[3] && !fired[4]);
 }
 
+// The fire plan's trigger condition (0x100d91d0 with the plan's memos):
+// at the target's distance the gun may sit sqrt(0.2) r over the solution
+// but only sqrt(0.02) r under it (over: sqrt(0.02) r for a sniper); across
+// within r; a vehicle bot at a vehicle within 15 m, or with the explosive
+// bonus, is tested across only.
+TEST(Bots_AimOnTargetIsRetailsGate)
+{
+	using ai::Vec3;
+	const Vec3 solved {0, 0, 1};
+	const auto gun = [](float across, float up) { // metres off at 100 m
+		const Vec3 d {across / 100, up / 100, 1};
+		const float n = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+		return Vec3 {d.x / n, d.y / n, d.z / n};
+	};
+	const Vec3 far {0, 0, 100};
+	ai::AimGate gate;
+	gate.reach = 10;
+	gate.selfSoldier = true;
+	gate.targetSoldier = true;
+	CHECK(ai::aimOnTarget(gate, gun(0, 0), solved, far));
+	CHECK(ai::aimOnTarget(gate, gun(0, 4), solved, far));   // under sqrt(20) over
+	CHECK(!ai::aimOnTarget(gate, gun(0, 5), solved, far));
+	CHECK(ai::aimOnTarget(gate, gun(0, -1.3f), solved, far)); // under sqrt(2) below
+	CHECK(!ai::aimOnTarget(gate, gun(0, -1.6f), solved, far));
+	CHECK(ai::aimOnTarget(gate, gun(9, 0), solved, far));
+	CHECK(!ai::aimOnTarget(gate, gun(11, 0), solved, far));
+	gate.sniper = true;
+	CHECK(!ai::aimOnTarget(gate, gun(0, 2), solved, far));
+	CHECK(ai::aimOnTarget(gate, gun(0, 1.3f), solved, far));
+	// The angle: at 1 m, 0.9 m across passes r = 10 but not atan(0.2).
+	gate = {};
+	gate.reach = 10;
+	gate.selfSoldier = true;
+	CHECK(!ai::aimOnTarget(gate, gun(40, 0), solved, {0, 0, 2}));
+	// A vehicle at a vehicle within 15 m: across only.
+	gate.selfSoldier = false;
+	CHECK(ai::aimOnTarget(gate, gun(40, -60), solved, {0, 0, 10}));
+	CHECK(!ai::aimOnTarget(gate, gun(40, -60), solved, {0, 0, 20}));
+	CHECK(!ai::aimOnTarget(gate, gun(40, -60), solved, {0, 6, 10}));
+	// A vehicle's explosive bonus at a soldier: across only, within 1 m.
+	gate.reach = 1;
+	gate.targetSoldier = true;
+	gate.explosiveBonus = true;
+	CHECK(ai::aimOnTarget(gate, gun(0.5f, -5), solved, far));
+	CHECK(!ai::aimOnTarget(gate, gun(1.5f, 0), solved, far));
+	gate.selfSoldier = true; // a soldier's bonus doesn't loosen it
+	CHECK(!ai::aimOnTarget(gate, gun(0.5f, -5), solved, far));
+}
+
 // The bail_out radio in BBChange (0x1006c520 -> 0x100a5990): a driver
 // that takes the way out with its vehicle at or under the bot manager's
 // floor + 0.1 (+0xdc 0.3, slot 0x68: 0.4) says bail_out (type 0) on the
@@ -5210,7 +5782,7 @@ TEST(Bots_ShippedSettingsScripts)
 	CHECK(uav && uav->onlyAttackNetworkBattlefieldObjects && uav->discoverCloakedEnemiesDistance == 8);
 	const game::BotSettings::AutoControllerTemplate* cannon = settings.autoController("CP_CANNON");
 	CHECK(cannon && cannon->fov == 179 && cannon->reloadOnTeamChange && cannon->maxTrackingInput == 0.5f);
-	CHECK(!settings.autoSpawnBots); // aiSettings.setAutoSpawnBots is no command of AIDLL's
+	CHECK(settings.autoSpawnBots); // setAutoSpawnBots 1: the property autoSpawnBots
 }
 
 // A bot against a stationary enemy 30 m off, with the game's AI scripts'
@@ -5884,6 +6456,134 @@ TEST(Bots_GunnerDrivesItsYawBundleByItsLookInput)
 	CHECK(std::fabs(std::remainder(yaw + hull - 35, 360.0f)) < 8);
 }
 
+// A seat gun's strength and range are its aiTemplate's weaponTemplate's, whatever the firearm's own name (the
+// shipped guns mostly differ: as_fav_Gun -> AS_FAV_MachineGun), and strength 0 is no weapon for that target
+// (AIDLL 0x100768af..0x10076a08 for the target, 0x10075450..0x1007546b for the weapon). Only without any AI
+// scripts does a seat gun count as strength 1 out to 100 m.
+TEST(Bots_SeatGunStrengthComesFromItsAiTemplate)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	struct Result {
+		bool targeted = false;
+		int gunShots = 0, cannonShots = 0;
+	};
+	// A bot in a tank whose gun (Infantry 5, HeavyArmour 0, 60 m) names `ai`, eight seconds against an enemy ahead:
+	// on foot, or driving a HeavyArmour vehicle. `cannon`: also a HeavyArmour 2 gun on the alternate fire.
+	const auto run = [&](const char* ai, bool heavy, float distance, bool scripts = true, bool cannon = false) {
+		CarField field(gameDir);
+		field.templates.create("GenericProjectile", "bullet")->settings()["damage"] = "0";
+		field.templates.create("Soldier", "pac_light_soldier")->settings()["armor.maxHitPoints"] = "100";
+		field.addCar("heavy", "heavy_gun");
+		field.templates.find("heavy")->settings()["aiTemplate"] = "TestHeavy";
+		world::ObjectTemplate* tank = field.templates.create("PlayerControlObject", "tank");
+		for (const auto& [key, value] : field.templates.find("car")->settings()) {
+			tank->settings()[key] = value;
+		}
+		tank->settings()["seatInformation"] = "tank 0/0.5/0.4 0/0/0";
+		tank->settings()["aiTemplate"] = "TestTank";
+		tank->children().push_back({"car_entry", {-1.5f, 0, 0}, {}});
+		tank->children().push_back({"car_engine", {0, -0.44f, 0}, {}});
+		tank->children().push_back({"tank_turret", {0, 0.9f, 0}, {}});
+		world::ObjectTemplate* turret = field.templates.create("RotationalBundle", "tank_turret");
+		turret->settings()["inputToYaw"] = "PIMouseLookX";
+		turret->children().push_back({"tank_barrel", {0, 0.2f, 0.5f}, {}});
+		world::ObjectTemplate* barrel = field.templates.create("RotationalBundle", "tank_barrel");
+		barrel->settings()["inputToPitch"] = "PIMouseLookY";
+		barrel->settings()["minRotation"] = "0/-20/0";
+		barrel->settings()["maxRotation"] = "0/10/0";
+		const auto addGun = [&](const char* name, const char* aiTemplate, const char* input) {
+			barrel->children().push_back({name, {0, 0, 1}, {}});
+			world::ObjectTemplate* gun = field.templates.create("GenericFireArm", name);
+			gun->settings()["projectileTemplate"] = "bullet";
+			gun->settings()["velocity"] = "300";
+			gun->settings()["aiTemplate"] = aiTemplate;
+			gun->settings()["fire.fireInput"] = input;
+			gun->settings()["fire.roundsPerMinute"] = "120";
+			gun->settings()["ammo.magSize"] = "100";
+			gun->settings()["ammo.nrOfMags"] = "1";
+		};
+		addGun("tank_gun", ai, "PIFire");
+		if (cannon) {
+			addGun("tank_cannon", "TestCannon", "PIAltFire");
+		}
+		std::string out;
+		for (const char* line : {"aiTemplatePlugIn.create Physical TestHeavy_Physical", "aiTemplatePlugIn.setStrType HeavyArmour",
+				 "aiTemplate.create TestHeavy", "aiTemplate.addType ITGround", "aiTemplate.addPlugIn TestCar_Mobile",
+				 "aiTemplate.addPlugIn TestHeavy_Physical", "aiTemplatePlugIn.create Mobile TestTank_Mobile",
+				 "aiTemplatePlugIn.maxSpeed 12", "aiTemplatePlugIn.create Unit TestTank_Unit",
+				 "aiTemplatePlugIn.equipmentTypeName Tank", "aiTemplate.create TestTank", "aiTemplate.addType ITGround",
+				 "aiTemplate.addPlugIn TestTank_Mobile", "aiTemplate.addPlugIn TestTank_Unit",
+				 "weaponTemplate.create TestMachineGun", "weaponTemplate.setStrength Infantry 5",
+				 "weaponTemplate.setStrength HeavyArmour 0", "weaponTemplate.maxRange 60", "weaponTemplate.allowedDeviation 2",
+				 "weaponTemplate.create TestCannon", "weaponTemplate.setStrength HeavyArmour 2", "weaponTemplate.minRange 45",
+				 "weaponTemplate.maxRange 150", "weaponTemplate.allowedDeviation 2", "aiSettings.setBehaviourModifier Fire 7.5",
+				 "aiSettings.createBehaviourModifiers UnitWeights", "aiSettings.setBehaviourModifier Idle 1.0",
+				 "aiSettings.setBehaviourModifier Fire 1.0",
+				 "aiSettings.setVehicleBehaviour Tank Idle BBIdle BBPIdle2d 5 UCUnion UnitWeights",
+				 "aiSettings.setVehicleBehaviour Tank Fire BBFireInfantery BBPFireInfantery 4 UCUnion UnitWeights",
+				 "aiSettings.setVehicleDefaultBehaviour Tank Idle", "aiSettings.setViewDistance 200"}) {
+			field.console.execute(line, out);
+		}
+		if (std::string(ai) == "tank_gun") {
+			field.settings.weapons["tank_gun"] = field.settings.weapon("TestMachineGun");
+		}
+		if (!scripts) {
+			field.settings.weapons.clear();
+		}
+		const uint32_t id = field.objects.create(tank, {3, 1.2f, 0}, {0, 0, 0})->id();
+		const int bot = field.soldier("Bot", true, 0, 0);
+		field.ticks(90);
+		field.board(bot, 0);
+		CHECK(field.info(bot).vehicle == id && field.info(bot).seat == 0);
+		const int enemy = field.world->addPlayer("Enemy", 1, false);
+		field.world->spawnSoldier(enemy);
+		const physics::Vec3 at = field.info(bot).position + physics::Vec3 {0, 0, distance};
+		if (heavy) {
+			const uint32_t target = field.car("heavy", at.x, at.z);
+			field.ticks(60);
+			field.world->setSoldierPosition(field.info(enemy).soldier, {at.x - 3, 0, at.z});
+			field.board(enemy, 0);
+			CHECK(field.info(enemy).vehicle == target);
+		} else {
+			field.world->setSoldierPosition(field.info(enemy).soldier, {at.x, 0, at.z});
+		}
+		game::BotManager bots(*field.world, field.settings);
+		Result result;
+		for (int tick = 0; tick < 30 * 8; ++tick) {
+			field.ticks(1, &bots);
+			result.targeted = result.targeted || bots.target(bot) == enemy;
+		}
+		const auto shots = [&](int index) {
+			const game::FireArm* gun = field.world->seatFireArm(id, 0, index);
+			return gun ? 100 - gun->roundsInAll() : 0;
+		};
+		result.gunShots = shots(0);
+		result.cannonShots = cannon ? shots(1) : 0;
+		std::printf("  %s, %s at %.0f m%s%s: targeted %d, gun %d, cannon %d\n", ai, heavy ? "heavy" : "infantry", distance,
+			scripts ? "" : ", no scripts", cannon ? ", with a cannon" : "", result.targeted, result.gunShots, result.cannonShots);
+		return result;
+	};
+	for (const char* ai : {"TestMachineGun", "tank_gun"}) { // another name than the firearm's, and the same
+		const Result heavy = run(ai, true, 20);
+		CHECK(!heavy.targeted && heavy.gunShots == 0);
+		const Result infantry = run(ai, false, 20);
+		CHECK(infantry.targeted && infantry.gunShots > 0);
+		CHECK(!run(ai, false, 85).targeted); // past 1.2 x its 60 m, inside the stand-in's 100
+	}
+	// The weapon choice too: the cannon scores 0.02 inside its minRange, the machine gun nothing.
+	const Result both = run("TestMachineGun", true, 20, true, true);
+	CHECK(both.targeted && both.gunShots == 0);
+	const Result inReach = run("TestMachineGun", true, 50, true, true);
+	CHECK(inReach.cannonShots > 0 && inReach.gunShots == 0);
+	// An aiTemplate no script made: no weapon (0x100768b7). No scripts at all: the stand-in.
+	CHECK(!run("TestMissing", false, 20).targeted);
+	const Result bare = run("TestMissing", true, 20, false);
+	CHECK(bare.targeted && bare.gunShots > 0);
+}
+
 // The vehicle plan's move (0x100795a0: If NOT ObjectDistance [minRange,
 // 1.1 D] then MoveToObjectFinding 0x100cff90): a target nearer than the
 // move's near limit min(1.1 minRange, D) sends the driver off to a spot
@@ -6279,6 +6979,28 @@ physics::CollisionMeshFile wallMesh()
 // The sight ray passes see-through materials (BF2142.exe 0x00898040 with
 // the filter 0x00897d50) and says so; the sighting then isn't clear (flag
 // 0x40), and a weapon without setFiresThroughTransparent isn't chosen.
+// The scene ray (the halos', the nametags'): a see-through face blocks it as
+// any other (RendDX9's halo filter 0x101d53e0 accepts every material); only
+// the AI's sight passes glass (Bots_SightThroughSeeThrough).
+TEST(GameWorld_SceneRayStopsAtGlass)
+{
+	for (const bool glass : {false, true}) {
+		Field field([glass](Field& f) {
+			f.materials.define(7).isSeeThrough = glass;
+			f.collisionTemplates.add("wall_mesh", wallMesh());
+			world::ObjectTemplate* wall = f.templates.create("SimpleObject", "test_wall");
+			wall->settings()["collisionMesh"] = "wall_mesh";
+			wall->settings()["mapMaterial.0"] = "7";
+			f.objects.create(wall, {0, 0, 10});
+		});
+		CHECK(!field.world->lineOfSight({0, 1.5f, 0}, {0, 1.5f, 20}));
+		CHECK(field.world->lineOfSight({0, 1.5f, 0}, {0, 1.5f, 8}));
+		// The light's own object doesn't hide it.
+		const uint32_t wall = field.objects.objects().back()->id();
+		CHECK(field.world->lineOfSight({0, 1.5f, 0}, {0, 1.5f, 20}, wall));
+	}
+}
+
 TEST(Bots_SightThroughSeeThrough)
 {
 	for (const bool glass : {false, true}) {
@@ -6555,14 +7277,146 @@ TEST(Bots_SquadTakesAnOrderInFormation)
 	CHECK(squad->state == 2 && std::fabs(squad->orderAt.x - was.x) < 0.01f);
 }
 
+// A leader asking for a new order (the Request event's kind 1: 0x00512100 posts AI event 3/0x10 where the AI
+// runs in sp1, gpm_sp or gpm_coop; 0x10089fa0): the AI commander repeats the squad's taken order as the game's
+// order (a map attack for an attack, 0x008971c0) and says attack_position 2 s on. Only the squad's leader is
+// heard, only in those modes, once a squad at a time, and not with a human commander.
+TEST(Bots_LeaderRequestsANewOrder)
+{
+	Field field;
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	std::vector<int> team;
+	for (int i = 0; i < 3; ++i) {
+		const int id = field.world->addPlayer("Eu", 2, true);
+		field.world->joinSquad(id, 1);
+		field.world->spawnSoldier(id);
+		field.move(id, static_cast<float>(i) * 3, 0);
+		team.push_back(id);
+	}
+	const auto step = [&](float seconds) {
+		for (int tick = 0; tick < static_cast<int>(seconds * 30 + 0.5f); ++tick) {
+			bots.update(1 / 30.0f);
+			field.world->tick(1 / 30.0f);
+		}
+	};
+	step(18 * 7 / 30.0f);
+	const game::BotManager::Squad* squad = bots.squad(2, 1);
+	game::GameWorld& world = *field.world;
+	CHECK(squad && squad->state == 2 && squad->takenKind == 0 && squad->takenFromCommander);
+	const auto said = [&] {
+		return std::count_if(bots.commanderSaid().begin(), bots.commanderSaid().end(),
+			[](const game::BotManager::CommanderLine& l) { return l.team == 2 && l.squad == 1 && l.voice == "attack_position"; });
+	};
+	// A member's request is refused; the leader's is taken, but outside the AI's modes nothing answers
+	// (the order the SAI posted on picking the squad, 0x10062b80, stays as it was).
+	world.setAiRunning(true);
+	const auto serial = [&] { return world.squadOrder(2, 1) ? world.squadOrder(2, 1)->serial : 0u; };
+	const uint32_t picked = serial();
+	CHECK(!world.requestNewOrder(team[1], 2, 1, 1));
+	CHECK(world.requestNewOrder(team[0], 2, 1, 1));
+	step(0.1f);
+	CHECK(serial() == picked);
+	step(2.5f);
+	CHECK(said() == 0);
+	// In co-op the order is repeated at once and the line comes 2 s on, once for two requests.
+	world.setGameMode("gpm_coop");
+	CHECK(world.requestNewOrder(team[0], 2, 1, 1) && world.requestNewOrder(team[0], 2, 1, 1));
+	step(0.1f);
+	const game::GameWorld::SquadOrder* order = world.squadOrder(2, 1);
+	CHECK(order && order->type == game::GameWorld::OrderType::MapAttack && order->fromCommander && order->serial > picked
+		&& std::fabs(order->position.x - squad->takenAt.x) < 0.01f && std::fabs(order->position.z - squad->takenAt.z) < 0.01f);
+	CHECK(said() == 0);
+	step(2.2f);
+	CHECK(said() == 1);
+	step(1);
+	CHECK(said() == 1);
+	// A human commander answers for himself: the AI says nothing.
+	world.setCommanderEnabled(true);
+	const int boss = world.addPlayer("Boss", 2, false);
+	CHECK(world.setCommander(2, boss));
+	step(0.1f);
+	CHECK(world.requestNewOrder(team[0], 2, 1, 1));
+	step(3);
+	CHECK(said() == 1);
+}
+
+// enhanced.botCommander in gpm_ti (not retail): a leader asking for a new order is answered by the virtual commander
+// as the co-op SAI answers one: the squad's order repeated as a map attack, "attack_position" 2 s on, said to the
+// leader (counted here as the AI says it: its bots' hearing takes a bot leader's radio). The switch off, or a human
+// commander, answers nothing.
+TEST(Bots_BotCommanderAnswersANewOrderRequest)
+{
+	Field field;
+	bool on = false;
+	const bool enhanced = true;
+	game::BotSettings settings;
+	settings.enhanced = &enhanced;
+	settings.botCommander = &on;
+	game::BotManager bots(*field.world, settings);
+	std::vector<int> team;
+	for (int i = 0; i < 3; ++i) {
+		const int id = field.world->addPlayer("Eu", 2, true);
+		field.world->joinSquad(id, 1);
+		field.world->spawnSoldier(id);
+		field.move(id, static_cast<float>(i) * 3, 0);
+		team.push_back(id);
+	}
+	const auto step = [&](float seconds) {
+		for (int tick = 0; tick < static_cast<int>(seconds * 30 + 0.5f); ++tick) {
+			bots.update(1 / 30.0f);
+			field.world->tick(1 / 30.0f);
+		}
+	};
+	step(18 * 7 / 30.0f);
+	const game::BotManager::Squad* squad = bots.squad(2, 1);
+	game::GameWorld& world = *field.world;
+	CHECK(squad && squad->state == 2 && squad->takenKind == 0 && squad->takenFromCommander);
+	world.setAiRunning(true);
+	world.setGameMode("gpm_ti");
+	const auto line = [&] {
+		return std::count_if(bots.commanderSaid().begin(), bots.commanderSaid().end(),
+			[](const game::BotManager::CommanderLine& l) { return l.team == 2 && l.squad == 1 && l.voice == "attack_position"; });
+	};
+	world.takeRadioHeard();
+	// The switch off: taken, nothing answers (the SAI's posted order stays as it was).
+	const auto serial = [&] { return world.squadOrder(2, 1) ? world.squadOrder(2, 1)->serial : 0u; };
+	const uint32_t picked = serial();
+	CHECK(world.requestNewOrder(team[0], 2, 1, 1));
+	step(3);
+	CHECK(serial() == picked && line() == 0 && !world.virtualCommander(2));
+	// On: the order, and the line 2 s on.
+	on = true;
+	step(0.1f);
+	CHECK(world.virtualCommander(2));
+	CHECK(world.requestNewOrder(team[0], 2, 1, 1));
+	step(0.1f);
+	const game::GameWorld::SquadOrder* order = world.squadOrder(2, 1);
+	CHECK(order && order->type == game::GameWorld::OrderType::MapAttack && order->fromCommander && order->serial > picked
+		&& std::fabs(order->position.x - squad->takenAt.x) < 0.01f && std::fabs(order->position.z - squad->takenAt.z) < 0.01f);
+	CHECK(line() == 0);
+	step(2.2f);
+	CHECK(line() == 1);
+	// A human commander answers for himself.
+	world.setCommanderEnabled(true);
+	const int boss = world.addPlayer("Boss", 2, false);
+	CHECK(world.setCommander(2, boss));
+	step(0.1f);
+	CHECK(!world.virtualCommander(2));
+	CHECK(world.requestNewOrder(team[0], 2, 1, 1));
+	step(3);
+	CHECK(line() == 1);
+}
+
 // A squad's strength (0x100c26d0): its members' strategic strengths
-// summed, + 0.5, rounded to nearest even. Three Remaster soldiers
+// summed, + 0.5, the fraction dropped (0x100c278b sets the control word's
+// RC bits before the fistp). Three Remaster soldiers
 // (attack 2 each) are 6, not 2 x round(3 + 0.5) = 8 from the member count.
 TEST(Bots_SquadStrengthSumsStrategicStrengths)
 {
 	CHECK(ai::squadStrength(6) == 6);
-	CHECK(ai::squadStrength(7) == 8);
-	CHECK(ai::squadStrength(2.4f) == 3);
+	CHECK(ai::squadStrength(7) == 7);
+	CHECK(ai::squadStrength(2.4f) == 2 && ai::squadStrength(2.5f) == 3);
 	CHECK(ai::squadStrength(0) == 0);
 }
 
@@ -6576,6 +7430,220 @@ TEST(Bots_AreaTakesSquadsUntilOverItsRequiredStrength)
 	CHECK(ai::squadsToPick(12, 15, {12, 12}) == 1);
 	CHECK(ai::squadsToPick(15, 15, {12, 12}) == 0); // holds its strength already
 	CHECK(ai::squadsToPick(0, 24, {}) == 0);
+}
+
+// What a side's areas get beside their required strength. Points 3 and up
+// are neutral or EU's as given; EU's squads of one stand by the centre. A soldier of
+// these templates counts 1, so a squad's pick adds 2 (0x10089730); with no
+// enemy known a held area requires 2 and one nobody stands in 2.5, cut to 2
+// (0x1005f210).
+struct ShareField : Field {
+	Console console;
+	game::BotSettings settings;
+	std::unique_ptr<game::BotManager> bots;
+	ShareField(const std::vector<std::pair<int, world::Vec3>>& points, const std::vector<const char*>& strategy)
+		: Field([&](Field& f) {
+			  int id = 3;
+			  for (const auto& [team, at] : points) {
+				  world::ObjectTemplate* point = f.templates.create("ControlPoint", "cp_" + std::to_string(id));
+				  point->settings()["controlPointId"] = std::to_string(id++);
+				  point->settings()["team"] = std::to_string(team);
+				  point->settings()["radius"] = "10";
+				  f.objects.create(point, at);
+			  }
+		  }),
+		  settings(scriptedSettings(console))
+	{
+		std::string out;
+		for (const char* line : strategy) {
+			console.execute(line, out);
+		}
+		bots = std::make_unique<game::BotManager>(*world, settings);
+	}
+	void squad(int id, float x, float z, bool ai = true)
+	{
+		const int player = world->addPlayer("Eu", 2, ai);
+		CHECK(world->joinSquad(player, id));
+		world->spawnSoldier(player);
+		move(player, x, z);
+	}
+	// The z of the spot the side's order sends a squad to, 0 for none.
+	float z(int id) const
+	{
+		const game::GameWorld::SquadOrder* order = bots->squadOrder(2, id);
+		return order ? order->position.z : 0;
+	}
+	uint32_t serial(int id) const
+	{
+		const game::GameWorld::SquadOrder* order = world->squadOrder(2, id);
+		return order ? order->serial : 0;
+	}
+};
+
+// Every squad left once the areas hold their required strength goes to the
+// area with the lowest assigned over required (0x100a2bc4..0x100a2c7e), and keeps
+// its order: only single bots leave an area by the 1.1 rule (0x1005ece0).
+TEST(Bots_SpareSquadsAreSharedByTheAttacks)
+{
+	// NumberOfAttacks 1 serves two areas (0x100a2944: up to and with the count).
+	ShareField field({{0, {0, 0, 50}}, {0, {0, 0, -50}}},
+		{"aiStrategy.createStrategy one", "aiStrategy.NumberOfAttacks 1", "ai.addSAIStrategy 2 one"});
+	for (int id = 1; id <= 8; ++id) {
+		field.squad(id, static_cast<float>(id) * -2, 0);
+	}
+	settle(*field.bots, 1, field.world.get());
+	int north = 0, south = 0;
+	std::map<int, uint32_t> serials;
+	for (int id = 1; id <= 8; ++id) {
+		north += near(field.z(id), 50);
+		south += near(field.z(id), -50);
+		serials[id] = field.serial(id);
+		CHECK(serials[id] > 0);
+	}
+	CHECK(north == 4 && south == 4);
+	settle(*field.bots, 4, field.world.get());
+	for (int id = 1; id <= 8; ++id) {
+		const game::BotManager::Squad* squad = field.bots->squad(2, id);
+		CHECK(squad && squad->state == 2 && field.serial(id) == serials[id]);
+	}
+}
+
+// The defence step (0x100a21a0) has no filling pass: two squads for two held
+// points that require 2 each go one to each, where filling the first until it
+// holds more than 2 took both. It runs before the attack step (0x100a311e,
+// 0x100a3158), which finds no squad left.
+TEST(Bots_DefencesShareTheSquadsBeforeTheAttacks)
+{
+	for (const bool attacks : {false, true}) {
+		ShareField field({{2, {0, 0, 80}}, {2, {0, 0, -80}}, {0, {10, 0, 0}}},
+			{"aiStrategy.createStrategy hold", "aiStrategy.NumberOfDefences 2", attacks ? "aiStrategy.NumberOfAttacks 1" : "aiStrategy.NumberOfAttacks 0",
+				"aiStrategy.setStrategicObjectsModifier ControlPoint 1.0 Owned", "ai.addSAIStrategy 2 hold",
+				"aiStrategicArea.createFromControlPoint north 3 100", "aiStrategicArea.addNeighbour mid",
+				"aiStrategicArea.createFromControlPoint south 4 100", "aiStrategicArea.addNeighbour mid",
+				"aiStrategicArea.createFromControlPoint mid 5 5", "aiStrategicArea.addNeighbour north"});
+		field.squad(1, -40, 5);
+		field.squad(2, -40, 8);
+		settle(*field.bots, 1, field.world.get());
+		CHECK(near(std::fabs(field.z(1)), 80) && near(field.z(1), -field.z(2)));
+	}
+}
+
+// A point becoming the side's lets go of every area's squads (0x1009c7c0)
+// for a new sharing, but not of one with a member within 30 m of its spot
+// (0x100c1e50); a squad on an order is not free (0x100c0f70), so it is posted none.
+TEST(Bots_OwnedPointChangeSharesTheSquadsAgain)
+{
+	ShareField field({{0, {0, 0, 80}}, {1, {0, 0, -80}}, {0, {-60, 0, 0}}},
+		{"aiStrategy.createStrategy two", "aiStrategy.NumberOfAttacks 2", "ai.addSAIStrategy 2 two"});
+	field.squad(1, 0, 60);
+	field.squad(2, 2, 10);
+	field.squad(3, -2, -5);
+	settle(*field.bots, 2, field.world.get());
+	std::map<int, uint32_t> serials;
+	for (int id = 1; id <= 3; ++id) {
+		const game::BotManager::Squad* squad = field.bots->squad(2, id);
+		CHECK(squad && squad->state == 2);
+		serials[id] = field.serial(id);
+	}
+	CHECK(near(field.z(1), 80));
+	field.world->setControlPointTeam(5, 2);
+	settle(*field.bots, 2, field.world.get());
+	CHECK(field.serial(1) == serials[1] && near(field.z(1), 80));
+	CHECK(field.serial(2) > serials[2] && field.serial(3) > serials[3]);
+	for (int id = 1; id <= 3; ++id) {
+		const game::BotManager::Squad* squad = field.bots->squad(2, id);
+		CHECK(squad && squad->state == 2 && std::fabs(field.z(id)) > 1);
+	}
+}
+
+// Only a squad with no order is free (0x100c0f70): one that kept its order
+// through a change of strategy, being near its spot, is not posted another.
+TEST(Bots_SquadStillOnItsOrderIsNotPicked)
+{
+	ShareField field({{0, {0, 0, 80}}},
+		{"aiStrategy.createStrategy first", "aiStrategy.NumberOfAttacks 1", "aiStrategy.createStrategy second", "aiStrategy.NumberOfAttacks 1",
+			"ai.addSAIStrategy 2 first", "ai.addSAIStrategy 2 second", "aiStrategy.forceStrategy first 2"});
+	field.squad(1, 0, 60);
+	field.squad(2, 0, 10);
+	settle(*field.bots, 1, field.world.get());
+	const uint32_t near1 = field.serial(1), far2 = field.serial(2);
+	CHECK(near1 > 0 && far2 > 0);
+	std::string out;
+	field.bots->attach(field.settings);
+	field.console.execute("aiStrategy.forceStrategy second 2", out);
+	settle(*field.bots, 1.2f, field.world.get());
+	const game::BotManager::Squad* squad = field.bots->squad(2, 1);
+	CHECK(squad && squad->state == 2 && field.serial(1) == near1);
+	CHECK(field.serial(2) > far2);
+}
+
+// A spare squad led by a human is posted the side's order as any other, and
+// the order that human gave stays: the bots keep to it (0x100c0192).
+TEST(Bots_SpareSquadKeepsItsHumanLeadersOrder)
+{
+	ShareField field({{0, {0, 0, 80}}}, {"aiStrategy.createStrategy one", "aiStrategy.NumberOfAttacks 1", "ai.addSAIStrategy 2 one"});
+	field.squad(1, 0, 20);
+	field.squad(2, -60, 0, false);
+	field.squad(2, -57, 0);
+	int human = -1;
+	for (const game::GameWorld::PlayerInfo& p : field.world->playerList()) {
+		human = p.ai ? human : p.id;
+	}
+	settle(*field.bots, 1, field.world.get());
+	CHECK(near(field.z(1), 80) && near(field.z(2), 80) && field.serial(2) > 0);
+	CHECK(field.world->issueSquadLeaderOrder(human, game::GameWorld::OrderType::MapMove, -60, -90));
+	settle(*field.bots, 4, field.world.get());
+	const game::BotManager::Squad* squad = field.bots->squad(2, 2);
+	CHECK(squad && squad->formation.humanLeads && near(squad->humanOrderAt.z, -90));
+	const game::GameWorld::SquadOrder* given = field.world->squadLeaderOrder(2, 2);
+	CHECK(given && given->type == game::GameWorld::OrderType::MapMove && near(given->position.z, -90));
+}
+
+// Another point changing hands drops the order of a human leader's squad too
+// (0x1009c7c0): given the same area again the squad takes it again, though
+// the human is not asked twice (0x10062d5f).
+TEST(Bots_HumanLeadersSquadTakesItsAreaAgain)
+{
+	ShareField field({{0, {0, 0, 80}}, {0, {0, 0, -400}}},
+		{"aiStrategy.createStrategy one", "aiStrategy.NumberOfAttacks 1", "ai.addSAIStrategy 2 one"});
+	field.squad(1, -45, 40, false);
+	field.squad(1, -45, 37);
+	settle(*field.bots, 1, field.world.get());
+	const game::BotManager::Squad* squad = field.bots->squad(2, 1);
+	CHECK(squad && squad->state == 2 && near(squad->orderAt.z, 80));
+	const int area = squad ? squad->area : -1;
+	const uint32_t serial = field.serial(1);
+	CHECK(area >= 0 && serial > 0);
+	field.world->setControlPointTeam(4, 2);
+	settle(*field.bots, 2.5f, field.world.get());
+	CHECK(squad && squad->state == 2 && squad->area == area && field.serial(1) == serial);
+}
+
+// The squads left are shared by a whole division (0x10063160: idiv), 1 for an
+// area that requires nothing, and the original's own heap (0x1009c3d0,
+// 0x1009c440): the sequences are what those functions give when run.
+TEST(Bots_SpareSquadsGoByTheWholeRatio)
+{
+	CHECK(ai::areaRatio(9, 10) == 0 && ai::areaRatio(19, 10) == 1 && ai::areaRatio(5, 0) == 1);
+	const auto served = [](const std::vector<int>& required, std::vector<int> assigned, int gain, int squads) {
+		std::vector<ai::AreaShare> heap;
+		for (size_t i = 0; i < required.size(); ++i) {
+			ai::pushArea(heap, {ai::areaRatio(assigned[i], required[i]), static_cast<int>(i)});
+		}
+		std::vector<int> order;
+		for (int k = 0; k < squads; ++k) {
+			const int area = ai::popArea(heap).area;
+			const size_t i = static_cast<size_t>(area);
+			order.push_back(area);
+			assigned[i] += gain;
+			ai::pushArea(heap, {ai::areaRatio(assigned[i], required[i]), area});
+		}
+		return order;
+	};
+	// 9 of 10 and 1 of 10 are both 0: the first is served, then it is at 1.
+	CHECK(served({10, 10}, {9, 1}, 2, 3) == std::vector<int>({0, 1, 1}));
+	CHECK(served({1, 1, 1}, {0, 0, 0}, 2, 6) == std::vector<int>({0, 1, 2, 0, 1, 2}));
+	CHECK(served({6, 6, 6, 6}, {0, 0, 0, 0}, 2, 8) == std::vector<int>({0, 2, 3, 0, 2, 3, 0, 2}));
 }
 
 // A squad whose order drops (a human joins it, 0x100c3f10) is free again for
@@ -6748,6 +7816,7 @@ TEST(Bots_RespawnChoiceAndMaxBots)
 	const int other = field.world->addPlayer("Eu2", 2, true);
 	field.world->joinSquad(other, 1);
 	field.world->spawnSoldier(other);
+	field.move(other, 40, 40); // off EU's only point, which it would hold
 	bots.update(1 / 30.0f);
 	CHECK(!bots.refused(id) && bots.refused(other));
 	game::GameWorld::PlayerInfo info;
@@ -6759,8 +7828,262 @@ TEST(Bots_RespawnChoiceAndMaxBots)
 	}
 	field.world->playerInfo(id, info);
 	CHECK(!info.alive);
-	CHECK(bots.respawnPoint(id) == 2 && field.world->spawnChoice(id) == 2);
+	CHECK(bots.respawnPoint(id) == 2);
+	const auto groups = field.world->spawnGroups(2, id);
+	const int choice = field.world->spawnGroupChoice(id);
+	CHECK(choice >= 0 && choice == bots.respawnGroup(id));
+	CHECK(std::any_of(groups.begin(), groups.end(), [&](const auto& g) { return g.id == choice && g.controlPoint == 2; }));
 	CHECK(bots.respawnKit(id) >= 0 && bots.respawnKit(id) <= 3);
+}
+
+// The menu's bot settings against the AI scripts' (0x100010a0, the fill's
+// count 0x10056680), as the scripts' lines set them.
+TEST(Bots_MenuSettingsAndOverride)
+{
+	using Menu = game::BotSettings::MenuBots;
+	const auto scripts = [](game::BotSettings& settings, const std::vector<std::string>& lines) {
+		Console console;
+		game::registerBotConsoleMethods(console, settings);
+		for (const std::string& line : lines) {
+			std::string out;
+			CHECK(console.execute(line, out) == ConsoleResult::Ok);
+		}
+	};
+	const std::vector<std::string> vanilla {"aiSettings.setAutoSpawnBots 1", "aiSettings.maxBotsIncludeHumans 1",
+		"aiSettings.setMaxNBots 16", "aiSettings.setBotSkill 0.4"};
+	const std::vector<std::string> remaster {"aiSettings.setAutoSpawnBots 1", "aiSettings.overrideMenuSettings 1",
+		"aiSettings.maxBotsIncludeHumans 1", "aiSettings.setMaxNBots 48", "aiSettings.setBotSkill 0.85"};
+	Menu menu;
+	menu.maxBots = 16;
+	menu.skill = 0.25f;
+	{ // no override: the menu's
+		game::BotSettings s;
+		scripts(s, vanilla);
+		CHECK(s.startSingleplay(menu, 1) == 15 && near(s.skill, 0.25f) && s.maxBots == 16);
+	}
+	{ // override: the scripts', the player counted or not
+		game::BotSettings s;
+		scripts(s, remaster);
+		CHECK(s.startSingleplay(menu, 1) == 47 && near(s.skill, 0.85f) && s.maxBots == 48);
+		CHECK(s.startSingleplay(menu, 0) == 48); // --director
+		scripts(s, {"aiSettings.maxBotsIncludeHumans 0"});
+		CHECK(s.startSingleplay(menu, 1) == 48);
+		scripts(s, {"aiSettings.setAutoSpawnBots 0"});
+		CHECK(s.startSingleplay(menu, 1) == 0);
+	}
+	{ // a count and a skill of its own stay, whatever the scripts say
+		game::BotSettings s;
+		scripts(s, remaster);
+		Menu given = menu;
+		given.count = 60;
+		CHECK(s.startSingleplay(given, 1) == 60 && s.maxBots == 60 && near(s.skill, 0.85f));
+		given.count = 5;
+		given.skillGiven = true;
+		CHECK(s.startSingleplay(given, 1) == 5 && near(s.skill, 0.25f));
+	}
+}
+
+namespace {
+// A second group for EU (setGroup 7), of `points` points 3 m apart.
+void addGroup(Field& field, int points)
+{
+	world::ObjectTemplate* spawn = field.templates.create("SpawnPoint", "sp_b");
+	spawn->settings()["controlPointId"] = "2";
+	spawn->settings()["group"] = "7";
+	for (int i = 0; i < points; ++i) {
+		field.objects.create(spawn, {-60, 0, 3.0f * static_cast<float>(i)})->setControlPointId(2);
+	}
+}
+} // namespace
+
+// More bots than points: each waits for a free one, chooses again and is
+// alive in the end, none on another's point; the count that starts is the
+// count that lives.
+TEST(Bots_FirstSpawnWaitsForAFreePoint)
+{
+	Field field([](Field& f) { addGroup(f, 2); });
+	field.world->setGameMode("gpm_sp"); // where bots wait
+	field.world->autoRespawn = true;
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	std::vector<int> ids;
+	for (int i = 0; i < 8; ++i) {
+		ids.push_back(field.world->addPlayer("Eu", 2, true));
+		field.world->joinAiSquad(ids.back());
+	}
+	std::set<int> up;
+	bool waited = false;
+	for (int tick = 0; tick < 300 && up.size() < ids.size(); ++tick) {
+		bots.update(1 / 30.0f);
+		field.world->tick(1 / 30.0f);
+		std::vector<physics::Vec3> fresh;
+		for (int id : ids) {
+			game::GameWorld::PlayerInfo info;
+			field.world->playerInfo(id, info);
+			if (info.alive && up.insert(id).second) {
+				for (const physics::Vec3& other : fresh) {
+					CHECK(physics::lengthSquared(other - info.position) > 1);
+				}
+				fresh.push_back(info.position);
+				field.move(id, 60.0f + 4.0f * static_cast<float>(id), 60); // off its point
+			}
+		}
+		CHECK(fresh.size() <= 3); // three points in the two groups
+		waited = waited || up.size() < ids.size();
+	}
+	CHECK(waited);
+	CHECK(up.size() == ids.size());
+}
+
+// A group that can't take the bot when its wait ends is cleared and the AI
+// chooses again; it never spawns outside the group chosen. Someone on the
+// point: it waits.
+TEST(Bots_RespawnGroupTakenThenFree)
+{
+	Field field;
+	field.world->setGameMode("gpm_sp"); // where bots wait
+	field.world->autoRespawn = true;
+	field.world->setSpawnTime(1);
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	const int id = field.soldier(2, true, -80, 0);
+	const int guard = field.soldier(2, false, 30, 30);
+	bots.update(1 / 30.0f);
+	game::GameWorld::PlayerInfo info;
+	field.world->playerInfo(id, info);
+	field.world->setHitPoints(info.soldier, 0);
+	bots.update(1 / 30.0f);
+	const int group = field.world->spawnGroupChoice(id);
+	CHECK(group >= 0);
+	field.move(guard, 0, 0); // on EU's only point
+	for (int tick = 0; tick < 90; ++tick) {
+		field.world->tick(1 / 30.0f);
+		bots.update(1 / 30.0f);
+	}
+	field.world->playerInfo(id, info);
+	CHECK(!info.alive && field.world->spawnGroupChoice(id) == -1);
+	CHECK(field.world->spawnableGroups(2, guard).size() == 1); // a human may still take it
+	CHECK(field.world->spawnableGroups(2, id).empty());
+	CHECK(field.world->spawnGroupAvailable(group, id)); // what a host tells its clients: active
+	field.move(guard, 30, 30);
+	for (int tick = 0; tick < 5; ++tick) {
+		bots.update(1 / 30.0f);
+		field.world->tick(1 / 30.0f);
+	}
+	field.world->playerInfo(id, info);
+	CHECK(info.alive && field.world->spawnGroupChoice(id) == group);
+}
+
+// A point held for good. In the modes the original runs bots in, a bot waits
+// for as long as it takes; in the others, where it has none and the meshes
+// miss whole bases, it spawns all the same, and so again after a death.
+TEST(Bots_WaitForAFreePointInTheOriginalsBotModes)
+{
+	for (const char* mode : {"gpm_sp", "gpm_coop", "gpm_cq", "gpm_ti"}) {
+		const bool waits = std::string(mode) == "gpm_sp" || std::string(mode) == "gpm_coop";
+		Field field;
+		field.world->setGameMode(mode);
+		field.world->autoRespawn = true;
+		field.world->setSpawnTime(1);
+		game::BotSettings settings;
+		game::BotManager bots(*field.world, settings);
+		const int guard = field.soldier(2, false, 0, 0); // on EU's only point
+		const int id = field.world->addPlayer("Eu", 2, true);
+		const auto run = [&](float seconds, bool held) {
+			game::GameWorld::PlayerInfo info;
+			for (int tick = 0; tick < static_cast<int>(seconds * 30); ++tick) {
+				bots.update(1 / 30.0f);
+				field.world->tick(1 / 30.0f);
+				field.move(guard, held ? 0.0f : 30.0f, 0);
+			}
+			field.world->playerInfo(id, info);
+			return info;
+		};
+		CHECK(run(waits ? 60.0f : 2.0f, true).alive == !waits);
+		const game::GameWorld::PlayerInfo info = run(2, false);
+		CHECK(info.alive);
+		field.world->setHitPoints(info.soldier, 0);
+		CHECK(run(waits ? 60.0f : 3.0f, true).alive == !waits);
+		CHECK(run(3, false).alive);
+	}
+}
+
+// The countdown's reset while bots wait: they sit it out, choose among the
+// new groups and all spawn, none before its end.
+TEST(Bots_CountdownResetWhileWaiting)
+{
+	Field field([](Field& f) { addGroup(f, 3); });
+	field.world->setGameMode("gpm_sp"); // where bots wait
+	field.world->autoRespawn = true;
+	game::BotSettings settings;
+	game::BotManager bots(*field.world, settings);
+	std::vector<int> ids;
+	for (int i = 0; i < 4; ++i) {
+		ids.push_back(field.world->addPlayer("Eu", 2, true));
+		field.world->holdSpawn(ids.back(), 1);
+	}
+	const auto run = [&](int ticks) {
+		int alive = 0;
+		for (int tick = 0; tick < ticks; ++tick) {
+			bots.update(1 / 30.0f);
+			field.world->tick(1 / 30.0f);
+		}
+		for (int id : ids) {
+			game::GameWorld::PlayerInfo info;
+			field.world->playerInfo(id, info);
+			alive += info.alive;
+		}
+		return alive;
+	};
+	CHECK(run(15) == 0);
+	field.world->restartPlayers(1);
+	field.world->resetRound();
+	for (int id : ids) {
+		CHECK(field.world->spawnGroupChoice(id) == -1);
+	}
+	CHECK(run(27) == 0);
+	CHECK(run(10) == 4);
+}
+
+// No control point's group in a strategic area (here none has an area): a
+// bot still spawns, at one of the groups there are.
+TEST(Bots_SpawnsWithoutAnAreaForItsGroups)
+{
+	Field field([](Field& f) { addGroup(f, 1); });
+	field.world->autoRespawn = true;
+	game::BotSettings settings;
+	ai::StrategicArea box;
+	box.name = "box";
+	box.box = true;
+	settings.strategy.areas.push_back(box);
+	game::BotManager bots(*field.world, settings);
+	const int id = field.world->addPlayer("Eu", 2, true);
+	bots.update(1 / 30.0f);
+	CHECK(field.world->spawnGroupChoice(id) >= 0);
+	field.world->tick(1 / 30.0f);
+	game::GameWorld::PlayerInfo info;
+	field.world->playerInfo(id, info);
+	CHECK(info.alive);
+}
+
+// Both groups of one control point get chosen: the group is the choice,
+// not its control point.
+TEST(Bots_RespawnChoosesAmongGroups)
+{
+	Field field([](Field& f) { addGroup(f, 1); });
+	game::BotSettings settings;
+	settings.maxBots = 64;
+	game::BotManager bots(*field.world, settings);
+	std::set<int> chosen;
+	for (int i = 0; i < 40; ++i) {
+		field.world->addPlayer("Eu", 2, true);
+	}
+	bots.update(1 / 30.0f);
+	for (const game::GameWorld::PlayerInfo& p : field.world->playerList()) {
+		CHECK(bots.respawnPoint(p.id) == 2);
+		chosen.insert(field.world->spawnGroupChoice(p.id));
+	}
+	CHECK(chosen.size() == 2 && !chosen.count(-1));
 }
 
 // SAI steps 10 / 11 (0x100a0420, 0x100a09c0): the shares by Aggression and
@@ -6927,29 +8250,33 @@ TEST(Bots_TeamKillSaysSorry)
 	}
 }
 
+// An assault kit with a defibrillator for the EU side.
+static void defibrillatorKit(Field& f)
+{
+	f.templates.registerType(6, "Kit");
+	world::ObjectTemplate* defib = f.templates.create("GenericFireArm", "unl_defibrillator");
+	defib->settings()["itemIndex"] = "5";
+	defib->settings()["projectileTemplate"] = "shock";
+	defib->settings()["velocity"] = "60";
+	defib->settings()["ammo.magSize"] = "1";
+	defib->settings()["ammo.reloadTime"] = "0.6";
+	world::ObjectTemplate* shock = f.templates.create("GenericProjectile", "shock");
+	shock->settings()["damage"] = "1000";
+	shock->settings()["damageMandownSoldiers"] = "1";
+	shock->settings()["collision.resurrectDamage"] = "20000";
+	shock->settings()["collision.restoreHP"] = "120";
+	shock->settings()["timeToLive"] = "CRD_NONE/0.05/0/0";
+	world::ObjectTemplate* kit = f.templates.create("Kit", "EU_Assault");
+	kit->children().push_back({"eu_ar_rifle", {}, {}});
+	kit->children().push_back({"unl_defibrillator", {}, {}});
+}
+
 // Game event 7 (the soldier's revive, 0x00587b90 event 0x19 ->
 // 0x100c5f00): the revived bot says "thankyou" (8, channel 6) a second
 // later.
 TEST(Bots_RevivedBotSaysThankYou)
 {
-	Field field([](Field& f) {
-		f.templates.registerType(6, "Kit");
-		world::ObjectTemplate* defib = f.templates.create("GenericFireArm", "unl_defibrillator");
-		defib->settings()["itemIndex"] = "5";
-		defib->settings()["projectileTemplate"] = "shock";
-		defib->settings()["velocity"] = "60";
-		defib->settings()["ammo.magSize"] = "1";
-		defib->settings()["ammo.reloadTime"] = "0.6";
-		world::ObjectTemplate* shock = f.templates.create("GenericProjectile", "shock");
-		shock->settings()["damage"] = "1000";
-		shock->settings()["damageMandownSoldiers"] = "1";
-		shock->settings()["collision.resurrectDamage"] = "20000";
-		shock->settings()["collision.restoreHP"] = "120";
-		shock->settings()["timeToLive"] = "CRD_NONE/0.05/0/0";
-		world::ObjectTemplate* kit = f.templates.create("Kit", "EU_Assault");
-		kit->children().push_back({"eu_ar_rifle", {}, {}});
-		kit->children().push_back({"unl_defibrillator", {}, {}});
-	});
+	Field field(defibrillatorKit);
 	game::BotSettings settings;
 	game::BotManager bots(*field.world, settings);
 	CHECK(field.world->spawnPlayer(2) != nullptr);
@@ -6969,7 +8296,7 @@ TEST(Bots_RevivedBotSaysThankYou)
 	field.world->tick(1 / 30.0f);
 	input = {};
 	input.fire = true;
-	input.aimPitch = -60;
+	input.aimPitch = -58; // down at the body (0.92 m out from the 1.47 m standing eye)
 	field.world->setPlayerInput(input);
 	for (int i = 0; i < 5; ++i) {
 		field.world->tick(1 / 30.0f);
@@ -6992,6 +8319,794 @@ TEST(Bots_RevivedBotSaysThankYou)
 	}
 	CHECK(thanks);
 	std::printf("  thankyou at %.2f s\n", at);
+}
+
+// A dead or downed bot keeps its place in the plan execution's round robin and its turn is used up, so the
+// others' turns stay where they were, and so are its own once it is revived (AIDLL 0x100c9204: the count is
+// the whole list's; 0x100c79f0, 0x100c5ea0: neither a death nor a man down takes the entry out; 0x100c9586:
+// a dead one is passed over, the cursor and the turns spent moving on).
+TEST(Bots_DeadBotKeepsItsTurn)
+{
+	enum Fate { Lives, Dies, GoesDown };
+	const auto turns = [](Fate fate) { // per frame, which of five bots executed; the middle one falls at frame 10
+		Field field(defibrillatorKit);
+		field.world->setManDownTime(fate == Dies ? 0.0f : 15.0f);
+		field.world->setSpawnTime(30);
+		game::BotSettings settings;
+		game::BotManager bots(*field.world, settings);
+		CHECK(field.world->spawnPlayer(2) != nullptr);
+		game::GameWorld::PlayerInfo info, me;
+		field.world->playerInfo(field.world->localPlayer(), me);
+		std::vector<int> ids;
+		for (int i = 0; i < 5; ++i) {
+			ids.push_back(field.soldier(2, true, me.position.x + (i == 2 ? 0 : 40.0f + 5 * i), me.position.z + 1));
+		}
+		std::vector<std::string> frames;
+		for (int frame = 0; frame < 60; ++frame) {
+			field.world->playerInfo(ids[2], info);
+			if (frame == 10 && fate != Lives) {
+				field.world->setHitPoints(info.soldier, 0);
+			}
+			game::SoldierInput input; // the medic: the paddles out, then a shock down at the body
+			input.selectItem = frame == 30 ? 5 : 0;
+			input.fire = frame > 30 && fate == GoesDown && !info.alive;
+			input.aimPitch = -58;
+			field.world->setPlayerInput(input);
+			field.world->tick(1 / 30.0f);
+			bots.update(1 / 30.0f);
+			std::string executed;
+			for (const int id : ids) {
+				field.world->playerInfo(id, info);
+				executed += !info.alive ? '-' : game::BotManagerTestAccess::bot(bots, id).skips == 0 ? 'x' : '.';
+			}
+			frames.push_back(executed);
+		}
+		return frames;
+	};
+	const auto lives = turns(Lives);
+	for (const Fate fate : {Dies, GoesDown}) {
+		const auto falls = turns(fate);
+		int away = 0, shifted = 0;
+		for (size_t frame = 0; frame < lives.size(); ++frame) {
+			away += falls[frame][2] == '-';
+			for (size_t i = 0; i < 5; ++i) {
+				shifted += falls[frame][i] != '-' && falls[frame][i] != lives[frame][i];
+			}
+		}
+		std::printf("  %s: away %d frames, %d turns shifted\n", fate == Dies ? "dead" : "down, revived", away, shifted);
+		CHECK(shifted == 0);
+		CHECK(fate == Dies ? away == 50 : away > 20 && falls.back()[2] != '-');
+	}
+}
+
+// The quota's skip leaves the inputs (0x10098c00 called with 0): an automatic's trigger (TriggerContinously
+// 0x1008ecd0) stays down to the bot's next turn, so a gun with a fireStartDelay fires; the other triggers are
+// pressed on one turn and let go on the next. `bots` counts the unspawned ones, whose turns are spent too.
+TEST(Bots_AutomaticHeldOverSkippedTurns)
+{
+	struct Case {
+		const char* name;
+		const char* rates; // fire.addFireRate: 0 single, 1 burst, 2 automatic
+		const char* delay; // fire.fireStartDelay
+		bool forget;       // the AI weapon's FireAndForget
+		bool held;
+	};
+	for (const Case& c : {Case {"automatic", "2", "0", false, true}, Case {"spin-up", "2", "0.5", false, true},
+			 Case {"single", "0", "0", false, false}, Case {"burst", "1", "0", false, false}, Case {"fire and forget", "2", "0", true, false}}) {
+		for (const int count : {1, 2, 3, 16}) {
+			Field field;
+			world::ObjectTemplate* rifle = field.templates.find("eu_ar_rifle");
+			rifle->settings()["fire.addFireRate.list"] = c.rates;
+			rifle->settings()["fire.fireStartDelay"] = std::string("CRD_NONE/") + c.delay + "/0/0";
+			rifle->settings()["ammo.magSize"] = "1000";
+			Console console;
+			game::BotSettings settings = scriptedSettings(console);
+			std::string out;
+			for (const char* line : {"weaponTemplate.create eu_ar_rifle", "weaponTemplate.maxRange 100", "weaponTemplate.setStrength Infantry 5"}) {
+				console.execute(line, out);
+			}
+			if (c.forget) {
+				console.execute("weaponTemplate.weaponType FireAndForget", out);
+			}
+			settings.maxBots = 64;
+			game::BotManager bots(*field.world, settings);
+			const int bot = field.soldier(2, true, 0, 0);
+			for (int i = 1; i < count; ++i) {
+				field.world->addPlayer("Filler" + std::to_string(i), 2, true);
+			}
+			const int enemy = field.soldier(1, false, 0, 15);
+			game::GameWorld::PlayerInfo info;
+			field.world->playerInfo(enemy, info);
+			field.world->setHitPoints(info.soldier, 1e9f);
+			int skipped = 0, kept = 0, turns = 0, wanted = 0, longest = 0, hold = 0;
+			for (int tick = 0; tick < 30 * 8; ++tick) {
+				bots.update(1 / 30.0f);
+				const auto& b = game::BotManagerTestAccess::bot(bots, bot);
+				field.world->playerInfo(bot, info);
+				if (b.skips == 0) {
+					++turns;
+					wanted += b.lastInput.fire;
+					CHECK(info.firing == b.lastInput.fire);
+				} else if (b.lastInput.fire) {
+					++skipped;
+					kept += info.firing;
+				}
+				hold = info.firing ? hold + 1 : 0;
+				longest = std::max(longest, hold);
+				field.world->tick(1 / 30.0f);
+			}
+			std::printf("  %s, %d bots: %d rounds, fire on %d of %d turns, kept on %d of %d skips, held %d ticks\n", c.name, count,
+				field.fired(bot), wanted, turns, kept, skipped, longest);
+			CHECK(wanted > 0 && field.fired(bot) > 0);
+			CHECK((skipped > 0) == (count != 2)); // two bots run every frame
+			CHECK(kept == (c.held ? skipped : 0));
+			CHECK(c.held ? longest > 30 : longest <= 1);
+		}
+	}
+}
+
+// A held trigger comes up at the bot's own next turn when its target dies or is lost, and no later than the next
+// frame when the weapon in hand changes or the bot dies; the next life starts with it up.
+TEST(Bots_HeldTriggerLetsGo)
+{
+	enum End { TargetDies, TargetLost, WeaponChanges, Respawns, Revived };
+	for (const End end : {TargetDies, TargetLost, WeaponChanges, Respawns, Revived}) {
+		for (const int count : {1, 2, 3}) {
+			Field field([](Field& f) {
+				defibrillatorKit(f);
+				world::ObjectTemplate* rifle = f.templates.find("eu_ar_rifle");
+				rifle->settings()["ammo.magSize"] = "1000";
+				rifle->settings()["fire.addFireRate.list"] = "2";
+			});
+			field.world->setManDownTime(end == Revived ? 15.0f : 0.0f);
+			field.world->setSpawnTime(1);
+			Console console;
+			game::BotSettings settings = scriptedSettings(console);
+			std::string out;
+			for (const char* line : {"weaponTemplate.create eu_ar_rifle", "weaponTemplate.maxRange 100", "weaponTemplate.setStrength Infantry 5"}) {
+				console.execute(line, out);
+			}
+			game::BotManager bots(*field.world, settings);
+			CHECK(field.world->spawnPlayer(2) != nullptr); // the medic
+			const int bot = field.soldier(2, true, 0, 0);
+			for (int i = 1; i < count; ++i) {
+				field.world->addPlayer("Filler" + std::to_string(i), 2, true);
+			}
+			const int enemy = field.soldier(1, false, 0, 15);
+			game::GameWorld::PlayerInfo info, other;
+			field.world->playerInfo(enemy, other);
+			field.world->setHitPoints(other.soldier, 1e9f);
+			const auto down = [&] {
+				field.world->playerInfo(bot, info);
+				return info.firing;
+			};
+			int hold = 0;
+			for (int tick = 0; tick < 30 * 8 && hold < 20; ++tick) {
+				bots.update(1 / 30.0f);
+				// Ends on one of its turns: the next frame would hold it.
+				hold = down() && (hold < 19 || game::BotManagerTestAccess::bot(bots, bot).skips == 0) ? hold + 1 : down() ? hold : 0;
+				if (hold < 20) {
+					field.world->tick(1 / 30.0f);
+				}
+			}
+			CHECK(hold == 20);
+			const int before = field.fired(bot);
+			const float look = info.aimPitch;
+			CHECK(std::fabs(look) > 0.1f);
+			if (end == WeaponChanges) {
+				game::SoldierInput input = bots.lastInputFor(bot);
+				input.selectItem = 5;
+				field.world->setInput(bot, input);
+			} else if (end == TargetDies) {
+				field.world->setHitPoints(other.soldier, 0);
+			} else if (end == TargetLost) {
+				field.move(enemy, 0, -900);
+			} else {
+				field.world->autoRespawn = end == Respawns;
+				field.world->setHitPoints(info.soldier, 0);
+			}
+			field.world->tick(1 / 30.0f);
+			if (end == TargetDies || end == TargetLost || end == WeaponChanges) {
+				int frames = 0; // until it is up
+				for (; frames < 90; ++frames) {
+					bots.update(1 / 30.0f);
+					const auto& b = game::BotManagerTestAccess::bot(bots, bot);
+					CHECK(!down() || b.lastInput.fire); // never outlasts the bot's own wish
+					if (!info.firing) {
+						break;
+					}
+					field.world->tick(1 / 30.0f);
+				}
+				std::printf("  %s, %d bots: up after %d frames\n", end == TargetDies ? "target dies" : end == TargetLost ? "target lost" : "weapon changes", count, frames);
+				CHECK(end == TargetLost ? frames < 90 : frames <= (end == TargetDies ? 1 : 0));
+				continue;
+			}
+			// A round before the new life's first turn is the old life's press.
+			bool stale = false, back = false;
+			int inputs = 0;
+			for (int tick = 0; tick < 30 * 6 && !back; ++tick) {
+				if (end == Revived) {
+					game::GameWorld::PlayerInfo me;
+					field.world->playerInfo(field.world->localPlayer(), me);
+					field.world->setSoldierPosition(me.soldier, info.position + physics::Vec3 {0, 0, -1});
+					game::SoldierInput input;
+					input.selectItem = tick == 5 ? 5 : 0;
+					input.fire = tick > 15;
+					input.aimPitch = -58;
+					field.world->setPlayerInput(input);
+				}
+				bots.update(1 / 30.0f);
+				if (tick == 0) {
+					CHECK(!down() && !info.alive && near(info.aimPitch, look, 0.01f)); // the body's look stays
+				}
+				field.world->tick(1 / 30.0f); // respawned or revived, and stepped
+				stale = down() || stale;
+				inputs += info.firing;
+				back = info.alive;
+			}
+			std::printf("  %s, %d bots: back %d, old press %d, rounds since its death %d\n", end == Respawns ? "respawns" : "revived", count, back, inputs, field.fired(bot) - before);
+			CHECK(back);
+			CHECK(!stale && field.fired(bot) <= before + 1); // one may leave as it is hit
+		}
+	}
+}
+
+// Only the simple fire plan stops at heat 0.8 (0x100777a0, the condition 0x100d9000 on the chosen weapon); a guided
+// weapon's statements have no heat condition (0x1007a2e6, 0x1007cc27 -> 0x100781e0). So the walkers' rockets on
+// PIAltFire neither wait for the hot gun on PIFire nor spare themselves the overheat; nor does static_ap, whose one
+// guided gun is on PIFire. Their trigger is pressed on one turn and let go on the next (0x1008f751), the gun's is held.
+TEST(Bots_SeatRocketsIgnoreTheGunsHeat)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const int run : {1, 2, 3, 16, -1, -2, -3, -16}) {
+		const bool alone = run < 0; // no gun beside the rockets
+		const int count = std::abs(run), index = alone ? 0 : 1;
+		CarField field(gameDir);
+		field.templates.create("GenericProjectile", "bullet")->settings()["damage"] = "1";
+		field.templates.create("Soldier", "pac_light_soldier")->settings()["armor.maxHitPoints"] = "100";
+		field.addCar("car_c", alone ? "car_rockets" : "car_gun");
+		field.templates.create("GenericFireArm", alone ? "car_gun" : "car_rockets")->settings()["projectileTemplate"] = "bullet";
+		if (!alone) {
+			field.templates.find("car_c_base")->children().push_back({"car_rockets", {0, 0.1f, 0}, {}});
+		}
+		// The PAC walker's rates and heat, but the gun cools ten times slower: 6 s from 0.8 down to 0.5.
+		const std::vector<std::pair<const char*, std::vector<std::pair<const char*, const char*>>>> guns = {
+			{"car_gun", {{"fire.fireInput", "PIFire"}, {"fire.roundsPerMinute", "450"}, {"heatAddWhenFire", "0.05"},
+							{"coolDownPerSec", "0.05"}, {"overheatPenalty", "2.5"}}},
+			{"car_rockets", {{"fire.fireInput", alone ? "PIFire" : "PIAltFire"}, {"fire.roundsPerMinute", "225"}, {"heatAddWhenFire", "0.33"},
+								{"coolDownPerSec", "0.2"}, {"overheatPenalty", "1.25"}, {"target.targetSystem", "TSWireGuided"}}}};
+		std::string out;
+		for (const auto& [name, settings] : guns) {
+			auto& s = field.templates.find(name)->settings();
+			s["velocity"] = "300";
+			s["ammo.magSize"] = "-1";
+			s["aiTemplate"] = name;
+			for (const auto& [key, value] : settings) {
+				s[key] = value;
+			}
+			for (const std::string& line : {std::string("weaponTemplate.create ") + name, std::string("weaponTemplate.maxRange 100"),
+					 std::string("weaponTemplate.allowedDeviation 16")}) {
+				field.console.execute(line, out);
+			}
+		}
+		for (const char* line : {"aiSettings.setBotSkill 1", "aiSettings.setBehaviourModifier Fire 7.5",
+				 "aiSettings.createBehaviourModifiers UnitWeights", "aiSettings.setBehaviourModifier Idle 1.0",
+				 "aiSettings.setBehaviourModifier Change 1.0", "aiSettings.setBehaviourModifier Fire 1.0",
+				 "aiSettings.setVehicleBehaviour Fixed Fire BBFireInfantery BBPFireInfantery 4 UCUnion UnitWeights",
+				 "aiSettings.setViewDistance 200"}) {
+			field.console.execute(line, out);
+		}
+		field.settings.maxBots = 64;
+		const uint32_t id = field.car("car_c", 3, 0);
+		const int driver = field.soldier("Driver", false, 0, 0);
+		const int gunner = field.soldier("Gunner", true, 0, 1);
+		for (int i = 1; i < count; ++i) {
+			field.world->addPlayer("Filler" + std::to_string(i), 2, true);
+		}
+		field.ticks(90);
+		field.board(driver, 0);
+		field.board(gunner, 1);
+		CHECK(field.info(gunner).vehicle == id && field.info(gunner).seat == 1);
+		const int enemy = field.world->addPlayer("Enemy", 1, false);
+		field.world->spawnSoldier(enemy);
+		const physics::Vec3 at = field.info(gunner).position;
+		field.world->setSoldierPosition(field.info(enemy).soldier, {at.x + 12, 0, at.z + 16});
+		field.world->setHitPoints(field.info(enemy).soldier, 1e9f);
+		const auto seats = field.world->vehicleSeats(id);
+		game::BotManager bots(*field.world, field.settings);
+		const auto& b = game::BotManagerTestAccess::bot(bots, gunner);
+		const auto arm = [&](int i) { return field.world->seatFireArm(id, 1, i); };
+		const auto strengths = [&](float gun, float rockets) {
+			bots.liveSettings().weapons["car_gun"].strength.fill(gun);
+			bots.liveSettings().weapons["car_rockets"].strength.fill(rockets);
+		};
+		const bool built = seats.size() == 2 && static_cast<int>(seats[1].weapons.size()) == index + 1
+			&& seats[1].weapons.back().weapon == "car_rockets" && arm(index);
+		CHECK(built);
+		if (!built) {
+			return;
+		}
+		if (!alone) { // the gun, not guided, stops at 0.8 short of its overheat
+			strengths(10, 0);
+			for (int tick = 0; tick < 30 * 20 && !b.heatStop; ++tick) {
+				field.ticks(1, &bots);
+			}
+			CHECK(b.heatStop && arm(0)->heat() >= 0.75f && arm(0)->heat() < 1);
+		}
+		// The rockets then, with the gun still hot.
+		strengths(0, 10);
+		int chosen = 0;
+		for (; chosen < 90 && b.seatWeapon != index; ++chosen) {
+			field.ticks(1, &bots);
+		}
+		const float gunHeat = alone ? 0 : arm(0)->heat();
+		CHECK(b.seatWeapon == index && (alone || gunHeat > 0.55f));
+		int first = arm(index)->firedThisTick() ? 0 : -1, rockets = first + 1, overheated = -1, down = 0;
+		for (int tick = 1; tick <= 30 * 5 && overheated < 0; ++tick) {
+			field.ticks(1, &bots);
+			down += alone ? b.lastInput.fire : b.lastInput.altFire;
+			rockets += arm(index)->firedThisTick();
+			first = first < 0 && arm(index)->firedThisTick() ? tick : first;
+			overheated = arm(index)->overheated() ? tick : -1;
+		}
+		std::printf("  %d bots%s: gun at %.2f, the first rocket %d ticks after the choice, overheated after %d (%d rockets), the trigger down for %d ticks\n", count, alone ? ", no other gun" : "", gunHeat, first, overheated, rockets, down);
+		CHECK(first >= 0 && first <= 10);
+		CHECK(overheated > 0 && !b.heatStop);
+		CHECK(down <= overheated / 2 + 3); // half the time, whatever the number of bots
+	}
+}
+
+// The same on a seat, by either trigger and without the Enhanced settings: the transports' miniguns and the gunships'
+// cannon spin up. Out of the seat between two turns, the bot holds nothing.
+TEST(Bots_SeatAutomaticHeldOverSkippedTurns)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const char* trigger : {"PIFire", "PIAltFire"}) {
+		CarField field(gameDir);
+		const bool alt = std::string(trigger) == "PIAltFire";
+		field.templates.create("GenericProjectile", "bullet")->settings()["damage"] = "1";
+		field.templates.create("Soldier", "pac_light_soldier")->settings()["armor.maxHitPoints"] = "100";
+		field.addCar("car_c", "car_firearm_c");
+		world::ObjectTemplate* gun = field.templates.find("car_firearm_c");
+		gun->settings()["velocity"] = "300";
+		gun->settings()["fire.roundsPerMinute"] = "600";
+		gun->settings()["fire.fireStartDelay"] = "CRD_NONE/0.5/0/0";
+		gun->settings()["fire.fireInput"] = trigger;
+		gun->settings()["ammo.magSize"] = "-1";
+		gun->settings()["aiTemplate"] = "car_firearm_c";
+		if (alt) { // beside a gun on PIFire that is none of the AI's
+			field.templates.create("GenericFireArm", "car_firearm_d")->settings()["projectileTemplate"] = "bullet";
+			field.templates.find("car_c_base")->children().push_back({"car_firearm_d", {0, 0.1f, 0}, {}});
+		}
+		std::string out;
+		for (const char* line : {"weaponTemplate.create car_firearm_c", "weaponTemplate.setStrength Infantry 5",
+				 "weaponTemplate.maxRange 100", "weaponTemplate.allowedDeviation 2", "aiSettings.setBehaviourModifier Fire 7.5",
+				 "aiSettings.createBehaviourModifiers UnitWeights", "aiSettings.setBehaviourModifier Idle 1.0",
+				 "aiSettings.setBehaviourModifier Change 1.0", "aiSettings.setBehaviourModifier Fire 1.0",
+				 "aiSettings.setVehicleBehaviour Fixed Fire BBFireInfantery BBPFireInfantery 4 UCUnion UnitWeights",
+				 "aiSettings.setViewDistance 200"}) {
+			field.console.execute(line, out);
+		}
+		const uint32_t id = field.car("car_c", 3, 0);
+		const int driver = field.soldier("Driver", false, 0, 0);
+		const int gunner = field.soldier("Gunner", true, 0, 1); // the only bot: every other frame is skipped
+		field.ticks(90);
+		field.board(driver, 0);
+		field.board(gunner, 1);
+		CHECK(field.info(gunner).vehicle == id && field.info(gunner).seat == 1);
+		const int enemy = field.world->addPlayer("Enemy", 1, false);
+		field.world->spawnSoldier(enemy);
+		const physics::Vec3 at = field.info(gunner).position;
+		field.world->setSoldierPosition(field.info(enemy).soldier, {at.x + 12, 0, at.z + 16});
+		field.world->setHitPoints(field.info(enemy).soldier, 1e9f);
+		game::BotManager bots(*field.world, field.settings);
+		const auto& b = game::BotManagerTestAccess::bot(bots, gunner);
+		const auto down = [&] { return alt ? field.info(gunner).altFiring : field.info(gunner).firing; };
+		int skipped = 0, kept = 0, rounds = 0;
+		for (int tick = 0; tick < 30 * 10 || b.skips != 0 || !down(); ++tick) {
+			CHECK(tick < 30 * 20);
+			if (tick >= 30 * 20) {
+				return;
+			}
+			if (tick) {
+				field.world->tick(1 / 30.0f);
+				for (const game::Projectile& p : field.world->projectiles()) {
+					rounds += p.player == gunner && p.age <= 1 / 30.0f + 1e-4f;
+				}
+			}
+			bots.update(1 / 30.0f);
+			if (b.skips != 0 && (b.lastInput.fire || b.lastInput.altFire)) {
+				++skipped;
+				kept += down();
+			}
+		}
+		std::printf("  %s: %d rounds, kept on %d of %d skips\n", trigger, rounds, kept, skipped);
+		CHECK(rounds > 0);
+		CHECK(skipped > 30 && kept == skipped);
+		game::SoldierInput input = b.lastInput;
+		input.use = true;
+		field.world->setInput(gunner, input);
+		field.world->tick(1 / 30.0f);
+		CHECK(field.info(gunner).vehicle == 0);
+		bots.update(1 / 30.0f);
+		CHECK(b.skips != 0 && !field.info(gunner).firing && !field.info(gunner).altFiring);
+	}
+}
+
+// The guided plan's trigger is pressed on one turn and let go on the next (BAPATrigger 0x100d3110's release flag,
+// 0x100784dd): a launcher busyUntilButtonRelease (eu_aa, as_aa: two rockets) fires the second one too, with two
+// bots as well, when no skipped frame comes between.
+TEST(Bots_GuidedLauncherFiresItsSecondRocket)
+{
+	for (const int count : {1, 2, 3, 16}) {
+		Field field;
+		world::ObjectTemplate* launcher = field.templates.find("eu_ar_rifle");
+		launcher->settings()["target.targetSystem"] = "TSWireGuided"; // needs no lock
+		launcher->settings()["fire.addFireRate.list"] = "0";
+		launcher->settings()["fire.busyUntilButtonRelease"] = "1";
+		launcher->settings()["fire.roundsPerMinute"] = "60";
+		launcher->settings()["ammo.magSize"] = "2";
+		launcher->settings()["ammo.reloadTime"] = "60";
+		Console console;
+		game::BotSettings settings = scriptedSettings(console);
+		std::string out;
+		for (const char* line : {"weaponTemplate.create eu_ar_rifle", "weaponTemplate.minRange 20", "weaponTemplate.maxRange 100",
+				 "weaponTemplate.setStrength Infantry 5"}) {
+			console.execute(line, out);
+		}
+		settings.maxBots = 64;
+		game::BotManager bots(*field.world, settings);
+		const int bot = field.soldier(2, true, 0, 0);
+		for (int i = 1; i < count; ++i) {
+			field.world->addPlayer("Filler" + std::to_string(i), 2, true);
+		}
+		const int enemy = field.soldier(1, false, 0, 35);
+		game::GameWorld::PlayerInfo info;
+		field.world->playerInfo(enemy, info);
+		field.world->setHitPoints(info.soldier, 1e9f);
+		int longest = 0, hold = 0;
+		for (int tick = 0; tick < 30 * 8; ++tick) {
+			bots.update(1 / 30.0f);
+			field.world->playerInfo(bot, info);
+			hold = info.firing ? hold + 1 : 0;
+			longest = std::max(longest, hold);
+			field.world->tick(1 / 30.0f);
+		}
+		std::printf("  %d bots: %d rockets, held %d ticks\n", count, field.fired(bot), longest);
+		CHECK(field.fired(bot) == 2);
+		CHECK(longest == 1);
+	}
+}
+
+// The bots' wired launcher (as_av; eu_av with a batch of 4): one slow rocket short of its target, the reload drops it.
+void wiredLauncher(Field& field, int batch)
+{
+	auto& launcher = field.templates.find("eu_ar_rifle")->settings();
+	launcher["target.targetSystem"] = "TSWireGuided";
+	launcher["target.disableGuidanceOnReload"] = "1";
+	launcher["projectileTemplate"] = "missile";
+	launcher["velocity"] = "6";
+	launcher["fire.batchSize"] = std::to_string(batch);
+	launcher["fire.addFireRate.list"] = "0";
+	launcher["fire.busyUntilButtonRelease"] = "1";
+	launcher["fire.roundsPerMinute"] = "60";
+	launcher["fire.maxProjectilesInWorld"] = "8"; // numbers the rounds
+	launcher["ammo.magSize"] = "1";
+	launcher["ammo.reloadTime"] = "1";
+	auto& missile = field.templates.create("GenericProjectile", "missile")->settings();
+	missile["seek.targetType"] = "TTUnique";
+	missile["seek.trackingDelay"] = "0.01";
+	missile["follow.maxYaw"] = "0.45";
+	missile["follow.maxPitch"] = "0.85";
+	missile["gravityModifier"] = "0";
+	missile["damage"] = "0";
+	missile["timeToLive"] = "CRD_NONE/4/0/0";
+}
+
+game::BotSettings wiredSettings(Console& console)
+{
+	game::BotSettings settings = scriptedSettings(console);
+	std::string out;
+	for (const char* line : {"weaponTemplate.create eu_ar_rifle", "weaponTemplate.minRange 5", "weaponTemplate.maxRange 100",
+			 "weaponTemplate.setStrength Infantry 5"}) {
+		console.execute(line, out);
+	}
+	settings.maxBots = 64;
+	return settings;
+}
+
+const game::Projectile* roundBySerial(const Field& field, uint32_t serial)
+{
+	for (const game::Projectile& p : field.world->projectiles()) {
+		if (p.serial == serial && p.alive) return &p;
+	}
+	return nullptr;
+}
+
+// The guided plan's reload press (0x10079259) waits while the launcher's guided round flies (NOT 0x100da3c0): a wired
+// rocket keeps its guidance to its end, then the bot reloads and fires again. A volley's guided round is its main one:
+// with that gone the other three don't hold the reload.
+TEST(Bots_WiredLauncherReloadsAfterItsRocket)
+{
+	for (const int batch : {1, 4}) {
+		for (const int count : {1, 2, 3, 16}) {
+			Field field;
+			wiredLauncher(field, batch);
+			Console console;
+			game::BotManager bots(*field.world, wiredSettings(console));
+			const int bot = field.soldier(2, true, 0, 0);
+			for (int i = 1; i < count; ++i) {
+				field.world->addPlayer("Filler" + std::to_string(i), 2, true);
+			}
+			game::GameWorld::PlayerInfo info;
+			field.world->playerInfo(field.soldier(1, false, 0, 40), info);
+			field.world->setHitPoints(info.soldier, 1e9f);
+			uint32_t main = 0;
+			int flown = 0, early = 0, lost = 0, left = 0, waited = -1, longest = 0;
+			for (int tick = 0; tick < 30 * 20 && field.fired(bot) < 3; ++tick) {
+				const int before = field.fired(bot);
+				bots.update(1 / 30.0f);
+				field.world->tick(1 / 30.0f);
+				field.world->playerInfo(bot, info);
+				if (field.fired(bot) > before) { // the volley's first round is its main one
+					main = field.world->projectiles().back().serial - static_cast<uint32_t>(batch) + 1;
+					flown = 0;
+					waited = 0;
+				} else if (const game::Projectile* round = main ? roundBySerial(field, main) : nullptr) {
+					early += info.reloading;
+					lost += round->wireLost;
+					if (++flown == 45 && batch > 1) { // the main round hits something first
+						const_cast<game::Projectile*>(round)->alive = false;
+					}
+				} else if (waited >= 0) {
+					left = std::max(left, static_cast<int>(field.world->projectiles().size()));
+					if (info.reloading) {
+						waited = -1;
+					} else {
+						longest = std::max(longest, ++waited);
+					}
+				}
+			}
+			std::printf("  batch %d, %d bots: %d shots, reloading %d and unguided %d ticks under the main round, %d ticks after it (%d others flying)\n", batch,
+				count, field.fired(bot), early, lost, longest, left);
+			CHECK(early == 0);
+			CHECK(lost == 0);
+			CHECK(field.fired(bot) == 3);
+			CHECK(longest < 30);
+			CHECK(left == batch - 1);
+		}
+	}
+}
+
+// The wired rocket turns after a target that runs across, all the way and not only in the first ticks.
+TEST(Bots_WiredRocketFollowsItsTarget)
+{
+	Field field;
+	wiredLauncher(field, 1);
+	Console console;
+	game::BotManager bots(*field.world, wiredSettings(console));
+	field.soldier(2, true, 0, 0);
+	const int enemy = field.soldier(1, false, 0, 40);
+	game::GameWorld::PlayerInfo info;
+	field.world->playerInfo(enemy, info);
+	field.world->setHitPoints(info.soldier, 1e9f);
+	int flown = 0;
+	uint32_t first = 0;
+	float early = 0, late = 0;
+	for (int tick = 0; tick < 600 && flown < 90; ++tick) {
+		if (flown) {
+			field.move(enemy, 0.1f * static_cast<float>(flown), 40); // 3 m/s
+		}
+		bots.update(1 / 30.0f);
+		field.world->tick(1 / 30.0f);
+		if (!first && !field.world->projectiles().empty()) {
+			first = field.world->projectiles().front().serial;
+		}
+		if (const game::Projectile* rocket = first ? roundBySerial(field, first) : nullptr) {
+			(++flown <= 15 ? early : late) = std::atan2(rocket->velocity.x, rocket->velocity.z) * 57.29578f;
+		} else if (first) {
+			break;
+		}
+	}
+	std::printf("  the rocket's course: %.1f degrees after 15 ticks, %.1f after %d\n", early, late, flown);
+	CHECK(flown == 90);
+	CHECK(late - early > 5);
+}
+
+// The target's death in the rocket's flight ends the fire plan: with nobody else to fight the weapon handling
+// (0x10099b70) reloads at once, rocket or not; with another target the next guided plan goes on steering. (1.51 does
+// so when the bot thinks in the frame its plan ends. Else the default Idle plan, 0x1009a65e, runs until the next think
+// and the bot reloads; so it does when a think swaps a running plan, 0x1009982c. Neither is modelled.)
+TEST(Bots_WiredLauncherAfterItsTargetsDeath)
+{
+	for (const bool another : {false, true}) {
+		Field field;
+		wiredLauncher(field, 1);
+		Console console;
+		game::BotManager bots(*field.world, wiredSettings(console));
+		field.templates.create("Kit", "test_wired_kit")->children().push_back({"eu_ar_rifle", {}, {}}); // its primary
+		const int bot = field.world->addPlayer("Bot", 2, true);
+		field.world->setKit(bot, "test_wired_kit", "us_light_soldier");
+		field.world->spawnSoldier(bot);
+		field.move(bot, 0, 0);
+		const int enemy = field.soldier(1, false, 0, 40);
+		if (another) {
+			field.soldier(1, false, 4, 45);
+		}
+		game::GameWorld::PlayerInfo info;
+		for (int tick = 0; tick < 300 && field.world->projectiles().empty(); ++tick) {
+			bots.update(1 / 30.0f);
+			field.world->tick(1 / 30.0f);
+		}
+		CHECK(field.world->projectiles().size() == 1);
+		const int target = game::BotManagerTestAccess::bot(bots, bot).target;
+		CHECK(another || target == enemy);
+		field.world->playerInfo(target, info);
+		field.world->setHitPoints(info.soldier, 0);
+		int reloading = 0, lost = 0;
+		for (int tick = 0; tick < 90 && !field.world->projectiles().empty(); ++tick) {
+			bots.update(1 / 30.0f);
+			field.world->tick(1 / 30.0f);
+			field.world->playerInfo(bot, info);
+			reloading += info.reloading;
+			lost += !field.world->projectiles().empty() && field.world->projectiles().front().wireLost;
+		}
+		std::printf("  %s target: reloading %d ticks, unguided %d ticks\n", another ? "another" : "no other", reloading, lost);
+		CHECK((reloading > 0) == !another);
+		CHECK((lost > 0) == !another);
+	}
+}
+
+// The weapon choice's x10 (0x10075a3e) for a launcher whose round it still guides: empty, it would weigh less than the
+// handgun (5 x 0.33 against 3), and putting it away would let the rocket go.
+TEST(Bots_KeepsTheWiredLauncherUnderItsRocket)
+{
+	Field field;
+	wiredLauncher(field, 1);
+	auto& handgun = field.templates.create("GenericFireArm", "eu_handgun")->settings();
+	handgun["itemIndex"] = "2";
+	handgun["aiTemplate"] = "eu_handgun";
+	handgun["projectileTemplate"] = "bullet";
+	handgun["ammo.magSize"] = "12";
+	auto& items = field.templates.create("Kit", "test_wired_kit")->children();
+	items.push_back({"eu_handgun", {}, {}});
+	items.push_back({"eu_ar_rifle", {}, {}});
+	Console console;
+	game::BotSettings settings = wiredSettings(console);
+	std::string out;
+	for (const char* line : {"weaponTemplate.create eu_handgun", "weaponTemplate.maxRange 100", "weaponTemplate.setStrength Infantry 3"}) {
+		console.execute(line, out);
+	}
+	game::BotManager bots(*field.world, settings);
+	const int bot = field.world->addPlayer("Bot", 2, true);
+	field.world->setKit(bot, "test_wired_kit", "us_light_soldier");
+	field.world->spawnSoldier(bot);
+	field.move(bot, 0, 0);
+	game::GameWorld::PlayerInfo info;
+	field.world->playerInfo(field.soldier(1, false, 0, 40), info);
+	field.world->setHitPoints(info.soldier, 1e9f);
+	int guided = 0, unguided = 0, after = 0;
+	for (int tick = 0; tick < 30 * 10; ++tick) {
+		bots.update(1 / 30.0f);
+		field.world->tick(1 / 30.0f);
+		field.world->playerInfo(bot, info);
+		const auto& rounds = field.world->projectiles();
+		const auto rocket = std::find_if(rounds.begin(), rounds.end(), [](const auto& p) { return p.weaponName == "eu_ar_rifle"; });
+		if (rocket != rounds.end()) {
+			++(rocket->wireLost ? unguided : guided);
+		} else if (guided + unguided) {
+			after += info.inHandSlot == 2;
+		}
+	}
+	std::printf("  the rocket guided %d ticks, unguided %d; the handgun %d ticks after it\n", guided, unguided, after);
+	CHECK(guided > 100);
+	CHECK(unguided == 0);
+	CHECK(after > 0); // nothing guided any more: the handgun weighs more again
+}
+
+// The wait is the guided round's of the weapon in hand (0x100f08f0 -> 0x005e2410): a rocket let go by another weapon
+// or by a ride in a vehicle (0x005e2320) still flies, and the bot back at its empty launcher reloads under it.
+TEST(Bots_WiredLauncherForgetsAReleasedRocket)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	for (const bool rides : {false, true}) {
+		Field field([&](Field& f) {
+			f.files.setRootPath(gameDir);
+			f.files.addSearchPath("mods/bf2142");
+			Console console {&f.files};
+			bindMethod(console, "fileManager.mountArchive", ConsoleAccess::Anyone,
+				[&](std::string archive, std::string mountPoint, bool) { f.files.mountArchive(archive, mountPoint); }, 2);
+			std::string out;
+			console.run("ServerArchives.con", {}, out);
+			f.templates.registerType(7, "PlayerControlObject");
+			f.templates.registerType(8, "EntryPoint");
+			f.templates.registerType(9, "Engine");
+			f.templates.registerType(10, "Spring");
+			f.collisionTemplates.create("as_fav", "Objects/Vehicles/as_fav/");
+			auto* car = f.templates.create("PlayerControlObject", "ride");
+			car->settings()["mass"] = "1800";
+			car->settings()["hasMobilePhysics"] = "1";
+			car->settings()["physicsType"] = "Mesh";
+			car->settings()["collisionMesh"] = "as_fav";
+			car->settings()["seatInformation"] = "ride 0/0.5/0.4 0/0/0";
+			car->children().push_back({"ride_entry", {-1.5f, 0, 0}, {}});
+			car->children().push_back({"ride_engine", {0, -0.44f, 0}, {}});
+			auto* engine = f.templates.create("Engine", "ride_engine");
+			engine->settings()["engineType"] = "194";
+			f.templates.create("Spring", "ride_wheel")->settings()["strength"] = "40";
+			for (float x : {-0.95f, 0.95f}) for (float z : {-1.4f, 1.6f}) engine->children().push_back({"ride_wheel", {x, -0.15f, z}, {}});
+			f.templates.create("EntryPoint", "ride_entry")->settings()["entryRadius"] = "3";
+		});
+		wiredLauncher(field, 1);
+		field.templates.find("missile")->settings()["timeToLive"] = "CRD_NONE/15/0/0";
+		auto& handgun = field.templates.create("GenericFireArm", "eu_handgun")->settings();
+		handgun["itemIndex"] = "2";
+		handgun["projectileTemplate"] = "bullet";
+		handgun["ammo.magSize"] = "12";
+		auto& items = field.templates.create("Kit", "test_wired_kit")->children();
+		items.push_back({"eu_handgun", {}, {}});
+		items.push_back({"eu_ar_rifle", {}, {}});
+		const uint32_t ride = field.objects.create(field.templates.find("ride"), {3, 1.2f, 0}, {30, 0, 0})->id();
+		const int bot = field.world->addPlayer("Bot", 2, true);
+		field.world->setKit(bot, "test_wired_kit", "us_light_soldier");
+		field.world->spawnSoldier(bot);
+		field.move(bot, 0, 0);
+		game::GameWorld::PlayerInfo info;
+		field.world->playerInfo(field.soldier(1, false, 0, 40), info);
+		field.world->setHitPoints(info.soldier, 1e9f);
+		Console console;
+		game::BotManager bots(*field.world, wiredSettings(console));
+		const auto tick = [&](bool thinks) {
+			if (thinks) bots.update(1 / 30.0f);
+			field.world->tick(1 / 30.0f);
+			field.world->playerInfo(bot, info);
+		};
+		for (int i = 0; i < 300 && field.world->projectiles().empty(); ++i) tick(true);
+		CHECK(field.world->projectiles().size() == 1 && bots.behaviour(bot) == "Fire" && info.roundsInMag == 0);
+		if (field.world->projectiles().size() != 1) return;
+		const auto press = [&](const std::function<void(game::SoldierInput&)>& key) { // for a tick, then let go
+			game::SoldierInput input;
+			key(input);
+			field.world->setInput(bot, input);
+			tick(false);
+			field.world->setInput(bot, {});
+			for (int i = 0; i < 15; ++i) tick(false);
+		};
+		press([](auto&) {});
+		CHECK(!field.world->projectiles().front().wireLost);
+		if (rides) {
+			physics::Vec3 entry;
+			CHECK(field.world->entryPoint(ride, entry));
+			field.move(bot, entry.x, entry.z);
+			press([](game::SoldierInput& i) { i.use = true; });
+			CHECK(info.vehicle == ride);
+			press([](game::SoldierInput& i) { i.use = true; });
+			CHECK(info.vehicle == 0);
+		} else {
+			press([](game::SoldierInput& i) { i.selectItem = 2; });
+			CHECK(info.inHandSlot == 2);
+			press([](game::SoldierInput& i) { i.selectItem = 3; });
+		}
+		CHECK(info.inHandSlot == 3 && info.roundsInMag == 0 && !info.reloading);
+		CHECK(field.world->projectiles().front().wireLost);
+		int waited = 0;
+		for (; waited < 60 && !info.reloading; ++waited) {
+			tick(true);
+			CHECK(bots.behaviour(bot) == "Fire");
+		}
+		std::printf("  %s: reloading after %d ticks\n", rides ? "a ride" : "the handgun", waited);
+		CHECK(info.reloading);
+		CHECK(field.world->projectiles().size() == 1); // the old rocket still up
+	}
 }
 
 // AIMain's kick on a human's join (slot 7, 0x10056110): over the server's
@@ -7391,8 +9506,8 @@ TEST(Bots_UnlocksTakeAPrimaryFromItsOwnPool)
 		add("Light2", "UB_First", 2, "unl_har_rifle");
 		add("Medic0", "UB_Second", 0, "unl_smoke");
 	});
-	// A human owning Light0 and Light1 (mask 3): UB_First level 4, so Light0
-	// to Light2 are offered; UB_Second level 1 (Medic0).
+	// A human (owning every unlock: Light0..2 mask 7): UB_First level 4, so
+	// Light0 to Light2 are offered; UB_Second level 2 (Medic0, the only one).
 	const int human = field.world->addPlayer("Human", 1, false);
 	field.world->setOwnedUnlocks(human, {"Light0", "Light1"});
 	CHECK(field.world->spawnSoldier(human));
@@ -7411,6 +9526,320 @@ TEST(Bots_UnlocksTakeAPrimaryFromItsOwnPool)
 	}
 	std::fprintf(stderr, "  the primary taken %d of %d\n", primaries, runs);
 	CHECK(primaries > runs * 3 / 10 && primaries < runs * 7 / 10);
+}
+
+// The use key's entry search for an AI player (BF2142.exe 0x005a98e0,
+// 0x005a9909..0x005a9932, 0x005a9cc7..0x005a9cee): the seat its get-in plan
+// names, through an EntryPoint within 15 m, or none; a person, and a bot
+// without a target, takes the first free one within the entryRadius.
+TEST(Bots_UseTakesTheSeatThePlanNames)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	CarField field(gameDir);
+	const uint32_t car = field.car("car", 3, 0);
+	const uint32_t near = field.car("car_b", -12, 0);
+	const int gunner = field.soldier("Gunner", true, 0, 0);
+	const int late = field.soldier("Late", true, 0, 0);
+	const int human = field.soldier("Human", false, -6, 0);
+	field.ticks(90);
+	field.world->setAiEntryTarget(gunner, car, 1);
+	field.board(gunner, 0);
+	CHECK(field.info(gunner).vehicle == car && field.info(gunner).seat == 1);
+	CHECK(field.world->vehicleOccupants(car)[0] < 0); // the wheel is left to its driver
+	// The seat taken: neither another one of the car nor another car.
+	field.world->setAiEntryTarget(late, car, 1);
+	field.board(late, 0);
+	CHECK(field.info(late).vehicle == 0);
+	field.world->setAiEntryTarget(late, car, 7); // no such seat
+	field.board(late, 0);
+	CHECK(field.info(late).vehicle == 0);
+	// 15 m from the entry, not its entryRadius' 3 m.
+	field.world->setSoldierPosition(field.info(late).soldier, {3, 0, 20});
+	field.world->setAiEntryTarget(late, car, 0);
+	field.board(late, 0);
+	CHECK(field.info(late).vehicle == 0);
+	field.world->setSoldierPosition(field.info(late).soldier, {3, 0, 10});
+	field.board(late, 0); // the target was that press's only
+	CHECK(field.info(late).vehicle == 0);
+	field.world->setAiEntryTarget(late, car, 0);
+	field.board(late, 0);
+	CHECK(field.info(late).vehicle == car && field.info(late).seat == 0);
+	// A person: a target means nothing to him, nor do the 15 m.
+	field.world->setAiEntryTarget(human, near, 1);
+	field.board(human, 0);
+	CHECK(field.info(human).vehicle == 0);
+	field.world->setSoldierPosition(field.info(human).soldier, {-14, 0, 0});
+	field.board(human, 0);
+	CHECK(field.info(human).vehicle == near && field.info(human).seat == 0);
+	// A bot without a target, as before.
+	const int other = field.soldier("Other", true, -14, 0);
+	field.board(other, 0);
+	CHECK(field.info(other).vehicle == near && field.info(other).seat == 1);
+}
+
+// The gunner first at an empty car sits at its gun (the seat it chose), not
+// at the wheel, and the bot after it takes the wheel.
+TEST(Bots_GunnerFirstLeavesTheWheelToTheDriver)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	CarField field(gameDir);
+	const uint32_t car = field.car("car", 3, 0);
+	const int first = field.soldier("First", true, -8, 0);
+	field.ticks(60);
+	game::BotManager bots(*field.world, field.settings);
+	for (int tick = 0; tick < 30 * 20 && field.info(first).vehicle == 0; ++tick) {
+		field.ticks(1, &bots);
+	}
+	CHECK(field.info(first).vehicle == car && field.info(first).seat == 1);
+	const int second = field.soldier("Second", true, -8, 0);
+	for (int tick = 0; tick < 30 * 20 && field.info(second).vehicle == 0; ++tick) {
+		field.ticks(1, &bots);
+	}
+	CHECK(field.info(second).vehicle == car && field.info(second).seat == 0);
+	CHECK(field.info(first).vehicle == car && field.info(first).seat == 1);
+}
+
+// A get-in plan reserves its one seat while it lasts (0x100d4a00 /
+// 0x100d4a90; read by the seat's value 0x100d3e70): the other seats stay
+// open, a reserved driver's seat counts as driven for the gun's
+// (0x100d3ab5), and a choice no plan runs for reserves nothing.
+TEST(Bots_GetInPlanReservesItsOneSeat)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	using Access = game::BotManagerTestAccess;
+	CarField field(gameDir);
+	const uint32_t car = field.car("car", 3, 0);
+	const int a = field.soldier("A", true, -100, 0); // out of BBChange's 75 m
+	const int b = field.soldier("B", true, -100, 5);
+	field.ticks(90);
+	game::BotManager bots(*field.world, field.settings);
+	field.ticks(2, &bots);
+	const float wheel = bots.seatValueFor(b, car, 0), gun = bots.seatValueFor(b, car, 1);
+	CHECK(wheel > 0 && gun > 0);
+	auto& bot = Access::bot(bots, a);
+	// Only chosen (another behaviour runs).
+	bot.vehicleTarget = car;
+	bot.seatTarget = 0;
+	CHECK(near(bots.seatValueFor(b, car, 0), wheel) && near(bots.seatValueFor(b, car, 1), gun));
+	CHECK(near(bots.seatValueFor(a, car, 0), wheel));
+	// The wheel reserved: the gun is worth its move too, not to its holder.
+	Access::plan(bots, field.info(a), car, 0);
+	CHECK(bots.seatValueFor(b, car, 0) == 0);
+	CHECK(bots.seatValueFor(b, car, 1) > gun + 1);
+	CHECK(near(bots.seatValueFor(a, car, 0), wheel * 1.15f) && near(bots.seatValueFor(a, car, 1), gun));
+	// Switched to the gun: the wheel is open again.
+	Access::plan(bots, field.info(a), car, 1);
+	CHECK(near(bots.seatValueFor(b, car, 0), wheel) && bots.seatValueFor(b, car, 1) == 0);
+	// Another behaviour's plan replaces it (the car is out of reach).
+	Access::think(bots, field.info(a));
+	CHECK(bot.pattern != "BBPChange" && bot.planVehicle == 0);
+	CHECK(near(bots.seatValueFor(b, car, 1), gun));
+	// Seated, and out again: each ends the plan.
+	Access::plan(bots, field.info(a), car, 0);
+	game::GameWorld::PlayerInfo self = field.info(a);
+	self.vehicle = car;
+	self.seat = 0;
+	self.driving = true;
+	Access::act(bots, self);
+	CHECK(bot.planVehicle == 0);
+	Access::plan(bots, self, car, 1);
+	CHECK(bots.seatValueFor(b, car, 1) == 0);
+	Access::act(bots, field.info(a));
+	CHECK(bot.planVehicle == 0);
+	// Dead: nothing held.
+	Access::plan(bots, field.info(a), car, 1);
+	CHECK(bots.seatValueFor(b, car, 1) == 0);
+	field.world->setHitPoints(field.info(a).soldier, 0);
+	field.ticks(3, &bots);
+	CHECK(!field.info(a).alive);
+	CHECK(near(bots.seatValueFor(b, car, 1), gun));
+}
+
+// The transport test reads the squad's area (+0x28, 0x100d37af), not the
+// bot's goal: a member on foot in the formation has a goal in no area, one in
+// a vehicle has the order's. By the goal the seat was worth nothing seated and
+// something on foot, and the bot got in and out for as long as it stood there.
+TEST(Bots_SeatIsWorthTheSameInAndOutOfTheFormation)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	using Access = game::BotManagerTestAccess;
+	CarField field(gameDir);
+	const uint32_t car = field.car("car", 3, 0);
+	const int a = field.soldier("A", true, 0, 0);
+	field.world->joinSquad(a, 1);
+	field.templates.find("cp_pac")->settings()["unableToChangeTeam"] = "0"; // far from the car
+	ai::StrategicArea area;
+	area.controlPoint = 1;
+	area.hasOrderPosition[0] = area.hasOrderPosition[1] = true; // both spots at the bot
+	field.settings.strategy.areas.assign(1, area);
+	field.ticks(90);
+	game::BotManager bots(*field.world, field.settings);
+	field.ticks(1, &bots);
+	auto& bot = Access::bot(bots, a);
+	Access::squadArea(bots, -1);
+	bot.goalOrder = -1;
+	CHECK(bots.seatValueFor(a, car, 1) > 0); // no order
+	Access::squadArea(bots, 0);
+	for (const int goal : {0, -1}) {
+		bot.goalOrder = goal;
+		CHECK(bots.seatValueFor(a, car, 1) == 0); // at the order's spot, outside its point
+	}
+}
+
+// The plan's walk ends once its seat is taken (While 0x100d19c0 over
+// 0x100d4190): no press, which would pick up a kit, and a new pick.
+TEST(Bots_GetInPlanEndsWhenItsSeatIsTaken)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	using Access = game::BotManagerTestAccess;
+	CarField field(gameDir);
+	const uint32_t car = field.car("car", 3, 0);
+	const int a = field.soldier("A", true, 0, 0);
+	const int human = field.soldier("Human", false, 0, 1);
+	field.ticks(90);
+	game::BotManager bots(*field.world, field.settings);
+	field.ticks(1, &bots);
+	auto& bot = Access::bot(bots, a);
+	bot.usedLast = false;
+	Access::plan(bots, field.info(a), car, 0);
+	bot.arbitration.replan = false;
+	CHECK(Access::act(bots, field.info(a)).use);
+	field.board(human, 0);
+	CHECK(field.info(human).vehicle == car && field.info(human).seat == 0);
+	bot.usedLast = false;
+	CHECK(!Access::act(bots, field.info(a)).use);
+	CHECK(bot.arbitration.replan);
+}
+
+// The driver's wait for a bot (0x10069af0): only for one whose live
+// req_pickup is for this driver and whose reserved seat is in its vehicle,
+// at 30 however it faces. The one asked is fixed as the plan is made
+// (0x1006ee64..0x1006ef85): who sits at the wheel, else who reserved it;
+// with neither, the plan asks nobody, whoever drives later.
+TEST(Bots_DriverWaitsOnlyForThePassengerThatAskedIt)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	using Access = game::BotManagerTestAccess;
+	CarField field(gameDir);
+	const uint32_t car = field.car("car", 3, 0);
+	const int driver = field.soldier("Driver", true, 0, 0);
+	const int other = field.soldier("Other", true, -100, 0);
+	const int mate = field.soldier("Mate", true, -20, 0);
+	const int human = field.soldier("Human", false, -20, 5);
+	field.ticks(90);
+	game::BotManager bots(*field.world, field.settings);
+	field.ticks(1, &bots);
+	auto& passenger = Access::bot(bots, mate);
+	const auto asked = [&] {
+		return std::count_if(passenger.radioQueue.begin(), passenger.radioQueue.end(), [](const auto& r) { return r.type == 2; });
+	};
+	const auto reset = [&] {
+		for (const int id : {driver, other, mate}) {
+			auto& b = Access::bot(bots, id);
+			b.endPlan();
+			b.pattern.clear();
+			b.radio.clear();
+			b.waitingSince = -1;
+		}
+		passenger.radioQueue.clear();
+		passenger.radioNext.clear();
+		passenger.pickupDriver = -1;
+	};
+	const auto step = [&] { Access::act(bots, field.info(mate)); };
+
+	// Nobody known: no request, not even once a driver sits; nor a wait.
+	reset();
+	Access::plan(bots, field.info(mate), car, 1);
+	CHECK(!passenger.pickupRequest);
+	field.board(driver, 0);
+	CHECK(field.info(driver).vehicle == car && field.info(driver).seat == 0);
+	Access::plan(bots, field.info(mate), car, 1); // picked again, the same choice: the plan is kept
+	step();
+	CHECK(!passenger.pickupRequest && asked() == 0);
+
+	std::vector<game::GameWorld::PlayerInfo> players {field.info(driver), field.info(other), field.info(mate), field.info(human)};
+	players[2].yaw = players[3].yaw = 90; // facing the car
+	const auto wait = [&] {
+		Access::players(bots, players);
+		return Access::idle(bots, players[0]);
+	};
+	CHECK(wait() == 1); // the weight: it drives off
+	// A request heard from one whose plan asked nobody changes nothing.
+	Access::heard(bots, driver, 2, mate);
+	CHECK(wait() == 1);
+
+	// The driver at the wheel as the plan is made: asked once, and waits.
+	reset();
+	Access::plan(bots, field.info(mate), car, 1);
+	CHECK(passenger.pickupRequest && passenger.pickupDriver == driver);
+	step();
+	step();
+	CHECK(asked() == 1);
+	CHECK(wait() == 1); // not heard yet
+	Access::heard(bots, driver, 2, mate);
+	CHECK(wait() == 30);
+	CHECK(Access::bot(bots, driver).idlePassenger == mate);
+	// 40 m, in three dimensions.
+	players[2].position = players[0].position + physics::Vec3 {-30, 30, 0};
+	CHECK(wait() == 1);
+	const auto& told = Access::bot(bots, driver).radioQueue;
+	CHECK(std::any_of(told.begin(), told.end(), [](const auto& r) { return r.type == 7; })); // "negative"
+	players[2].position = field.info(mate).position;
+	CHECK(wait() == 30);
+	// The plan over, or its request another's: no wait.
+	passenger.pickupDriver = other;
+	CHECK(wait() == 1);
+	passenger.pickupDriver = driver;
+	CHECK(wait() == 30);
+	passenger.endPlan();
+	CHECK(wait() == 1);
+
+	// A person asks as before: 70 facing the car, no seat of his known.
+	Access::heard(bots, driver, 2, human);
+	Access::bot(bots, driver).waitingSince = -1;
+	CHECK(wait() == 70);
+
+	// A get_in or a bail_out held as the plan is made: no request.
+	for (const int type : {0, 1}) {
+		reset();
+		Access::heard(bots, mate, type, human);
+		Access::plan(bots, field.info(mate), car, 1);
+		CHECK(!passenger.pickupRequest);
+	}
+
+	// The wheel only reserved: its holder is asked, once someone sits there.
+	field.board(driver, 0); // out
+	CHECK(field.info(driver).vehicle == 0);
+	Access::players(bots, {field.info(driver), field.info(other), field.info(mate), field.info(human)});
+	reset();
+	Access::plan(bots, field.info(other), car, 0);
+	Access::plan(bots, field.info(mate), car, 1);
+	CHECK(passenger.pickupRequest && passenger.pickupDriver == other);
+	step();
+	CHECK(asked() == 0);
+	field.world->setSoldierPosition(field.info(driver).soldier, {0, 0, 0});
+	field.board(driver, 0);
+	CHECK(field.info(driver).vehicle == car && field.info(driver).seat == 0);
+	step();
+	CHECK(asked() == 1 && passenger.pickupDriver == other); // and the one at the wheel isn't who was asked
 }
 
 // enhanced.botLoneSeat (not retail): a bot alone in a gunner seat with nobody

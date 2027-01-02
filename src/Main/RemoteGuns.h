@@ -23,7 +23,7 @@
 // fire mode (single and burst a press, automatic while held), the server's
 // rounds in the magazine while it fires and the reload after reloadTime
 // when the simulated magazine runs out with ammo.autoReload; each round
-// is GameWorld::remoteGunFired, and its projectile the client's own
+// is GameWorld::remoteGunFired, and its projectiles (fire.batchSize) the client's own
 // (GameWorld::fireRemoteSeatRound: FireComp's 0x005f2bb0 makes a round
 // without networkable info on every machine; a networked one is the
 // server's ghost). The exe's client finds the muzzle through its copy of
@@ -37,10 +37,12 @@
 
 #include "Game/GameWorld.h"
 #include "Game/Weapons.h"
+#include "Net/RemoteWorld.h"
 #include "World/ObjectTemplateManager.h"
 
 #include <map>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -50,9 +52,9 @@ class RemoteSeatGuns {
 public:
 	// A seated player's state this tick.
 	struct Seat {
-		int player = -1;
+		int player = -1;      // -1 an auto controller
 		uint32_t vehicle = 0; // the vehicle's object on the client
-		int seat = 0;         // its seat (the seat ghost's part)
+		int seat = 0;         // its seat (GameWorld::vehicleSeats)
 		// Per weapon group (0 PIFire, 1 PIAltFire, 2 the third): the fire
 		// state, the server's rounds (-1 unknown), fire mode (-1 the
 		// template's first) and the group's active weapon (its place in
@@ -63,9 +65,17 @@ public:
 		int active[3] {-1, -1, -1};
 		int presses = -1; // the fire's presses (mask 0x4000000), group 0's
 		physics::Vec3 velocity; // the vehicle's (its ghost's), which the rounds keep
+		bool zoomed = false; // our own seat's zoom (group 0's weapon): no main deviation
 	};
-	// One tick: fires the seats' guns; forgets the guns of players not listed.
-	void step(game::GameWorld& round, const std::vector<Seat>& seats, float seconds);
+	// A player's seat as the server has it: the seat's ghost (a part of the
+	// vehicle's, GameWorld::firstSeatPart) and his fire state; `vehicle` is
+	// its object here.
+	static Seat seatOf(const net::RemotePlayer& player, const net::RemoteObject& seat, uint32_t vehicle, game::GameWorld& round);
+
+	// One tick: fires the players' seats' guns and those the server's auto
+	// controllers hold (GameWorld::remoteAutoSeats); forgets the guns of
+	// players not listed.
+	void step(game::GameWorld& round, const std::vector<Seat>& players, float seconds);
 
 	// The seat's weapon of a group: the `place`-th of the group's weapons in
 	// the seat's list (0x005a98b0's order), the first for -1; null for none.
@@ -80,6 +90,7 @@ private:
 		float nextRound = 0;
 		float reloadLeft = 0;
 		int burstLeft = 0;
+		int startTicks = 0;   // the spin-up's left (fire.fireStartDelay)
 		bool wasFiring = false;
 		int barrel = 0;       // the next barrel (MultiFireComp +0x1a8)
 		int tracerCount = 0;  // rounds to the next tracer (the fire comp's +0x78)
@@ -88,8 +99,14 @@ private:
 		game::DeviationBuildUp deviation;
 		bool hasDeviation = false;
 	};
-	std::map<std::pair<int, int>, Gun> m_guns; // by (player, group)
+	using Key = std::tuple<int, uint32_t, int, int>; // player, vehicle, seat, group
+	std::map<Key, Gun> m_guns;
+	game::Random m_random {0xcfb};             // the spin-ups' draws
 };
+
+// The server's presses and releases of the guns its auto controllers hold
+// (kEvAutoControllerFire, 0x00512ee0), for this client's copies of them.
+void takeAutoFires(net::RemoteWorld& remote, const std::map<uint16_t, uint32_t>& ghostObjects, game::GameWorld& round);
 
 // The commanders' strikes on a joined client. The strike's projectile is
 // the server's ghost, but its effects at the firearm come from the client
@@ -126,6 +143,7 @@ private:
 		int left = 0;
 		float interval = 0.1f;
 		float next = 0;
+		float launchGap = -1; // the extra round to the burst's first (GameWorld::Strike)
 	};
 	std::vector<Burst> m_bursts;
 };

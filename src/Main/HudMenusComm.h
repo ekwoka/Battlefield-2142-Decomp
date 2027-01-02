@@ -124,6 +124,15 @@ public:
 	void close();
 	// The rose shown ("" for none).
 	const std::string& shown() const { return m_shown; }
+	// The HUD pointer's box while a rose is shown (0x00753e70, menu states
+	// 3-6, 8, 9: HudManager.setCommPos + setCommSize, 150 150 + 490 300;
+	// state 7, spotted: setSpottedMenuPos + setSpottedMenuSize). Clamps x/y
+	// (800 x 600) into it; true when it moved them.
+	bool clampPointer(float& x, float& y) const;
+	// The pointer moved by mouse counts already scaled by the control map
+	// (mouseSensitivity, yaw/pitch ratio, invert): x the axis scale 0.03
+	// (0x006abbe0) x setCommMouseSensitivity (+0x12c, 22), then clamped.
+	void movePointer(float& x, float& y, float dx, float dy) const;
 
 private:
 	void show(const std::string& name);

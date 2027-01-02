@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <set>
 
 namespace dice::hfe::host {
 
@@ -27,12 +28,25 @@ float templateNumber(const world::ObjectTemplate* t, const char* key, float othe
 	return it != t->settings().end() ? static_cast<float>(std::atof(it->second.c_str())) : otherwise;
 }
 
+// Our record's state, kept over a block without one (the server sends a record only for a move taken
+// since the last): the bars would blink off with it.
+const net::ControlState* ownRecord(const net::RemoteWorld& world)
+{
+	return world.controlRecent() ? world.lastRecordState() : nullptr;
+}
+
 } // namespace
 
 int HudWorld::playerTeam() const
 {
 	PlayerInfo me;
 	return playerInfo(localPlayer(), me) ? me.team : 0;
+}
+
+bool HudWorld::onLadder() const
+{
+	PlayerInfo me;
+	return playerInfo(localPlayer(), me) && me.alive && me.ladder > 0;
 }
 
 // --- the local round
@@ -110,7 +124,7 @@ HudWorld::Weapon LocalHudWorld::heldWeapon() const
 	}
 	if (w.gun) {
 		w.rounds = w.gun->roundsInMag();
-		w.mags = w.gun->magsLeft() + 1;
+		w.mags = w.gun->magazines();
 	}
 	return w;
 }
@@ -132,7 +146,7 @@ HudWorld::Weapon LocalHudWorld::seatGroupWeapon(int group) const
 	w.gun = m_round.seatFireArm(me.vehicle, me.seat, index);
 	if (w.gun) {
 		w.rounds = w.gun->roundsInMag();
-		w.mags = w.gun->magsLeft() + 1;
+		w.mags = w.gun->magazines();
 	}
 	return w;
 }
@@ -203,7 +217,7 @@ void RemoteHudWorld::fill(const net::RemotePlayer& p, PlayerInfo& out) const
 	// record.
 	uint16_t seatGhost = p.vehicleGhost;
 	uint16_t soldierGhost = p.soldierGhost;
-	if (p.local && m_world.hasControlObject() && m_world.controlInLastBlock()) {
+	if (p.local && m_world.controlRecent()) {
 		const net::ControlObjectRecord& control = m_world.controlObject();
 		seatGhost = control.vehicle ? control.ghost : 0;
 		if (!control.vehicle && !soldierGhost) {
@@ -213,7 +227,7 @@ void RemoteHudWorld::fill(const net::RemotePlayer& p, PlayerInfo& out) const
 	out.soldier = objectOf(soldierGhost);
 	if (const net::RemoteObject* seat = seatGhost ? m_world.object(seatGhost) : nullptr) {
 		out.vehicle = objectOf(seat->rootGhost ? seat->rootGhost : seat->ghost);
-		out.seat = seat->part;
+		out.seat = seat->part - m_round.firstSeatPart(out.vehicle);
 		out.driving = seat->part == 0;
 	}
 	const net::RemoteObject* body = m_world.object(soldierGhost);
@@ -234,6 +248,10 @@ void RemoteHudWorld::fill(const net::RemotePlayer& p, PlayerInfo& out) const
 	if (body && body->weapon >= 0) {
 		out.inHandSlot = body->weapon;
 	}
+	if (body) {
+		out.ladder = body->ladder;
+		out.ladderPosition = body->ladderPosition;
+	}
 	if (p.local) {
 		physics::Vec3 feet;
 		float yaw = 0, pitch = 0;
@@ -241,11 +259,11 @@ void RemoteHudWorld::fill(const net::RemotePlayer& p, PlayerInfo& out) const
 			out.position = feet;
 			out.yaw = yaw;
 			out.aimPitch = pitch;
-		} else if (m_world.hasControlObject() && m_world.controlInLastBlock()) {
+		} else if (m_world.controlRecent()) {
 			const net::Vec3f at = m_world.controlPlace();
 			out.position = {at.x, at.y, at.z};
 		}
-		if (const net::ControlState* state = m_world.controlState(); state && state->hasOwn) {
+		if (const net::ControlState* state = ownRecord(m_world); state && state->hasOwn) {
 			out.manDown = state->own.manDown;
 		}
 	}
@@ -340,9 +358,9 @@ bool RemoteHudWorld::insideControlPoint() const
 
 std::vector<HudWorld::ControlPointInfo> RemoteHudWorld::controlPointList() const
 {
-	// The control points' ghosts (ControlPoint networkables: team, flag);
-	// the id of a spawn group at one names it (the id the spawn screen
-	// asks for), else 1000 + the ghost.
+	// The control points' ghosts (ControlPoint networkables: position, team,
+	// flag). Spawn groups are separate networkables and are exposed by
+	// spawnGroups(); their compact ids must not replace control-point ids.
 	std::vector<ControlPointInfo> out;
 	for (const net::RemoteObject& o : m_world.objectList()) {
 		const world::Object* object = m_round.objects().find(objectOf(o.ghost));
@@ -357,6 +375,14 @@ std::vector<HudWorld::ControlPointInfo> RemoteHudWorld::controlPointList() const
 		cp.flagHeight = o.captureProgress;
 		cp.flagRate = o.captureRate;
 		cp.showOnMinimap = templateNumber(t, "showOnMinimap", 1) != 0;
+		cp.allowCapture[1] = o.allow[0];
+		cp.allowCapture[2] = o.allow[1];
+		if (t) {
+			game::ControlPoint supply {};
+			game::GameWorld::readSupplyLines(*t, supply);
+			cp.needsSupply[1] = !supply.supplyGroupsNeeded[1].empty();
+			cp.needsSupply[2] = !supply.supplyGroupsNeeded[2].empty();
+		}
 		if (t) {
 			for (const char* key : {"controlPointName", "name"}) {
 				const auto it = t->settings().find(key);
@@ -366,35 +392,6 @@ std::vector<HudWorld::ControlPointInfo> RemoteHudWorld::controlPointList() const
 						cp.name = cp.name.substr(1, cp.name.size() - 2);
 					}
 					break;
-				}
-			}
-		}
-		bool matched = false;
-		for (const auto& [id, group] : m_world.spawnGroups()) {
-			if (group.ghost == o.ghost) {
-				cp.id = id;
-				matched = true;
-			}
-		}
-		// A retail server's group: its ghost is its own networkable
-		// (0x00632e50 sends its netId, 0x202 + n), so the group at this
-		// point is the one whose map bytes are this point's, within a byte
-		// or two (the spawn points sit round the flag).
-		if (!matched && mapSize[0] > 0 && mapSize[1] > 0) {
-			const auto toByte = [](float v, float origin, float size) {
-				return std::clamp((v - origin) / size * 255.0f, 0.0f, 255.0f);
-			};
-			const float bx = toByte(cp.position.x, mapOrigin[0], mapSize[0]);
-			const float bz = toByte(cp.position.z, mapOrigin[1], mapSize[1]);
-			float best = 3.5f;
-			for (const auto& [id, group] : m_world.spawnGroups()) {
-				if (!group.hasPoints || m_world.object(group.ghost)) {
-					continue;
-				}
-				const float d = std::max(std::abs(group.mapX - bx), std::abs(group.mapZ - bz));
-				if (d < best) {
-					best = d;
-					cp.id = id;
 				}
 			}
 		}
@@ -414,26 +411,14 @@ std::vector<int> RemoteHudWorld::spawnablePoints(int team) const
 	return out;
 }
 
-std::vector<uint32_t> RemoteHudWorld::spawnVehicles(int team) const
+std::vector<HudWorld::SpawnGroupInfo> RemoteHudWorld::spawnGroups() const
 {
-	std::vector<uint32_t> out;
+	std::vector<HudWorld::SpawnGroupInfo> out;
+	out.reserve(m_world.spawnGroups().size());
 	for (const auto& [id, group] : m_world.spawnGroups()) {
-		const world::Object* object = group.team == team ? m_round.objects().find(objectOf(group.ghost)) : nullptr;
-		if (object && object->objectTemplate() && object->objectTemplate()->typeName() == "PlayerControlObject") {
-			out.push_back(object->id());
-		}
+		out.push_back({id, group.team, group.squad, group.position.x, group.position.z, group.active});
 	}
 	return out;
-}
-
-int RemoteHudWorld::spawnGroupAt(uint32_t object) const
-{
-	for (const auto& [id, group] : m_world.spawnGroups()) {
-		if (object != 0 && objectOf(group.ghost) == object) {
-			return id;
-		}
-	}
-	return -1;
 }
 
 std::vector<HudWorld::VehicleInfo> RemoteHudWorld::vehicleList() const
@@ -445,7 +430,8 @@ std::vector<HudWorld::VehicleInfo> RemoteHudWorld::vehicleList() const
 		}
 		const world::Object* object = m_round.objects().find(objectOf(o.ghost));
 		const world::ObjectTemplate* t = object ? object->objectTemplate() : nullptr;
-		if (!t || t->typeName() != "PlayerControlObject") {
+		// A Parachute (the drop pods, the soldiers' own) is a PlayerControlObject and joins the list as one (0x005cf6d0).
+		if (!t || (t->typeName() != "PlayerControlObject" && t->typeName() != "Parachute")) {
 			continue;
 		}
 		VehicleInfo v {};
@@ -476,13 +462,15 @@ float RemoteHudWorld::pilotThrust(uint32_t vehicle) const
 std::vector<int> RemoteHudWorld::vehicleOccupants(uint32_t vehicle) const
 {
 	// The vehicle's ghosts in pre-order (the root's, then its seats'), as
-	// GameWorld::vehicleSeats lists its seats.
+	// GameWorld::vehicleSeats lists its seats (a Titan's root is none).
 	std::vector<int> out;
 	const net::RemoteObject* root = m_world.object(ghostOf(vehicle));
 	if (!root) {
 		return out;
 	}
-	out.push_back(root->occupant);
+	if (m_round.firstSeatPart(vehicle) == 0) {
+		out.push_back(root->occupant);
+	}
 	for (const uint16_t seat : root->seats) {
 		const net::RemoteObject* s = m_world.object(seat);
 		out.push_back(s ? s->occupant : -1);
@@ -588,13 +576,20 @@ bool RemoteHudWorld::squadOrder(int team, int squad, bool fromCommander, SquadOr
 	}
 	out = {};
 	out.type = game::GameWorld::orderTypeFromKind(o->kind);
+	out.serial = o->serial;
 	out.position = {o->point.x, o->point.y, o->point.z};
 	if (const net::RemoteObject* on = o->object ? m_world.object(o->object) : nullptr; on && on->hasPosition) {
 		out.position = {on->position.x, on->position.y, on->position.z};
+		out.object = objectOf(o->object);
 	}
 	out.fromCommander = fromCommander;
 	out.accepted = o->accepted;
 	return true;
+}
+
+int RemoteHudWorld::squadOrderState(int, int squad) const
+{
+	return m_world.squadOrderState(squad);
 }
 
 const world::Object* RemoteHudWorld::soldier() const
@@ -603,7 +598,7 @@ const world::Object* RemoteHudWorld::soldier() const
 	if (viewedPlayer >= 0) {
 		return playerInfo(viewedPlayer, me) && me.alive ? m_round.objects().find(me.soldier) : nullptr; // his soldier ghost
 	}
-	if (!playerInfo(localPlayer(), me) || !me.alive || !m_world.hasControlObject() || !m_world.controlInLastBlock()) {
+	if (!playerInfo(localPlayer(), me) || !me.alive || !m_world.controlRecent()) {
 		return nullptr;
 	}
 	return m_round.objects().find(me.soldier);
@@ -615,7 +610,7 @@ const world::Object* RemoteHudWorld::vehicle() const
 		PlayerInfo him;
 		return playerInfo(viewedPlayer, him) && him.alive && him.vehicle ? m_round.objects().find(him.vehicle) : nullptr; // his seat ghost's
 	}
-	if (!m_world.hasControlObject() || !m_world.controlInLastBlock() || !m_world.controlObject().vehicle) {
+	if (!m_world.controlRecent() || !m_world.controlObject().vehicle) {
 		return nullptr;
 	}
 	return m_round.objects().find(objectOf(m_world.controlObject().vehicle));
@@ -625,7 +620,7 @@ float RemoteHudWorld::health() const
 {
 	// Our player's own state (its soldier's hit points over maxHitPoints),
 	// else the soldier ghost's fraction.
-	if (const net::ControlState* state = m_world.controlState(); state && state->hasOwn && viewedPlayer < 0) {
+	if (const net::ControlState* state = ownRecord(m_world); state && state->hasOwn && viewedPlayer < 0) {
 		return std::clamp(state->own.health, 0.0f, 1.0f);
 	}
 	const net::RemotePlayer* me = m_world.player(localPlayer());
@@ -655,7 +650,7 @@ HudWorld::Weapon RemoteHudWorld::heldWeapon() const
 			// The server's PIFire group's active weapon: our own state's (its
 			// place in the seat's whole list, 0x005a98b0), a followed
 			// player's from his seat's ghost (its place in the group).
-			const net::ControlState* state = m_world.controlState();
+			const net::ControlState* state = ownRecord(m_world);
 			const int own = viewedPlayer < 0 && state && state->hasOwn ? state->own.weapons[0].index : -1;
 			const int active = viewedPlayer >= 0 ? viewedSeatWeapon(0) : -1;
 			if (own >= 0 && static_cast<size_t>(own) < seat.weapons.size()) {
@@ -700,7 +695,7 @@ HudWorld::Weapon RemoteHudWorld::heldWeapon() const
 		return w;
 	}
 	// The rounds and magazines of the active weapon group (PlayerOwnState).
-	if (const net::ControlState* state = m_world.controlState(); state && state->hasOwn && viewedPlayer < 0) {
+	if (const net::ControlState* state = ownRecord(m_world); state && state->hasOwn && viewedPlayer < 0) {
 		for (const auto& g : state->own.weapons) {
 			if (g.active && g.ammo >= 0) {
 				w.rounds = g.ammo;
@@ -830,7 +825,7 @@ bool RemoteHudWorld::abilityBar(game::GameWorld::AbilityBarInfo& out) const
 	}
 	out = {};
 	out.alive = me.alive && !me.manDown; // slots 0x74 and 0x114
-	const net::ControlState* state = m_world.controlState();
+	const net::ControlState* state = ownRecord(m_world);
 	if (state && state->hasOwn) {
 		out.healFlag = state->own.flag168;
 		out.repairFlag = state->own.flag169;
@@ -892,7 +887,7 @@ HudWorld::Weapon RemoteHudWorld::seatGroupWeapon(int group) const
 {
 	Weapon w;
 	PlayerInfo me;
-	const net::ControlState* state = m_world.controlState();
+	const net::ControlState* state = ownRecord(m_world);
 	const bool viewed = viewedPlayer >= 0;
 	if (group < 0 || group > 2 || !playerInfo(localPlayer(), me) || !me.alive || !me.vehicle || me.seat < 0
 		|| (!viewed && (!state || !state->hasOwn))) {
@@ -989,6 +984,7 @@ bool RemoteHudWorld::followed(int player, PlayerCamera::Remote& me) const
 		me.aimPitch = body->aimPitch;
 	}
 	me.stance = std::clamp(body->pose, 0, 3);
+	me.weapon = m_round.remoteSoldierWeapon(soldier->id()); // on foot or in a seat's hands
 	if (const net::RemoteObject* seat = p->vehicleGhost ? m_world.object(p->vehicleGhost) : nullptr) {
 		const uint16_t rootGhost = seat->rootGhost ? seat->rootGhost : seat->ghost;
 		const world::Object* vehicle = m_round.objects().find(objectOf(rootGhost));
@@ -996,7 +992,7 @@ bool RemoteHudWorld::followed(int player, PlayerCamera::Remote& me) const
 			return false; // (a demo's vehicle the recording never placed)
 		}
 		me.vehicle = vehicle->id();
-		me.seat = seat->part;
+		me.seat = seat->part - m_round.firstSeatPart(me.vehicle);
 		me.feet = {vehicle->position().x, vehicle->position().y, vehicle->position().z};
 		if (const net::RemoteObject* root = m_world.object(rootGhost); root && root->hasVelocity) {
 			me.velocity = {root->velocity.x, root->velocity.y, root->velocity.z};
@@ -1007,7 +1003,6 @@ bool RemoteHudWorld::followed(int player, PlayerCamera::Remote& me) const
 	if (body->hasVelocity) {
 		me.velocity = {body->velocity.x, body->velocity.y, body->velocity.z};
 	}
-	me.weapon = m_round.remoteSoldierWeapon(soldier->id());
 	// The weapon in hand: the kit's firearm in the selected slot (the
 	// soldier's mask 0x2000; itemIndex, 3 the primary), as heldWeapon.
 	if (const world::Object* kit = m_round.objects().find(objectOf(p->kitGhost)); kit && kit->objectTemplate()) {

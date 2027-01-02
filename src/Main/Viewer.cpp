@@ -2,6 +2,7 @@
 #include "MouseCapture.h"
 #include "MissileViewSmoothing.h"
 #include "DisplayModes.h"
+#include "DrawableProbe.h"
 
 #include "Render/FrameStats.h"
 #include "Render/GpuContext.h"
@@ -415,7 +416,7 @@ int screenshot(const render::LevelSources& sources, const ViewerOptions& options
 				options.onPlayerInput(input);
 			}
 			if (options.onTicks) {
-				options.onTicks(1);
+				options.onTicks(1, false);
 			}
 			if (options.camera.empty() && options.playerView && options.playerView(view) && (view.firstPerson || view.external)) {
 				camera.position = {view.eye[0], view.eye[1], view.eye[2]};
@@ -526,6 +527,8 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 		bool firstPerson = false; // the last frame's view
 
 		render::GpuContext::Target target;
+		settleStartFocus([window] { return (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0; },
+			[] { SDL_PumpEvents(); SDL_Delay(1); }, SDL_GetTicks);
 		Uint64 last = SDL_GetTicksNS();
 		const Uint64 start = last;
 		shown.opened = last; // scripted input starts after the level is ready
@@ -543,12 +546,16 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 		MenuCursor menuCursor;
 		using Stats = render::FrameStats;
 		Stats& stats = Stats::get();
+		Uint64 fullscreenChangeUntil = 0; // a fullscreen change asked for and not yet done (SDL_GetTicksNS, a 3 s cap)
+		DrawableProbe drawable(window);
+		Uint64 noDrawableSince = 0; // the first frame skipped for the screen (SDL_GetTicksNS)
 		while (running) {
 			const uint64_t eventsStart = stats.enabled() ? Stats::now() : 0;
 			const bool wanted = options.wantsPointer && options.wantsPointer();
 			if (playing && wanted != pointer) {
 				pointer = wanted;
 			}
+			const bool relativePointer = playing && pointer && options.relativePointer && options.relativePointer();
 			SDL_Event event;
 			int windowWidth = 1, windowHeight = 1;
 			SDL_GetWindowSize(window, &windowWidth, &windowHeight);
@@ -579,6 +586,18 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			bool focusGained = false;
 			while (SDL_PollEvent(&event)) {
 				if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) focusGained = true;
+				if (event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
+					fullscreenChangeUntil = 0;
+				}
+				// For the logs: a window that can't be seen isn't drawn (below).
+				for (const auto& [type, name] : {std::pair {SDL_EVENT_WINDOW_HIDDEN, "hidden"}, std::pair {SDL_EVENT_WINDOW_SHOWN, "shown"},
+						 std::pair {SDL_EVENT_WINDOW_OCCLUDED, "occluded"}, std::pair {SDL_EVENT_WINDOW_EXPOSED, "exposed"},
+						 std::pair {SDL_EVENT_WINDOW_MINIMIZED, "minimized"}, std::pair {SDL_EVENT_WINDOW_RESTORED, "restored"},
+						 std::pair {SDL_EVENT_WINDOW_ENTER_FULLSCREEN, "fullscreen"}, std::pair {SDL_EVENT_WINDOW_LEAVE_FULLSCREEN, "windowed"}}) {
+					if (event.type == type) {
+						std::fprintf(stderr, "window: %s\n", name);
+					}
+				}
 				if (sdlControllers && sdlControllers->handle(event)) {
 					continue;
 				}
@@ -598,9 +617,13 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 						if (!SDL_SetWindowFullscreen(window, !fullscreen)) {
 							std::fprintf(stderr, "SDL_SetWindowFullscreen: %s\n", SDL_GetError());
 						} else {
-							if (!SDL_SyncWindow(window)) std::fprintf(stderr, "SDL_SyncWindow: %s\n", SDL_GetError());
-							if (static const bool trace = std::getenv("BF2142_INPUT_TRACE") != nullptr; trace) std::printf("fullscreen-toggle requested=%d actual=%d\n",
-								!fullscreen, (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0);
+							// Not waited for (SDL_SyncWindow, 0.7-0.8 s on macOS, a frame
+							// that drops the ticks past 10) and not drawn until done (the
+							// window's fullscreen or windowed event): the animation shows
+							// none of our frames, so acquiring one waits Metal's 1 s timeout.
+							fullscreenChangeUntil = SDL_GetTicksNS() + 3 * SDL_NS_PER_SECOND;
+							if (static const bool trace = std::getenv("BF2142_INPUT_TRACE") != nullptr; trace) std::printf("fullscreen-toggle requested=%d\n",
+								!fullscreen);
 							// The normal frame path also re-reads size and swapchain pixels;
 							// refresh menu coordinates for any remaining events this frame.
 							SDL_GetWindowSize(window, &windowWidth, &windowHeight);
@@ -661,20 +684,27 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				} else if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE) {
 					running = false;
 				} else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT && pointer
-					&& options.onClick) {
+					&& !relativePointer && options.onClick) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
 					options.onClick(hudX(event.button.x, static_cast<float>(w)), event.button.y * 600.0f / static_cast<float>(h));
 				} else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT && pointer
-					&& options.onRelease) {
+					&& !relativePointer && options.onRelease) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
 					options.onRelease(hudX(event.button.x, static_cast<float>(w)), event.button.y * 600.0f / static_cast<float>(h));
 				} else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_RIGHT && pointer
-					&& options.onRightClick) {
+					&& !relativePointer && options.onRightClick) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
 					options.onRightClick(hudX(event.button.x, static_cast<float>(w)), event.button.y * 600.0f / static_cast<float>(h));
+				} else if (event.type == SDL_EVENT_MOUSE_MOTION && relativePointer && options.onPointerDelta
+					&& SDL_GetWindowRelativeMouseMode(window)) {
+					if (discardFirstRelativeMotion) {
+						discardFirstRelativeMotion = false;
+						continue;
+					}
+					options.onPointerDelta(event.motion.xrel, event.motion.yrel);
 				} else if (event.type == SDL_EVENT_MOUSE_MOTION && playing && pointer && options.onPointerMove) {
 					int w = 1, h = 1;
 					SDL_GetWindowSize(window, &w, &h);
@@ -702,7 +732,7 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			// relative mode only when gameplay's desired state changes; SDL may have
 			// deferred the grab during a focus click, so retry once on focus gain.
 			const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
-			const bool capture = gameplayMouseCaptureWanted(playing, pointer, menuUp, focused);
+			const bool capture = gameplayMouseCaptureWanted(playing, pointer && !relativePointer, menuUp, focused);
 			const char* pointerWhy = options.pointerReason ? options.pointerReason() : nullptr;
 			const bool confine = gameplayPointerConfined(playing, pointer, menuUp, focused, pointerWhy);
 			if (capture != captureWantedBefore) {
@@ -749,6 +779,15 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			// The engine clamps frame time to 1/15 s (and at least 10 us).
 			const float dt = std::fmax(1e-5f, std::fmin(static_cast<float>(now - last) / 1e9f, 1.0f / 15.0f));
 			last = now;
+			// Before the controls: their double taps count the ticks this frame runs.
+			const double seconds = static_cast<double>(now - start) / 1e9;
+			const double sinceTick = seconds - ticks.lastTickTime();
+			const int elapsedTicks = ticks.advance(seconds);
+			if (elapsedTicks > 0 && ticks.lastTickTime() == seconds) {
+				// The clock jumped to now (a frame over 10 ticks): a host's joined players' moves for the rest wait.
+				std::fprintf(stderr, "tick clock: resynced %.0f ms after the last tick, %d ticks dropped\n", sinceTick * 1000,
+					static_cast<int>(sinceTick / ticks.tickLength()) - elapsedTicks);
+			}
 			const bool* keys = shown.keyboard();
 			const auto pressed = [keys](SDL_Scancode code) { return keys[code] ? 1.0f : 0.0f; };
 			if (menuUp && options.gameControllers && options.onControllerInput) {
@@ -756,6 +795,7 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 					options.onControllerInput(last->device, last->control, last->direction);
 				}
 			}
+			bool altSprintEnds = false;
 			if (playing && options.onPlayerInput && options.controls) {
 				// The control maps (0x004b141a): on foot the infantry map, in a
 				// vehicle the map of its category.
@@ -819,6 +859,10 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				input.throttle = c.value(map, "c_PIThrottle", down);
 				input.strafe = c.value(map, "c_PIYaw", down);
 				input.sprint = c.pressed(map, "c_PISprint", down);
+				if (typing) {
+					c.resetTriggers(); // the keys are a menu's or the chat's
+				}
+				altSprintEnds = tickAltSprint(c, map, down, typing ? 0 : elapsedTicks, input.altSprint);
 				if (driving) {
 					input.pitch = c.value(map, "c_PIPitch", down);
 					input.roll = c.value(map, "c_PIRoll", down);
@@ -865,6 +909,11 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				input.sayAll = c.pressed(map, "c_GISayAll", down);
 				input.sayTeam = c.pressed(map, "c_GISayTeam", down);
 				input.saySquad = c.pressed(map, "c_GISaySquad", down);
+				input.toggleConsole = c.pressed(map, "c_GIToggleConsole", down);
+				input.up = c.pressed(map, "c_GIUp", down);
+				input.down = c.pressed(map, "c_GIDown", down);
+				input.pageUp = c.pressed(map, "c_GIPageUp", down);
+				input.pageDown = c.pressed(map, "c_GIPageDown", down);
 				input.radioComm = c.pressed(map, "c_GIRadioComm", down);
 				input.tacticalComm = c.pressed(map, "c_GITacticalComm", down);
 				input.mapSize = c.pressed(map, "c_GIMapSize", down);
@@ -873,6 +922,7 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				input.deployment = c.pressed(map, "c_GIEnter", down);
 				input.yes = c.pressed(map, "c_GIYes", down);
 				input.no = c.pressed(map, "c_GINo", down);
+				input.autoAccept = c.pressed(map, "c_GIAutoAccept", down);
 				for (int item = 0; item < 9; ++item) {
 					if (c.pressed(map, "c_PIWeaponSelect" + std::to_string(item + 1), down)) {
 						input.item = item + 1;
@@ -948,14 +998,12 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				options.onPlayerInput(input);
 				turn = 0;
 			}
-			const double seconds = static_cast<double>(now - start) / 1e9;
-			const int elapsedTicks = ticks.advance(seconds);
 			if (eventsStart) {
 				stats.add(Stats::Events, Stats::now() - eventsStart); // events, input and the controls
 			}
 			if (elapsedTicks > 0 && options.onTicks) {
 				Stats::Scope timed(Stats::Ticks);
-				options.onTicks(elapsedTicks);
+				options.onTicks(elapsedTicks, altSprintEnds);
 			}
 			if (elapsedTicks > 0) {
 				blendTicks = elapsedTicks;
@@ -1051,6 +1099,35 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 				camera.right() * ((key(SDL_SCANCODE_D) - key(SDL_SCANCODE_A)) * speed) +
 				render::Vec3f {0, (key(SDL_SCANCODE_E) - key(SDL_SCANCODE_Q)) * speed, 0};
 
+			// Not drawn while hidden or minimized, or in a fullscreen change (no
+			// screenshot due): Metal's next drawable then waits its 1 s timeout
+			// for frames never shown, and the tick clock drops the ticks past 10
+			// (a host's joined players' moves pile up). The ticks go on; the
+			// loop sleeps to the next one. (Not SDL_WINDOW_OCCLUDED: after a hide
+			// and show it stays set, with no exposed event, on macOS with SDL
+			// 3.4.12.)
+			if (((SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) || SDL_GetTicksNS() < fullscreenChangeUntil)
+				&& shown.shot.empty()) {
+				const double wait = std::clamp(ticks.nextTickTime() - seconds, 0.0, static_cast<double>(ticks.tickLength()));
+				SDL_DelayNS(static_cast<Uint64>(wait * 1e9));
+				stats.dropFrame(Stats::now());
+				continue;
+			}
+			// A host draws only once a drawable is free (covered, another
+			// Space, starting up: Metal's wait is up to 1 s), waited for up to
+			// the next tick; till then the frame is skipped and the ticks go on.
+			if (options.hosting && options.hosting()) {
+				const double wait = std::clamp(ticks.nextTickTime() - seconds, 0.0, static_cast<double>(ticks.tickLength()));
+				if (!drawable.ready(wait)) {
+					noDrawableSince = noDrawableSince ? noDrawableSince : SDL_GetTicksNS();
+					stats.dropFrame(Stats::now());
+					continue;
+				}
+				if (noDrawableSince && SDL_GetTicksNS() - noDrawableSince > 100'000'000) {
+					std::fprintf(stderr, "screen: no drawable for %.0f ms; the ticks went on\n", (SDL_GetTicksNS() - noDrawableSince) / 1e6);
+				}
+				noDrawableSince = 0;
+			}
 			SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(gpu->device());
 			SDL_GPUTexture* swapchain = nullptr;
 			Uint32 width = 0;
@@ -1058,7 +1135,9 @@ int interactive(const render::LevelSources& sources, const ViewerOptions& option
 			bool acquired = false;
 			{
 				Stats::Scope timed(Stats::Acquire);
+				const uint64_t waitStart = Stats::now();
 				acquired = SDL_WaitAndAcquireGPUSwapchainTexture(commands, window, &swapchain, &width, &height) && swapchain;
+				stats.lastAcquireNs = Stats::now() - waitStart;
 			}
 			if (!acquired) {
 				SDL_SubmitGPUCommandBuffer(commands);
@@ -1532,16 +1611,21 @@ void runKeyScript(const std::string& script, const ViewerOptions& viewer, const 
 	const auto setControl = [](ViewerOptions::PlayerInput& in, const std::string& c) {
 		static const std::pair<const char*, bool ViewerOptions::PlayerInput::*> kFlags[] = {
 			{"c_GISayAll", &ViewerOptions::PlayerInput::sayAll}, {"c_GISayTeam", &ViewerOptions::PlayerInput::sayTeam},
-			{"c_GISaySquad", &ViewerOptions::PlayerInput::saySquad}, {"c_GIRadioComm", &ViewerOptions::PlayerInput::radioComm},
+			{"c_GISaySquad", &ViewerOptions::PlayerInput::saySquad},
+			{"c_GIToggleConsole", &ViewerOptions::PlayerInput::toggleConsole}, {"c_GIUp", &ViewerOptions::PlayerInput::up},
+			{"c_GIDown", &ViewerOptions::PlayerInput::down}, {"c_GIPageUp", &ViewerOptions::PlayerInput::pageUp},
+			{"c_GIPageDown", &ViewerOptions::PlayerInput::pageDown}, {"c_GIRadioComm", &ViewerOptions::PlayerInput::radioComm},
 			{"c_GITacticalComm", &ViewerOptions::PlayerInput::tacticalComm}, {"c_GIMapSize", &ViewerOptions::PlayerInput::mapSize},
 			{"c_GIMapZoom", &ViewerOptions::PlayerInput::mapZoom}, {"c_GI3dMap", &ViewerOptions::PlayerInput::map3d},
 			{"c_GIYes", &ViewerOptions::PlayerInput::yes}, {"c_GINo", &ViewerOptions::PlayerInput::no},
+			{"c_GIAutoAccept", &ViewerOptions::PlayerInput::autoAccept},
 			{"c_GIShowScoreboard", &ViewerOptions::PlayerInput::scoreboard},
 			{"c_GILeader", &ViewerOptions::PlayerInput::commanderScreen},
 			{"c_GIVoipPushToTalk", &ViewerOptions::PlayerInput::voipPushToTalk},
 			{"c_PIFire", &ViewerOptions::PlayerInput::fire}, {"c_PIAltFire", &ViewerOptions::PlayerInput::altFire},
 			{"c_PIUse", &ViewerOptions::PlayerInput::use}, {"c_PIReload", &ViewerOptions::PlayerInput::reload},
-			{"c_PISprint", &ViewerOptions::PlayerInput::sprint}, {"c_PICrouch", &ViewerOptions::PlayerInput::crouch},
+			{"c_PISprint", &ViewerOptions::PlayerInput::sprint},
+			{"c_PIAltSprint", &ViewerOptions::PlayerInput::altSprint}, {"c_PICrouch", &ViewerOptions::PlayerInput::crouch},
 			{"c_PILie", &ViewerOptions::PlayerInput::lie}, {"c_PIAction", &ViewerOptions::PlayerInput::jump},
 			{"c_PIFlareFire", &ViewerOptions::PlayerInput::flareFire},
 			{"c_PIToggleWeapon", &ViewerOptions::PlayerInput::toggleWeapon},
@@ -1635,7 +1719,7 @@ void runKeyScript(const std::string& script, const ViewerOptions& viewer, const 
 			viewer.onPlayerInput(in);
 		}
 		if (viewer.onTicks) {
-			viewer.onTicks(1);
+			viewer.onTicks(1, false);
 		}
 		if (viewer.onFrame) {
 			viewer.onFrame(1.0f / 30.0f, 1); // one frame a tick, at the tick (the particles move by it)

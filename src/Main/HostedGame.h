@@ -103,6 +103,10 @@ struct HostSetup {
 	// settings block's fields, the whole map list (block 5, with the map
 	// running), the query's keys, and the bans checked on connecting.
 	const net::ServerSettings* settings = nullptr;
+	// Without them (the menu's server): the round's own friendly fire, for
+	// the query's key (0x006423d0) and the settings block (0x00515bc0).
+	int soldierFriendlyFire = 100;
+	bool friendlyFireWithMines = true;
 	const net::MapList* maps = nullptr;
 	const net::BanList* bans = nullptr;
 	// reservedSlots.* (with sv.numReservedSlots): a listed nick joining a
@@ -171,7 +175,15 @@ public:
 	{
 		m_terrainOrigin[0] = originX;
 		m_terrainOrigin[1] = originZ;
-		m_terrainExtent = extent;
+		m_terrainExtent[0] = extent;
+		m_terrainExtent[1] = extent;
+	}
+	void setTerrainBounds(float originX, float originZ, float sizeX, float sizeZ)
+	{
+		m_terrainOrigin[0] = originX;
+		m_terrainOrigin[1] = originZ;
+		m_terrainExtent[0] = sizeX;
+		m_terrainExtent[1] = sizeZ;
 	}
 	// A team's overhead camera object (MultiPlayerOverheadCamera, class
 	// 0x948c), 0 before its commander first moved it.
@@ -187,6 +199,8 @@ public:
 	uint32_t tickCount() const { return m_tick; } // the ghost blocks' tick (the last sent)
 	// Log lines (joins, leaves, chat).
 	std::function<void(const std::string&)> onLog;
+	// Each joined player's move as the host steps it, decoded (for tests).
+	std::function<void(int player, int32_t moveIndex, const game::SoldierInput& input)> onMoveStepped;
 
 	// The connected clients' players (admin.listPlayers, the bans).
 	struct ClientPlayer {
@@ -256,6 +270,9 @@ public:
 	void spotted(const net::SpottedInfo& spot, int reporter);
 	// Translate the host HUD's saved object into the same event as a client.
 	uint16_t ghostOfObject(uint32_t object, int part = 0) const;
+	// A seat's PlayerControlObject's own (-1: the object's): a Titan's root is
+	// one without a seat, so its hubs' ghosts come one after their seats.
+	uint16_t ghostOfSeat(uint32_t object, int seat) const;
 	// host.sgl_sendGameLogicEvent (0x00567d40): the game category's message
 	// `event` with the 4-byte data to `player`'s connection (the game's slot
 	// 0x98); false when no playing client has that player (the host's own).
@@ -359,9 +376,10 @@ private:
 	void moveOverheadCamera(int team, float x, float z);
 	uint32_t m_overheadCameras[3] {};
 	float m_terrainOrigin[2] {};
-	float m_terrainExtent = 0;
+	float m_terrainExtent[2] {};
 	void sendBattlefieldReports();
 	void sendRadioSpots();
+	void sendAutoFires();
 	const game::Projectile* projectileOf(const Ghost& ghost) const;
 	struct Client {
 		int player = -1;
@@ -395,10 +413,27 @@ private:
 		net::MoveInputState moveState;           // the aim and the keys held
 		int32_t stepping = -1;                   // the move the round steps this tick
 		int32_t stepped = -1;                    // the last move the round has stepped (the record's)
+		float steppedAimPitch = 0;               // the aim (+0x270) that move left, the record's (soldierState)
 		int32_t recordMove = -1;                 // the last record's move (+0x20e8, 0x00582cd0)
 		net::PlayerMove lastMove;                // the last move taken (0x004ac370: +0x14), all zero before any
 		int dryTicks = 0;                        // ticks in a row it was taken again (+0x30, at most 30)
 		uint32_t ticksStarved = 0;               // for the log
+		size_t mostWaiting = 0;                  // the most moves waiting at once, for the log
+		uint32_t movesFolded = 0;                // moves folded into the next to drain a backlog, for the log
+		// For the log: the first and last move index received, the indices
+		// skipped (moves the host never got), the ticks stepped since the
+		// first. The index span over the ticks compares the two clocks (a
+		// host's resync drops ticks; a longer span with none: a slower clock).
+		int32_t firstMoveIndex = -1, lastMoveIndex = -1;
+		uint32_t movesMissing = 0, ticksSinceFirstMove = 0;
+		// The weapon in hand's zoom, stepped by the moves' alternate fire (stepZoom).
+		std::string zoomWeapon;
+		const world::ObjectTemplate* zoomSoldier = nullptr; // whose camera's field of view is the base
+		float zoomBaseFov = 1.1f;                          // game::soldierCameraFov
+		anim::ZoomSettings zoomSettings;
+		anim::ZoomState zoom;
+		anim::FieldOfView fov;
+		bool altFireWas = false, zoomReloadWas = false;
 		int historySlot = 7;                     // the record's slot (0x00580830: +0x20f8)
 		// The relative records (0x00580830's other path): the slot the
 		// client has acknowledged (+0x20f0, -1 none), how many relative
@@ -466,6 +501,7 @@ private:
 	game::Votes m_votes;
 	void sendVoteReplies(const std::vector<game::Votes::Reply>& replies);
 	bool clientHas(int player) const;
+	int mapByte(float coordinate, int axis) const;
 	// The teams' networkable (ghost net::kTeamStateGhost): its state now.
 	net::TeamNetState teamStateOf() const;
 	// The spawn groups (CreateSpawnGroup / RemoveSpawnGroup) and the
@@ -480,10 +516,12 @@ private:
 	// spawn vehicle's (0x00635080). By (team, squad) and by the vehicle.
 	std::map<std::pair<int, int>, int> m_squadSpawnGroups;
 	std::map<uint32_t, int> m_vehicleSpawnGroups;
+	std::map<uint32_t, int> m_titanSpawnGroups;
 	int freeSpawnGroupId(const std::set<int>& taken) const;
 	std::map<std::tuple<int, int, int>, physics::Vec3> m_requestsSent;
 	void trackRequests();
 	void sendRadio();
+	void sendStrikeNotices();
 	// The close-to indications of the clients' players (0x0059a6c0 for a
 	// player not the server's own: PostRemote 2/0x3e or 2/0x3f, the player
 	// and the type, through the game server's slot 0x88).
@@ -505,10 +543,12 @@ private:
 		int kind = 0;
 		physics::Vec3 at;
 		bool accepted = false;
+		uint32_t serial = 0; // the commander's order issued (0x004c5530 sends each one)
+		uint32_t object = 0; // its target object (sent as the ghost, no point)
 	};
 	std::map<std::tuple<int, int, int>, OrderSent> m_ordersSent; // (team, squad, store)
 	void trackOrders();
-	void commanderTool(int player, const net::CommanderToolUse& use);
+	void commanderTool(int client, int player, const net::CommanderToolUse& use);
 	net::GameEvent requestEvent(int team, int squad, int kind, const physics::Vec3& at) const;
 	std::vector<std::pair<float, int>> m_mapVotes; // (seconds left, map) passed, waiting the 5 s
 	std::vector<std::pair<int, uint32_t>> m_kickLater; // (client, reason) after the poll
@@ -516,6 +556,7 @@ private:
 	void sendDatabase(int client);
 	void sendLevel(int client); // the map list and the level block
 	void applyMoves();
+	void stepZoom(Client& client, const game::GameWorld::PlayerInfo& self, bool altFire);
 	void trackObjects();
 	void trackPlayers();
 	net::GhostBlock ghostsFor(int client, size_t budgetBits);
@@ -529,8 +570,10 @@ private:
 		const net::GhostPartLayout* layout = nullptr; // an object part's
 		int player = -1;                              // a player's networkable
 		bool team = false;                            // the teams'
+		bool spawnGroup = false;
 		std::vector<net::NetworkableState> states;    // per group
 		net::TeamNetState teamState;
+		net::SpawnGroupInfo spawnGroupState;
 	};
 	const GhostNow* ghostNow(uint16_t ghost);
 	// The frame's snapshot (0x0067aec0 -> 0x004a91c0): each ghost's fields
@@ -581,10 +624,11 @@ private:
 	std::set<uint32_t> m_static;
 	std::map<uint32_t, std::unique_ptr<std::vector<net::GhostPartLayout>>> m_layouts; // by template id
 	std::map<uint32_t, Ghost> m_ghosts; // by object id
+	std::map<std::pair<uint32_t, int>, int> m_autoFires; // as last sent (sendAutoFires)
 	uint16_t m_nextGhost = kFirstGhost;
-	// The teams' networkable takes 0x201 first (0x0042b8b0), so the ghost
-	// manager hands out ids from 0x202 (0x00678610).
-	static constexpr uint16_t kFirstGhost = net::kTeamStateGhost + 1;
+	// Native allocation choice: reserve retail's 0x202..0x281 group range;
+	// T4 showed the retail allocator does not skip it automatically.
+	static constexpr uint16_t kFirstGhost = 0x282;
 	void syncFieldUnlocks(int id, Client& client, int kit = -1, int branch = -1);
 	std::map<int, Client> m_clients;
 	std::map<int, PlayerSeen> m_players; // by player id
@@ -597,7 +641,9 @@ private:
 	struct GhostSeen {
 		std::vector<net::NetworkableFields> groups;
 		net::TeamNetState team;
+		net::SpawnGroupInfo spawnGroup;
 		bool hasTeam = false;
+		bool hasSpawnGroup = false;
 	};
 	std::map<uint16_t, GhostSeen> m_snapshot;
 	std::map<int, uint32_t> m_reloadsSeen;

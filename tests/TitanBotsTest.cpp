@@ -1,14 +1,23 @@
 #include "AI/NavMesh.h"
 #include "Game/Bots.h"
+#include "Game/GameLogic.h"
+#include "GunEars.h"
+#include "Main/HostedGame.h"
+#include "Main/RemoteGuns.h"
+#include "Net/GameClient.h"
 #include "TitanLevel.h"
 #include "World/TemplateFiles.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <optional>
+#include <set>
+#include <thread>
 #include <vector>
 
 using namespace dice::hfe;
@@ -31,6 +40,9 @@ void loadAircraftAi(TitanLevel& level, game::BotSettings& settings)
 
 } // namespace
 
+// enhanced.botTitan: bots aboard walk from the spawn room to half their
+// Titan's guns, but never to a hub that names an auto controller (all of
+// Project Remaster's), which the controller keeps.
 TEST(Titan_BotsReachGunConsolesFromSpawnRoom)
 {
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");
@@ -71,7 +83,8 @@ TEST(Titan_BotsReachGunConsolesFromSpawnRoom)
 				gunners += info.vehicle == titan;
 			}
 			std::fprintf(stderr, "  %s team %d: %d of 6 bots manning guns\n", mod, team, gunners);
-			CHECK(gunners == 3);
+			// Remaster's hubs all name an auto controller, which keeps them: no bot walks to one.
+			CHECK(gunners == (std::strstr(mod, "Remaster") ? 0 : 3));
 		}
 	}
 }
@@ -80,6 +93,13 @@ TEST(Titan_BotsReachGunConsolesFromSpawnRoom)
 // it off, and fly its transport to a silo with riders who drop in pods. The
 // same round runs for each half of the checks (a test each, below): the
 // gunship's, and the transport's and its pods'.
+// Bots on the deck: half the Titan's guns take three, the gunship a pilot and
+// a gunner, the transport a pilot and its two gunners; the pods need a
+// passenger after those. Which bots win which seat is a race, so the crew
+// holds more than the seats ahead of the pods (an arrangement that leaves
+// the gunner seats short of the pod seat is as valid as any other).
+constexpr int kDeckBots = 12;
+
 static void botsFlyDeckAircraftFromTitan(const bool gunship)
 {
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");
@@ -93,6 +113,7 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 		// known as aircraft by their AI templates.
 		game::BotSettings settings;
 		loadAircraftAi(level, settings);
+		settings.maxBots = 2 * kDeckBots; // the default 16 would leave the second team's crew unmanaged
 		settings.viewDistance = 300; // No level fog is loaded by this fixture.
 		const bool enhanced = true;
 		settings.enhanced = &enhanced;
@@ -103,12 +124,19 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 			std::vector<int> crew;
 			bool gunshipFlown = false, transportFlown = false, normalFlight = false, restartedSortie = false;
 			bool spawnChecked = false, spawnedInFlight = false;
-			int pilot = -1, normalTicks = 0, supportHoldTicks = 0;
+			int pilot = -1, normalTicks = 0, supportHoldTicks = 0, supportAboard = 0;
+			bool supporting = false;
 			int maxRiders = 0, drops = 0;
 			uint32_t gunShots = 0;
 			physics::Vec3 supportAt;
 			bool supportStarted = false, supportHeld = false, repositioned = false, gunnersRetained = false;
 			std::map<int, bool> rode;
+			// A crew bot not in it, killed once the transport has dropped its riders (seats free), respawns in it
+			// (a mobile spawn point), is flown to a silo again and drops.
+			int late = -1, lateSeat = -1;
+			bool lateKilled = false, lateInTransport = false, lateDropped = false;
+			physics::Vec3 parkedAt;
+			float seatedAt = -1, offDeckAt = -1; // its pilot in; 30 m from where it was parked
 		};
 		std::map<int, Team> teams;
 		for (int team : {1, 2}) {
@@ -124,13 +152,16 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 				(name.find("_ag") != std::string::npos ? t.gunship : t.transport) = v.object;
 			}
 			CHECK(t.gunship && t.transport);
-			for (int i = 0; i < 8; ++i) {
+			for (const auto& v : level.world->vehicleList()) {
+				if (v.object == t.transport) t.parkedAt = v.position;
+			}
+			for (int i = 0; i < kDeckBots; ++i) {
 				const int id = level.world->addPlayer("Air" + std::to_string(team) + std::to_string(i), team, true);
 				CHECK(level.world->spawnSoldier(id));
 				game::GameWorld::PlayerInfo info;
 				CHECK(level.world->playerInfo(id, info));
 				CHECK(level.world->setSoldierPosition(info.soldier,
-					level.world->titanToWorld(titan->object, {static_cast<float>(i * 2) - 7.5f, 11.5f, -40})));
+					level.world->titanToWorld(titan->object, {(static_cast<float>(i) - (kDeckBots - 1) / 2.0f) * 1.6f, 11.5f, -40.0f})));
 				t.crew.push_back(id);
 			}
 		}
@@ -170,8 +201,10 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 			}
 		}
 		bool departed[3] = {};
+		float now = 0;
 		level.afterTick = [&] {
 			bots.update(1 / 30.0f);
+			now += 1 / 30.0f;
 			for (auto& [team, t] : teams) {
 				const auto* titan = level.titan(team);
 				if (!titan) continue;
@@ -195,8 +228,29 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 						t.rode[id] = false;
 					}
 				}
+				if (transportPiloted && t.seatedAt < 0) t.seatedAt = now;
+				game::GameWorld::PlayerInfo late;
+				if (t.supportStarted && !t.lateKilled) {
+					for (int id : t.crew) {
+						if (t.late < 0 && level.world->playerInfo(id, late) && late.alive && late.vehicle != t.transport) {
+							t.late = id;
+							level.world->suicide(late.soldier);
+							t.lateKilled = true;
+						}
+					}
+				} else if (t.lateKilled && level.world->playerInfo(t.late, late)) {
+					if (!t.lateInTransport && late.alive && late.vehicle == t.transport) t.lateSeat = late.seat;
+					t.lateInTransport = t.lateInTransport || (late.alive && late.vehicle == t.transport);
+					// Out mid-air: its pod, or a parachute where something under the hull keeps the pod in (launchPod's room).
+					t.lateDropped = t.lateDropped || (t.lateInTransport && late.alive && late.vehicle != t.transport
+						&& late.position.y - level.world->terrainHeight(late.position.x, late.position.z) > 20);
+				}
 				for (const auto& v : level.world->vehicleList()) {
 					const float away = std::sqrt(std::pow(v.position.x - titan->position.x, 2.0f) + std::pow(v.position.z - titan->position.z, 2.0f));
+					if (v.object == t.transport && t.seatedAt >= 0 && t.offDeckAt < 0
+						&& std::pow(v.position.x - t.parkedAt.x, 2.0f) + std::pow(v.position.z - t.parkedAt.z, 2.0f) > 30 * 30) {
+						t.offDeckAt = now;
+					}
 					if (v.object == t.gunship && gunshipPiloted && away > 250) t.gunshipFlown = true;
 					if (v.object == t.transport && transportPiloted && away > 250) {
 						t.transportFlown = true;
@@ -206,10 +260,17 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 						game::GameWorld::PlayerInfo pilot;
 						if (level.world->playerInfo(t.pilot, pilot) && pilot.vehicle == t.transport && pilot.seat == 0) {
 							const bool sortie = bots.behaviour(t.pilot) == "TitanSortie";
+							const auto seated = level.world->vehicleOccupants(t.transport);
+							const int aboard = static_cast<int>(std::count_if(seated.begin() + (seated.empty() ? 0 : 1), seated.end(), [](int p) { return p >= 0; }));
+							// Back to a silo after 30 ticks of other flight only for riders more than it kept on the
+							// support leg (the late bot, the reinforcement).
+							if (sortie && t.normalTicks >= 30 && aboard <= t.supportAboard) t.restartedSortie = true;
 							t.normalTicks = sortie ? 0 : t.normalTicks + 1;
 							if (t.normalTicks >= 30) t.normalFlight = true;
-							if (t.normalFlight && sortie) t.restartedSortie = true;
-							if (bots.behaviour(t.pilot) == "TitanSupport") {
+							const bool support = bots.behaviour(t.pilot) == "TitanSupport";
+							t.supportAboard = support && t.supporting ? std::min(t.supportAboard, aboard) : support ? aboard : t.supportAboard;
+							t.supporting = support;
+							if (support) {
 								t.gunnersRetained = t.gunnersRetained || riders >= 2;
 								if (!t.supportStarted) {
 									t.supportStarted = true;
@@ -259,15 +320,16 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 			for (const auto& [team, t] : teams) {
 				const bool done = gunship ? t.gunshipFlown
 					: t.transportFlown && t.maxRiders >= 1 && t.drops >= 1 && t.normalFlight && t.supportStarted && t.supportHeld
-						&& t.repositioned && t.gunnersRetained && t.gunShots > 0 && t.spawnedInFlight;
+						&& t.repositioned && t.gunnersRetained && t.gunShots > 0 && t.spawnedInFlight && t.lateDropped;
 				if (!done) return false;
 			}
 			return true;
 		});
 		std::fprintf(stderr, "  %s: %.0f s\n", mod, ran);
 		for (const auto& [team, t] : teams) {
-			std::fprintf(stderr, "  %s team %d: gunship flown %d, transport flown %d with up to %d riders, %d pod drops, support %d, held %d (%d ticks), repositioned %d, retained gunners %d, %u gun rounds, restarted %d, mobile spawn %d\n",
-				mod, team, t.gunshipFlown, t.transportFlown, t.maxRiders, t.drops, t.normalFlight, t.supportHeld, t.supportHoldTicks, t.repositioned, t.gunnersRetained, t.gunShots, t.restartedSortie, t.spawnedInFlight);
+			std::fprintf(stderr, "  %s team %d: gunship flown %d, transport flown %d with up to %d riders, %d pod drops, support %d, held %d (%d ticks), repositioned %d, retained gunners %d, %u gun rounds, restarted %d, mobile spawn %d, off the deck %.1f s after its pilot sat, late bot respawned in it %d (seat %d) and dropped %d\n",
+				mod, team, t.gunshipFlown, t.transportFlown, t.maxRiders, t.drops, t.normalFlight, t.supportHeld, t.supportHoldTicks, t.repositioned, t.gunnersRetained, t.gunShots, t.restartedSortie, t.spawnedInFlight,
+				t.offDeckAt - t.seatedAt, t.lateInTransport, t.lateSeat, t.lateDropped);
 			if (gunship) {
 				CHECK(t.gunshipFlown);
 				continue;
@@ -281,12 +343,98 @@ static void botsFlyDeckAircraftFromTitan(const bool gunship)
 			CHECK(t.gunShots > 0);
 			CHECK(!t.restartedSortie);
 			CHECK(t.spawnedInFlight);
+			CHECK(t.lateInTransport && t.lateDropped);
+			CHECK(t.offDeckAt > t.seatedAt && t.offDeckAt - t.seatedAt < 10); // a mobile spawn point: 3 s once a rider is in, and its take-off
 		}
 	}
 }
 
 TEST(Titan_BotsFlyDeckAircraftFromTitan_Gunship) { botsFlyDeckAircraftFromTitan(true); }
 TEST(Titan_BotsFlyDeckAircraftFromTitan_TransportAndPods) { botsFlyDeckAircraftFromTitan(false); }
+
+// A bot that takes a seat over the drop silo less than a second before its next exit press waits for the pod
+// (0x004bda00 fires it only after a second in the seat), else it would leave on foot and sit back in for good.
+TEST(Titan_BotRiderWaitsForItsPod)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		TitanLevel level(gameDir, "Bridge_at_Remagen", 48, true, mod);
+		CHECK(level.loaded);
+		if (!level.loaded) continue;
+		game::BotSettings settings;
+		loadAircraftAi(level, settings);
+		const bool enhanced = true;
+		settings.enhanced = &enhanced;
+		settings.botTitan = &enhanced;
+		game::BotManager bots(*level.world, settings);
+		const auto board = [&](const std::string& name, int team, uint32_t transport) {
+			const int id = level.world->addPlayer(name, team, true);
+			level.world->setSpawnVehicle(id, transport);
+			game::GameWorld::PlayerInfo info;
+			CHECK(level.world->spawnSoldier(id) && level.world->playerInfo(id, info) && info.vehicle == transport);
+			return id;
+		};
+		struct Flight { uint32_t transport = 0; int pilot = -1, first = -1, rider = -1; float satAt = 0, outAt = -1; bool pod = false; };
+		std::map<int, Flight> flights;
+		for (int team : {1, 2}) {
+			const auto* titan = level.titan(team);
+			CHECK(titan != nullptr);
+			if (!titan) continue;
+			Flight& flight = flights[team];
+			for (const auto& v : level.world->vehicleList()) {
+				world::Object* object = level.objects.find(v.object);
+				if (!object || !object->objectTemplate()) continue;
+				const std::string& name = object->objectTemplate()->name();
+				const physics::Vec3 local = level.world->titanToLocal(titan->object, v.position);
+				if ((name == "as_at_spawn" || name == "eu_at_spawn") && std::abs(local.x) < 40
+					&& std::abs(local.z) < 100 && std::abs(local.y) < 30) {
+					flight.transport = v.object;
+					object->setTeam(team);
+					break;
+				}
+			}
+			CHECK(flight.transport != 0);
+			if (!flight.transport) continue;
+			flight.pilot = board("Pilot" + std::to_string(team), team, flight.transport);
+			for (const char* gunner : {"Left", "Right"}) {
+				board(gunner + std::to_string(team), team, flight.transport); // the gunners stay in
+			}
+			flight.first = board("First" + std::to_string(team), team, flight.transport);
+		}
+		float now = 0; // the bots' clock: they press exit in its seconds' first tenth
+		level.afterTick = [&] {
+			bots.update(1 / 30.0f);
+			now += 1 / 30.0f;
+			for (auto& [team, flight] : flights) {
+				game::GameWorld::PlayerInfo info;
+				// The first rider's drop shows the transport is over its silo; the other one sits down 0.5 s before a press.
+				if (flight.rider < 0 && level.world->ridingPod(flight.first)) {
+					flight.first = -1;
+				}
+				if (flight.rider < 0 && flight.first < 0 && std::abs(std::fmod(now, 1.0f) - 0.5f) < 0.02f) {
+					flight.rider = board("Rider" + std::to_string(team), team, flight.transport);
+					flight.satAt = now;
+				} else if (flight.rider >= 0 && flight.outAt < 0 && level.world->playerInfo(flight.rider, info)
+					&& info.vehicle != flight.transport) {
+					flight.outAt = now;
+					flight.pod = level.world->ridingPod(flight.rider);
+				}
+			}
+		};
+		level.runUntil(60, [&] {
+			return std::all_of(flights.begin(), flights.end(), [](const auto& f) { return f.second.outAt >= 0; });
+		});
+		CHECK(flights.size() == 2);
+		for (const auto& [team, flight] : flights) {
+			std::fprintf(stderr, "  %s team %d: sat %.2f s, out after %.2f s, in a pod %d\n", mod, team, flight.satAt, flight.outAt - flight.satAt, flight.pod);
+			CHECK(flight.outAt >= 0);
+			CHECK(flight.outAt - flight.satAt > 1);
+			CHECK(flight.pod);
+		}
+	}
+}
 
 // Air transports away from the deck, even near a Titan, are not deck sorties.
 TEST(Titan_BotsLeaveOtherTransportsToOrdinaryAi)
@@ -985,6 +1133,8 @@ struct PodDrop {
 	bool wet = false, walksOut = false;
 	physics::Vec3 from, at;
 	float nearestPoint = 1e9f;
+	bool steered = false; // its bot steered it to a place it chose (BotManager::podSpot)
+	float missed = 0;     // how far (horizontally) from that place it came down
 };
 
 static std::vector<PodDrop> runPodDrops(const char* gameDir, const std::string& map, int size, const char* mode, float seconds)
@@ -1018,7 +1168,7 @@ static std::vector<PodDrop> runPodDrops(const char* gameDir, const std::string& 
 		CHECK(mesh.has_value());
 		bots.setNavMesh(mesh ? &*mesh : nullptr);
 	}
-	struct Crew { int team = 0, slot = 0; bool riding = false; physics::Vec3 from; };
+	struct Crew { int team = 0, slot = 0; bool riding = false, steered = false; physics::Vec3 from, spot; };
 	std::map<int, Crew> crew;
 	const auto aboard = [&](int id) {
 		const Crew& c = crew[id];
@@ -1049,11 +1199,14 @@ static std::vector<PodDrop> runPodDrops(const char* gameDir, const std::string& 
 			game::GameWorld::PlayerInfo info;
 			if (!level.world->playerInfo(id, info)) continue;
 			if (riding && !c.riding) c.from = info.position;
+			if (riding) c.steered = bots.podSpot(id, c.spot);
 			if (!riding && c.riding && info.alive) {
 				PodDrop d;
 				d.team = c.team;
 				d.from = c.from;
 				d.at = info.position;
+				d.steered = c.steered;
+				d.missed = c.steered ? std::hypot(d.at.x - c.spot.x, d.at.z - c.spot.z) : 0.0f;
 				drops.push_back(d);
 				aboard(id);
 			}
@@ -1106,21 +1259,278 @@ TEST(Titan_BotsPodToLandOnWakeCoop)
 
 // Molokai, Titan mode: the Titans fly over the island's buildings (the command
 // centre's roof, 36 m up, has no infantry mesh); a drop from its own Titan
-// comes down where the mesh is underfoot.
+// comes down where the mesh is underfoot, and where it was steered to: the PAC
+// array the bots board turns no further than 62 degrees short of the way to the
+// silo at -165/0, and a pod fired there (where it stopped turning) came down 63 m
+// off its spot, on dry ground. Aimed straight, a pod comes down 3.5-8.4 m short;
+// fired where the array stops and steered back (podArrayMiss), up to about 10 m.
+// The round makes that launch only while it plays out as it does now; the fixed
+// case is Titan_BotPodFromMolokaiPacArrayLandsWhereSteered.
 TEST(Titan_BotsPodToWalkableGroundOnMolokaiTitan)
 {
 	REMASTER_ONLY();
 	const char* gameDir = std::getenv("BF2142_GAME_DIR");
 	if (!gameDir) return;
 	int landed = 0, stuck = 0;
+	float missed = 0;
 	for (const PodDrop& d : runPodDrops(gameDir, "Molokai", 48, "gpm_ti", 240)) {
 		++landed;
 		stuck += !d.walksOut;
 		CHECK(!d.wet);
+		CHECK(d.steered);
+		CHECK(d.missed < 20);
+		missed = std::max(missed, d.missed);
 	}
+	std::fprintf(stderr, "  molokai titan: a pod came down at most %.1f m from where it was steered\n", missed);
 	std::fprintf(stderr, "  molokai titan: %d pod landings, %d off the mesh\n", landed, stuck);
 	CHECK(landed >= 4);
 	CHECK(stuck == 0);
+}
+
+// Molokai, Titan mode: the PAC Titan's array by its pod launcher at -162/-272 turns no
+// further than 62 degrees short of the way to the silo at -165/0, the nearest one its team
+// doesn't hold. A bot fires where the array stops turning: dropping for that silo, a pod came
+// down 63 m off its spot (the pod's thrusters don't make up the way off). Its spot is one the
+// array turns to, or one the pod steers back to from where it stops (podArrayMiss).
+TEST(Titan_BotPodFromMolokaiPacArrayLandsWhereSteered)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Molokai", 48, true, "mods/Project_Remaster_v17_Final", true, nullptr, "gpm_ti");
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	level.world->setWaterLevel(level.heightmaps.seaWaterLevel());
+	int team = 0;
+	for (int side : {1, 2}) {
+		const auto* t = level.titan(side);
+		const auto* o = t ? level.objects.find(t->object) : nullptr;
+		team = o && o->objectTemplate()->name().find("as_") == 0 ? side : team;
+	}
+	CHECK(team != 0);
+	if (!team) return;
+	game::BotSettings settings;
+	const bool enhanced = true;
+	settings.enhanced = &enhanced;
+	settings.botTitan = &enhanced;
+	game::BotManager bots(*level.world, settings);
+	std::vector<uint8_t> qtr, clb;
+	const std::string base = "Levels/Molokai/AIPathFinding/";
+	CHECK(level.files.readFile(base + "Infantry.qtr", qtr) && level.files.readFile(base + "Infantry.clb", clb));
+	auto mesh = ai::parseNavMesh(qtr, clb);
+	CHECK(mesh.has_value());
+	bots.setNavMesh(mesh ? &*mesh : nullptr);
+	const int id = level.world->addPlayer("Rider", team, true);
+	CHECK(level.world->spawnSoldier(id));
+	game::GameWorld::PlayerInfo info;
+	CHECK(level.world->playerInfo(id, info));
+	CHECK(level.world->setSoldierPosition(info.soldier, {-162, 186, -272}));
+	physics::Vec3 entry;
+	float radius = 0;
+	CHECK(level.world->titanPodEntry(id, entry, radius));
+	CHECK(level.world->setSoldierPosition(info.soldier, entry));
+	bool rode = false, out = false, steered = false, checkedArc = false, pastArc = false;
+	physics::Vec3 spot, last;
+	for (int i = 0; i < 900 && !out; ++i) {
+		bots.update(1 / 30.0f);
+		level.run(1 / 30.0f);
+		level.world->playerInfo(id, info);
+		if (!checkedArc && info.vehicle && level.world->isTitan(info.vehicle)) {
+			// From its pivot, the array points 141 degrees and turns -79..+91 off that; the silo is 133 off.
+			float now = 0, lo = 0, hi = 0;
+			physics::Vec3 pivot;
+			checkedArc = level.world->podArrayArc(id, now, lo, hi) && level.world->podArrayReach(id, 0, true, &pivot) > 0;
+			const float off = std::remainder(std::atan2(-165 - pivot.x, 0 - pivot.z) * 57.29578f - now, 360.0f);
+			pastArc = off < lo || off > hi;
+		}
+		if (level.world->ridingPod(id)) {
+			rode = true;
+			steered = bots.podSpot(id, spot);
+			for (const auto& pod : level.world->pods()) {
+				if (pod.player == id) last = pod.position;
+			}
+		}
+		out = rode && !level.world->ridingPod(id);
+	}
+	CHECK(out);
+	CHECK(checkedArc && pastArc); // the way to the silo past the array's turn: this test's case
+	CHECK(steered);
+	const float missed = std::hypot(last.x - spot.x, last.z - spot.z);
+	std::fprintf(stderr, "  molokai pac array: pod steered to %.0f %.0f %.0f came down %.1f m off it, at %.0f %.1f %.0f\n", spot.x, spot.y, spot.z,
+		missed, last.x, last.y, last.z);
+	CHECK(missed < 20);
+	CHECK(last.y > level.heightmaps.seaWaterLevel() + 1);
+}
+
+// Molokai, Titan mode: a transport 120 m up by the silo at -165/0, a rider's pod steered to
+// -200/40, behind a house 40 m high: it came down on the roof, 16-19 m off, with no way down.
+// Its place is one with no roof over the way there.
+TEST(Titan_BotPodsFromALowTransportClearTheRoofs)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Molokai", 48, true, "mods/Project_Remaster_v17_Final", true, nullptr, "gpm_ti");
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	level.world->setWaterLevel(level.heightmaps.seaWaterLevel());
+	game::BotSettings settings;
+	loadAircraftAi(level, settings);
+	const bool enhanced = true;
+	settings.enhanced = &enhanced;
+	settings.botTitan = &enhanced;
+	game::BotManager bots(*level.world, settings);
+	std::vector<uint8_t> qtr, clb;
+	const std::string base = "Levels/Molokai/AIPathFinding/";
+	CHECK(level.files.readFile(base + "Infantry.qtr", qtr) && level.files.readFile(base + "Infantry.clb", clb));
+	auto mesh = ai::parseNavMesh(qtr, clb);
+	CHECK(mesh.has_value());
+	bots.setNavMesh(mesh ? &*mesh : nullptr);
+	const auto* titan = level.titan(2);
+	CHECK(titan != nullptr);
+	if (!titan) return;
+	uint32_t transport = 0;
+	for (const auto& v : level.world->vehicleList()) {
+		const world::Object* o = level.objects.find(v.object);
+		const physics::Vec3 local = level.world->titanToLocal(titan->object, v.position);
+		if (o && o->objectTemplate() && o->objectTemplate()->name() == "eu_at_spawn" && std::abs(local.x) < 40 && std::abs(local.z) < 100) {
+			transport = v.object;
+		}
+	}
+	CHECK(transport != 0);
+	if (!transport) return;
+	level.objects.find(transport)->setTeam(2);
+	int ids[4]; // its pilot, two gunners and a rider
+	game::GameWorld::PlayerInfo info;
+	for (int& id : ids) {
+		id = level.world->addPlayer("Seat", 2, true);
+		level.world->setSpawnVehicle(id, transport);
+		CHECK(level.world->spawnSoldier(id) && level.world->playerInfo(id, info) && info.vehicle == transport);
+	}
+	// Its pilot's sortie begun (3 s on the deck), flown to 55 m short of the place, then through it at 32 m/s
+	// on a whole second (a rider presses once a second, within 40 m of the silo's missile at -193/0).
+	const physics::Vec3 place {-155.4f, 121.7f, -9.0f}, before = place + physics::Vec3 {55, 0, 0};
+	bool rode = false, out = false, last = false;
+	physics::Vec3 from, spot;
+	for (int i = 0; i < 1200 && !out; ++i) {
+		CHECK(level.world->playerInfo(ids[0], info));
+		const physics::Vec3 to = before - info.position;
+		const float way = std::sqrt(physics::lengthSquared(to));
+		last = last || (way < 2 && i % 30 == 7); // 1.77 s before a whole one
+		if (i > 120) {
+			level.world->setBodyVelocity(transport, last ? physics::Vec3 {-32, 0, 0} : i < 180 ? physics::Vec3 {0, 30, 0} : to * std::min(2.0f, 90 / (way + 1)));
+		}
+		bots.update(1 / 30.0f);
+		level.run(1 / 30.0f);
+		const bool riding = level.world->ridingPod(ids[3]);
+		CHECK(level.world->playerInfo(ids[3], info));
+		if (riding && !rode) from = info.position;
+		if (riding) bots.podSpot(ids[3], spot); // (not yet on its first tick)
+		rode = rode || riding;
+		out = rode && !riding;
+	}
+	CHECK(out);
+	const float over = info.position.y - level.world->terrainHeight(info.position.x, info.position.z);
+	const float missed = std::hypot(info.position.x - spot.x, info.position.z - spot.z);
+	std::fprintf(stderr, "  molokai low transport: pod from %.0f %.0f %.0f steered to %.0f %.0f came down %.1f m off it, at %.0f %.0f %.0f, %.1f m over the ground\n",
+		from.x, from.y, from.z, spot.x, spot.z, missed, info.position.x, info.position.y, info.position.z, over);
+	CHECK(std::hypot(from.x - place.x, from.z - place.z) < 10 && std::abs(from.y - place.y) < 5); // this test's case
+	CHECK(over < 3);
+	CHECK(missed < 10);
+}
+
+// GameWorld::staticOver (podLanding's look down at a landing spot and 3 m round it): on
+// Molokai a transport's pod steered to 0/150, where the sight ray down meets nothing, came
+// down 1 m off on the frame there, 8 m over the ground (its vehicle LOD; the projectile LOD
+// the sight rays use has only parts of it). Open ground by a silo has nothing over it.
+TEST(Titan_StaticOverSeesMolokaiStructures)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Molokai", 48, true, "mods/Project_Remaster_v17_Final", true, nullptr, "gpm_ti");
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	level.run(0.1f);
+	const auto at = [&](float x, float z) { return physics::Vec3 {x, level.world->terrainHeight(x, z), z}; };
+	const auto sky = [&](const physics::Vec3& p) {
+		return level.world->lineOfSight(p + physics::Vec3 {0, 300, 0}, p + physics::Vec3 {0, 0.5f, 0}, 0);
+	};
+	CHECK(sky(at(0, 150))); // what podLanding looked at before
+	CHECK(level.world->staticOver(at(0, 150)));
+	CHECK(level.world->staticOver(at(-1, 151))); // where the pod came down
+	CHECK(sky(at(20, 165)) && !level.world->staticOver(at(20, 165)));
+}
+
+// Suez Canal, Titan mode: the EU Titan flies some 115 m over the ground (Wake's
+// stand 30 m over the sea), so a steered pod carries some 300 m. A bot dropping
+// for Outer Bridge Lock (silo 2, about 270 m off) comes down beside it, not at a
+// reach measured on Wake (110 m: 163 m short).
+TEST(Titan_BotsPodReachOuterBridgeLockOnSuez)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	TitanLevel level(gameDir, "Suez_Canal", 48, true, "mods/Project_Remaster_v17_Final", true);
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	level.world->setWaterLevel(level.heightmaps.seaWaterLevel());
+	int team = 0;
+	for (int side : {1, 2}) {
+		const auto* t = level.titan(side);
+		const auto* o = t ? level.objects.find(t->object) : nullptr;
+		team = o && o->objectTemplate()->name().find("eu_") == 0 ? side : team;
+	}
+	CHECK(team != 0);
+	if (!team) return;
+	const auto silos = level.world->missileSilos();
+	const auto silo = std::find_if(silos.begin(), silos.end(), [](const auto& s) { return s.controlPoint == 903; });
+	CHECK(silo != silos.end());
+	if (silo == silos.end()) return;
+	game::BotSettings settings;
+	const bool enhanced = true;
+	settings.enhanced = &enhanced;
+	settings.botTitan = &enhanced;
+	game::BotManager bots(*level.world, settings);
+	std::vector<uint8_t> qtr, clb;
+	const std::string base = "Levels/Suez_Canal/AIPathFinding/";
+	CHECK(level.files.readFile(base + "Infantry.qtr", qtr) && level.files.readFile(base + "Infantry.clb", clb));
+	auto mesh = ai::parseNavMesh(qtr, clb);
+	CHECK(mesh.has_value());
+	bots.setNavMesh(mesh ? &*mesh : nullptr);
+	const int id = level.world->addPlayer("Rider", team, true);
+	CHECK(level.world->spawnSoldier(id));
+	game::GameWorld::PlayerInfo info;
+	CHECK(level.world->playerInfo(id, info));
+	CHECK(level.world->setSoldierPosition(info.soldier, level.world->titanToWorld(level.titan(team)->object, {0, 11.5f, -40})));
+	physics::Vec3 entry;
+	float radius = 0;
+	CHECK(level.world->titanPodEntry(id, entry, radius));
+	CHECK(level.world->setSoldierPosition(info.soldier, entry));
+	bool rode = false, out = false;
+	physics::Vec3 first, last;
+	for (int i = 0; i < 900 && !out; ++i) {
+		bots.update(1 / 30.0f);
+		level.run(1 / 30.0f);
+		level.world->playerInfo(id, info);
+		if (level.world->ridingPod(id)) {
+			for (const auto& pod : level.world->pods()) {
+				if (pod.player == id) {
+					first = rode ? first : pod.position;
+					last = pod.position;
+					rode = true;
+				}
+			}
+		}
+		out = rode && !level.world->ridingPod(id);
+	}
+	CHECK(out);
+	const float flew = std::hypot(last.x - first.x, last.z - first.z);
+	const float off = std::hypot(last.x - silo->position.x, last.z - silo->position.z);
+	std::fprintf(stderr, "  suez: the pod flew %.0f m and came down %.0f m from Outer Bridge Lock, at y %.1f (water %.1f)\n", flew, off,
+		last.y, level.heightmaps.seaWaterLevel());
+	CHECK(off < 40);
+	CHECK(last.y > level.heightmaps.seaWaterLevel() + 1);
 }
 
 // enhanced.botCommander: with no commander a bot team's Titan is moved
@@ -1690,6 +2100,894 @@ TEST(Bots_RemasterApcPodSeatsCountNoGun)
 			level.world->removePlayer(bot);
 		}
 	}
+}
+
+// Project Remaster's Titan gun hubs name an auto controller
+// (setAutoControllerTemplateName SentryGunAApac / SentryGunAA / Co_Auto /
+// SentryGunCannon, AI/AutoControllers.ai): with no one at the console, each
+// Titan's AA gun turns on an enemy transport hovering in reach and fires at
+// it (the AIDLL bot the manager puts in the seat, GameWorld::
+// stepSeatControllers), stops while a person holds the seat and starts again
+// once they leave; a ground cannon fires at an enemy soldier below and its
+// shells, slow and dropping, land on him (the AI's ballistic lead), and
+// holds its fire at one past its reach (the fire plan's on-target test).
+TEST(Titan_RemasterAAAutoControllerFiresAtTransport)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	const char* mod = "mods/Project_Remaster_v17_Final";
+	if (!gameDir || !test::runs(mod)) return;
+	for (const int team : {1, 2}) {
+		TitanLevel level(gameDir, "Highway_Tampa", 48, false, mod);
+		CHECK(level.loaded);
+		if (!level.loaded) return;
+		game::BotSettings settings;
+		loadAircraftAi(level, settings);
+		CHECK(settings.autoController(team == 1 ? "SentryGunAApac" : "SentryGunAA") != nullptr);
+		game::BotManager bots(*level.world, settings); // before the spawn: the manager takes the hubs then
+		level.world->startRound();
+		level.run(0.5f);
+		const int enemy = 3 - team;
+		const uint32_t titan = level.world->titanOf(team);
+		CHECK(titan != 0);
+		if (!titan) return;
+		const auto seats = level.world->vehicleSeats(titan);
+		int aa = -1, ground = -1;
+		for (size_t i = 0; i < seats.size(); ++i) {
+			if (aa < 0 && seats[i].name.find("aacannon") != std::string::npos) aa = static_cast<int>(i);
+			if (ground < 0 && seats[i].name.find("groundcanon") != std::string::npos) ground = static_cast<int>(i);
+		}
+		CHECK(aa >= 0 && ground >= 0);
+		if (aa < 0 || ground < 0) return;
+		std::set<uint32_t> counted;
+		const auto rounds = [&](const physics::Vec3* near) {
+			int n = 0;
+			for (const auto& p : level.world->projectiles()) {
+				if (p.shooter == titan && p.player == -1 && (!near || physics::lengthSquared(p.origin - *near) < 8.0f * 8.0f)
+					&& counted.insert(p.serial).second) {
+					++n;
+				}
+			}
+			return n;
+		};
+		// No enemy about: the guns hold their fire.
+		int fired = 0;
+		level.afterTick = [&] { fired += rounds(nullptr); };
+		level.run(2);
+		CHECK(fired == 0);
+		// An enemy transport 300 m off the hub, 15 degrees up and off its aim.
+		physics::Vec3 eye;
+		physics::Mat3 hull;
+		float yaw = 0, pitch = 0;
+		CHECK(level.world->gunFrame(titan, aa, eye, hull) && level.world->gunAim(titan, aa, yaw, pitch));
+		const game::GameWorld::SeatLayout& seat = seats[static_cast<size_t>(aa)];
+		const float bearing = std::isfinite(seat.minYaw) ? seat.frameYaw + (seat.minYaw + seat.maxYaw) / 2 + 10 : yaw + 40;
+		const float up = 15 * 3.14159265f / 180, round = bearing * 3.14159265f / 180;
+		const physics::Vec3 at = eye + hull.transform({std::sin(round) * std::cos(up), std::sin(up), std::cos(round) * std::cos(up)}) * 300.0f;
+		world::Object* transport = level.objects.create(level.templates.find(team == 1 ? "eu_at" : "as_at"), {at.x, at.y, at.z});
+		CHECK(transport != nullptr);
+		if (!transport) return;
+		transport->setTeam(enemy);
+		const uint32_t transportId = transport->id();
+		level.run(2 / 30.0f);
+		level.world->setHitPoints(transportId, 1e9f); // it outlives the rounds
+		const int pilot = level.world->addPlayer("Pilot", enemy, false);
+		CHECK(level.world->spawnSoldier(pilot));
+		physics::Vec3 entry;
+		CHECK(level.world->entryPoint(transportId, entry));
+		game::GameWorld::PlayerInfo info;
+		level.world->playerInfo(pilot, info);
+		level.world->setSoldierPosition(info.soldier, {entry.x, entry.y - 1.0f, entry.z});
+		game::SoldierInput use;
+		use.use = true;
+		level.world->setInput(pilot, use);
+		level.run(1 / 30.0f);
+		level.world->setInput(pilot, {});
+		const auto pilotAboard = [&] {
+			game::GameWorld::PlayerInfo p;
+			return level.world->playerInfo(pilot, p) && p.alive && p.vehicle == transportId && level.objects.find(transportId);
+		};
+		CHECK(pilotAboard());
+		// The transport held where it hovers; the gun's own rounds counted.
+		float aimError = 1e9f;
+		level.afterTick = [&] {
+			level.world->setBodyVelocity(transportId, {});
+			physics::Vec3 from;
+			physics::Mat3 frame;
+			level.world->gunFrame(titan, aa, from, frame);
+			fired += rounds(&from);
+			for (const auto& p : level.world->projectiles()) {
+				if (p.shooter == titan && p.player == -1 && p.age < 0.1f && physics::lengthSquared(p.origin - from) < 8.0f * 8.0f) {
+					const physics::Vec3 to = physics::Vec3 {transport->position().x, transport->position().y, transport->position().z} - p.origin;
+					const float c = physics::dot(to, p.velocity) / std::sqrt(physics::lengthSquared(to) * physics::lengthSquared(p.velocity));
+					aimError = std::min(aimError, std::acos(std::clamp(c, -1.0f, 1.0f)) * 57.29578f);
+				}
+			}
+		};
+		fired = 0;
+		level.run(10);
+		CHECK(pilotAboard());
+		if (!pilotAboard()) return;
+		level.world->gunAim(titan, aa, yaw, pitch);
+		level.world->gunFrame(titan, aa, eye, hull);
+		const physics::Vec3 aim = hull.untransform(physics::Vec3 {transport->position().x, transport->position().y, transport->position().z} - eye);
+		const float wantYaw = std::atan2(aim.x, aim.z) * 57.29578f;
+		const float wantPitch = std::atan2(aim.y, std::sqrt(aim.x * aim.x + aim.z * aim.z)) * 57.29578f;
+		std::fprintf(stderr, "  %s: gun %.1f/%.1f, transport at %.1f/%.1f (%.0f m), %d rounds, nearest %.1f degrees off\n",
+			seat.name.c_str(), yaw, pitch + seat.restPitch, wantYaw, wantPitch, std::sqrt(physics::lengthSquared(aim)), fired, aimError);
+		CHECK(std::fabs(std::remainder(yaw - wantYaw, 360.0f)) < 3);
+		CHECK(std::fabs(pitch + seat.restPitch - wantPitch) < 3);
+		CHECK(fired > 0);
+		CHECK(aimError < 3);
+		// A gunner of the Titan takes the console: the auto controller stops.
+		const int gunner = level.world->addPlayer("Gunner", team, false);
+		CHECK(level.world->spawnSoldier(gunner));
+		level.world->playerInfo(gunner, info);
+		CHECK(level.world->setSoldierPosition(info.soldier, level.titan(team)->position + physics::Vec3 {0, 11, -30}));
+		float radius = 0;
+		int first = -1;
+		CHECK(level.world->titanGunEntry(gunner, entry, radius, first));
+		CHECK(level.world->setSoldierPosition(info.soldier, entry - physics::Vec3 {0, 1, 0}));
+		level.world->setInput(gunner, use);
+		level.run(0.1f);
+		game::SoldierInput input;
+		input.switchSeat = aa + 1;
+		level.world->setInput(gunner, input);
+		level.run(0.1f);
+		level.world->setInput(gunner, {});
+		CHECK(level.world->playerInfo(gunner, info) && info.vehicle == titan && info.seat == aa);
+		fired = 0;
+		level.run(3);
+		CHECK(fired == 0);
+		CHECK(pilotAboard());
+		// His own fire isn't the auto controller's to send (HostedGame::sendAutoFires).
+		input = {};
+		input.fire = true;
+		level.world->setInput(gunner, input);
+		level.run(1);
+		CHECK(level.world->seatFireArm(titan, aa, 0) && level.world->seatFireArm(titan, aa, 0)->cycling());
+		CHECK(level.world->autoFires().empty());
+		// Out again: the auto controller takes the seat back and fires on.
+		level.world->setInput(gunner, use);
+		level.run(1 / 30.0f);
+		level.world->setInput(gunner, {});
+		CHECK(level.world->playerInfo(gunner, info) && info.vehicle != titan);
+		fired = 0;
+		level.run(3);
+		std::fprintf(stderr, "  after the gunner left: %d rounds\n", fired);
+		CHECK(fired > 0);
+		// A ground cannon and an enemy soldier on the ground in front of it.
+		level.world->removePlayer(pilot);
+		level.run(1);
+		CHECK(level.world->gunFrame(titan, ground, eye, hull) && level.world->gunAim(titan, ground, yaw, pitch));
+		const game::GameWorld::SeatLayout& cannon = seats[static_cast<size_t>(ground)];
+		const float side = std::isfinite(cannon.minYaw) ? cannon.frameYaw + (cannon.minYaw + cannon.maxYaw) / 2 : yaw;
+		const physics::Vec3 out = hull.transform({std::sin(side * 3.14159265f / 180), 0, std::cos(side * 3.14159265f / 180)});
+		const float across = std::sqrt(out.x * out.x + out.z * out.z);
+		// The barrel pitches 5..75 degrees down only: from the deck its 75 m/s
+		// shells reach some 290 m out over flat ground. At 400 m the solution
+		// lies above the barrel's reach and the gun holds its fire.
+		const float farX = eye.x + out.x / across * 400, farZ = eye.z + out.z / across * 400;
+		const int soldier = level.world->addPlayer("Infantry", enemy, false);
+		CHECK(level.world->spawnSoldier(soldier));
+		level.world->playerInfo(soldier, info);
+		CHECK(level.world->setSoldierPosition(info.soldier, {farX, level.world->terrainHeight(farX, farZ) + 0.1f, farZ}));
+		fired = 0;
+		level.afterTick = [&] {
+			physics::Vec3 from;
+			physics::Mat3 frame;
+			level.world->gunFrame(titan, ground, from, frame);
+			fired += rounds(&from);
+		};
+		level.run(8);
+		std::fprintf(stderr, "  %s at a soldier 400 m out: %d rounds\n", cannon.name.c_str(), fired);
+		CHECK(fired == 0);
+		const float x = eye.x + out.x / across * 200, z = eye.z + out.z / across * 200;
+		CHECK(level.world->setSoldierPosition(info.soldier, {x, level.world->terrainHeight(x, z) + 0.1f, z}));
+		const float health = level.world->hitPoints(info.soldier);
+		fired = 0;
+		level.run(8);
+		game::GameWorld::PlayerInfo after;
+		level.world->playerInfo(soldier, after);
+		const bool hurt = !after.alive || after.soldier != info.soldier || level.world->hitPoints(info.soldier) < health;
+		std::fprintf(stderr, "  %s at a soldier 200 m out (%.0f m below): %d rounds, %s\n", cannon.name.c_str(),
+			eye.y - level.world->terrainHeight(x, z), fired, hurt ? "hurt" : "unhurt");
+		CHECK(fired > 0);
+		CHECK(hurt);
+	}
+}
+
+// A joined client fires its own copies of those guns (0x005ca2e0 sends each
+// change of a seat's fire state with the seat's own ghost, event 0x3b; the
+// client's 0x00512ee0 -> 0x005b84e0 presses its gun): as many rounds as the
+// server's, from the same seats, with one loop a press, that hurt nothing.
+TEST(Titan_JoinedClientFiresTheHubGuns)
+{
+	REMASTER_ONLY();
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	const char* mod = "mods/Project_Remaster_v17_Final";
+	if (!gameDir) return;
+	const std::string aaGun = "EU_AAcannon_Firearm_Barrel", aaRound = "eu_AACannon_Firearm_Projectile",
+					  groundRound = "eu_groundcanone3_GroundCannon_Projectile";
+	TitanLevel level(gameDir, "Highway_Tampa", 48, false, mod), joined(gameDir, "Highway_Tampa", 0, false, mod);
+	CHECK(level.loaded && joined.loaded);
+	if (!level.loaded || !joined.loaded) return;
+	game::BotSettings settings;
+	loadAircraftAi(level, settings);
+	game::BotManager bots(*level.world, settings);
+	level.world->startRound();
+	level.run(0.5f);
+	const uint32_t titan = level.world->titanOf(1);
+	world::Object* real = titan ? level.objects.find(titan) : nullptr;
+	CHECK(real != nullptr);
+	if (!real) return;
+	const auto seats = level.world->vehicleSeats(titan);
+
+	game::GameLogic logic;
+	logic.startRound();
+	host::HostSetup setup;
+	setup.level = "Highway_Tampa";
+	setup.gameMode = "gpm_ti";
+	setup.gamePort = setup.queryPort = 0;
+	host::HostedGame hosted(*level.world, logic, level.templates, setup);
+	net::GameClient client;
+	client.world().setGhostTemplates([&](uint32_t id) {
+		const world::ObjectTemplate* t = level.templates.findById(id);
+		return t ? net::ghostTemplateFrom(level.templates, *t) : net::GhostTemplateNode {};
+	});
+	net::GameClientOptions options;
+	options.playerName = "Listener";
+	net::UdpServerSocket relay; // between them (deliver, below)
+	net::UdpServerSocket::Address server, player;
+	CHECK(hosted.start() && relay.bind(0) && net::UdpServerSocket::resolve("127.0.0.1", hosted.gamePort(), server));
+	CHECK(client.connect("127.0.0.1", relay.port(), options));
+
+	// The client's copies: the Titan, and the transport its AA guns will fire at.
+	world::Object* copy = joined.objects.create(joined.templates.find(real->objectTemplate()->name()), real->position(), real->rotation());
+	world::Object *transport = nullptr, *victim = nullptr;
+	CHECK(copy != nullptr);
+	if (!copy) return;
+	joined.world->setRemotePartPose([&](uint32_t object, const std::string& part, world::Vec3& offset, world::Vec3& rotation) {
+		net::Vec3f o, r;
+		if (object != copy->id() || !client.world().partPose(hosted.ghostOfObject(titan), part, o, r)) {
+			return false;
+		}
+		offset = {o.x, o.y, o.z};
+		rotation = {r.x, r.y, r.z};
+		return true;
+	});
+	client::RemoteSeatGuns guns;
+	test::GunEars ears(*joined.world, joined.objects, joined.templates, {aaGun});
+	std::set<uint32_t> seenThere, seenHere;
+	std::map<std::string, int> there, here; // rounds by projectile
+	std::map<std::string, int> presses;     // by the seat's gun
+	std::set<int> held;
+	physics::Vec3 ear;
+	// The client has each packet in the tick the host sent it: the relay takes
+	// as many datagrams as the host sent, and the client reads until it has had
+	// every data packet handed on (Darwin hands the loopback's to an input
+	// thread, and no order holds between two sockets). A release that comes a
+	// tick later than its press did is a round more on the client, 1.51's too:
+	// its gun goes by its own clock until the event (0x00512ee0 -> 0x005b84e0,
+	// 0x005d4800).
+	size_t handedOn = 0;
+	bool lost = false; // one of them: failed once, and no more waiting for it
+	const auto deliver = [&](uint64_t due) {
+		std::vector<uint8_t> datagram;
+		net::UdpServerSocket::Address from;
+		while (relay.receiveFrom(datagram, from, due > 0 ? 2000 : 0) > 0) {
+			if (from == server) {
+				--due;
+				net::ConnectedPacket packet;
+				handedOn += net::readConnectedPacket(datagram, packet) && packet.type == net::PacketType::Data ? 1 : 0;
+			} else {
+				player = from;
+			}
+			CHECK(relay.sendTo(from == server ? player : server, datagram));
+		}
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(lost ? 0 : 2);
+		do {
+			client.update();
+		} while (client.packetsReceived() < handedOn && std::chrono::steady_clock::now() < deadline);
+		if (!lost) {
+			lost = due != 0 || client.packetsReceived() != handedOn;
+			CHECK(!lost);
+		}
+	};
+	const auto tick = [&] {
+		if (transport) {
+			level.world->setBodyVelocity(transport->id(), {});
+			joined.world->setBodyVelocity(victim->id(), {});
+		}
+		level.world->tick(1 / 30.0f);
+		const uint64_t sent = net::UdpServerSocket::datagramsSent();
+		hosted.tick();
+		deliver(net::UdpServerSocket::datagramsSent() - sent);
+		client.simulatedTick();
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		copy->setPosition(real->position());
+		copy->setRotation(real->rotation());
+		client::takeAutoFires(client.world(), {{hosted.ghostOfObject(titan), copy->id()}}, *joined.world);
+		guns.step(*joined.world, {}, 1 / 30.0f);
+		joined.world->tick(1 / 30.0f);
+		ears.tick({ear.x, ear.y, ear.z});
+		for (const auto& p : level.world->projectiles()) {
+			if (p.shooter == titan && p.player == -1 && p.settings && seenThere.insert(p.serial).second) ++there[p.settings->name];
+		}
+		for (const auto& p : joined.world->projectiles()) {
+			CHECK(p.visual && p.shooter == copy->id());
+			if (p.settings && seenHere.insert(p.serial).second) ++here[p.settings->name];
+		}
+		for (size_t i = 0; i < seats.size(); ++i) {
+			const int seat = static_cast<int>(i);
+			if (!joined.world->autoTriggerHeld(copy->id(), seat, false)) {
+				held.erase(seat);
+			} else if (held.insert(seat).second) {
+				++presses[seats[i].weapon];
+			}
+		}
+	};
+	const auto run = [&](float seconds) {
+		for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5f); ++i) tick();
+	};
+	for (int i = 0; i < 3000 && !(client.world().localPlayer() >= 0 && client.world().object(hosted.ghostOfObject(titan))); ++i) tick();
+	CHECK(client.world().localPlayer() >= 0 && client.world().object(hosted.ghostOfObject(titan)));
+	run(1);
+	CHECK(there.empty() && here.empty() && presses.empty());
+	// On the wire a hub is its own PlayerControlObject's ghost (the Titan's
+	// root, without a seat, has the first).
+	for (size_t i = 0; i < seats.size(); ++i) {
+		for (uint16_t ghost = hosted.ghostOfObject(titan); const net::RemoteObject* o = client.world().object(ghost); ++ghost) {
+			if (!o->parts.empty() && o->parts.front().name == seats[i].name) {
+				for (const bool press : {true, false}) {
+					client.world().apply(net::makeAutoFire({ghost, press, false}));
+					client::takeAutoFires(client.world(), {{hosted.ghostOfObject(titan), copy->id()}}, *joined.world);
+					CHECK(joined.world->autoTriggerHeld(copy->id(), static_cast<int>(i), false) == press);
+				}
+				break;
+			}
+		}
+	}
+
+	// Twice a transport manned 300 m off an AA gun (Titan_RemasterAA...).
+	int aa = -1, ground = -1;
+	for (size_t i = 0; i < seats.size(); ++i) {
+		if (aa < 0 && seats[i].name.find("aacannon") != std::string::npos) aa = static_cast<int>(i);
+		if (ground < 0 && seats[i].name.find("groundcanon") != std::string::npos) ground = static_cast<int>(i);
+	}
+	physics::Vec3 eye;
+	physics::Mat3 hull;
+	float yaw = 0, pitch = 0;
+	CHECK(aa >= 0 && ground >= 0 && level.world->gunFrame(titan, aa, eye, hull) && level.world->gunAim(titan, aa, yaw, pitch));
+	if (aa < 0 || ground < 0) return;
+	ear = eye;
+	const float up = 15 * 3.14159265f / 180, round = (yaw + 40) * 3.14159265f / 180;
+	const physics::Vec3 at = eye + hull.transform({std::sin(round) * std::cos(up), std::sin(up), std::cos(round) * std::cos(up)}) * 300.0f;
+	transport = level.objects.create(level.templates.find("eu_at"), {at.x, at.y, at.z});
+	victim = joined.objects.create(joined.templates.find("eu_at"), {at.x, at.y, at.z});
+	CHECK(transport && victim);
+	if (!transport || !victim) return;
+	transport->setTeam(2);
+	run(0.1f);
+	level.world->setHitPoints(transport->id(), 1e6f);
+	joined.world->setHitPoints(victim->id(), 1e6f);
+	game::GameWorld::PlayerInfo info;
+	for (int engagement = 1; engagement <= 2; ++engagement) {
+		const int pilot = level.world->addPlayer("Pilot", 2, false);
+		CHECK(level.world->spawnSoldier(pilot));
+		physics::Vec3 entry;
+		CHECK(level.world->entryPoint(transport->id(), entry) && level.world->playerInfo(pilot, info));
+		level.world->setSoldierPosition(info.soldier, {entry.x, entry.y - 1.0f, entry.z});
+		game::SoldierInput use;
+		use.use = true;
+		level.world->setInput(pilot, use);
+		run(1 / 30.0f);
+		level.world->setInput(pilot, {});
+		CHECK(level.world->playerInfo(pilot, info) && info.vehicle == transport->id());
+		run(4);
+		level.world->removePlayer(pilot);
+		run(2);
+		std::fprintf(stderr, "  AA, engagement %d: %d rounds on the server, %d on the client, %d presses, %d loops\n", engagement,
+			there[aaRound], here[aaRound], presses[aaGun], ears.started[aaGun]);
+		CHECK(there[aaRound] >= 10 * engagement && here[aaRound] == there[aaRound]);
+		CHECK(presses[aaGun] >= engagement && ears.started[aaGun] == presses[aaGun] && held.empty());
+	}
+	CHECK(level.world->hitPoints(transport->id()) < 1e6f && joined.world->hitPoints(victim->id()) == 1e6f);
+
+	// Two bursts of the ground cannons at a soldier below, a press each.
+	CHECK(level.world->gunFrame(titan, ground, eye, hull) && level.world->gunAim(titan, ground, yaw, pitch));
+	const game::GameWorld::SeatLayout& cannon = seats[static_cast<size_t>(ground)];
+	const float side = std::isfinite(cannon.minYaw) ? cannon.frameYaw + (cannon.minYaw + cannon.maxYaw) / 2 : yaw;
+	const physics::Vec3 out = hull.transform({std::sin(side * 3.14159265f / 180), 0, std::cos(side * 3.14159265f / 180)});
+	const float across = std::sqrt(out.x * out.x + out.z * out.z), x = eye.x + out.x / across * 200, z = eye.z + out.z / across * 200;
+	const int soldier = level.world->addPlayer("Infantry", 2, false);
+	CHECK(level.world->spawnSoldier(soldier) && level.world->playerInfo(soldier, info));
+	level.world->setHitPoints(info.soldier, 1e6f);
+	CHECK(level.world->setSoldierPosition(info.soldier, {x, level.world->terrainHeight(x, z) + 0.1f, z}));
+	run(14);
+	level.world->removePlayer(soldier);
+	run(2);
+	std::fprintf(stderr, "  ground cannons: %d rounds on the server, %d on the client, %d presses\n", there[groundRound], here[groundRound],
+		presses[cannon.weapon]);
+	CHECK(there[groundRound] >= 20 && here[groundRound] == there[groundRound]);
+	CHECK(presses[cannon.weapon] * 10 == there[groundRound] && held.empty());
+}
+
+// A server without bots runs the AI's multiplayer settings in place of
+// AIDefault.ai (BF2142.exe 0x004d3450: AIDefaultMultiplayer.ai, no bots,
+// AutoControllers.ai) and the objects' AI templates, as main does then: the
+// PAC Titan's unmanned AA gun still fires at an enemy transport.
+TEST(Titan_RemasterAAAutoControllerWithoutBots)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	const char* mod = "mods/Project_Remaster_v17_Final";
+	if (!gameDir || !test::runs(mod)) return;
+	TitanLevel level(gameDir, "Highway_Tampa", 48, false, mod);
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	game::BotSettings settings;
+	game::registerBotConsoleMethods(level.console, settings);
+	std::string out;
+	CHECK(level.console.run("AI/AIDefaultMultiplayer.ai", {}, out));
+	for (const std::string& script : world::templateScripts(level.files, "Objects/", true)) {
+		if (script.size() > 3 && script.compare(script.size() - 3, 3, ".ai") == 0) {
+			level.console.run(script, {}, out);
+		}
+	}
+	CHECK(settings.maxBots == 0 && settings.autoController("SentryGunAApac") != nullptr);
+	game::BotManager bots(*level.world, settings);
+	level.afterTick = [&] { bots.update(1 / 30.0f); };
+	level.world->startRound();
+	level.run(0.5f);
+	const uint32_t titan = level.world->titanOf(1);
+	const auto seats = level.world->vehicleSeats(titan);
+	int aa = -1;
+	for (size_t i = 0; i < seats.size() && aa < 0; ++i) {
+		aa = seats[i].name.find("aacannon") != std::string::npos ? static_cast<int>(i) : -1;
+	}
+	physics::Vec3 eye;
+	physics::Mat3 hull;
+	float yaw = 0, pitch = 0;
+	CHECK(aa >= 0 && level.world->gunFrame(titan, aa, eye, hull) && level.world->gunAim(titan, aa, yaw, pitch));
+	if (aa < 0) return;
+	const float up = 15 * 3.14159265f / 180, round = (yaw + 40) * 3.14159265f / 180;
+	const physics::Vec3 at = eye + hull.transform({std::sin(round) * std::cos(up), std::sin(up), std::cos(round) * std::cos(up)}) * 300.0f;
+	world::Object* transport = level.objects.create(level.templates.find("eu_at"), {at.x, at.y, at.z});
+	CHECK(transport != nullptr);
+	if (!transport) return;
+	transport->setTeam(2);
+	const uint32_t transportId = transport->id();
+	level.run(2 / 30.0f);
+	level.world->setHitPoints(transportId, 1e9f);
+	const int pilot = level.world->addPlayer("Pilot", 2, false);
+	CHECK(level.world->spawnSoldier(pilot));
+	physics::Vec3 entry;
+	CHECK(level.world->entryPoint(transportId, entry));
+	game::GameWorld::PlayerInfo info;
+	level.world->playerInfo(pilot, info);
+	level.world->setSoldierPosition(info.soldier, {entry.x, entry.y - 1.0f, entry.z});
+	game::SoldierInput use;
+	use.use = true;
+	level.world->setInput(pilot, use);
+	level.run(1 / 30.0f);
+	level.world->setInput(pilot, {});
+	CHECK(level.world->playerInfo(pilot, info) && info.vehicle == transportId);
+	std::set<uint32_t> rounds;
+	level.afterTick = [&] {
+		bots.update(1 / 30.0f);
+		level.world->setBodyVelocity(transportId, {});
+		for (const auto& p : level.world->projectiles()) {
+			if (p.shooter == titan && p.player == -1 && physics::lengthSquared(p.origin - eye) < 8.0f * 8.0f) rounds.insert(p.serial);
+		}
+	};
+	level.run(8);
+	std::fprintf(stderr, "  no bots: %zu players, %zu AA rounds at the transport\n", level.world->playerList().size(), rounds.size());
+	CHECK(level.world->playerList().size() == 1); // the pilot alone: no bot came
+	CHECK(!rounds.empty());
+}
+namespace {
+
+// Highway_Tampa's Titans under Project Remaster with their auto controllers running and no player yet.
+struct AutoGunLevel {
+	TitanLevel level;
+	game::BotSettings settings;
+	std::optional<game::BotManager> bots;
+	explicit AutoGunLevel(const char* gameDir, float skill = -1, const std::function<void(game::GameWorld::AutoControl&)>& change = {})
+		: level(gameDir, "Highway_Tampa", 48, false, "mods/Project_Remaster_v17_Final")
+	{
+		CHECK(level.loaded);
+		if (!level.loaded) return;
+		loadAircraftAi(level, settings);
+		if (skill >= 0) settings.skill = skill;
+		bots.emplace(*level.world, settings); // before the spawn: the manager takes the hubs then
+		if (change) {
+			level.world->autoControllerTemplate = [given = level.world->autoControllerTemplate, change](const std::string& name, const std::string& seat, game::GameWorld::AutoControl& out) {
+				const bool known = given(name, seat, out);
+				change(out);
+				return known;
+			};
+		}
+		level.world->startRound();
+		level.run(0.5f);
+	}
+	int seat(int team, const std::string& name)
+	{
+		const auto seats = level.world->vehicleSeats(level.world->titanOf(team));
+		for (size_t i = 0; i < seats.size(); ++i) {
+			if (seats[i].name == name) return static_cast<int>(i);
+		}
+		return -1;
+	}
+	// The seat's camera at rest points this way in the hull (degrees).
+	float centre(int team, int gun)
+	{
+		const auto seats = level.world->vehicleSeats(level.world->titanOf(team));
+		CHECK(!seats[static_cast<size_t>(gun)].cameras.empty());
+		const physics::Vec3 f = seats[static_cast<size_t>(gun)].cameras.front().turn.transform({0, 0, 1});
+		return std::atan2(f.x, f.z) * 57.29578f;
+	}
+	// An enemy on the ground `away` m from the gun, `bearing` degrees round the hull.
+	int infantry = -1;
+	void soldierAt(int team, int gun, float bearing, float away = 200)
+	{
+		if (infantry < 0) {
+			infantry = level.world->addPlayer("Infantry", 3 - team, false);
+			CHECK(level.world->spawnSoldier(infantry));
+		}
+		physics::Vec3 eye;
+		physics::Mat3 hull;
+		CHECK(level.world->gunFrame(level.world->titanOf(team), gun, eye, hull));
+		const float a = bearing * 0.017453292f;
+		const physics::Vec3 out = hull.transform({std::sin(a), 0, std::cos(a)});
+		const float across = std::sqrt(out.x * out.x + out.z * out.z);
+		const float x = eye.x + out.x / across * away, z = eye.z + out.z / across * away;
+		game::GameWorld::PlayerInfo info;
+		CHECK(level.world->playerInfo(infantry, info));
+		level.world->setHitPoints(info.soldier, 1e9f);
+		CHECK(level.world->setSoldierPosition(info.soldier, {x, level.world->terrainHeight(x, z) + 0.1f, z}));
+	}
+	// A crewed enemy transport; `hold`, after every tick, flies it to `at` and keeps it there.
+	uint32_t transport = 0;
+	int pilot = -1;
+	physics::Vec3 at;
+	void addTransport(int team, const physics::Vec3& where)
+	{
+		at = where;
+		world::Object* object = level.objects.create(level.templates.find(team == 1 ? "as_at" : "eu_at"), {at.x, at.y, at.z});
+		CHECK(object != nullptr);
+		if (!object) return;
+		object->setTeam(team);
+		transport = object->id();
+		level.run(2 / 30.0f);
+		level.world->setHitPoints(transport, 1e9f);
+		pilot = level.world->addPlayer("Pilot", team, false);
+		CHECK(level.world->spawnSoldier(pilot));
+		physics::Vec3 entry;
+		CHECK(level.world->entryPoint(transport, entry));
+		game::GameWorld::PlayerInfo info;
+		level.world->playerInfo(pilot, info);
+		level.world->setSoldierPosition(info.soldier, {entry.x, entry.y - 1.0f, entry.z});
+		game::SoldierInput use;
+		use.use = true;
+		level.world->setInput(pilot, use);
+		level.run(1 / 30.0f);
+		level.world->setInput(pilot, {});
+		CHECK(level.world->playerInfo(pilot, info) && info.vehicle == transport);
+	}
+	void hold()
+	{
+		const world::Object* object = level.objects.find(transport);
+		if (!object) return;
+		const physics::Vec3 way = at - physics::Vec3 {object->position().x, object->position().y, object->position().z};
+		const float left = std::sqrt(physics::lengthSquared(way));
+		level.world->setBodyVelocity(transport, way * std::min(3.0f, 50 / std::max(left, 1e-3f)));
+	}
+};
+
+} // namespace
+
+// The gun's AI template limits what its auto controller takes (AIDLL
+// 0x10075fb0 -> 0x100cf780, BF2142.exe 0x008a28d0: ControlInfo's
+// setCameraRelativeMin/MaxRotationDeg against the resting camera). Project
+// Remaster's as_aacannon_00 (25 degrees up) takes a transport 15 degrees up,
+// drops it 35 degrees up and takes it again; as_aacannon_01 (50 up) and the
+// EU's eu_aacannon (89 up) fire at it at both.
+TEST(Titan_AutoControllerKeepsToItsCameraLimits)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	struct Case { int team; const char* gun; float highest; };
+	for (const Case& c : {Case {1, "as_aacannon_00_hub", 25}, Case {1, "as_aacannon_01_hub", 50}, Case {2, "eu_aacannon_hub", 89}}) {
+		AutoGunLevel guns(gameDir);
+		if (!guns.level.loaded) return;
+		TitanLevel& level = guns.level;
+		const uint32_t titan = level.world->titanOf(c.team);
+		const int gun = guns.seat(c.team, c.gun);
+		CHECK(gun >= 0);
+		if (gun < 0) return;
+		physics::Vec3 eye;
+		physics::Mat3 hull;
+		float yaw = 0, pitch = 0;
+		CHECK(level.world->gunFrame(titan, gun, eye, hull) && level.world->gunAim(titan, gun, yaw, pitch));
+		const float round = (yaw + 20) * 3.14159265f / 180;
+		const auto up = [&](float degrees) {
+			const float a = degrees * 3.14159265f / 180;
+			return eye + hull.transform({std::sin(round) * std::cos(a), std::sin(a), std::cos(round) * std::cos(a)}) * 250.0f;
+		};
+		guns.addTransport(3 - c.team, up(15));
+		std::set<uint32_t> counted;
+		int fired = 0;
+		level.afterTick = [&] {
+			guns.hold();
+			physics::Vec3 from;
+			physics::Mat3 frame;
+			level.world->gunFrame(titan, gun, from, frame);
+			for (const auto& p : level.world->projectiles()) {
+				if (p.shooter == titan && p.player == -1 && physics::lengthSquared(p.origin - from) < 8.0f * 8.0f && counted.insert(p.serial).second) ++fired;
+			}
+		};
+		const auto rounds = [&](float degrees) {
+			guns.at = up(degrees);
+			level.run(5); // the flight there, the turn, the reaction and the next choice
+			fired = 0;
+			level.run(4);
+			return fired;
+		};
+		const int low = rounds(15), high = rounds(35), again = rounds(15);
+		std::fprintf(stderr, "  %s: %d rounds 15 degrees up, %d at 35, %d back at 15\n", c.gun, low, high, again);
+		CHECK(low > 0);
+		CHECK(c.highest < 35 ? high == 0 : high > 0);
+		CHECK(again > 0);
+	}
+}
+
+// The PAC Titan's two anti-aircraft guns are one weapon's (EU_AAcannon_Firearm_
+// Barrel), each with its own DefaultSoundComp: two loops at once, each held
+// with its own gun's trigger.
+TEST(Titan_AutoGunsOfOneWeaponLoopApart)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	AutoGunLevel guns(gameDir);
+	if (!guns.level.loaded) return;
+	TitanLevel& level = guns.level;
+	const uint32_t titan = level.world->titanOf(1);
+	physics::Vec3 from[2];
+	physics::Mat3 hull;
+	const char* names[2] = {"as_aacannon_00_hub", "as_aacannon_01_hub"};
+	for (int i = 0; i < 2; ++i) {
+		const int seat = guns.seat(1, names[i]);
+		CHECK(seat >= 0);
+		if (seat < 0 || !level.world->gunFrame(titan, seat, from[i], hull)) return;
+	}
+	const physics::Vec3 middle = (from[0] + from[1]) * 0.5f;
+	test::GunEars ears(*level.world, level.objects, level.templates, {"EU_AAcannon_Firearm_Barrel"});
+	// Over the quarter both take, 15 degrees up.
+	int both = 0;
+	guns.addTransport(2, middle + hull.transform({170, 65, -170}));
+	level.afterTick = [&] {
+		guns.hold();
+		both += ears.tick({middle.x, middle.y, middle.z}) == 2 ? 1 : 0;
+	};
+	level.run(16);
+	CHECK(both >= 30);
+	// A loop a burst, not one a round.
+	CHECK(ears.started["EU_AAcannon_Firearm_Barrel"] < 10);
+}
+
+// The yaws turn with the gun: the EU's eu_groundcanone3_03, a quarter turn
+// round the hull, fires at a soldier 80 degrees off its own rest and not at
+// one 150 off (its AI template: 110 to either side).
+TEST(Titan_AutoControllerCameraLimitsTurnWithTheGun)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	AutoGunLevel guns(gameDir);
+	if (!guns.level.loaded) return;
+	TitanLevel& level = guns.level;
+	const uint32_t titan = level.world->titanOf(2);
+	const int gun = guns.seat(2, "eu_groundcanone3_03_Hub");
+	CHECK(gun >= 0);
+	if (gun < 0) return;
+	const float centre = guns.centre(2, gun);
+	CHECK(std::fabs(centre - 90) < 1);
+	int fired[2] {}, pass = 0;
+	std::set<uint32_t> counted;
+	level.afterTick = [&] {
+		physics::Vec3 from;
+		physics::Mat3 frame;
+		level.world->gunFrame(titan, gun, from, frame);
+		for (const auto& p : level.world->projectiles()) {
+			if (p.shooter == titan && p.player == -1 && physics::lengthSquared(p.origin - from) < 8.0f * 8.0f && counted.insert(p.serial).second) ++fired[pass];
+		}
+	};
+	guns.soldierAt(2, gun, centre + 80);
+	level.run(8);
+	pass = 1; // a turn of 70 degrees on from there
+	guns.soldierAt(2, gun, centre + 150);
+	level.run(8);
+	std::fprintf(stderr, "  eu_groundcanone3_03: %d rounds 80 degrees off, %d at 150\n", fired[0], fired[1]);
+	CHECK(fired[0] > 0);
+	CHECK(fired[1] == 0);
+}
+
+// The choice asks the limits of its current target wherever that is now, in
+// sight or not (0x10075fb0 puts the sensed point through the target's pose):
+// a soldier who goes out of the 110 degrees of the EU's eu_groundcanone3_03
+// and behind the ground at once is let go at the next choice (0.5 s) however long the gun
+// would remember him; another in reach is taken instead, and the first again
+// once he is back. One free of the limits (0x10075fb0's exemptions) fires
+// there too.
+TEST(Titan_AutoControllerDropsAHiddenTargetOutsideItsLimits)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	for (const bool free : {false, true}) {
+		AutoGunLevel guns(gameDir, -1, [free](game::GameWorld::AutoControl& c) {
+			c.targetLostTimeout = 6;
+			c.freeAim = free;
+		});
+		if (!guns.level.loaded) return;
+		TitanLevel& level = guns.level;
+		const uint32_t titan = level.world->titanOf(2);
+		const int gun = guns.seat(2, "eu_groundcanone3_03_Hub");
+		CHECK(gun >= 0);
+		if (gun < 0) return;
+		const float centre = guns.centre(2, gun);
+		std::set<uint32_t> counted;
+		int fired = 0;
+		level.afterTick = [&] {
+			physics::Vec3 from;
+			physics::Mat3 frame;
+			level.world->gunFrame(titan, gun, from, frame);
+			for (const auto& p : level.world->projectiles()) {
+				if (p.shooter == titan && p.player == -1 && physics::lengthSquared(p.origin - from) < 8.0f * 8.0f && counted.insert(p.serial).second) ++fired;
+			}
+		};
+		guns.soldierAt(2, gun, centre + 80);
+		level.run(8);
+		const int inside = fired;
+		CHECK(inside > 0);
+		if (free) {
+			guns.soldierAt(2, gun, centre + 150);
+			fired = 0;
+			level.run(10);
+			std::fprintf(stderr, "  free of the limits: %d rounds at 150 degrees off\n", fired);
+			CHECK(fired > 0);
+			continue;
+		}
+		// Out of the sector, in sight or where the ground hides him. The gun follows him while it has him, stands
+		// towards where it last saw him, and turns on at 2.4 degrees a second once it has let him go.
+		physics::Vec3 eye;
+		physics::Mat3 hull;
+		CHECK(level.world->gunFrame(titan, gun, eye, hull));
+		const auto sees = [&] {
+			game::GameWorld::PlayerInfo info;
+			CHECK(level.world->playerInfo(guns.infantry, info));
+			return level.world->lineOfSight(eye, {info.position.x, info.position.y + 1.3f, info.position.z}, titan, info.soldier);
+		};
+		float bearing = 125, away = 200;
+		for (; bearing <= 235; bearing += 5) {
+			for (away = 200; away <= 650; away += 50) {
+				guns.soldierAt(2, gun, centre + bearing, away);
+				if (!sees()) break;
+			}
+			if (away <= 650) break;
+		}
+		CHECK(bearing <= 235);
+		for (const bool hidden : {true, false}) {
+			int least = 1000, most = 0;
+			for (int phase = 0; phase < 8; ++phase) {
+				guns.soldierAt(2, gun, centre + 80);
+				level.run(3 + 2 * phase / 30.0f); // through the choice's half second
+				float yaw = 0, before = 0, pitch = 0;
+				level.world->gunAim(titan, gun, before, pitch);
+				CHECK(std::fabs(std::remainder(before - centre - 80, 360.0f)) < 5);
+				if (hidden) guns.soldierAt(2, gun, centre + bearing, away);
+				else guns.soldierAt(2, gun, centre + 115);
+				CHECK(sees() != hidden);
+				int kept = 0;
+				for (int i = 0; i < 150; ++i) {
+					level.run(1 / 30.0f);
+					level.world->gunAim(titan, gun, yaw, pitch);
+					const float step = std::fabs(std::remainder(yaw - before, 360.0f));
+					before = yaw;
+					if (step < 0.05f || step > 0.11f) kept = i + 1;
+				}
+				least = std::min(least, kept);
+				most = std::max(most, kept);
+			}
+			std::fprintf(stderr, "  %s out of the sector: let go in %.2f to %.2f s\n", hidden ? "hidden" : "in sight", least / 30.0f, most / 30.0f);
+			CHECK(most <= 17); // the choice's 0.5 s, its tick and one more
+		}
+		// Another soldier inside the limits.
+		const int first = guns.infantry;
+		guns.infantry = -1;
+		guns.soldierAt(2, gun, centre + 60);
+		fired = 0;
+		level.run(8);
+		const int other = fired;
+		level.world->removePlayer(guns.infantry);
+		level.run(1);
+		guns.infantry = first;
+		guns.soldierAt(2, gun, centre + 80);
+		fired = 0;
+		level.run(8);
+		std::fprintf(stderr, "  %d rounds at another, %d at the first back in place\n", other, fired);
+		CHECK(other > 0);
+		CHECK(fired > 0);
+	}
+}
+
+// 0x008a28d0's limits by themselves: down positive, a pair of zeros free,
+// the yaws in the resting camera's frame (the EU's ground guns, 1..90 down
+// and 110 to either side).
+TEST(Titan_AutoControllerCameraLimits)
+{
+	const auto way = [](float yaw, float up) {
+		const float y = yaw * 0.017453292f, p = up * 0.017453292f;
+		return physics::Vec3 {std::sin(y) * std::cos(p), std::sin(p), std::cos(y) * std::cos(p)} * 100.0f;
+	};
+	game::GameWorld::AutoControl gun;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(170, 80)));
+	gun.cameraMinYaw = -110 * 0.017453292f;
+	gun.cameraMaxYaw = 110 * 0.017453292f;
+	gun.cameraMinPitch = 1 * 0.017453292f;
+	gun.cameraMaxPitch = 90 * 0.017453292f;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(100, -10)) && game::GameWorld::seatAimAllowed(gun, way(-100, -10)));
+	// 0x008a49f0 leaves the ground parts unnormalised: the steeper the way, the nearer to 90 the 110 ends.
+	CHECK(!game::GameWorld::seatAimAllowed(gun, way(100, -20)) && !game::GameWorld::seatAimAllowed(gun, way(-100, -20)));
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(89, -60)) && !game::GameWorld::seatAimAllowed(gun, way(91, -60)));
+	// Straight behind (a side of 0) and a hair to either side is 180 degrees; straight down is ahead.
+	for (const float hair : {0.0f, 1e-9f, -1e-9f, 1e-6f, -1e-6f}) {
+		CHECK(!game::GameWorld::seatAimAllowed(gun, {hair, -0.1f, -1}));
+	}
+	CHECK(game::GameWorld::seatAimAllowed(gun, {0, -1, 0}) && game::GameWorld::seatAimAllowed(gun, {0, -0.1f, 1}));
+	// The ground is the world's, not the camera's: with its nose 15 down, 95 degrees round and 15 down is 112.
+	const physics::Mat3 down {{physics::Vec3 {1, 0, 0}, physics::Vec3 {0, 0.9659258f, 0.2588190f}, physics::Vec3 {0, -0.2588190f, 0.9659258f}}};
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(80, -15), down) && !game::GameWorld::seatAimAllowed(gun, way(95, -15), down));
+	CHECK(!game::GameWorld::seatAimAllowed(gun, way(120, -20)) && !game::GameWorld::seatAimAllowed(gun, way(-120, -20)));
+	CHECK(!game::GameWorld::seatAimAllowed(gun, way(0, 5)));
+	gun.cameraMinYaw = gun.cameraMaxYaw = 0;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(180, -20)) && !game::GameWorld::seatAimAllowed(gun, way(180, 5)));
+	gun.cameraMinPitch = gun.cameraMaxPitch = 0;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(180, 5)));
+	// The DOF offset turns the sector: -20..60 round to 70..150; by half a turn, across the back.
+	gun.cameraMinYaw = -20 * 0.017453292f;
+	gun.cameraMaxYaw = 60 * 0.017453292f;
+	gun.dofRotationOffset = 90 * 0.017453292f;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(75, 0)) && game::GameWorld::seatAimAllowed(gun, way(145, 0)));
+	CHECK(!game::GameWorld::seatAimAllowed(gun, way(65, 0)) && !game::GameWorld::seatAimAllowed(gun, way(155, 0)) && !game::GameWorld::seatAimAllowed(gun, way(0, 0)));
+	gun.dofRotationOffset = 180 * 0.017453292f;
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(165, 0)) && game::GameWorld::seatAimAllowed(gun, way(-125, 0)) && !game::GameWorld::seatAimAllowed(gun, way(-115, 0)));
+	gun.freeAim = true; // a Mobile's, or an ITAir object's that is no ITHelicopter
+	CHECK(game::GameWorld::seatAimAllowed(gun, way(0, 0)));
+	// Project Remaster's data as the bots' manager hands it to the gun.
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir || !test::runs("mods/Project_Remaster_v17_Final")) return;
+	AutoGunLevel guns(gameDir);
+	if (!guns.level.loaded) return;
+	const auto highest = [&](const char* name, const char* seat) {
+		game::GameWorld::AutoControl out;
+		CHECK(guns.level.world->autoControllerTemplate(name, seat, out) && !out.freeAim);
+		std::fprintf(stderr, "  %s %s: yaw %.0f..%.0f, up %.0f, down %.0f, scan %.2f\n", seat, name, out.cameraMinYaw * 57.29578f,
+			out.cameraMaxYaw * 57.29578f, out.cameraMinPitch * -57.29578f, out.cameraMaxPitch * 57.29578f, out.scanningSpeed);
+		return out.cameraMinPitch * -57.29578f;
+	};
+	CHECK(std::fabs(highest("SentryGunAApac", "as_aacannon_00_hub") - 25) < 0.01f);
+	CHECK(std::fabs(highest("SentryGunAApac", "as_aacannon_01_hub") - 50) < 0.01f);
+	CHECK(std::fabs(highest("SentryGunAA", "eu_aacannon_hub") - 89) < 0.01f);
+	CHECK(std::fabs(highest("Co_Auto", "eu_groundcanone3_03_Hub") + 1) < 0.01f);
+	// No limits in a seat's AI template, or no such template: every way is open.
+	game::GameWorld::AutoControl none;
+	CHECK(guns.level.world->autoControllerTemplate("SentryGunAA", "no_such_seat", none) && game::GameWorld::seatAimAllowed(none, way(170, 80)));
+	// The exemptions from the templates themselves: a Mobile (the transport's root), an ITAir seat that is no
+	// ITHelicopter (the gunship's second); its side gunners, ITHelicopter too, are held.
+	const auto exempt = [&](const char* seat) {
+		game::GameWorld::AutoControl out;
+		return guns.level.world->autoControllerTemplate("Co_Auto", seat, out) && out.freeAim;
+	};
+	CHECK(exempt("eu_at") && exempt("AS_SecondPosition"));
+	CHECK(!exempt("EU_AT_L_Gunner") && !exempt("eu_sentrygun"));
 }
 
 namespace {

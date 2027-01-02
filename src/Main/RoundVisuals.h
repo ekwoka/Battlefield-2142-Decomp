@@ -67,6 +67,7 @@ public:
 		physics::Vec3 position;
 		physics::Mat3 rotation;
 		uint32_t serial = 0; // the round's (Projectile::serial)
+		int geometryIndex = -1; // the mesh's geometry (projectileSubGeom; -1: the exterior)
 	};
 	// `viewedFrom`: the round whose camera is the view (Projectile::serial,
 	// 0 none), left out. The original draws it, but its opaque techniques

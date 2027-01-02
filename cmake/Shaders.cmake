@@ -39,10 +39,20 @@ function(bf2142_embed_shaders target)
 		set(msl ${dir}/${name}.msl)
 		# The SPIR-V's reflection (its uniform blocks' sizes: tests/ShaderUniformsTest.cpp).
 		set(json ${dir}/${name}.json)
+		# A compute shader's resources are numbered differently per backend
+		# (SDL_CreateGPUComputePipeline), so its Metal build is compiled again
+		# with BF2142_MSL defined (Shaders/Enhanced/rt_layout.glsl).
+		set(mslInput ${spv})
+		set(mslCompile)
+		if(name MATCHES "\\.comp$")
+			set(mslInput ${dir}/${name}.msl.spv)
+			set(mslCompile COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.0 --quiet -DBF2142_MSL ${includeDirs} -o ${mslInput} ${input})
+		endif()
 		add_custom_command(OUTPUT ${spv} ${msl} ${json}
 			COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}
 			COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.0 --quiet ${includeDirs} -o ${spv} ${input}
-			COMMAND ${SPIRV_CROSS} --msl --msl-version 20100 --msl-decoration-binding --output ${msl} ${spv}
+			${mslCompile}
+			COMMAND ${SPIRV_CROSS} --msl --msl-version 20100 --msl-decoration-binding --output ${msl} ${mslInput}
 			COMMAND ${SPIRV_CROSS} ${spv} --reflect --output ${json}
 			DEPENDS ${input} ${includes}
 			COMMENT "Compiling shader ${name}"

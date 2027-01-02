@@ -173,11 +173,15 @@ struct VehicleInput {
 	float pitch = 0;     // PIPitch (the mouse's y in the land and air control maps)
 	float roll = 0;      // PIRoll (the mouse's x)
 	float crouch = 0;    // PICrouch (a walker's)
-	bool sprint = false; // PISprint
+	bool sprint = false; // PISprint, the raw key (a walker's pace)
+	bool boost = false;  // SoldierInput::wantsSprint
 };
 
 // The player inputs a template names (inputToYaw PIThrottle, ...): an index
 // into VehicleInput, -1 for none (or one the vehicle doesn't read).
+// PIFire / PIAltFire: the trigger of the seat whose PlayerControlObject the
+// part hangs under (Vehicle::setTriggers), not the driver's VehicleInput.
+constexpr int kVehicleInputFire = 6, kVehicleInputAltFire = 7;
 int vehicleInputIndex(const std::string& name);
 float vehicleInputValue(const VehicleInput& input, int index);
 
@@ -196,6 +200,7 @@ public:
 		float radius = 0.5f;     // how far its vehicle-LOD vertices lie below the centre (the probes' h)
 		int collisionPart = -1;  // its geometry in the vehicle's collision mesh (the template's collisionPart, +0x74: 0x0063ccc0 -> 0x006d8180 picks the geometry; the instance's +0x14 is the state, sub-geometry 0)
 		std::optional<std::array<Vec3, 3>> terrainVertices; // the Spring's vehicle collision triangle
+		std::array<uint16_t, 3> terrainMaterials {}; // their materials in the mesh, before the template's mapMaterial
 		float spinRadius = 0.5f; // the engine's (0x006cad60): its LOD 0 box's height, at least 0.1
 		float strength = 0;  // Spring template 0x2b4
 		float damping = 0;   // 0x2b0
@@ -219,8 +224,9 @@ public:
 		// slot 0x90 -> slot 0x8c), the mean normal, the mean velocity of
 		// what it touched and that surface's grip. The Spring's solve
 		// (0x006ba7d0, class 0x9481) moves the wheel out by
-		// (push - root push) . normal, within 0..1 m; the spring and the
-		// tyre read that as the ground when it is deeper than the terrain.
+		// (push - root push) . normal, within 0..1 m. The terrain's
+		// contacts join the same response (updateWheel); an old wheel still
+		// takes the deeper of the two.
 		struct ObjectGround {
 			int count = 0;
 			Vec3 push;
@@ -228,6 +234,8 @@ public:
 			Vec3 normal;
 			Vec3 velocity;
 			float grip = 0.8f;
+			Vec3 offset; // the mean contact point from the hub (+0xd0)
+			Vec3 slip;   // the mean of mass share x the vehicle's velocity over what it touched (+0xc4)
 		};
 		ObjectGround objectGround;
 		// The other engines' wheels (0x006b8230's old path): driven by a
@@ -242,6 +250,7 @@ public:
 		// Its part's material (the vehicle LOD's, through the template's
 		// mapMaterial) and the grip against the ground under it this tick
 		// (the material pair's friction, -1: the vehicle's), set by the world.
+		// A newCar2 wheel's grip is the one its tyre used last tick.
 		uint32_t material = 0;
 		float grip = -1;
 	};
@@ -259,6 +268,7 @@ public:
 		physics::Mat3 base;
 		std::array<RotationAxis, 3> axes;
 		std::array<int, 3> inputs {-1, -1, -1};
+		int controller = 0; // its PlayerControlObject: an index into controllers()
 		std::array<float, 3> angle {}, rate {}, excess {};
 		bool rememberExcess = false; // 0x30a: input over 1 is kept for later ticks (+-40; emptied by an input against it, 0x00563bd0)
 		bool canReverse = true;      // an Engine's 0x744: an input against the axis's acceleration is 0
@@ -459,6 +469,11 @@ public:
 	const std::vector<WingPart>& wings() const { return m_wings; }
 	const std::vector<FloaterPart>& floaters() const { return m_floaters; }
 	const std::vector<GearPart>& gears() const { return m_gears; }
+	// The scene's objects for the gears' ray (static objects and other
+	// bodies, the vehicle's own passed through): the fraction along
+	// from..to of the first hit; empty: the terrain alone.
+	using ObjectRay = std::function<bool(const physics::Vec3& from, const physics::Vec3& to, float& fraction)>;
+	void setObjectRay(ObjectRay ray) { m_objectRay = std::move(ray); }
 	const Legs* legs() const { return m_legs.part >= 0 || m_hasLegs ? &m_legs : nullptr; }
 	// The walker's animation system's state for the next tick (see Legs).
 	void setLegsAnimation(bool blocks, float speedFactor)
@@ -522,7 +537,8 @@ public:
 	}
 	// The PlayerControlObject's sprint, the vehicle's boost (its +0x2d4, the
 	// soldier's SprintStamina; slots 0x108 the stamina, 0x100 sprinting):
-	// the driver's sprint key asks for it (events 0x29 / 0x2a, 0x005cacf0 ->
+	// the driver's sprint key with forward throttle (VehicleInput::boost)
+	// asks for it (events 0x29 / 0x2a, 0x005cacf0 ->
 	// 0x00645760) and the PCO's update (0x005c8e70) steps it with no block
 	// and no recovery delay while sprintFactor (+0x464, 2.5 by the
 	// constructor) is over 0. While sprinting a newCar2's driven wheels
@@ -537,13 +553,9 @@ public:
 		float gravity = physics::tuning::kGravity);
 	const std::vector<Wheel>& wheels() const { return m_wheels; }
 	void setWheelCollisionState(const physics::CollisionMeshFile& mesh, size_t state);
-	// Each Spring's first step that finds it moving takes its rate as 0 again (a node let go of a hold).
-	void restartWheels()
-	{
-		for (Wheel& w : m_wheels) {
-			w.firstStep = true;
-		}
-	}
+	// The next tick's wheels have had no collision pass (their node was held): each Spring stays as far
+	// pushed as it was (its sleep, 0x006cade0, leaves the wheel there), so its rate is 0.
+	void keepWheels() { m_keepWheels = true; }
 	float mass() const { return m_mass; }
 	int gear() const { return m_gear; }
 	// normalised: 0 at minRpm, 1 at maxRpm; the first old engine's for the others
@@ -552,11 +564,30 @@ public:
 	float clutch() const { return m_clutch; }
 
 	void setInput(const VehicleInput& input) { m_input = input; }
+	// The PlayerControlObjects of the tree, the root first, and each one's
+	// player's fire / alternate fire this tick: each takes its own player's
+	// input, which its bundles copy (a walker driver's minigun barrels, an
+	// AT gunner's).
+	const std::vector<std::string>& controllers() const { return m_controllers; }
+	void setTriggers(size_t controller, bool fire, bool altFire)
+	{
+		if (controller < m_triggers.size()) {
+			m_triggers[controller] = {fire, altFire};
+		}
+	}
+	float trigger(int controller, bool alt) const
+	{
+		return controller >= 0 && static_cast<size_t>(controller) < m_triggers.size()
+				&& m_triggers[static_cast<size_t>(controller)][alt ? 1 : 0]
+			? 1.0f
+			: 0.0f;
+	}
 	// A probe of wheel `index` met an object's face, pushing the wheel by
 	// `push` while the root's push-out stood at `rootPush` (see
-	// Wheel::objectGround); taken by the next tick.
+	// Wheel::objectGround); taken by the next tick. `offset` and `slip`
+	// matter where the ground joins it.
 	void touchObject(size_t index, const Vec3& push, const Vec3& rootPush, const Vec3& normal, const Vec3& velocity,
-		float grip);
+		float grip, const Vec3& offset = {}, const Vec3& slip = {});
 	// The Spring solve's displacement from the wheel's object contacts
 	// (0..1 m along their mean normal) and that normal; -1 without any.
 	float objectCompression(const Wheel& wheel, Vec3& normal) const;
@@ -566,6 +597,8 @@ public:
 			m_wheels[index].material = material;
 		}
 	}
+	// The friction of a wheel vertex's material (terrainMaterials) against the terrain's.
+	void setTyreFriction(std::function<float(uint32_t own, uint32_t ground)> friction) { m_tyreFriction = std::move(friction); }
 	void setWheelGrip(size_t index, float grip)
 	{
 		if (index < m_wheels.size()) {
@@ -576,14 +609,17 @@ public:
 	// One tick: suspension and tyre forces on `body`; call before it steps.
 	void tick(physics::RigidBody& body, const physics::Ground& ground, float seconds, float grip,
 		float gravity = physics::tuning::kGravity);
-	// Only the bundles' turn on the driver's input: a parked (sleeping) node's bundles still turn.
+	// What goes on over a parked (sleeping) node: the bundles' turn on the driver's input and the
+	// PCO's sprint, object updates (slot 0xa8) that never ask the node's sleep.
 	void tickParts(const physics::RigidBody& body, float seconds, float gravity = physics::tuning::kGravity)
 	{
+		stepSprint(seconds);
 		regulateInput(body, gravity, seconds);
 		updateParts(seconds);
 	}
 
 private:
+	void stepSprint(float seconds);
 	void updateParts(float seconds);
 	void updateOldEngine(OldEngine& engine, physics::RigidBody& body, const physics::Ground& ground, float seconds,
 		float gravity);
@@ -624,6 +660,7 @@ private:
 	std::vector<ForcePart> m_forces;
 	std::vector<FloaterPart> m_floaters;
 	std::vector<GearPart> m_gears;
+	ObjectRay m_objectRay;
 	float m_drag = 0;          // the root node's +0x50 (slot 0xfc): the template's drag
 	float m_footprint = 0;     // the root's vehicle-LOD box, size x times size z (+0x24 x +0x2c)
 	Legs m_legs;
@@ -634,12 +671,16 @@ private:
 	// on the hull's angular velocity about its own x, y, z.
 	std::array<Regulator, 3> m_rotational;
 	bool m_occupied = false;
+	std::vector<std::string> m_controllers;
+	std::vector<std::array<bool, 2>> m_triggers;
 	float m_objectRadius = 1;
 	float m_sprintFactor = 2.5f; // the PCO template's (+0x464; the constructor's 2.5)
+	std::function<float(uint32_t own, uint32_t ground)> m_tyreFriction; // empty: tick's grip
 	SprintStamina m_sprint;
 	bool m_sprintHeld = false;
 	bool boosting() const { return m_sprint.sprinting(); }
 	int m_tick = 0;
+	bool m_keepWheels = false;
 	VehicleInput m_regulated; // the inputs after the PCO's regulator
 };
 

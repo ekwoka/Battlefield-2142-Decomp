@@ -10,6 +10,19 @@ constexpr bool gameplayMouseCaptureWanted(bool playing, bool pointer, bool menuU
 	return playing && !pointer && !menuUp && focused;
 }
 
+// macOS makes a started game the front app at its first event poll, and its window takes the keyboard once the
+// activation event is read. A long first frame lets mouse events overflow the app's buffer, which loses that event:
+// the game is in front with a dead keyboard until an Alt-Tab. So the events are read until the focus is in, half a
+// second at most. Nothing here asks for focus: a user who left for another app stays there.
+template <class Focused, class Pump, class Milliseconds>
+bool settleStartFocus(Focused focused, Pump pump, Milliseconds now)
+{
+	for (const auto end = now() + 500; !focused(); pump()) {
+		if (now() >= end) return false;
+	}
+	return true;
+}
+
 // A mouse press between two frames is kept for the frame's raw buttons, pointer screens
 // included: the dead and man-down screens are pointer screens, and their right-click
 // (open the spawn screen) or left-click (call a medic) must not be lost when press and

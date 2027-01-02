@@ -63,6 +63,14 @@ int vehicleInputIndex(const std::string& name)
 	if (n == "PISprint") {
 		return 5;
 	}
+	// The bundle's input pass (0x005653a7..0x00565472) copies any input
+	// below 64 by its number: the triggers too (spinning gun barrels).
+	if (n == "PIFire") {
+		return kVehicleInputFire;
+	}
+	if (n == "PIAltFire") {
+		return kVehicleInputAltFire;
+	}
 	return -1;
 }
 
@@ -289,9 +297,12 @@ void Vehicle::updateParts(float seconds)
 				if (part.axes[axis].maxSpeed == 0 && part.axes[axis].continuousSpeed == 0) {
 					continue;
 				}
+				const int input = part.inputs[axis];
 				float in = part.autoRotating ? 1.0f
-					: part.inputs[axis] >= 0  ? vehicleInputValue(m_regulated, part.inputs[axis])
-											  : 0.0f;
+					: input == kVehicleInputFire || input == kVehicleInputAltFire
+					? trigger(part.controller, input == kVehicleInputAltFire)
+					: input >= 0 ? vehicleInputValue(m_regulated, input)
+								 : 0.0f;
 				if (part.liftRegulated) {
 					in = part.liftRegulator; // 0x0064fd40: +0x1a4 = +0x24c before the step
 				}
@@ -674,8 +685,10 @@ void Vehicle::updateForce(ForcePart& f, physics::RigidBody& body, float seconds)
 // going up and -1 going down (the other way with invertGear). After more
 // than 5 ticks without an update (*0x00a0553c; the first one) the axes
 // stand at their limits at once: max for a gear up (flipped by invertGear
-// and by a negative maxSpeed x acceleration), else min. The rewrite's ray
-// meets only the terrain.
+// and by a negative maxSpeed x acceleration), else min. The ray is the
+// scene's (filtered on the gear's own object, 0x006f4b60), so a roof or
+// a deck below counts as the terrain does: the terrain from `ground`, the
+// objects from m_objectRay.
 void Vehicle::updateGear(GearPart& g, const physics::RigidBody& body, const physics::Ground& ground, float seconds)
 {
 	if (g.part < 0) {
@@ -691,6 +704,10 @@ void Vehicle::updateGear(GearPart& g, const physics::RigidBody& body, const phys
 		if (below >= 0 && below <= g.upHeight) {
 			height = below;
 		}
+	}
+	float fraction = 0;
+	if (m_objectRay && m_objectRay(at, at - Vec3 {0, g.upHeight, 0}, fraction)) {
+		height = std::min(height, fraction * g.upHeight);
 	}
 	const float speed2 = physics::lengthSquared(body.velocity);
 	if (height < g.downHeight && speed2 < g.downSpeed * g.downSpeed && g.up) {
@@ -981,7 +998,7 @@ void Vehicle::updateOldWheel(Wheel& wheel, physics::RigidBody& body, const physi
 	Vec3 normal {0, 1, 0};
 	float groundHeight = wheel.contactEnabled ? ground.heightAndNormal(bottom.x, bottom.z, normal) : bottom.y;
 	Vec3 surfaceVelocity;
-	float compression = std::max(0.0f, groundHeight - bottom.y);
+	float compression = std::clamp(groundHeight - bottom.y, 0.0f, 1.0f); // 0x006ba7d0, as objectCompression
 	Vec3 objectNormal;
 	const float pushed = wheel.contactEnabled ? objectCompression(wheel, objectNormal) : -1.0f;
 	if (wheel.objectGround.count > 0 && pushed > compression) {
@@ -993,6 +1010,9 @@ void Vehicle::updateOldWheel(Wheel& wheel, physics::RigidBody& body, const physi
 	}
 	wheel.objectGround = {};
 	wheel.contact = compression > 0;
+	if (m_keepWheels) {
+		compression = std::max(compression, wheel.compression);
+	}
 	// The Spring node's first step that finds it moving (0x006caef0's
 	// +0x284, set by 0x006caae0) takes its displacement's rate as 0, so a
 	// vehicle spawned with its wheels in the ground isn't kicked out.
@@ -1002,7 +1022,7 @@ void Vehicle::updateOldWheel(Wheel& wheel, physics::RigidBody& body, const physi
 		compressionSpeed = 0;
 	}
 	wheel.compression = compression;
-	if (wheel.contact || compressionSpeed != 0) {
+	if (compression > 0 || compressionSpeed != 0) {
 		const float push = compression * wheel.strength * (gravity * kSpringScale) + compressionSpeed * wheel.damping;
 		body.addForce(centre - body.position, {0, push, 0});
 	}

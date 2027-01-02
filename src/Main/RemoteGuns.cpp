@@ -4,6 +4,7 @@
 #include "World/ObjectTemplateManager.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <set>
 
@@ -24,9 +25,41 @@ const game::GameWorld::SeatWeapon* RemoteSeatGuns::groupWeapon(const game::GameW
 	return nullptr;
 }
 
-void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats, float seconds)
+RemoteSeatGuns::Seat RemoteSeatGuns::seatOf(const net::RemotePlayer& player, const net::RemoteObject& seat, uint32_t vehicle,
+	game::GameWorld& round)
 {
-	std::set<std::pair<int, int>> seen;
+	Seat gunner;
+	gunner.player = player.id;
+	gunner.vehicle = vehicle;
+	gunner.seat = seat.part - round.firstSeatPart(vehicle);
+	for (size_t g = 0; g < 3; ++g) {
+		gunner.firing[g] = player.fire[g].on;
+		gunner.rounds[g] = player.fire[g].on ? player.fire[g].rounds : -1;
+		gunner.fireMode[g] = player.fire[g].on ? player.fire[g].fireMode : -1;
+		gunner.active[g] = seat.seatWeapon[g];
+	}
+	gunner.presses = player.firePresses;
+	return gunner;
+}
+
+void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& players, float seconds)
+{
+	std::vector<Seat> seats = players;
+	for (const game::GameWorld::RemoteAutoSeat& gun : round.remoteAutoSeats()) {
+		// 1.51's server sends a person's firing there both ways (0x005ca2e0
+		// asks the seat's template alone): theirs is enough.
+		if (std::any_of(players.begin(), players.end(), [&](const Seat& s) { return s.vehicle == gun.vehicle && s.seat == gun.seat; })) {
+			continue;
+		}
+		Seat& s = seats.emplace_back();
+		s.vehicle = gun.vehicle;
+		s.seat = gun.seat;
+		s.firing[0] = gun.held;
+		s.presses = gun.presses;
+		physics::Vec3 at;
+		round.bodyMotion(gun.vehicle, at, s.velocity);
+	}
+	std::set<Key> seen;
 	for (const Seat& s : seats) {
 		const world::Object* vehicle = round.objects().find(s.vehicle);
 		if (!vehicle) {
@@ -41,7 +74,7 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 			if (!w) {
 				continue;
 			}
-			const std::pair<int, int> key {s.player, g};
+			const Key key {s.player, s.vehicle, s.seat, g};
 			seen.insert(key);
 			Gun& gun = m_guns[key];
 			if (gun.weapon != w->weapon) {
@@ -85,6 +118,7 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 			if (pressed && mode != game::kFireAutomatic) {
 				gun.burstLeft = mode == game::kFireBurst ? std::max(1, arm.burstSize) : 1;
 			}
+			const bool inRoundInterval = gun.nextRound > 0; // the tick it ends included, as FireArm's
 			gun.nextRound = std::max(0.0f, gun.nextRound - seconds);
 			if (gun.reloadLeft > 0) {
 				gun.reloadLeft -= seconds;
@@ -94,23 +128,30 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 				}
 				continue;
 			}
+			if (gun.startTicks > 0 && !s.firing[g]) {
+				gun.startTicks = gun.burstLeft = 0; // let go in the spin-up (0x005f1630)
+			}
 			if (gun.nextRound > 0 || gun.rounds == 0
 				|| !(mode == game::kFireAutomatic ? s.firing[g] : gun.burstLeft > 0)) {
 				continue;
 			}
-			// A round: its projectile from the muzzle, its sound there and
+			// fire.fireStartDelay: this copy's own spin-up (0x005d4d80), as FireArm's.
+			if (pressed && !arm.multiFire && !inRoundInterval) {
+				gun.startTicks = static_cast<int>(std::nearbyint(30 * std::max(0.0f, arm.fireStartDelay.sample(m_random))));
+			}
+			if (gun.startTicks > 0) {
+				--gun.startTicks;
+				continue;
+			}
+			// A round: its projectiles from the muzzle, its sound there and
 			// event 0 to the gun's children.
 			const physics::Mat3 turn = physics::Mat3::fromYawPitchRoll(
 				{vehicle->rotation().x, vehicle->rotation().y, vehicle->rotation().z});
 			physics::Vec3 at = physics::Vec3 {vehicle->position().x, vehicle->position().y, vehicle->position().z}
 				+ turn.transform(w->weaponPosition);
-			float deviation = 0;
-			if (gun.hasDeviation) {
-				deviation = gun.deviation.deviation();
-				gun.deviation.fired();
-			}
-			round.fireRemoteSeatRound(s.vehicle, s.seat, w->weapon, s.velocity, gun.barrel, gun.tracerCount, &at, deviation);
-			round.remoteGunFired(s.vehicle, w->weapon, s.player, at, s.seat);
+			round.fireRemoteSeatRound(s.vehicle, s.seat, w->weapon, s.velocity, gun.barrel, gun.tracerCount, &at,
+				gun.hasDeviation ? &gun.deviation : nullptr, s.zoomed && g == 0);
+			round.remoteGunFired(s.vehicle, w->weapon, s.player, at, s.seat, mode);
 			gun.nextRound = arm.roundsPerMinute > 0 ? 60.0f / static_cast<float>(arm.roundsPerMinute) : 0.1f;
 			gun.burstLeft = std::max(0, gun.burstLeft - 1);
 			if (arm.magSize > 0 && gun.rounds > 0) {
@@ -118,12 +159,27 @@ void RemoteSeatGuns::step(game::GameWorld& round, const std::vector<Seat>& seats
 			}
 			// Only ammo.autoReload reloads by itself (0x005f45e0 / 0x005f4a40).
 			if (gun.rounds == 0 && arm.magSize > 0 && arm.autoReload) {
-				gun.reloadLeft = arm.reloadTime;
+				gun.reloadLeft = arm.reloadSeconds();
 			}
 		}
 	}
 	for (auto it = m_guns.begin(); it != m_guns.end();) {
 		it = seen.count(it->first) ? std::next(it) : m_guns.erase(it);
+	}
+}
+
+void takeAutoFires(net::RemoteWorld& remote, const std::map<uint16_t, uint32_t>& ghostObjects, game::GameWorld& round)
+{
+	for (const net::AutoFireInfo& gun : remote.takeAutoFires()) {
+		const net::RemoteObject* hub = remote.object(gun.object);
+		if (hub && hub->part == 0) {
+			hub = nullptr; // the object's own
+		}
+		const auto object = ghostObjects.find(hub ? hub->rootGhost : gun.object);
+		if (object == ghostObjects.end()) {
+			continue;
+		}
+		round.remoteAutoFire(object->second, gun.fire, gun.altFire, hub ? hub->part - round.firstSeatPart(object->second) : -1);
 	}
 }
 
@@ -170,9 +226,14 @@ void RemoteStrikes::fired(const world::ObjectTemplateManager& templates, uint32_
 			const auto it = arm->settings().find(key);
 			return it != arm->settings().end() ? static_cast<float>(std::atof(it->second.c_str())) : fallback;
 		};
-		b.left = std::max(1, static_cast<int>(setting("fire.burstSize", 1)));
+		// The client's press fires twice as the server's does (see
+		// GameWorld::commanderAction): an extra round at once, then the
+		// burst after the launch delay's ticks + 1, or on the same tick.
+		b.left = std::max(1, static_cast<int>(setting("fire.burstSize", 1))) + 1;
 		const float rate = setting("fire.roundsPerMinute", 600);
 		b.interval = rate > 0 ? 60.0f / rate : 0.1f;
+		const int launchTicks = static_cast<int>(setting("fire.fireLaunchDelay", 0) * 30);
+		b.launchGap = launchTicks > 0 ? (launchTicks + 0.5f) / 30.0f : 0.0f; // fires on tick launchTicks + 1
 	} else {
 		b.left = 1;
 	}
@@ -190,7 +251,11 @@ std::vector<RemoteStrikes::Round> RemoteStrikes::step(float seconds)
 		while (b.left > 0 && b.next <= 0) {
 			due.push_back(b.round);
 			--b.left;
-			b.next += b.interval;
+			if (b.launchGap >= 0) {
+				b.next = std::exchange(b.launchGap, -1.0f); // counted from the extra round's tick
+			} else {
+				b.next += b.interval;
+			}
 		}
 	}
 	m_bursts.erase(std::remove_if(m_bursts.begin(), m_bursts.end(), [](const Burst& b) { return b.left <= 0; }), m_bursts.end());

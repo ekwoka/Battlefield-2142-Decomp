@@ -34,7 +34,13 @@
 //     behaviour plans again. A soldier standing still half a second jumps.
 // The jump is the caller's: Steer::jump asks for PIAction (input 9), held
 // for 0.4 s (0x10095720 presses it, 0x10092bc0 lets go).
-// Not rewritten: the time-slicing of the searches (a segment a tick here).
+// A vehicle's follower takes these in the original's order: the move steers
+// (steer), then the refresh looks ahead and tests the progress (refresh),
+// then the search pass runs (search, 0x100c6ee0, one step a frame; its
+// real-time budget isn't reproduced: every search runs to its end). The
+// original has the same code for soldiers. Here a soldier's searches run at
+// once and its progress test goes with its moves: the original's order was
+// checked against its code for vehicles only.
 // A segment search the
 // original fails falls back to the whole mesh here (see planSegment).
 #pragma once
@@ -160,15 +166,24 @@ public:
 		Vec3 point;           // where to steer
 	};
 
+	// Drops the path and the goal (0x100962a0): the next request starts the
+	// progress clocks anew, whatever its goal.
 	void reset();
+	// The progress clocks started anew and the stuck flag cleared
+	// (0x100923a0): another goal, an arrival, the end of a move.
+	void restartClocks(float now);
 	// Plans a path to `to` unless it already follows one there (0x10095fc0).
+	// A vehicle's request for the goal it has, off its path, searches on
+	// from its cluster (0x100960f7); a new path to that goal clears the
+	// stuck flag but leaves the clocks (0x10096155).
 	// The path starts from the mover's spot on the map; without one (never
 	// on the mesh) the request fails (0x10095fc0: the record's polygon -1).
 	// `position` is the mover's own (vslot 0x2c), which the string-pull
 	// measures from (0x10093610); the spot's point when not given.
 	void requestFrom(const NavMesh& mesh, const MapSpot& start, const Vec3& to, const FollowerSettings& settings, float now,
 		const Vec3* position = nullptr);
-	// The same from a point, located on the mesh as the courier would.
+	// The same from a point, located on the mesh as the courier would, its
+	// searches run to the end.
 	void request(const NavMesh& mesh, const Vec3& from, const Vec3& to, const FollowerSettings& settings, float now);
 	// The steering point this tick (getSteer 0x10095720). It doesn't look
 	// ahead: that is the refresh's. `spot` is the mover's spot on the
@@ -180,10 +195,23 @@ public:
 	// The follower refresh (0x100c6cc0 -> 0x10095ac0's look-ahead), for a
 	// follower steered within the last 3 s (0x10092400) on the mesh it was
 	// steered on. The bot manager runs it round robin after the moves.
-	bool refreshDue(float now) const { return m_planned && !m_failed && m_steerMesh && now - m_lastSteer < 3.0f; }
-	void refresh(const Vec3& position, float now);
+	// A stuck vehicle stays due: the refresh is what clears its flag.
+	bool refreshDue(float now) const
+	{
+		return m_planned && (!m_failed || (m_stuck && !m_settings.soldier)) && m_steerMesh && now - m_lastSteer < 3.0f;
+	}
+	// For a vehicle also the progress check, with the `input` it holds now
+	// (0x10095ae9), and its `spot` now.
+	void refresh(const Vec3& position, float now, float input = 0, const MapSpot* spot = nullptr);
+	// The search pass (0x100c6ee0, after the refresh): one step of a
+	// vehicle's search. A path of 100 m or less is there at the end of the
+	// frame that asked for it, the next segment or a reroute a frame later,
+	// a longer path two frames later.
+	void search(const Vec3& position, float now);
+	bool searching() const { return m_search != Search::None; }
 	// The progress check (0x10092bc0): `input` is the largest of |throttle|,
-	// sprint and |yaw| this tick.
+	// sprint and |yaw| this tick. A vehicle's flag clears again once it
+	// holds no input for 0.5 s or has moved 4 m.
 	void progress(const Vec3& position, float input, float now);
 	// What is left of the path (0x10093e50).
 	float remaining(const Vec3& position) const;
@@ -197,7 +225,9 @@ public:
 	float maxBend(const Vec3& position, const Vec3& forward, float speed, float lookAheadTime, float now);
 
 	bool planned() const { return m_planned; }
-	bool failed() const { return m_failed; }
+	bool failed() const { return m_failed || m_lost; }
+	bool lost() const { return m_lost; } // the reroute found no way (0x10095120): asked for again at once
+	bool soldier() const { return m_settings.soldier; }
 	bool stuck() const { return m_stuck; } // failed by the no-progress test, not by planning
 	const Vec3& goal() const { return m_goal; }
 	const std::vector<Waypoint>& waypoints() const { return m_waypoints; }
@@ -210,12 +240,22 @@ private:
 	bool reroute(const NavMesh& mesh, const Vec3& position, float now);
 	float pathLeft(const Vec3& position) const; // +0x14c (3-D, 0x10093e50)
 	void lookAhead(const NavMesh& mesh, const Vec3& position, float now);
+	bool nextSegment(const NavMesh& mesh, const Vec3& position, float now);
+	bool reached(const Vec3& position, float now);
+	void lose();
 	int rayPolygons() const { return m_settings.soldier ? 8 : 30; }
 
 	FollowerSettings m_settings;
 	bool m_planned = false;
 	bool m_failed = false;  // +0xd8
-	bool m_stuck = false;
+	bool m_stuck = false;   // m_failed by the progress test
+	bool m_lost = false;    // +0xd9 cleared by a reroute without a way
+	// A vehicle's search: the cluster search wanted (+0x8c), a segment
+	// wanted (+0x50), or its search started (+0x38 at 0 or 1).
+	enum class Search { None, Clusters, Segment, Started };
+	Search m_search = Search::None;
+	bool m_reroute = false; // +0xdb: the segment starts the path anew
+	float m_left = 0;       // +0x14c: what the last refresh or search left of the path
 	Vec3 m_goal;            // +0x2c
 	std::vector<Waypoint> m_waypoints; // +0x78
 	int32_t m_startPolygon = -1;       // +0x14

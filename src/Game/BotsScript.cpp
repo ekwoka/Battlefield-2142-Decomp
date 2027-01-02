@@ -73,6 +73,35 @@ void BotSettings::addBotName(const std::string& first, const std::string& last, 
 	botNames.insert(at, entry);
 }
 
+void BotSettings::applyMenu(int menuMaxBots, bool menuIncludeHumans, float menuSkill)
+{
+	if (overrideMenuSettings) {
+		return;
+	}
+	maxBots = menuMaxBots;
+	maxBotsIncludeHumans = menuIncludeHumans;
+	skill = menuSkill;
+}
+
+int BotSettings::startSingleplay(const MenuBots& menu, int humans)
+{
+	applyMenu(menu.maxBots, menu.includeHumans, menu.skill);
+	if (menu.skillGiven) {
+		skill = menu.skill;
+	}
+	if (menu.count < 0) {
+		return botsToSpawn(humans, 0);
+	}
+	autoSpawnBots = false;
+	maxBots = std::max(maxBots, menu.count); // else those past it are refused
+	return menu.count;
+}
+
+int BotSettings::botsToSpawn(int humans, int bots) const
+{
+	return autoSpawnBots ? std::max(0, maxBots - (maxBotsIncludeHumans ? humans : 0) - bots) : 0;
+}
+
 std::string BotSettings::nextBotName()
 {
 	if (botNames.empty()) {
@@ -655,12 +684,19 @@ void registerBotScriptMethods(Console& console, BotSettings& settings)
 	bindMethod(console, "aiSettings.getInformationGridDimension", access, [s]() { return s->informationGridDimension; });
 	bindMethod(console, "aiSettings.setNSides", access, [s](int n) { s->sides = n; });
 	bindMethod(console, "aiSettings.getNSides", access, [s]() { return s->sides; });
-	bindMethod(console, "aiSettings.getBotSkill", access, [s]() { return s->skill; });
+	bindMethod(console, "aiSettings.setBotSkill", access, [s](float skill) {
+		const float clamped = std::clamp(skill, 0.0f, 1.0f);
+		both(s, [clamped](BotSettings& settings) { settings.skill = clamped; });
+	});
+	bindMethod(console, "aiSettings.getBotSkill", access, [s]() { return s->manager ? s->manager->settings().skill : s->skill; });
 	bindMethod(console, "aiSettings.setSAIUpdateFrequency", access, [s](float f) { s->saiUpdateFrequency = f; });
 	bindMethod(console, "aiSettings.getSAIUpdateFrequency", access, [s]() { return s->saiUpdateFrequency; });
 	bindMethod(console, "aiSettings.setRespawnAllowed", access, [s](bool on) { s->respawnAllowed = on; });
 	bindMethod(console, "aiSettings.isRespawnAllowed", access, [s]() { return s->respawnAllowed; });
-	bindMethod(console, "aiSettings.autoSpawnBots", access, [s](bool on) { s->autoSpawnBots = on; });
+	// A property (type 1, 0x10011446), so the console's set prefix reaches it
+	// (BF2142.exe 0x00665c52): the scripts' setAutoSpawnBots writes this.
+	bindProperty<bool>(console, "aiSettings.autoSpawnBots", access, [s] { return s->autoSpawnBots; },
+		[s](bool on) { s->autoSpawnBots = on; });
 	bindMethod(console, "aiSettings.overrideMenuSettings", access, [s](bool on) { s->overrideMenuSettings = on; });
 	bindMethod(console, "aiSettings.setVehicleClusterMapping", access,
 		[s](std::string type, std::string cluster) { s->clusterMapping[type] = cluster; });

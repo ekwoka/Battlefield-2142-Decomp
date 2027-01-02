@@ -11,7 +11,8 @@
 // c_CMPushAndHold / c_CMNonRepetive:
 //   ControlMap.addKeyToTriggerMapping c_PIUse IDFKeyboard IDKey_E 0 0
 //   ControlMap.addKeyToTriggerMapping c_PIReload IDFKeyboard IDKey_R 10000 0
-// (10000: once per press, 0: while held). Each map binds the player inputs
+//   ControlMap.addKeyToTriggerMapping c_PIAltSprint IDFKeyboard IDKey_W 1000 0
+// (10000: once per press, 1000: held from a double tap, 0: while held). Each map binds the player inputs
 // (c_PI...) or game inputs (c_GI...) to keys ("IDKey_W"), mouse buttons
 // ("IDButton_0") and mouse axes ("IDAxis_2", the wheel). The game switches
 // the player map with what the player controls (on foot
@@ -121,6 +122,12 @@ struct Binding {
 	// A POV hat on an axis (Kind::Pov; control "IDPov_<n>"): true for the
 	// X input (the angle's sine), false for the Y input (minus its cosine).
 	bool povX = false;
+	bool doubleTap = false; // c_CMDoubleTap, delay 1000 (then `hold` is false)
+	// A trigger's state between ticks (ControlMaps::tick; the mapping's +0x18 and +0x20):
+	// the ticks since its last press, the key then, and whether the trigger is on.
+	static constexpr int kLongAgo = 1000;
+	mutable int ticksSincePress = kLongAgo;
+	mutable bool wasDown = false, on = false;
 };
 
 class ControlMaps {
@@ -202,6 +209,18 @@ public:
 		return value(map, input, source) != 0;
 	}
 
+	// The triggers with a delay, once a game tick (the
+	// engine updates every map each tick, 0x00680dc0 -> 0x006803f0): 10000
+	// is on for the tick of the press; 1000 from a press within the window
+	// of the one before (a keyboard's 0.2 s, the map's +0x48; other devices'
+	// 0.1 s, 0x0098eae0) until the key is let go.
+	void tick(const Source& source) const;
+	// A trigger as the last tick left it (delay 0: while held).
+	bool triggered(const std::string& map, const std::string& input, const Source& source) const;
+	// The keys go to a menu or the chat: the taps are forgotten, and a key still
+	// down has to be let go first.
+	void resetTriggers() const;
+
 	// A POV hat on two axis inputs (the map's slot 12, 0x00682db0): its X
 	// to `inputX`, its Y to `inputY` ("" for none), negated when inverted.
 	void addPovToAxisMapping(const std::string& map, const std::string& inputX, const std::string& inputY,
@@ -219,7 +238,8 @@ public:
 	}
 	// Binds a key or button to an input's slot (0 primary, 1 secondary) and
 	// side (a key pair's -1 half), replacing what was there
-	// (ControlSettings.mapInput).
+	// (ControlSettings.mapInput). A key on a player map's primary forward
+	// goes on c_PIAltSprint too, as a double tap (0x00693bc3).
 	void bind(const std::string& map, const std::string& input, const std::string& control, int slot, float sign);
 	// The same on a named device: a game controller's button
 	// ("IDFGameController_0", "IDButton_3") or axis ("IDAxis_1", bound as

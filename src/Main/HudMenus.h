@@ -76,6 +76,18 @@ namespace dice::hfe::menu {
 // The game's squad names (0x00b3df00; 0 is "Unassigned").
 const char* squadName(int squad);
 
+struct SquadSpawnMarkerStyle {
+	std::string texture;
+	std::string label;
+};
+
+inline SquadSpawnMarkerStyle squadSpawnMarkerStyle(bool selected, bool active)
+{
+	const char* texture = selected ? active ? "spawn_SquadSelected.dds" : "spawn_SquadSelectedInactive.dds"
+						   : active ? "spawn_SquadUnSelected.dds" : "spawn_SquadUnSelectedInactive.dds";
+	return {std::string("Ingame/Minimap/Icons/") + texture, "HUD_TEXT_MENU_SPAWN_PLAYER_SL"};
+}
+
 class SquadMenu {
 public:
 	SquadMenu(game::GameWorld& round, hud::HudManager& hud);
@@ -118,6 +130,10 @@ public:
 	void squadMessage(int id, int value);
 	std::function<void(const std::string&)> onLine;
 	std::function<void(int player, const std::string&)> onJoinRequest;
+	std::function<void()> onLeaderOffer; // 2/0x24 for our player: the question's kind 4
+	std::function<void()> onLeftSquad;   // 2/0x15 for our player: the question cleanup
+	std::function<void(const std::string&)> onSound; // a menu sound by name (DAT_00b43878 slot 0x2c): "kicked"
+	std::function<void()> onNewLeaderRadio; // 2/0x18 naming us, with company: "new_squadleader" on TCSquad
 	std::function<std::string(int team)> teamName; // the team's localised name
 	// The leader's no to a request (0x0079d6e0 kind 0, answered, not timed
 	// out): the player goes on the menu's list (+0x120, 0x007a7d10), whose
@@ -282,11 +298,38 @@ void showScoreboard(hud::HudManager& hud, bool shown);
 void sendRequestForOrder(const std::function<void(int channel, const std::string& voice)>& say,
 	const std::function<void(int kind)>& request);
 //   - SquadLeader.issueSquadRequest (0x00770b5f -> slot 0x3b0,
-//     0x007d6820): the armed order (+0x284) placed at the rose's point
-//     (+0x28c) through sendOrder's handler; nothing without an armed order
-//     or a point. True when placed.
-bool issueSquadRequest(bool armed, const std::function<bool(float& x, float& z)>& rosePoint,
-	const std::function<void(float x, float z)>& place);
+//     0x007d6820): the order the T press prepared (0x00753b40, slot 0x250:
+//     the kind +0x284 and the point +0x28c) through sendOrder's handler
+//     (slot 0x3f4, 0x007d6ab0) with no add. The press makes a move (map
+//     kind 4) at where the view's ray ends (1000 m); a type 3 tag (an
+//     object's: control point, Titan...) under the crosshair makes it at
+//     the tag's position, an attack (5) unless the tag's team is the
+//     player's (a defend, 6), a move when the tag has no team (< 0). There
+//     is no armed order: nothing else in the HUD sets +0x284 before it.
+struct RoseOrder {
+	bool valid = false;
+	int kind = 4;
+	float x = 0, z = 0;
+	uint32_t object = 0; // the tag's object (+0x288): the order is on it, not at a point
+};
+RoseOrder prepareRoseOrder(bool hasPoint, float x, float z, bool hasTag, int tagTeam, float tagX, float tagZ, int team,
+	uint32_t tagObject = 0);
+bool issueSquadRequest(const RoseOrder& order, const std::function<void(int kind, float x, float z, uint32_t object)>& place);
+// The leader's voice for his order on the squad's channel (0x007c7690 from the HUD's 2/0x1c, "order sent to
+// squadmembers"): attack_position (attack_object with an object) for kind 5, defend for 6, repair for 7, else move.
+const char* leaderOrderVoice(int kind, bool object);
+
+// The commander's request icon (HUD variable ShowSquadLeaderRequestOrderIcon, +0x320 of 0x0079fe10):
+// while any of squads 1..9 asks for orders (the map node's state 1) or holds a request, it flips every
+// second (+0x324 from DAT_00a0c518, 1.0, down by the frame time; flipped at 0 or below); else it is off.
+class RequestIconBlink {
+public:
+	bool update(bool any, float seconds);
+
+private:
+	bool m_on = false;
+	float m_timer = 0;
+};
 
 // The commander screen's squad list (list data 15, "CommanderSquadList";
 // CommanderMenu.singleClick, 0x007ab380): a row per squad of the team
@@ -399,6 +442,11 @@ public:
 	std::function<std::string(const std::string&)> localize;
 	std::function<void(const std::string&)> onPersonal; // slot 0x170 (PersonalList)
 	std::function<void(const std::string&)> onInfo;     // slot 0x15c (the chat's game line)
+	// The leader's radio for his stored request (2/0x1e -> 0x007c7690 -> the
+	// client's slot 0x50 with the local echo and the spam check): TCPlayer
+	// to the team's commander, value 0 with none.
+	std::function<void(const std::string& voice, int value)> leaderRadio;
+	static const char* requestVoice(int kind); // "req_artillery", ..., "PLAYER_REQUEST_requestsupplies"
 	int localPlayer = -1;  // whose HUD (the commander's lines)
 	bool noCommanderNeeded = false; // sp1, gpm_sp, gpm_coop
 	int maxRequests = 6;            // sv.radioMaxSpamFlagCount

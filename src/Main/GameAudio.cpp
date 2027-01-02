@@ -318,7 +318,14 @@ bool GameAudio::playerInfo(int player, game::GameWorld::PlayerInfo& out) const
 	return m_hud ? m_hud->playerInfo(player, out) : m_round.playerInfo(player, out);
 }
 
-void GameAudio::effectSound(const std::string& name, const sound::Vec3& position) { m_sounds.play(name, position); }
+void GameAudio::effectSound(const effects::EffectManager::StartedSound& started)
+{
+	if (started.anchor) {
+		m_sounds.playBundle(static_cast<uint64_t>(started.tag) << 32 | started.anchor, started.name, toSound(started.position));
+	} else {
+		m_sounds.play(started.name, toSound(started.position));
+	}
+}
 
 void GameAudio::effectLoop(uint64_t key, const std::string& name, const sound::Vec3& position, float intensity)
 {
@@ -333,16 +340,59 @@ void GameAudio::tick(const Camera& given)
 	m_manager.setListener(camera.position, camera.forward, camera.up, camera.velocity, m_listenerState.insideTitan);
 	autoRadio();
 	materialRadio();
+	// The soldiers' footstep sets ride their soldier's matrix (0x007fd830:
+	// the object's slot 0x78, the body centre a metre above the feet, turned
+	// by its yaw). Shipped footstep templates sit at 0/-0.9/0.4 (prone
+	// 0/-0.63/0.25) in that frame, i.e. 0.1 m above flat ground.
+	const auto where = [&](uint32_t id, sound::Vec3& position, sound::Matrix4& rotation) {
+		const world::Object* object = m_objects.find(id);
+		if (!object) {
+			return false;
+		}
+		const world::Vec3& r = object->rotation();
+		position = toSound(object->position());
+		if (object->objectTemplate() && object->objectTemplate()->typeName() == "Soldier") {
+			position.y += 1.0f;
+		}
+		rotation = toSound(physics::Mat3::fromYawPitchRoll({r.x, r.y, r.z}));
+		return true;
+	};
+	m_sounds.placeHeld(where);
 	for (const auto& sound : m_round.takeSounds()) {
-		m_sounds.play(sound.sound, toSound(sound.position));
+		sound::Vec3 position;
+		sound::Matrix4 rotation;
+		if (sound.object && where(sound.object, position, rotation)) {
+			m_sounds.playOn(sound.object, sound.sound, position, rotation);
+		} else {
+			m_sounds.play(sound.sound, toSound(sound.position));
+		}
 	}
 	// A bundle plays its Sound children as it starts (0x00619700 makes the
 	// "Start" sound); the round's own bundles too, not only the renderer's.
 	for (const auto& sound : m_round.takeEffectSounds()) {
-		m_sounds.play(sound.name, toSound(sound.position));
+		effectSound(sound);
 	}
 	weapons(camera);
 	engines();
+	// The root PCO's EMPShutdown sound runs for its local first-person
+	// occupant above EMP level 1 (0x005c92ef).
+	game::GameWorld::PlayerInfo me;
+	if (camera.firstPerson && playerInfo(localPlayer(), me) && me.alive && me.vehicle && me.seat == 0
+		&& m_round.empLevel(me.vehicle) > 1) {
+		const world::Object* vehicle = m_objects.find(me.vehicle);
+		const world::ObjectTemplate* t = vehicle ? vehicle->objectTemplate() : nullptr;
+		if (t) {
+			for (const auto& child : t->children()) {
+				const std::string suffix = "_EMPShutdown";
+				if (child.name.size() >= suffix.size()
+					&& child.name.compare(child.name.size() - suffix.size(), suffix.size(), suffix) == 0
+					&& m_manager.hasSound(child.name)) {
+					m_sounds.loop(ownerKey(5, me.vehicle), child.name, toSound(vehicle->position()), {}, 0, me.vehicle);
+					break;
+				}
+			}
+		}
+	}
 	// The vehicles' rolling-surface loops (GameWorld::rollingSounds: the
 	// PCO's contact sound object, 0x005c65d0 / 0x005c6510), at the vehicle
 	// (its position provider, vtable 0x0096cf7c), envelopes on the eased
@@ -397,11 +447,14 @@ void GameAudio::weapons(const Camera& camera)
 			: event.kind == Kind::Reload                                  ? sound::GameSounds::WeaponEvent::Reload
 			: event.kind == Kind::SwitchFireRate                          ? sound::GameSounds::WeaponEvent::SwitchFireRate
 			: event.kind == Kind::TriggerClick                            ? sound::GameSounds::WeaponEvent::TriggerClick
+			: event.kind == Kind::Zoom                                    ? sound::GameSounds::WeaponEvent::Zoom
 																		  : sound::GameSounds::WeaponEvent::Deploy;
 		const game::GameWorld::PlayerInfo* seated = event.player >= 0 ? info(event.player) : nullptr;
 		// A seat carries several fire components (cannon, launcher): each is
 		// its own sound component (0x005dbdc0), so key the state by weapon.
-		const uint32_t part = seated && seated->vehicle ? static_cast<uint32_t>(std::hash<std::string>()(event.weapon)) : 0;
+		// Without a player the gun tells them apart: a Titan has several of one weapon.
+		const std::string gun = event.player < 0 ? event.weapon + "#" + std::to_string(event.gun) : event.weapon;
+		const uint32_t part = (seated && seated->vehicle) || event.player < 0 ? static_cast<uint32_t>(std::hash<std::string>()(gun)) : 0;
 		const uint64_t user = (static_cast<uint64_t>(static_cast<uint32_t>(event.player)) << 32) | (event.object ^ part);
 		sound::GameSounds::FireInfo fire;
 		if (event.kind == Kind::Fire) {
@@ -419,6 +472,9 @@ void GameAudio::weapons(const Camera& camera)
 			trigger.firing = true;
 			trigger.lastRound = m_tick;
 			trigger.interval = 2 + (fire.roundsPerMinute > 0 ? static_cast<int>(std::ceil(1800.0f / fire.roundsPerMinute)) : 0);
+			trigger.object = event.object;
+			trigger.gun = event.gun;
+			trigger.altFire = event.altFire;
 		} else if (event.kind == Kind::Reload) {
 			m_sounds.releaseTrigger(user);
 			m_triggers.erase(user);
@@ -430,7 +486,6 @@ void GameAudio::weapons(const Camera& camera)
 		if (event.kind == Kind::Fire && m_round.bodyMotion(event.object, at, velocity)) {
 			m_sounds.moveWeapon(user, toSound(event.position), toSound(velocity));
 			if (const auto t = m_triggers.find(user); t != m_triggers.end()) {
-				t->second.object = event.object;
 				t->second.offset = event.position - at;
 			}
 		}
@@ -438,8 +493,10 @@ void GameAudio::weapons(const Camera& camera)
 	for (auto it = m_triggers.begin(); it != m_triggers.end();) {
 		const int player = static_cast<int>(static_cast<uint32_t>(it->first >> 32));
 		const game::GameWorld::PlayerInfo* p = info(player);
-		const bool held = p && p->alive && (p->firing || p->altFiring);
-		if (!held || m_tick - it->second.lastRound > it->second.interval) {
+		const Trigger& t = it->second;
+		const bool held = player < 0 ? m_round.autoTriggerHeld(t.object, t.gun, t.altFire) : p && p->alive && (p->firing || p->altFiring);
+		// A sentry's siren sounds once a press.
+		if (!held || (!t.altFire && m_tick - t.lastRound > t.interval)) {
 			m_sounds.releaseTrigger(it->first);
 			it = m_triggers.erase(it);
 		} else {

@@ -160,12 +160,16 @@ struct GameSetup {
 	int bots = 16;               // GeneralSettings.setMaxBots
 	bool botsIncludeHumans = true; // the bots fill up to `bots` players
 	float botSkill = 0.5f;       // 0..1
+	// The command line's (LevelStart), which the AI scripts don't override.
+	bool botsGiven = false, botSkillGiven = false;
 	int ticketRatio = 100;       // percent
 	int spawnTime = 15;          // seconds
 	int timeLimit = 0;           // minutes, 0 for none
 	int scoreLimit = 0;
-	bool friendlyFire = true;
+	std::optional<bool> friendlyFire; // what the page's setFriendlyFire gave; none: the settings files' (loadLocalFriendlyFire)
 	int roundsPerMap = 3;
+	std::string serverName; // the create page's ServerSettings.setServerName / setPassword
+	std::string password;
 	// enhanced.singleplayBotCount: the singleplayer page's target of
 	// players (MenuBindings::singleplayBotCount), 0 when it doesn't apply
 	// (retail: `bots` for every map).
@@ -578,6 +582,7 @@ public:
 	uint16_t joinedPort() const { return m_joinPort; }
 	// Its map as the server browser listed it (empty level when unknown).
 	const MenuMap& joinedMap() const { return m_joinMap; }
+	const std::string& joinPassword() const { return m_joinPassword; } // Multiplay.setJoinPassword
 	// The outcome of the last handshake probe ("" while none finished).
 	std::string joinOutcome() const;
 	// The menu's message (a LOCERROR_ key without the prefix) for a join
@@ -636,6 +641,7 @@ private:
 	struct LevelText {
 		std::string name, briefing, briefingKey;
 		std::vector<std::string> modes;
+		std::vector<std::vector<int>> sizes; // each mode's maptype players (+0x90 records' +0x20)
 	};
 	const LevelText* levelText(const std::string& level) const;
 	mutable std::map<std::string, std::optional<LevelText>> m_levelTexts;

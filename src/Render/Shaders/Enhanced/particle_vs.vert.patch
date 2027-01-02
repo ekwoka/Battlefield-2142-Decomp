@@ -1,0 +1,37 @@
+Enhanced variant of particle.vert (enhanced.particleVertexShadows, with
+enhanced.particleShadows): the cascades' shadow (enhanced_shadow.glsl
+shadowFactor) once a vertex, not once a pixel as enh_particle.frag. A
+sprite's six vertices share its centre, so the quad takes one value, as
+enh_particle.frag already gave it; a placed triangle's (trails,
+non-screen-aligned quads) corners each take their own and the pixels
+between them interpolate. The vertex stage's sets: the maps in 0, the
+Shadows block in 1 after the Particles one.
+<<<<
+#version 450
+====
+#version 450
+#extension GL_GOOGLE_include_directive : require
+>>>>
+<<<<
+layout(location = 2) out float outDepth;
+====
+layout(location = 2) out float outDepth;
+// The sun's share the shadow takes away (1 - shadowFactor) times how much
+// of the shadow the particle takes (the sprite's unused lightmap slot; a
+// placed triangle all), and the unlit tint (enh_particle_vs.frag).
+layout(location = 3) out float outShade;
+layout(location = 4) out vec3 outParticleTint;
+#define SHADOW_PER_VERTEX
+#define SHADOW_MAP_SET 0
+#define SHADOW_MAP_BINDING 0
+#define SHADOW_UNIFORM_SET 1
+#define SHADOW_UNIFORM_BINDING 1
+#include "enhanced_shadow.glsl"
+>>>>
+<<<<
+	outDepth = gl_Position.w;
+====
+	outDepth = gl_Position.w;
+	outShade = (1.0 - shadowFactor(inCenter, true)) * (inSize < 0.0 ? 1.0 : inUnusedLightmap.x);
+	outParticleTint = inParticleTint.rgb;
+>>>>

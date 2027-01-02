@@ -211,7 +211,7 @@ bool strategyWeightsChanged(const std::vector<float>& previous, const std::vecto
 
 int squadStrength(float strategicSum)
 {
-	return static_cast<int>(std::nearbyint(strategicSum + 0.5f));
+	return static_cast<int>(strategicSum + 0.5f);
 }
 
 int squadsToPick(int assigned, int required, const std::vector<int>& strengths)
@@ -232,9 +232,60 @@ int requiredStrength(float enemyStrategicStrength, bool owned, float friendlyRat
 	// Owned: round((2 - S(+0xb0)) x max(sum, 1)), +0xb0 only set by the
 	// area's constructor (taken as 0); else round((2 - S(the friendly
 	// share of the strengths, +0xb8)) x max(sum, 1) x 1.25).
-	const float sum = std::max(std::round(enemyStrategicStrength), 1.0f);
+	const float sum = std::max(enemyStrategicStrength, 1.0f);
 	const float required = owned ? 2.0f * sum : (2.0f - scurve(friendlyRatio)) * sum * 1.25f;
-	return static_cast<int>(std::lround(required));
+	return static_cast<int>(required);
+}
+
+int areaRatio(int assigned, int required)
+{
+	return required == 0 ? 1 : assigned / required;
+}
+
+namespace {
+
+// 0x1009c3d0: up from `hole` past every parent with a greater ratio.
+void siftUp(std::vector<AreaShare>& heap, size_t hole, AreaShare share)
+{
+	while (hole > 0 && share.ratio < heap[(hole - 1) / 2].ratio) {
+		heap[hole] = heap[(hole - 1) / 2];
+		hole = (hole - 1) / 2;
+	}
+	heap[hole] = share;
+}
+
+} // namespace
+
+void pushArea(std::vector<AreaShare>& heap, AreaShare share)
+{
+	heap.push_back(share);
+	siftUp(heap, heap.size() - 1, share);
+}
+
+AreaShare popArea(std::vector<AreaShare>& heap)
+{
+	const AreaShare top = heap.front();
+	const AreaShare last = heap.back();
+	heap.pop_back();
+	const size_t count = heap.size();
+	if (count == 0) {
+		return top;
+	}
+	size_t hole = 0;
+	size_t child = 2;
+	for (; child < count; child = 2 * child + 2) {
+		if (heap[child - 1].ratio < heap[child].ratio) {
+			--child;
+		}
+		heap[hole] = heap[child];
+		hole = child;
+	}
+	if (child == count) {
+		heap[hole] = heap[count - 1];
+		hole = count - 1;
+	}
+	siftUp(heap, hole, last);
+	return top;
 }
 
 AreaStatus boxAreaStatus(AreaStatus previous, int friendly, int enemy, bool takeableMine, bool takeableTheirs)
@@ -298,6 +349,8 @@ float attackValue(const AreaState& area, float enemyAverageStrategicStrength)
 
 std::vector<int> selectAreas(std::vector<std::pair<float, int>> candidates, int n, float keep)
 {
+	// Sorted upwards, then turned round (0x100a1f20, 0x100a11a0): of equal values the later area comes first.
+	std::reverse(candidates.begin(), candidates.end());
 	std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 	std::vector<int> chosen;
 	if (n <= 0 || candidates.empty()) {

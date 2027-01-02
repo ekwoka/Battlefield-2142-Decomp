@@ -219,12 +219,13 @@ struct WeaponHudInput {
 	bool overheated = false; // slot 0x2c
 	int fireRate = -1;   // slot 0x14 (-1: none)
 	// The range finder's ray (hasRangeFinder): what it met and how far from
-	// the controlled object; the distance counter's projectile distance
-	// (hasDistanceCounter, -1 none); the scan (hasScanProgress, 0..1).
+	// the controlled object; the distance counter's airburst range (the
+	// fire component's +0x17c, GameWorld::burstDistance, 0 off; -1 none);
+	// the scan (hasScanProgress, 0..1).
 	bool rangeHit = false;
 	float targetDistance = 0;
 	std::array<float, 3> target {};
-	int travelled = -1;
+	int burstDistance = -1;
 	bool scanning = false;
 	float scan = 0;
 	float seconds = 0; // the frame's time (the blinks)
@@ -884,20 +885,13 @@ std::string iconFrame(const std::string& icon, int frame);
 // to go; 0 when loaded or for a neutral one.
 float reloadSweep(float reloadLeft, float reloadTime, MapRelation relation);
 
-// The squad radar's markers on the minimap (drawn in red, (1, 0.3, 0.3)):
-//   - each enemy in `revealed` alive: what spotting shows, its kit's
-//     spottedIcon at spottedIconSize (0x0077dfe0 -> 0x0077dd70 with the
-//     spotted flag: the kits' mini_Soldier), else the kit's own map icon,
-//     else mini_Soldier at 16; one on foot within 60 m across of a decoy (a
-//     TargetObject of targetType TTDecoy, the Bp1_Decoy; 0x00508590 through
-//     HudManager slot 0x70, 0x0075bd30) is drawn at the decoy instead;
-//   - the vehicles the battlefield reports spotted (2/0x2e: the map node's
-//     markers, 0x00790d60, 16 x 16) by their miniMapIcon (mini_Soldier
-//     without one).
+// Red radar and spot markers: the kit's spotted icon on foot, or the
+// occupied vehicle's authored map icon once for its whole crew.
 struct RadarMarker {
 	std::string texture;
 	float x = 0, z = 0, size = 16, yaw = 0;
 };
+std::optional<RadarMarker> radarContactMarker(game::GameWorld& round, const game::GameWorld::PlayerInfo& contact);
 std::vector<RadarMarker> radarMarkers(const host::HudWorld& world, game::GameWorld& round, const std::vector<int>& revealed);
 
 // The radio calls on the map (Bf2MenuMapNode's marker list +0xa94, its
@@ -1038,6 +1032,22 @@ struct MateMarker {
 	float discColor[4] = {1, 0, 0, 1};
 };
 MateMarker mateMarker(const MateInput& in);
+// A vehicle icon's colour (0x00793b60 at 0x007950bc -> slot 0xf0,
+// 0x00781900, with the player 0x00781680 picked: the local player when
+// he is inside, else an occupant): with a player, his colour as a
+// teammate's (mateMarker: the squad's green when he shares the local
+// player's vehicle or squad, else the team's blue; table 0x00b3c260[1]
+// red for another team's); without one, mapRelationColor. So the local
+// player's own vehicle, a Titan's gun seat included, stays blue (or
+// green), never the neutral white.
+std::array<float, 4> vehicleMapColor(MapRelation relation, const MateInput* occupant);
+// Another player's radio line (local message 2/0x41 -> 0x007918d0 case
+// 0x41, 0x00791bd3) puts a type 1 marker on him (0x00790d60: +0xac8 =
+// 12 s); while it lasts his soldier's or vehicle's icon (0x007841e0 case
+// 1) turns (1, 1, 0) (0x00a0bf80 via 0x00b3bf40) in the first half of
+// each second (+0xab4 by +0xac0 0.5 / +0xac4 1.0, 0x0078f778) and keeps
+// its own colour in the second. `clock` the HUD's seconds.
+bool radioFlashOn(float flashLeft, float clock);
 // The disc's share for a teammate (none: not measured): his soldier's
 // health share (-1 without armour) and the weapon in his hand's
 // magazines (with the gun's), nrOfMags and magSize (-1 without a

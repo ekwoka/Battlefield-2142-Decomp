@@ -19,3 +19,5 @@ bf2142-online.cfg
 # and --net-capture (*.cap). They can hold a soldier name and a login ticket.
 /*.log
 /*.cap
+
+rt-measure-*/

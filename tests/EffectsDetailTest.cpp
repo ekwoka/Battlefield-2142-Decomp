@@ -3,6 +3,7 @@
 // reactions' names.
 #include "Effects/Effects.h"
 #include "Game/GameWorld.h"
+#include "Physics/MaterialManager.h"
 #include "TestMain.h"
 #include "World/ObjectTemplateManager.h"
 
@@ -577,6 +578,9 @@ TEST(EffectsDetail_EmpStrikeGroundBundle)
 	world::ObjectTemplate* asset = templates.create("PlayerControlObject", "commander_emp_strike");
 	asset->children().push_back({"commander_EMP_strike_GenericFireArm", {}, {0, 90, 0}});
 
+	physics::MaterialManager materials;
+	materials.createCell(28, 0).effectTemplates = {"e_geb_emp_strike_dirt"};
+	materials.createCell(28, 58); // The wet mud cell leaves the effect unset.
 	effects::EffectManager manager(templates);
 	effects::ObjectEffects objects(templates);
 	std::vector<std::pair<effects::Vec3, effects::Vec3>> rays;
@@ -586,12 +590,12 @@ TEST(EffectsDetail_EmpStrikeGroundBundle)
 			if (to.y > 10) {
 				return false;
 			}
-			hit = {from.x, 10, from.z}; // ground at y 10, material 3
-			material = 3;
+			hit = {from.x, 10, from.z};
+			material = 58;
 			return true;
 		},
-		[](uint32_t bundle, uint32_t ground) {
-			return bundle == 28 && ground == 3 ? std::string("e_geb_emp_strike_dirt") : std::string();
+		[&materials](uint32_t bundle, uint32_t ground) {
+			return materials.groundEffectTemplate(bundle, ground);
 		});
 	// The firearm's world turn: its child rotation in the asset, the asset yawed.
 	const effects::Mat3 assetTurn = physics::Mat3::fromYawPitchRoll({30, 0, 0});

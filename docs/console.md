@@ -122,3 +122,43 @@ calls (`ConsoleMethod::stub`). A real method registered later under the same
 name replaces the stand-in, so methods the game binds when a round starts
 (the commander's buttons, the spawn screen's kit choice) are found instead
 of the stubs registered at start-up.
+
+## The console window
+
+`c_GIToggleConsole` (`~`, the Grave key in the shipped controls) opens and
+closes the in-game console, `src/Console/ConsoleWindow.cpp`. It is the
+`MainConsole` object's interactive side (vtable `0x0098dc80`), drawn by the
+renderer last in the frame (`0x1002ba20`).
+
+| Key | Does |
+|---|---|
+| Enter | Runs the line with user access. Echoes `> line`, then prints the output, `Error: <message>` (except for `run`) or `Echo: <text>` (`0x00674430`). |
+| Backspace | Removes the last character. |
+| Tab | Completes the first word from the `object.method` names a typed line may call. One match fills the whole name and a space; several fill their common start. A second Tab on the unchanged line lists the matches (`0x00675100`). |
+| Arrow Up / Down (`c_GIUp` / `c_GIDown`) | The previous / next of the last 30 lines run. Both directions wrap, and the first Up gives the newest (`0x00670610`). |
+| Page Up / Down (`c_GIPageUp` / `c_GIPageDown`) | Pages of 8 lines back / forward through the output. A row of `+` marks a paged view; any other key returns to the end. |
+
+While the window is open the game gets no other input. The characters
+typed in the same frame as `~` are dropped. The buffer keeps 1024 lines and
+wraps lines longer than 128 characters. It shows the last 19 above the
+prompt. The window is a band the screen's width, `Menu/Console/white` at
+alpha 0.8, `lines × 12 + 4` pixels tall, with black `Fonts/BF1942.font`
+writing (the `Font.Ported` default colour through `PortedFontShader`'s
+`Text` technique).
+
+Differences from the original:
+
+- The native window is laid out on the 800 × 600 HUD screen, so its text
+  grows with the resolution. The original draws in screen pixels.
+- Tab after a space does nothing. The original's second-word completion
+  (`0x00675100`'s first branch) is not ported, and its list of matches also
+  shows each method's arguments and return type.
+- Typing takes printable ASCII only (the characters `BF1942.font` has).
+  Ctrl+Backspace (0x7f, clear the line) is not wired.
+- `rcon <command>` lines are not sent to a server.
+- The window opens only in a level (spawn screen included), not over the
+  Flash main menu.
+- With `--director` or a followed demo, their own hotkeys (H, Space, J)
+  still react while you type.
+- Output printed by scripts reaches the window. Their errors stay out, as
+  in the original.

@@ -33,6 +33,19 @@ constexpr float kEyeHeight = 1.6f;    // above the feet (the soldier fires from 
 // 0x54 for every ray) and the memory item keeps the point (+4, 0x100ed2c0),
 // which the aim (0x100d9a60) takes through the soldier's matrix again.
 constexpr float kChestHeight = 1.0f;
+} // namespace
+
+// A bot's eye: on foot where its rounds leave (GameWorld's fire: the camera,
+// easing to its pose's height, over the body a metre up). The sight ray starts at the
+// eye too (AIDLL 0x100ed700: AI player vt+0x88 0x008a4f00, the camera's
+// matrix, y - 0.1), so a crouched bot doesn't see over cover its rounds hit.
+physics::Vec3 botEye(const GameWorld::PlayerInfo& self)
+{
+	return self.position + physics::Vec3 {0, self.vehicle ? kEyeHeight : kChestHeight + self.eyeAboveBody, 0};
+}
+
+namespace {
+
 // A soldier's AI radius (see soldierAiRadius: the built-in soldier
 // collision mesh's, sqrt(1.32) m).
 constexpr float kSoldierRadius = 1.1489125f;
@@ -60,15 +73,12 @@ bool infantryRecoveryRoute(const ai::NavMesh* mesh, const ai::Vec3& from, const 
 // static_init 0x008dfe00/0x008dfe20), without the time step: it runs once
 // a 1/30 s tick, so a unit is 150 degrees a second. Under 0.001 counts as
 // none (0x0091fdc0). Zoomed in, both are scaled by the field of view over
-// the base one (0x00586420; the zoom's mouseSpeedMod is 1 everywhere):
-// the bots' too (stepZoom). The pitch is clamped to +-85 degrees (*0x00a68eb0 + 4,
+// its camera's (0x00586420, soldierCameraFov; the zoom's mouseSpeedMod is
+// 1 everywhere): the bots' too (stepZoom). The pitch is clamped to +-85 degrees (*0x00a68eb0 + 4,
 // 0x005890a0).
 constexpr float kInputDegreesPerTick = 5.0f;
 constexpr float kInputTicksPerSecond = 30.0f;
 constexpr float kPitchLimit = 85.0f;
-// The soldier camera's field of view (the camera template's default,
-// 0x00610fd0), radians.
-constexpr float kBaseFieldOfView = 1.1f;
 // The soldier's ControlInfo plugin (SoldierCtrl): proportionalConstant -7,
 // derivativeConstant -0.01, angleSpeedConstant 0.4.
 constexpr float kProportional = -7.0f;
@@ -159,7 +169,8 @@ int fireMode(const world::ObjectTemplate* t)
 }
 
 // CombatStrengthType names (weaponTemplate.setStrength; the original's
-// parser 0x10059be0, which also takes a bare "Infantery").
+// parser 0x10059be0, which also takes "CSTInfantery" and a bare
+// "Infantery", as the Titans' Titan_GR_Cannon gives it).
 int strengthIndex(const std::string& name)
 {
 	static const char* names[] = {"infantry", "lightarmour", "heavyarmour", "navalarmour", "helicopter", "airplane", "titan",
@@ -170,7 +181,7 @@ int strengthIndex(const std::string& name)
 			return i;
 		}
 	}
-	return n == "cstinfantery" ? 0 : -1;
+	return n == "cstinfantery" || n == "infantery" ? 0 : -1;
 }
 
 // AIBehaviours.ai's sets, for when the scripts were not run.
@@ -528,6 +539,18 @@ int guidanceKind(const world::ObjectTemplate* weapon)
 	return 0;
 }
 
+// The round the player's hand launcher guides now (the weapon in hand, 0x100f08f0 -> 0x005e2410: LPTargetComp's
+// +0x54): a volley's main round, until it ends, the launcher reloads or is put away.
+static const Projectile* wiredRound(const GameWorld& world, int player)
+{
+	for (const Projectile& p : world.projectiles()) {
+		if (p.player == player && p.alive && p.wireEndsWithWeapon && !p.wireLost && !p.wireLead) {
+			return &p;
+		}
+	}
+	return nullptr;
+}
+
 // The weapon choice (0x10074ef0), for each weapon of the bot's object
 // (its armament, vt+0x1c) in order:
 //   - only a usable one (slot 0x1c) of type FireArm, C4, Revive,
@@ -556,8 +579,8 @@ int guidanceKind(const world::ObjectTemplate* weapon)
 //     guard (strategicAreaGuard) holds, nor with the target inside that
 //     area; then explosivePick;
 //   - an empty magazine of an unguided weapon that reloads by itself in
-//     more than 1.9 s: the score 0.1; wire guided (3) with a target
-//     locked: x10; without the bonus, below minRange x (0.1 - 0.09 min(1,
+//     more than 1.9 s: the score 0.1; wire guided (3) with a round
+//     in flight that it guides: x10; without the bonus, below minRange x (0.1 - 0.09 min(1,
 //     (minRange - d) / 5)), beyond maxRange x (1 - 0.9 min(1, (d -
 //     maxRange) / 5)); an empty magazine x0.33.
 // The best score above 0 wins.
@@ -924,6 +947,52 @@ BotManager::BotManager(GameWorld& world, BotSettings settings) : m_world(world),
 	if (m_settings.viewDistance <= 0) {
 		m_settings.viewDistance = gameViewDistance(m_settings.levelFog, m_settings.levelViewDistance);
 	}
+	// The seats' auto controllers (GameWorld::stepSeatControllers) are AIDLL
+	// bots: their templates and their weapons' strengths are the AI's.
+	m_world.autoControllerTemplate = [this](const std::string& name, const std::string& seat, GameWorld::AutoControl& out) {
+		const BotSettings::AutoControllerTemplate* t = m_settings.autoController(name);
+		if (!t) {
+			return false;
+		}
+		out.viewDistance = t->viewDistance;
+		out.discoverCloaked = t->discoverCloakedEnemiesDistance;
+		out.fov = t->fov;
+		out.scanningSpeed = t->scanningSpeed;
+		out.targetLostTimeout = t->targetLostTimeout;
+		out.reactionTime = t->reactionTime;
+		out.onlyAttackNetworkBattlefieldObjects = t->onlyAttackNetworkBattlefieldObjects;
+		out.neverAttackDeployer = t->neverAttackDeployer;
+		out.checkLineOfFire = t->checkLineOfFire;
+		out.flipOutAtHealth = t->flipOutAtHealth;
+		out.useSiren = t->useSiren;
+		out.reportEnemiesToTeam = t->reportEnemiesToTeam;
+		out.maxTrackingInput = t->maxTrackingInput;
+		out.scanningInputScale = t->scanningInputScale;
+		out.operatesAlone = t->operatesAlone;
+		const std::string ai = aiTemplateOf(seat);
+		if (const AiPlugin* c = m_settings.plugin(ai, "ControlInfo")) {
+			out.cameraMinYaw = c->cameraMin[0];
+			out.cameraMaxYaw = c->cameraMax[0];
+			out.cameraMinPitch = c->cameraMin[1];
+			out.cameraMaxPitch = c->cameraMax[1];
+			out.dofRotationOffset = c->dofRotationOffset;
+		}
+		out.freeAim = m_settings.plugin(ai, "Mobile") || (m_settings.typeFlags(ai) & (kITAir | kITHelicopter)) == kITAir;
+		return true;
+	};
+	m_world.autoControllerStrength = [this](const std::string& weapon, int player, float& maxRange) {
+		GameWorld::PlayerInfo info;
+		if (!m_world.playerInfo(player, info)) {
+			return 0.0f;
+		}
+		const WeaponAi w = weaponAi(weapon);
+		maxRange = w.maxRange;
+		return w.strength[static_cast<size_t>(strengthTypeOf(info))];
+	};
+	m_world.autoControllerRound = [this](const std::string& weapon, bool& indirect, float& explosionRadius) {
+		explosionRadius = weaponAi(weapon).explosionRadius;
+		return roundModel(weapon, &indirect);
+	};
 }
 
 namespace {
@@ -987,6 +1056,9 @@ void BotManager::setNavMesh(const ai::NavMesh* mesh)
 
 BotManager::~BotManager()
 {
+	m_world.autoControllerTemplate = {};
+	m_world.autoControllerStrength = {};
+	m_world.autoControllerRound = {};
 	if (m_navMesh) {
 		m_world.setAiSpawnTest({});
 	}
@@ -1502,11 +1574,10 @@ std::vector<GameWorld::WeaponAmmo> BotManager::seatAmmo(const GameWorld::PlayerI
 	for (const auto& [index, name] : weapons) {
 		if (const FireArm* gun = m_world.seatFireArm(self.vehicle, self.seat, index)) {
 			const FireArmSettings& settings = gun->settings();
-			list.push_back({name, gun->roundsInMag() + gun->magsLeft() * std::max(settings.magSize, 0), settings.magSize,
-				settings.nrOfMags, gun->roundsInMag()});
+			list.push_back({name, gun->roundsInAll(), settings.magSize, settings.nrOfMags, gun->roundsInMag(), gun->magsLeft()});
 		} else if (const world::ObjectTemplate* t = m_world.templates().find(name)) {
 			const FireArmSettings settings = FireArmSettings::fromTemplate(*t);
-			list.push_back({name, settings.magSize * (settings.nrOfMags + 1), settings.magSize, settings.nrOfMags, settings.magSize});
+			list.push_back({name, settings.roundsInAll(), settings.magSize, settings.nrOfMags, settings.magSize, settings.spareMagazines()});
 		}
 	}
 	return list;
@@ -1521,7 +1592,7 @@ std::vector<GameWorld::WeaponAmmo> BotManager::seatAmmo(const GameWorld::PlayerI
 // part (something to drive: not a stationary gun, not a Titan) and nobody driving: after 2 s it presses
 // the driver's seat's select key (as BBPChange does for a seat, 0x1006dac0); still there after 6 s (the
 // vehicle wrecked, the seat refused), it gets out, unless its aircraft is off the ground, and leaves the
-// vehicle alone for 30 s (seatValue's abandoned vehicle). A teammate bot on its way to the vehicle (its
+// vehicle alone for 30 s (seatValue's abandoned vehicle). A teammate bot on its way to the driver's seat (its
 // BBChange choice, +0x2c) is waited for up to 15 s more. True while it acts (its behaviour "LoneSeat").
 bool BotManager::loneSeat(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& input)
 {
@@ -1543,7 +1614,7 @@ bool BotManager::loneSeat(Bot& bot, const GameWorld::PlayerInfo& self, SoldierIn
 	bool coming = false;
 	for (const auto& [id, other] : m_bots) {
 		const GameWorld::PlayerInfo* mate = id == self.id ? nullptr : playerOf(id);
-		coming = coming || (mate && mate->alive && !mate->vehicle && other.vehicleTarget == own->object);
+		coming = coming || (mate && mate->alive && !mate->vehicle && other.vehicleTarget == own->object && other.seatTarget == 0);
 	}
 	if (bot.loneSince < 0) {
 		bot.loneSince = m_time;
@@ -1741,24 +1812,29 @@ std::string BotManager::aiTemplateOf(const std::string& objectTemplate) const
 //     0x100c6240.)
 //   - the path followers' refresh (0x100c6cc0): N / 16 + 1 bots a frame,
 //     round robin, gather the objects within 50 m and, a path followed
-//     within the last 3 s, update it (0x10095ac0); here its look-ahead
-//     (refreshFollowers; the no-progress test stays with the moves).
+//     within the last 3 s, update it (0x10095ac0; refreshFollowers).
+//   - the path searches (0x100c6ee0): after the refresh, every search to its
+//     end (searchFollowers).
 // Rounds flying past are noticed every frame (0x1004ed30 is an event).
 // The follower refresh (0x100c6cc0), after the moves (0x100c91c0) and
-// before thinking: N / 16 + 1 bots a frame, round robin over all of them;
-// one steered within the last 3 s (0x10092400) looks ahead from where it
-// is now (its vehicle's position at the wheel, as drive() steers it).
+// before thinking: N / 16 + 1 bots a frame, round robin over all of them. A
+// bot whose follower wasn't steered within the last 3 s (0x10092400) is
+// passed over and doesn't count (0x100c6de9 follows the refresh); a frame
+// looks at each bot once at most, so with none due it ends after N. The
+// refresh looks ahead from where the bot is now (its vehicle's position at
+// the wheel, as drive() steers it, and the vehicle's spot there); a
+// vehicle's also tests its progress with the input held now (0x10092bc0).
 void BotManager::refreshFollowers()
 {
 	TP("refreshFollowers");
-	if (m_bots.empty()) {
-		return;
-	}
-	const size_t count = m_bots.size() / 16 + 1;
-	for (size_t k = 0; k < count; ++k) {
-		m_refreshCursor = (m_refreshCursor + 1) % m_bots.size();
-		auto it = std::next(m_bots.begin(), static_cast<std::ptrdiff_t>(m_refreshCursor));
-		if (!it->second.follower.refreshDue(m_time)) {
+	const size_t n = m_bots.size(), count = n / 16 + 1;
+	size_t done = 0;
+	for (size_t seen = 0; seen < n && done < count; ++seen) {
+		m_refreshCursor %= n; // a bot may have left
+		const auto it = std::next(m_bots.begin(), static_cast<std::ptrdiff_t>(m_refreshCursor));
+		m_refreshCursor = (m_refreshCursor + 1) % n;
+		Bot& bot = it->second;
+		if (!bot.follower.refreshDue(m_time)) {
 			continue;
 		}
 		const auto p = m_playerIndex.find(it->first);
@@ -1766,12 +1842,87 @@ void BotManager::refreshFollowers()
 			continue;
 		}
 		const GameWorld::PlayerInfo& self = m_players[p->second];
-		physics::Vec3 at = self.position;
-		for (const GameWorld::VehicleInfo& v : m_vehicles) {
-			at = self.vehicle && v.object == self.vehicle ? v.position : at;
+		if (bot.follower.soldier()) {
+			++done; // its turn; the look-ahead goes below
+			continue;
 		}
-		it->second.follower.refresh(toAi(at), m_time);
+		const physics::Vec3 at = moverPosition(self);
+		if (m_vehicleNavMesh && self.vehicle && bot.driveObject == self.vehicle) {
+			ai::PathOptions options;
+			options.profile = m_settings.costProfile(equipmentOf(self));
+			updateDriveSpot(bot, at, options);
+		}
+		const SoldierInput& held = bot.lastInput;
+		const float input = std::max({std::fabs(held.throttle), std::fabs(held.strafe), held.sprint ? 1.0f : 0.0f});
+		bot.follower.refresh(toAi(at), m_time, input, &bot.driveSpot);
+		++done;
 	}
+	// The original refreshes the soldiers in that queue too. Here they take
+	// their turns in it but look ahead at the old pace, N / 16 + 1 bots a
+	// frame, due or not: at the queue's they cut corners sooner and stayed
+	// wedged longer (20 s and more in 19 of 168 Camp Gibraltar rounds, 5 to 6
+	// at this pace), and the rest of a soldier's follower isn't checked
+	// against the original yet.
+	for (size_t k = 0; k < count && n > 0; ++k) {
+		m_soldierCursor = (m_soldierCursor + 1) % n;
+		const auto it = std::next(m_bots.begin(), static_cast<std::ptrdiff_t>(m_soldierCursor));
+		const auto p = m_playerIndex.find(it->first);
+		if (it->second.follower.soldier() && it->second.follower.refreshDue(m_time) && p != m_playerIndex.end()) {
+			it->second.follower.refresh(toAi(moverPosition(m_players[p->second])), m_time);
+		}
+	}
+}
+
+// The path search pass (0x100c6ee0), after the refresh.
+void BotManager::searchFollowers()
+{
+	TP("searchFollowers");
+	for (auto& [id, bot] : m_bots) {
+		if (!bot.follower.searching()) {
+			continue;
+		}
+		if (const auto p = m_playerIndex.find(id); p != m_playerIndex.end()) {
+			bot.follower.search(toAi(moverPosition(m_players[p->second])), m_time);
+		}
+	}
+}
+
+// Where a bot's follower is: its vehicle's position, or its own on foot.
+physics::Vec3 BotManager::moverPosition(const GameWorld::PlayerInfo& self) const
+{
+	for (const GameWorld::VehicleInfo& v : m_vehicles) {
+		if (self.vehicle && v.object == self.vehicle) {
+			return v.position;
+		}
+	}
+	return self.position;
+}
+
+// The courier (0x10055650) keeps the vehicle's records on both maps: first
+// the trace map's, then, only when the vehicle was found on it, the other
+// map's from the point at the trace mesh's height.
+void BotManager::updateDriveSpot(Bot& bot, const physics::Vec3& at, const ai::PathOptions& options)
+{
+	const ai::NavMesh* traceMesh = this->traceMesh();
+	physics::Vec3 courierAt = at;
+	if (traceMesh && traceMesh != m_vehicleNavMesh) {
+		if (!ai::updateMapSpot(*traceMesh, bot.traceSpot, toAi(at), options.heightTolerance, &options.profile)) {
+			return;
+		}
+		courierAt.y = bot.traceSpot.point.y;
+	}
+	ai::updateMapSpot(*m_vehicleNavMesh, bot.driveSpot, toAi(courierAt), options.heightTolerance, &options.profile);
+	if (traceMesh == m_vehicleNavMesh) {
+		bot.traceSpot = bot.driveSpot;
+	}
+}
+
+// The trace map (the pathfinder's +0x5c: Infantry, set by
+// AI/AIPathfinding.ai's aiPathfinding.traceMap) is the one drive()'s room
+// rays run on: map 0 is the infantry mesh, map 1 the vehicle mesh.
+const ai::NavMesh* BotManager::traceMesh() const
+{
+	return m_settings.traceMap == 0 ? m_navMesh : m_settings.traceMap == 1 ? m_vehicleNavMesh : nullptr;
 }
 
 void BotManager::update(float seconds)
@@ -1893,6 +2044,12 @@ void BotManager::update(float seconds)
 				m_downBots.erase(self.id);
 			}
 			m_teamKillsSeen[self.id] = self.teamKills;
+			if (bot.lastInput.fire || bot.lastInput.altFire) { // or a revive finds the trigger it fell with still down
+				SoldierInput input;
+				input.pose = bot.lastInput.pose; // as the clients are told of the body
+				input.aimPitch = bot.lastInput.aimPitch;
+				m_world.setInput(self.id, input);
+			}
 			bot = Bot();
 			bot.spawnedAt = -1;
 			m_world.setZoomed(self.id, false);
@@ -1900,11 +2057,16 @@ void BotManager::update(float seconds)
 			// The SAI's choice of spawn point and kit (step 4 0x100a1a80 ->
 			// 0x100f0590), once a death (BotsSquad.cpp).
 			chooseRespawn(self);
+			// Its place and turn stay taken: a dead one is passed over (0x100c9586), a downed one stays in
+			// the list (0x100c5ea0), where retail runs its ManDown plan: the controls held at 0. Retail also
+			// gives a downed one its turns in the sense and think queues, which isn't done here.
+			bots.push_back(nullptr);
 			continue;
 		}
 		if (bot.spawnedAt < 0) {
 			bot.spawnedAt = m_time;
 			m_respawn[self.id].chosen = false; // the spawn hook (0x1009fc90)
+			m_respawn[self.id].lived = true;
 			if (m_downBots.erase(self.id)) {
 				// Revived: the soldier's event 0x19 (BF2142.exe 0x00587b90)
 				// raises the game's event (3, 7) with the soldier and its
@@ -1927,6 +2089,11 @@ void BotManager::update(float seconds)
 		}
 		// The soldier's spot on the infantry map (the courier, 0x10055650):
 		// where its paths start (BotManager::steer).
+		if (!self.vehicle && !bot.follower.soldier()) {
+			// Out of its vehicle: the route goes, or back at the wheel for the
+			// same goal its old progress clocks would flag it stuck at once.
+			bot.follower.reset();
+		}
 		if (m_navMesh && !self.vehicle) {
 			ai::PathOptions options;
 			options.profile = m_settings.costProfile("Infantery");
@@ -1993,23 +2160,32 @@ void BotManager::update(float seconds)
 	}
 	std::vector<const GameWorld::PlayerInfo*> executed;
 	for (size_t i = 0; i < n; ++i) {
+		if (!bots[(m_cursor + i) % n]) {
+			continue;
+		}
 		const GameWorld::PlayerInfo& self = *bots[(m_cursor + i) % n];
 		Bot& bot = m_bots[self.id];
 		if (i < count) {
 			executed.push_back(&self);
 		} else {
-			// Skipped this frame (0x10098c00): while it moves (and for 15
+			// Skipped this frame. The quota's skip calls 0x10098c00 with 0,
+			// which only zeroes the count of skips: the inputs stay as they are.
+			// Called with 1 (0x100c9557: its turn came after the time budget,
+			// which isn't modelled here): while it moves (and for 15
 			// frames at most) the last input stays but for PIFire,
 			// PIAltFire, PIReload and PILie; otherwise 0x10097e60 clears the
 			// movement, the look and the buttons, and a driver brakes
-			// (PIThrottle -clamp(0.5 v.forward, +-0.4)). The rewrite's
+			// (PIThrottle -clamp(0.5 v.forward, +-0.4)). The rewrite treats the
+			// movement of every skip as the latter's. Its
 			// presses (use, item, seat) act once per tick, so they are not
 			// repeated (the original's held inputs make no new press).
 			++bot.skips;
 			SoldierInput input = bot.lastInput;
-			// Enhanced transport miniguns must stay spun up between decisions.
-			if (!m_settings.titanPlay() || bot.skips >= 16 || !self.vehicle
-				|| self.vehicle != bot.continuousFireVehicle || self.seat != bot.continuousFireSeat) {
+			// An automatic's trigger (TriggerContinously 0x1008ecd0) stays down
+			// to the bot's next turn, so a gun with a fireStartDelay spins up; the
+			// other presses are for one tick, and so is one on a weapon left since.
+			if (self.vehicle != bot.continuousFireVehicle || self.seat != bot.continuousFireSeat
+				|| (!self.vehicle && self.inHandSlot != bot.weaponSlot)) {
 				input.fire = input.altFire = false;
 			}
 			input.use = false;
@@ -2056,8 +2232,7 @@ void BotManager::update(float seconds)
 	for (const GameWorld::PlayerInfo* self : executed) {
 		Bot& bot = m_bots[self->id];
 		bot.skips = 0;
-		bot.continuousFireVehicle = 0;
-		bot.continuousFireSeat = -1;
+		bot.continuousFireSeat = -2;
 		bot.gunTurn = false;
 		// enhanced.botTitan: a repair claim and the tool's AI target last one think; titanRepair names them
 		// again while it is still on the way to the part or at it (off the hull, in a seat, the setting off: none).
@@ -2067,6 +2242,7 @@ void BotManager::update(float seconds)
 			bot.titanRepair = 0;
 			bot.repairAbilityTarget = false;
 		}
+		m_world.setAiEntryTarget(self->id, 0, -1); // each step begins without a seat target (0x1009a4c0: +0xe8 = -1)
 		const float elapsed = bot.lastAct < 0 ? seconds : m_time - bot.lastAct;
 		bot.lastAct = m_time;
 		bot.sinceThink += elapsed;
@@ -2079,6 +2255,11 @@ void BotManager::update(float seconds)
 		// drops in a pod, riding it down without steering.
 		physics::Vec3 podEntry;
 		float podRadius = 0;
+		// A pod ride over: the next drop chooses its place afresh (not one chosen for this one within podLanding's 20 s).
+		if (bot.podRide && !m_world.ridingPod(self->id)) {
+			bot.podRide = 0;
+			bot.podLandingAt = -1e9f;
+		}
 		if (driveToMesh(bot, *self, input) || titanPod(bot, *self, input, elapsed)) {
 			bot.lastInput = input;
 			m_world.setInput(self->id, input);
@@ -2086,10 +2267,14 @@ void BotManager::update(float seconds)
 			continue;
 		}
 		if (m_world.ridingPod(self->id)) {
-			// Only a drop from its own Titan's array, where the place was chosen (titanPod steers the boarding pods).
-			physics::Vec3 spot;
-			if (m_time - bot.podLandingAt < 20 && podLanding(bot, *self, spot)) {
-				steerPod(*self, spot, input);
+			// Only a drop from its own Titan's array, where the place was chosen (titanPod steers the boarding pods),
+			// kept for the whole ride: a ride starting near the choice's 20 s once lost it half way down.
+			if (bot.podRide != self->vehicle) {
+				bot.podRide = self->vehicle;
+				bot.podRideSteered = m_time - bot.podLandingAt < 20;
+			}
+			if (bot.podRideSteered) {
+				steerPod(*self, bot.podLanding, input);
 			}
 			bot.podAimOff = 1e9f;
 			bot.lastInput = input;
@@ -2135,39 +2320,60 @@ void BotManager::update(float seconds)
 			m_behaviourSeconds[bot.behaviour] += elapsed;
 			continue;
 		}
-		// Its Titan's guns (the gun hubs are seats of equipment type Fixed in
+		// Its Titan's guns. The gun hubs are seats of equipment type Fixed in
 		// their AI templates, which AIDLL's seat choice covers, but no
-		// strategy of its sends a bot into a Titan): while fewer than half
-		// its Titan's guns are manned or claimed, a bot aboard claims the
-		// nearest free working gun no other bot claimed, walks straight to
-		// its console and takes it; the Titan isn't among the bots' vehicles,
-		// so it stays and runs the Fixed behaviours there. The rest drop in
-		// pods.
+		// strategy of its sends a bot into a Titan: in retail mode bots crew
+		// no Titan gun. A hub naming an auto controller (Project Remaster's
+		// SentryGunAA, Co_Auto, SentryGunCannon) is left to it in either
+		// mode, as a seated bot would suspend it (allowTakeOver,
+		// GameWorld::stepSeatControllers). enhanced.botTitan: while fewer
+		// than half its Titan's other guns are manned or claimed, a bot
+		// aboard claims the nearest free working one no other bot claimed,
+		// walks straight to its console and takes it; the Titan isn't among
+		// the bots' vehicles, so it stays and runs the Fixed behaviours
+		// there. The rest drop in pods.
 		int gunSeat = bot.titanGun;
 		bool toGun = false;
 		if (!self->vehicle && m_world.titanOf(self->team)) {
-			std::vector<int> claimed;
+			const auto titanSeats = m_world.vehicleSeats(m_world.titanOf(self->team));
+			const auto crewed = [&](int seat) {
+				if (!m_settings.titanPlay() || seat < 0 || static_cast<size_t>(seat) >= titanSeats.size()
+					|| titanSeats[static_cast<size_t>(seat)].podLauncher) {
+					return false;
+				}
+				const world::ObjectTemplate* hub = m_world.templates().find(titanSeats[static_cast<size_t>(seat)].name);
+				const auto controller = hub ? hub->settings().find("autoControllerTemplateName") : decltype(hub->settings().end()) {};
+				return !hub || controller == hub->settings().end() || controller->second.empty();
+			};
+			std::vector<int> skip; // claimed by other bots, or not the bots' to crew
 			for (const auto& [id, other] : m_bots) {
 				const GameWorld::PlayerInfo* mate = nullptr;
 				for (const GameWorld::PlayerInfo& p : m_players) {
 					mate = p.id == id ? &p : mate;
 				}
-				if (id != self->id && other.titanGun >= 0 && mate && mate->team == self->team && mate->alive && !mate->vehicle) {
-					claimed.push_back(other.titanGun);
+				if (id != self->id && other.titanGun >= 0 && crewed(other.titanGun) && mate && mate->team == self->team && mate->alive
+					&& !mate->vehicle) {
+					skip.push_back(other.titanGun);
 				}
 			}
+			const long claimed = static_cast<long>(skip.size());
 			const std::vector<int> gunners = m_world.vehicleOccupants(m_world.titanOf(self->team));
-			const auto titanSeats = m_world.vehicleSeats(m_world.titanOf(self->team));
 			long manned = 0, guns = 0;
 			for (size_t i = 0; i < titanSeats.size(); ++i) {
-				if (titanSeats[i].podLauncher) continue;
+				if (!crewed(static_cast<int>(i))) {
+					skip.push_back(static_cast<int>(i));
+					continue;
+				}
 				++guns;
 				if (i < gunners.size() && gunners[i] >= 0) ++manned;
 			}
+			if (!crewed(gunSeat)) {
+				gunSeat = -1; // a stale claim
+			}
 			if (gunSeat >= 0) {
-				toGun = m_world.titanGunEntry(self->id, podEntry, podRadius, gunSeat, claimed);
-			} else if ((manned + static_cast<long>(claimed.size())) * 2 < guns) {
-				toGun = m_world.titanGunEntry(self->id, podEntry, podRadius, gunSeat, claimed);
+				toGun = m_world.titanGunEntry(self->id, podEntry, podRadius, gunSeat, skip);
+			} else if ((manned + claimed) * 2 < guns) {
+				toGun = m_world.titanGunEntry(self->id, podEntry, podRadius, gunSeat, skip);
 			}
 		}
 		bot.titanGun = toGun ? gunSeat : -1;
@@ -2282,6 +2488,7 @@ void BotManager::update(float seconds)
 		m_world.setInput(self->id, input);
 	}
 	refreshFollowers();
+	searchFollowers();
 	// Thinking.
 	std::vector<std::pair<int, int>> planned, unplanned; // (age, player)
 	for (const GameWorld::PlayerInfo* self : executed) {
@@ -2572,7 +2779,7 @@ void BotManager::sense(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 		faceSectors(bot, lookYaw); // 0x100d6d60 (bot vt+0x308, from this pass)
 	}
 	const float lookPitch = gunning ? gunPitch : bot.pitch;
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight - 0.1f, 0};
+	const physics::Vec3 eye = botEye(self) - physics::Vec3 {0, 0.1f, 0};
 	const float halfFov = m_settings.fieldOfView * 0.5f;
 	float reach = m_settings.viewDistance * std::cos(halfFov * kRadians);
 	if (gunning && !self.driving && m_settings.titanPlay()) {
@@ -2783,6 +2990,7 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 			if (!bot.hasGoal || bot.goalOrder != -1 || horizontal2(bot.goal - at) > 0.01f) {
 				bot.goalAt = m_time;
 				bot.goalReached = false;
+				bot.orderChanged = true; // a new order object's +4 (0x1008b471 / 0x1008b012 / 0x1008aeb2)
 			}
 			bot.goal = bot.orderPosition = at;
 			bot.vehicleApproach = false;
@@ -2804,6 +3012,7 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 			if (!bot.hasGoal || bot.goalOrder != -1 || horizontal2(bot.goal - at) > 0.01f) {
 				bot.goalAt = m_time;
 				bot.goalReached = false;
+				bot.orderChanged = true; // a new order object's +4 (0x1008b471 / 0x1008b012 / 0x1008aeb2)
 			}
 			bot.goal = bot.orderPosition = at;
 			bot.vehicleApproach = false;
@@ -3077,6 +3286,7 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 	bot.goalAt = m_time;
 	bot.goalReached = false;
 	bot.hasGoal = true;
+	bot.orderChanged = true; // the order object's +4
 	if (!point) {
 		bot.goal = orderAt; // an order off the areas: its point (and radius)
 		return;
@@ -3181,6 +3391,147 @@ void BotManager::updateGoal(Bot& bot, const GameWorld::PlayerInfo& self)
 	}
 }
 
+// A behaviour's re-pick flag as its urgency (BB vtable slot 9) writes it,
+// the BB's per-bot +0x18 byte. The urgencies that write one:
+//   - a choice that changed (compared with the per-bot store +8, setne) or
+//     was dropped (the pattern still held one, its slot 8): BBChange
+//     (0x1006d45e, 0x1006c797), BBChangeLandingCraft (0x1006fa3f,
+//     0x1006f4a0, 0x1006fb54, 0x1006fbdb), BBAmmoAssist (0x10072304,
+//     0x10072215), BBRevive (0x10082d50, 0x10082c37), BBAvoid (0x10065173,
+//     0x100650aa);
+//   - BBMoveTo: with an urgency the order's changed mark (0x10066c88), else
+//     whether it held a goal (0x10066c42);
+//   - BBFire / BBFire3d: no kept target (bot.forcePick);
+//   - the rest only on an early exit from a non-zero urgency (MedicAssist
+//     0x100702fb, RepairVehicle 0x10073414, BridgeRepair 0x100846ce, Flee
+//     0x10085c7b, DefuseMines 0x10086900), which the urgency's drop to 0
+//     already picks anew on (urgencyChanged).
+// BBMedicAssist writes no flag for a new target (only BBAmmoAssist does).
+bool BotManager::repickFlag(Bot& bot, const ai::BehaviourSetup& behaviour, float urgencyNow, size_t index)
+{
+	const std::string& p = behaviour.pattern;
+	int64_t& stored = bot.arbitration.choice[index];
+	const auto keyed = [&](int64_t key) {
+		const int64_t now = urgencyNow > 0 ? key : ai::Arbitration::kNoChoice;
+		const bool changed = now != stored;
+		stored = now;
+		return changed;
+	};
+	if (p.rfind("BBPFire", 0) == 0 || p == "BBPHeliFire3d") {
+		return bot.forcePick;
+	}
+	if (p == "BBPChange" || p == "BBPChangeLandingCraft") {
+		return keyed((static_cast<int64_t>(bot.vehicleTarget) << 8) | static_cast<int64_t>(bot.seatTarget + 2));
+	}
+	if (p == "BBPAmmoAssist") {
+		return keyed(bot.assistTarget);
+	}
+	if (p == "BBPRevive") {
+		return keyed(bot.target);
+	}
+	if (p.rfind("BBPAvoidCollision", 0) == 0) {
+		return keyed(bot.avoidObject);
+	}
+	if (p.rfind("BBPGotoWaypoint", 0) == 0) {
+		if (urgencyNow > 0) {
+			stored = 1;
+			return bot.orderChanged;
+		}
+		const bool held = stored != ai::Arbitration::kNoChoice;
+		stored = ai::Arbitration::kNoChoice;
+		return held;
+	}
+	return false;
+}
+
+// After a pick, the winner's plan (0x100cd090 -> its pattern's maker): a
+// maker keeps the running plan when it is its own (+0x10), unfinished and
+// for the same choice (+0x20), else builds a new one. What a new plan
+// starts afresh here:
+//   - BBPAvoidCollision* (0x10065360, 0x10065dd0, 0x10066440) build anew
+//     on every pick: a new spot to step to;
+//   - BBPChange / BBPChangeLandingCraft: the new plan reserves its seat
+//     (0x100d4a00) and, for a bot on foot at a vehicle with a Mobile part,
+//     holding no get_in or bail_out (0x1006ee1e..0x1006ee43), has a
+//     req_pickup (0x1006ef2b: type 2, channel 6) for the one in the root's
+//     seat or, with nobody there, the one who reserved it
+//     (0x1006ee64..0x1006ee89); with neither it has none, and a driver who
+//     comes later is not asked by this plan;
+//   - BBPRevive: a new crouch-then-fire (0x100dda20, its press not made);
+//   - BBPGotoWaypoint*: a new plan looks at the goal (the Turn,
+//     0x100d0fc0); its own running plan, on the order's changed mark
+//     (cleared, 0x10066e40), is kept while the new goal lies within 4 x
+//     the squad member's speed (its +0x30, 0x100bf500; 0x10116448 = 4) of
+//     the plan's (0x10066f1e..0x10066f5a), else built anew with a Turn
+//     (0x10067063). A new plan of its own leaves the mark set (the fresh
+//     plan's path, 0x1006720f, doesn't clear it): the next think picks
+//     again and keeps it.
+void BotManager::newPlan(Bot& bot, const GameWorld::PlayerInfo& self, const std::string& lastPattern, bool planDone, int64_t choice)
+{
+	const std::string& p = bot.pattern;
+	const bool own = p == lastPattern && !planDone;
+	if (p.rfind("BBPAvoidCollision", 0) == 0) {
+		bot.avoidUntil = -1e9f;
+	} else if (p == "BBPChange" || p == "BBPChangeLandingCraft") {
+		if (!own || choice != bot.changePlanKey) {
+			bot.pickupAsked = false;
+			bot.endPlan();
+			bot.planVehicle = bot.vehicleTarget;
+			bot.planSeat = bot.seatTarget;
+			const world::Object* object = self.vehicle ? nullptr : m_world.objects().find(bot.planVehicle);
+			const bool called = std::any_of(bot.radio.begin(), bot.radio.end(),
+				[](const Bot::Radio& r) { return r.type == 0 || r.type == 1; });
+			if (object && object->objectTemplate() && !called
+				&& m_settings.plugin(aiTemplateOf(object->objectTemplate()->name()), "Mobile")) {
+				const std::vector<int> aboard = m_world.vehicleOccupants(bot.planVehicle);
+				const int driver = !aboard.empty() && aboard[0] >= 0 ? aboard[0] : seatHolder(bot.planVehicle, 0, self.id);
+				if (driver >= 0) {
+					bot.pickupRequest = true;
+					bot.pickupDriver = driver;
+				}
+			}
+		}
+		bot.changePlanKey = choice;
+	} else if (p == "BBPRevive") {
+		// Its own choice (bot.target is Fire's too, written in the same think).
+		if (!own || choice != bot.revivePlanBody) {
+			bot.reviveShock = false;
+		}
+		bot.revivePlanBody = choice;
+	} else if (p.rfind("BBPGotoWaypoint", 0) == 0) {
+		if (!own) {
+			bot.look.pattern.clear();
+			bot.turnGoal = bot.goal;
+		} else if (bot.orderChanged) {
+			bot.orderChanged = false;
+			float speed = 0;
+			if (auto squad = m_squads.find({self.team, self.squad}); squad != m_squads.end()) {
+				if (const SquadMember* member = memberOf(squad->second, self.id)) {
+					speed = member->speed;
+				}
+			}
+			const float keep = 4 * speed;
+			if (horizontal2(bot.goal - bot.turnGoal) > keep * keep) {
+				bot.look.pattern.clear();
+				bot.turnGoal = bot.goal;
+			}
+		}
+	}
+}
+
+int BotManager::seatHolder(uint32_t vehicle, int seat, int except) const
+{
+	for (const auto& [id, other] : m_bots) {
+		if (id == except || other.planVehicle != vehicle || (seat >= 0 && other.planSeat != seat)) {
+			continue;
+		}
+		if (const GameWorld::PlayerInfo* holder = playerOf(id); holder && holder->alive) {
+			return id;
+		}
+	}
+	return -1;
+}
+
 // Bot::think (0x10099280): the weights, the urgencies of the behaviours
 // weighted above 0 (in the order of their priority levels; a behaviour
 // not evaluated keeps its last urgency, as the BBs store them per bot),
@@ -3207,6 +3558,8 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 	const std::vector<float> weights = ai::behaviourWeights(setup.behaviours, bot.arbitration, sinceLast,
 		personality != m_settings.modifiers.end() ? personality->second : standard, m_settings.modifiers, m_settings.curves);
 	bot.arbitration.urgency.resize(setup.behaviours.size(), 0.0f);
+	bot.arbitration.force.resize(setup.behaviours.size(), 0);
+	bot.arbitration.choice.resize(setup.behaviours.size(), ai::Arbitration::kNoChoice);
 	// Lower priority values first (bot+0x68: a list per level).
 	std::vector<size_t> order(setup.behaviours.size());
 	for (size_t i = 0; i < order.size(); ++i) {
@@ -3220,9 +3573,13 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 			defaultIndex = static_cast<int>(i);
 		}
 		if (weights[i] > 0) {
+			bot.forcePick = false;
 			bot.arbitration.urgency[i] = urgency(bot, setup.behaviours[i], weights[i], self, players);
+			bot.arbitration.force[i] = repickFlag(bot, setup.behaviours[i], bot.arbitration.urgency[i], i);
 		}
 	}
+	const std::string lastPattern = bot.pattern;
+	const bool planDone = bot.arbitration.replan;
 	const int running = ai::arbitrate(bot.arbitration, defaultIndex);
 	bot.behaviour = running >= 0 ? setup.behaviours[static_cast<size_t>(running)].name : setup.defaultBehaviour;
 	const bool wasIdle = bot.pattern.rfind("BBPIdle", 0) == 0;
@@ -3230,6 +3587,15 @@ void BotManager::think(Bot& bot, const GameWorld::PlayerInfo& self, const std::v
 	if (const bool idle = bot.pattern.rfind("BBPIdle", 0) == 0; idle != wasIdle) {
 		// The Idle statement made (0x100d2830) or freed (0x100d28a0).
 		++(idle ? bot.idleStarts : bot.idleEnds);
+	}
+	if (bot.arbitration.picked && running >= 0) {
+		newPlan(bot, self, lastPattern, planDone, bot.arbitration.choice[static_cast<size_t>(running)]);
+		if (!bot.follower.soldier() && (bot.pattern == "BBPIdle2d" || bot.pattern == "BBPIdle3d")) {
+			bot.follower.restartClocks(m_time); // these plans' making (0x1006b898, 0x1006b15c)
+		}
+	}
+	if (bot.pattern.rfind("BBPChange", 0) != 0) {
+		bot.endPlan(); // another behaviour's plan replaced it (0x100d4a90)
 	}
 	if (bot.pattern.rfind("BBPFire", 0) != 0) {
 		// The fire plan's end (AIDLL 0x100d4e20: vt+0x20c(0), vt+0x254(0)).
@@ -3265,13 +3631,13 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 			bot.abandonedVehicle = bot.approachExitRequested;
 			bot.abandonedAt = m_time;
 		}
-		if (self.vehicle && self.vehicle == bot.vehicleTarget) {
+		if (self.vehicle && self.vehicle == bot.planVehicle && self.seat == bot.planSeat) {
 			// Seated where the get-in plan went (the statement's destructor
 			// 0x100d4a90): out of the root's seat with the driver's taken and
 			// no other seat reserved (0x100a8d80), "gogogo" (11); else, when
 			// someone aboard holds a get_in from the bot, "thankyou" (8):
 			// channel 7, 1 s.
-			bool driver = false, reserved = false, asked = false;
+			bool driver = false, asked = false;
 			for (const GameWorld::PlayerInfo& p : m_players) {
 				driver = driver || (p.alive && p.vehicle == self.vehicle && p.driving && p.id != self.id);
 				if (p.alive && p.vehicle == self.vehicle && p.id != self.id) {
@@ -3280,19 +3646,23 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 					}
 				}
 			}
-			for (const auto& [id, other] : m_bots) {
-				reserved = reserved || (id != self.id && other.vehicleTarget == self.vehicle && other.seatedVehicle != self.vehicle);
-			}
-			if (!self.driving && driver && !reserved) {
+			if (!self.driving && driver && seatHolder(self.vehicle, -1, self.id) < 0) {
 				queueRadio(bot, 11, 7, 1.0f);
 			} else if (asked) {
 				queueRadio(bot, 8, 7, 1.0f);
 			}
 		}
 		bot.pickupAsked = false;
+		if (bot.pattern.rfind("BBPChange", 0) == 0) {
+			bot.arbitration.replan = true; // seated or out: that plan is done
+		}
+		bot.endPlan();
 		bot.seatedVehicle = self.vehicle;
 		bot.seatedSeat = self.seat;
 		bot.seatedAt = m_time;
+	}
+	if (bot.pattern.rfind("BBPChange", 0) != 0) {
+		bot.endPlan(); // a new equipment's set: nothing planned
 	}
 	bot.approachExitRequested = 0; // a request that did not produce an exit is not abandonment
 	// Enhanced: the stuck driver (drive) stops and presses use until the game
@@ -3385,7 +3755,7 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 					way = way * (1 / length);
 				}
 				const float throttle = input.throttle, strafe = input.strafe, turn = input.turn;
-				aim(bot, self, self.position + physics::Vec3 {0, kEyeHeight, 0} + way * 20.0f, {}, false, {}, input, seconds);
+				aim(bot, self, botEye(self) + way * 20.0f, {}, false, {}, input, seconds);
 				input.throttle = throttle;
 				input.strafe = strafe;
 				if (!drivesGun(self)) {
@@ -3469,23 +3839,14 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 		} else if (self.vehicle) {
 			input.use = !bot.usedLast; // out
 		} else if (bot.vehicleTarget) {
-			// The get-in plan's request (0x1006dac0, its per-bot +0x14): the
-			// vehicle's root seat taken (0x100d4190 over 0x100a8e50) and no
-			// get_in held from anyone: req_pickup (2) to its driver, channel
-			// 6, at once, once.
-			if (!bot.pickupAsked) {
-				int driver = -1;
-				for (const GameWorld::PlayerInfo& p : m_players) {
-					driver = p.alive && p.vehicle == bot.vehicleTarget && p.driving ? p.id : driver;
-				}
-				bool getIn = false;
-				for (const Bot::Radio& r : bot.radio) {
-					getIn = getIn || r.type == 1;
-				}
-				if (driver >= 0 && driver != self.id && !getIn) {
-					queueRadio(bot, 2, 6, 0.0f, driver);
-					bot.pickupAsked = true;
-				}
+			// The get-in plan's request (newPlan): once the vehicle's root
+			// seat is taken (the If 0x100d29f0 on 0x100d4190 over 0x100a8e50),
+			// by whomever, req_pickup (2) to the one the plan was made with,
+			// channel 6, at once, once.
+			const std::vector<int> aboard = m_world.vehicleOccupants(bot.vehicleTarget);
+			if (bot.pickupRequest && !bot.pickupAsked && !aboard.empty() && aboard[0] >= 0) {
+				queueRadio(bot, 2, 6, 0.0f, bot.pickupDriver);
+				bot.pickupAsked = true;
 			}
 			// The plan's walk and press (0x1006dac0, a soldier at a seat of a
 			// vehicle with a Mobile part): While (0x100d19c0) the seat isn't
@@ -3502,15 +3863,23 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 			//    object to the bot's) is within the vehicle's radius (its
 			//    physical part's vt+0x28, the root's for a seat without one) +
 			//    the bot's + 1 m.
-			// The press goes to the game's use key (BF2142.exe 0x004bb570 ->
-			// the entry search 0x005a98e0: an EntryPoint within 3 m and its
-			// entryRadius), so the bot keeps walking and pressing until it
-			// stands within an entry point's reach.
-			// (The rewrite's choice on foot is the vehicle, any seat:
-			// its root's object and radius.)
+			// Beside them the plan's SetObjectToEnter (0x100d4d30, its step
+			// 0x100d4d60 every step) names the seat to the game (the bot's
+			// +0xe8, IAIPlayerCourier slot 4 0x1004de40), whose use key
+			// (BF2142.exe 0x004bb570 -> the entry search 0x005a98e0) then
+			// takes that seat or none (GameWorld::setAiEntryTarget).
+			// (The press's distance is taken from the root's object, not the
+			// seat's: which radius a seat's own physical part has isn't
+			// traced, and with the root's an APC's rear seat is out of reach
+			// of a bot standing at its nose.)
 			float reach = kSoldierRadius + 1 + 2.5f;
 			for (const GameWorld::VehicleInfo& vehicle : m_vehicles) {
 				reach = vehicle.object == bot.vehicleTarget ? vehicleBox(vehicle).radius + kSoldierRadius + 1 : reach;
+			}
+			const bool taken = bot.planSeat >= 0 && static_cast<size_t>(bot.planSeat) < aboard.size()
+				&& aboard[static_cast<size_t>(bot.planSeat)] >= 0;
+			if (taken) {
+				bot.arbitration.replan = true; // the While's end: the plan is done
 			}
 			// enhanced.botOffMesh: the walk to a vehicle standing on the terrain with its origin 3 m or more
 			// up (a walker: as_heavy_mech's 3.3 m) goes to the ground under it. The terrain grid takes no goal
@@ -3524,8 +3893,11 @@ void BotManager::act(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 				}
 			}
 			steer(bot, self, walkTo, 200000 + static_cast<int>(bot.vehicleTarget), seconds, input, 0, bot.vehicleTarget);
-			if (physics::lengthSquared(at - self.position) < reach * reach) {
+			if (!taken && physics::lengthSquared(at - self.position) < reach * reach) {
 				input.use = !bot.usedLast && working; // a press
+				if (input.use) {
+					m_world.setAiEntryTarget(self.id, bot.planVehicle, bot.planSeat);
+				}
 			}
 		}
 	} else if (pattern == "BBPMedicAssist" || pattern == "BBPAmmoAssist") {
@@ -3599,6 +3971,12 @@ physics::Vec3 flatUnit(const physics::Vec3& v)
 }
 } // namespace
 
+float BotManager::flightGround(float x, float z) const
+{
+	const std::optional<float> height = m_aerialHeights ? m_aerialHeights->at(x, z) : std::nullopt;
+	return height ? *height : m_world.terrainHeight(x, z);
+}
+
 // The pilot's plans (AIDLL; the controllers in src/AI/Heli):
 //  - BBPGotoWaypoint3d (0x10067690): no mesh, no path, no strategic
 //    waypoints: straight to the goal, hovering 25 m over the highest of it
@@ -3643,6 +4021,7 @@ physics::Vec3 flatUnit(const physics::Vec3& v)
 // (strafe), PIRoll (the mouse's x, 5 degrees a unit) and PIPitch.
 bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& input, float seconds)
 {
+	TP("fly");
 	const std::string& pattern = bot.pattern;
 	const int titanMode = bot.titanFlyMode; // BotsTitan.cpp's order for this tick
 	bot.titanFlyMode = 0;
@@ -3698,6 +4077,17 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 		rootAi = aiTemplateOf(object->objectTemplate()->name());
 	}
 	const bool armed = m_settings.plugin(rootAi, "Armament") != nullptr;
+	// The enhanced flight (not retail): S to sink, only where the vehicle's
+	// regulateVerticalPos holds it at PIThrottle 0 (the transports: 120 m to
+	// 30 m in 14 s, never without; the gunships sink at 0, 18 s, and with S
+	// held 120 m: VehicleModelsTest), and out of other aircraft's way
+	// (BotsPilot.cpp avoidAircraft), not while held or parked on a deck.
+	if (m_settings.pilotsHunt() || m_settings.titanPlay()) {
+		const world::Object* object = m_world.objects().find(vehicle->object);
+		const world::ObjectTemplate* t = object ? object->objectTemplate() : nullptr;
+		const bool flying = titanMode == 0 || titanMode == 2 || titanMode == 4; // not held or parked on a deck
+		sense.climb = flying && self.seat == 0 && bot.heli.airborne && hag > 10 ? avoidAircraft(bot, *vehicle) : 0.0f;
+	}
 	if (m_stats) {
 		m_pilotStats[rootAi].patterns[titanMode ? "titan " + std::to_string(titanMode) : pattern] += seconds;
 		if (bot.heliSeating != bot.seatedAt) {
@@ -3707,7 +4097,7 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 	}
 	const auto hover = [&](const physics::Vec3& spot) {
 		physics::Vec3 p = spot;
-		p.y = m_world.terrainHeight(spot.x, spot.z) + 25;
+		p.y = flightGround(spot.x, spot.z) + 25; // 0x1006b045
 		pilot.flyTo(toAi(p), 25);
 	};
 
@@ -3718,10 +4108,19 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 	// Titan's sortie has it or it sits out the take-off wait.
 	const bool waiting = pattern.rfind("BBPGotoWaypoint", 0) == 0 && m_time < bot.heliWaitUntil;
 	// It evades a lock or a heavy hit and flies off to be mended first (BotsPilot.cpp evade).
-	const bool own = !titanMode && armed && self.seat == 0 && !waiting && m_settings.pilotsHunt();
+	const bool breaking = sense.climb != 0 && m_time < bot.airBreakUntil; // avoidAircraft's break-off
+	const bool own = !titanMode && armed && self.seat == 0 && !waiting && !breaking && m_settings.pilotsHunt();
 	const bool evading = own && (bot.heli.airborne || hag > 5) && evade(bot, self, *vehicle, pilot);
 	const bool hunting = evading || (own && hunt(bot, self, *vehicle, pilot, rootAi, dt, seconds, input));
-	if (hunting) {
+	// The original's plans clear what the level's flight heights hold, buildings too. The enhanced flight (the hunt,
+	// the break-off, the Titan's sorties) goes by the bare terrain.
+	if (!hunting && !breaking && !titanMode) {
+		sense.terrain = [this](float x, float z) { return flightGround(x, z); };
+	}
+	if (breaking) {
+		bot.flyState = "break off";
+		pilot.flyTo(toAi(at + bot.airBreak * 150.0f + physics::Vec3 {0, sense.climb, 0}), 25);
+	} else if (hunting) {
 		bot.heliPlanned = false; // the plans start afresh after the hunt
 	} else if (titanMode == 2 || titanMode == 4) {
 		bot.flyState = "titan sortie";
@@ -3809,8 +4208,7 @@ bool BotManager::fly(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput& 
 			bot.heliPlanned = true;
 			bot.heliGoal = bot.goal;
 			bot.heliHover = bot.goal;
-			bot.heliHover.y = ai::heliHoverHeight(toAi(bot.goal),
-								  [this](float x, float z) { return m_world.terrainHeight(x, z); })
+			bot.heliHover.y = ai::heliHoverHeight(toAi(bot.goal), [this](float x, float z) { return flightGround(x, z); })
 				+ 25;
 			bot.heliWaitUntil = bot.heli.airborne ? -1.0f : m_time + 10;
 		}
@@ -4075,7 +4473,7 @@ void BotManager::handleWeapon(Bot& bot, const GameWorld::PlayerInfo& self, Soldi
 // zoomOutOnReload (0x005da630) and on a weapon change, and asks the
 // player's field of view for the level's factor over zoomDelay
 // (0x005da3f0 -> 0x00591740). The soldier turns by its look inputs times
-// that field of view over the camera's (1.1, 0x00610fd0) and the zoom's
+// that field of view over its camera's (soldierCameraFov) and the zoom's
 // mouseSpeedMod (0x00586420; see aim), walks at the zoomed speed index and
 // its deviation takes devModZoom (GameWorld::setZoomed). The sight is the
 // same zoomed or not: the sensing's cone (0x100ed700) takes its row of the
@@ -4083,21 +4481,27 @@ void BotManager::handleWeapon(Bot& bot, const GameWorld::PlayerInfo& self, Soldi
 void BotManager::stepZoom(Bot& bot, const GameWorld::PlayerInfo& self, float seconds)
 {
 	const std::string weapon = self.alive && !self.vehicle && !self.manDown ? weaponName(self, self.inHandSlot) : std::string();
-	if (weapon != bot.zoomWeapon) {
+	const world::Object* body = self.soldier ? m_world.objects().find(self.soldier) : nullptr;
+	const world::ObjectTemplate* soldier = body ? body->objectTemplate() : nullptr;
+	if (weapon != bot.zoomWeapon || (soldier && soldier != bot.zoomSoldier)) {
 		bot.zoomWeapon = weapon;
+		if (soldier) {
+			bot.zoomSoldier = soldier;
+			bot.zoomBaseFov = soldierCameraFov(m_world.templates(), soldier);
+		}
 		bot.zoomSettings = zoomSettingsOf(m_world.templates().find(weapon));
 		bot.zoom.reset();
-		bot.fov.set(kBaseFieldOfView, 0);
+		bot.fov.set(bot.zoomBaseFov, 0);
 	}
 	const anim::ZoomSettings& settings = bot.zoomSettings;
 	const bool pressed = bot.zoomPress && !bot.zoomKey;
 	if (settings.present()) {
 		if (pressed && !self.reloading) {
 			const float factor = bot.zoom.cycle(settings);
-			bot.fov.set(factor > 0 ? factor : kBaseFieldOfView, settings.delay);
+			bot.fov.set(factor > 0 ? factor : bot.zoomBaseFov, settings.delay);
 		} else if (self.reloading && !bot.zoomReloadWas && bot.zoom.level() > 0 && settings.zoomOutOnReload) {
 			bot.zoom.reset();
-			bot.fov.set(kBaseFieldOfView, settings.delay);
+			bot.fov.set(bot.zoomBaseFov, settings.delay);
 		}
 	}
 	bot.zoomReloadWas = self.reloading;
@@ -4106,7 +4510,7 @@ void BotManager::stepZoom(Bot& bot, const GameWorld::PlayerInfo& self, float sec
 	bot.zoom.tick();
 	bot.fov.update(seconds);
 	m_world.setZoomed(self.id, bot.zoom.level() > 0,
-		!self.vehicle && bot.zoom.level() > 0 ? bot.fov.current / kBaseFieldOfView * bot.zoomSettings.mouseSpeedMod : 1.0f,
+		!self.vehicle && bot.zoom.level() > 0 ? bot.fov.current / bot.zoomBaseFov * bot.zoomSettings.mouseSpeedMod : 1.0f,
 		bot.zoom.level());
 }
 
@@ -4222,7 +4626,7 @@ float BotManager::urgency(Bot& bot, const ai::BehaviourSetup& behaviour, float w
 float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const std::vector<GameWorld::PlayerInfo>& players)
 {
 	TP("fireUrgency");
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	const physics::Vec3 eye = botEye(self);
 	float gunYaw = 0, gunPitch = 0;
 	const bool gunning = self.vehicle && (!self.driving || drivesGun(self)) && m_world.gunAim(self.vehicle, self.seat, gunYaw, gunPitch);
 	if (self.vehicle && !gunning && !self.driving) {
@@ -4234,6 +4638,7 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 	}
 	const float forward = gunning ? self.yaw + gunYaw : self.yaw;
 	float bestScore = 0, currentScore = 0;
+	bool seen = false;
 	int bestTarget = -1, bestSlot = 0;
 	for (const Known& known : bot.known) {
 		if (!known.everSeen) {
@@ -4292,7 +4697,7 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 					score = std::max(score, 4.0f); // enhanced.botTitan: a Titan's gun at the enemy's (where it reaches, below)
 				}
 				float range = w.maxRange;
-				if (!m_settings.weapons.count(lower(gun)) && !m_titanGunWeapons.count(lower(gun))) {
+				if (!m_settings.weapons.count(lower(aiTemplateOf(gun))) && !m_titanGunWeapons.count(lower(gun))) {
 					// No weaponTemplate for the gun (the vehicles' ai/Weapons.ai
 					// not run, as in the tests; the shipped vehicles have one):
 					// any target, out to 100 m.
@@ -4325,6 +4730,7 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 		const float score = std::max(0.0f, 1 - distance / (1.2f * maxRange)) * best * freshness * 5 * threat(known.player);
 		if (known.player == bot.target) {
 			currentScore = score;
+			seen = true; // 0x1007719c / 0x100771e7: the current target among the candidates
 		}
 		if (score > bestScore) {
 			bestScore = score;
@@ -4332,12 +4738,16 @@ float BotManager::fireUrgency(Bot& bot, const GameWorld::PlayerInfo& self, const
 			bestSlot = slot;
 		}
 	}
+	// The re-pick flag: no target kept (0x100773bf, 0x100773f5).
+	bot.forcePick = true;
 	if (bestScore <= 0) {
+		bot.forcePick = !seen;
 		bot.target = -1;
 		bot.planTarget = -1;
 		return 0;
 	}
 	if (bot.target >= 0 && currentScore > 0 && bestScore <= currentScore * 1.2f) {
+		bot.forcePick = false;
 		// Keep the current target, with the weapon that scores best on it
 		// (a sentry detonator scores nothing once its drone is out).
 		if (bestTarget == bot.target) {
@@ -4475,7 +4885,7 @@ void BotManager::planFire(Bot& bot, const GameWorld::PlayerInfo& self, bool gunn
 		return;
 	}
 	const std::string gun = gunning ? seatWeaponName(self, bot.seatWeapon) : weaponName(self, bot.weaponSlot);
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	const physics::Vec3 eye = botEye(self);
 	const float dh = known->position.y + kChestHeight - eye.y;
 	// The explosive plan's flag (local_60 of 0x100795a0, as in fire): the
 	// weapon choice's bonus, an explosive at a soldier known only from
@@ -4508,9 +4918,9 @@ void BotManager::planFire(Bot& bot, const GameWorld::PlayerInfo& self, bool gunn
 // read by 0x100eb7f0; -1000 with none) is under 9995 s old, which is
 // nearly always. No target is run by an auto
 // controller (+0x264: set by 0x100c8d20 and IAIAutoControllersManager's
-// 0x1004d140 / 0x1004d8e0; the rewrite's drones and silos aren't bots), and
-// no wire-guided weapon holds a target for a bot (the LPTargetComp's
-// target isn't modelled). The choice reads +0x248 as the fire plan's
+// 0x1004d140 / 0x1004d8e0; the rewrite's drones and silos aren't bots). A
+// hand launcher counts as locked while it guides a round (slot 0x13c:
+// LPTargetComp's +0x54). The choice reads +0x248 as the fire plan's
 // last plan left it (0x100795a0 -> 0x100d11c0 when 0x100775f0 finds the
 // spot: fireKeepsToOrder, bot.orderMove).
 void BotManager::pickWeapon(Bot& bot, const GameWorld::PlayerInfo& self, const std::vector<GameWorld::PlayerInfo>& players)
@@ -4659,16 +5069,16 @@ void BotManager::pickWeapon(Bot& bot, const GameWorld::PlayerInfo& self, const s
 		o.fireMode2 = fireMode(t) == 2;
 		o.minRange = w.minRange;
 		o.maxRange = w.maxRange;
-		if (gunning && !m_settings.weapons.count(lower(name))) {
+		if (gunning && !m_settings.weapons.count(lower(aiTemplateOf(name)))) {
 			o.strength = std::max(o.strength, 1.0f); // as the targets' loop: no weaponTemplate, any target to 100 m
 			o.maxRange = std::max(o.maxRange, 100.0f);
 		}
 		o.guidance = guidanceKind(t);
+		o.locked = !self.vehicle && slot == self.inHandSlot && wiredRound(m_world, self.id) != nullptr;
 		o.firesThroughTransparent = w.firesThroughTransparent;
 		o.emp = w.emp;
 		if (const GameWorld::WeaponAmmo* a = ammoOf(ammo, name); a && a->magSize >= 0) {
-			// nrOfMags -1: the ammo component's one magazine (0x005f4c70).
-			o.rounds = a->magazines < 0 ? a->inMag : a->rounds;
+			o.rounds = a->rounds;
 			o.inMag = a->inMag;
 		}
 		o.reloadTime = std::max(settingNumber(t, "ammo.reloadTime", 2), settingNumber(t, "ammo.minimumTimeUntilReload", 0));
@@ -4779,9 +5189,10 @@ float BotManager::moveUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float
 }
 
 // BBIdle's urgency (0x10069f50): the weight; 0.5 for a passenger; a driver
-// with seats free (0x100d2730: a seat with nobody in it) waits for a teammate heading for them within 40 m (30,
-// 70 when it faces the vehicle within 0.85) for up to 10 s (0x10069af0;
-// teammates are the bots, whose choice is known). (BBIdle, vtable
+// with seats free (0x100d2730: a seat with nobody in it) waits for a teammate who asked it for a pickup, for up
+// to 10 s (0x10069af0): a bot at 30 whose request is live (0x10069b00), whose reserved seat is in this vehicle
+// (0x10069b5c) and whose request is for this driver (0x10069c6f: the comm's +0x70), within 40 m; a human at 30,
+// or 70 when he faces the vehicle within 0.85, within 50 m. (BBIdle, vtable
 // 0x10116760: constructor 0x100697e0, destructor 0x10069aa0, the per-bot
 // reset 0x10069970.)
 float BotManager::idleUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float weight,
@@ -4805,7 +5216,8 @@ float BotManager::idleUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float
 			// within 50 m may ask the driver to wait (0x10069d63: 2500),
 			// at 30/70 priority according to their facing (0x10069ea8).
 			const bool humanPickup = !mate.ai && heard(bot, 2, mate.id);
-			const bool botBoarding = it != m_bots.end() && it->second.vehicleTarget == self.vehicle;
+			const bool botBoarding = it != m_bots.end() && it->second.planVehicle == self.vehicle
+				&& it->second.pickupDriver == self.id && heard(bot, 2, mate.id);
 			if (mate.id == self.id || mate.team != self.team || !mate.alive || mate.vehicle || (!humanPickup && !botBoarding)) {
 				continue;
 			}
@@ -4816,7 +5228,7 @@ float BotManager::idleUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float
 			// answered (0x100a6210) and gets "negative" (7) on channel 6, 1 s;
 			// that ends the scan (0x10069af0 returns after the send), the wait so far kept.
 			if ((mate.ai && free <= 0) || flying
-				|| (humanPickup ? physics::lengthSquared(d) > 2500.0f : horizontal2(d) > 40.0f * 40.0f)) {
+				|| physics::lengthSquared(d) > (humanPickup ? 2500.0f : 1600.0f)) {
 				bool refused = false;
 				for (Bot::Radio& r : bot.radio) {
 					if (r.type == 2 && r.sender == mate.id && !r.answered && m_time - r.at < m_settings.radioLifeOf(2)) {
@@ -4832,7 +5244,7 @@ float BotManager::idleUrgency(Bot& bot, const GameWorld::PlayerInfo& self, float
 				continue;
 			}
 			const float facing = std::cos(angleBetween(mate.yaw, headingTo(mate.position, self.position)) * kRadians);
-			const float w = facing >= 0.85f ? 70.0f : 30.0f;
+			const float w = !mate.ai && facing >= 0.85f ? 70.0f : 30.0f; // 0x10069e9c
 			if (w > wait) {
 				bot.idlePassenger = mate.id;
 			}
@@ -4997,7 +5409,7 @@ float BotManager::reviveUrgency(Bot& bot, const GameWorld::PlayerInfo& self, con
 
 // A seat's value (0x100d3e70): health x (k x weapons + move), k 2 for a
 // vehicle seat with an Armament plug-in, else 1.
-//   - 0 for a seat another bot heads for (its reservation, +0x2c/+0x30),
+//   - 0 for a seat another bot's get-in plan reserves (+0x2c/+0x30),
 //     one (when `other`) whose driver's seat is taken, or a vehicle with
 //     an enemy aboard; a vehicle below 0.3 of its health (0.09 the one
 //     the bot drives); the root's seat of a vehicle that isn't ITAir
@@ -5015,7 +5427,8 @@ float BotManager::reviveUrgency(Bot& bot, const GameWorld::PlayerInfo& self, con
 //   - move (0x100d39a0) x 0.3, when the root has a Mobile plug-in: its
 //     maxSpeed x 0.5 x 1.5 at the root's seat; at another seat x 5 behind
 //     a driver of the bot's squad, x 1 of its team, and 0 without a
-//     driver.
+//     driver; another bot that reserved the driver's seat counts as one
+//     (0x100d3ab5), the bot itself doesn't (0x100d3af5).
 //   - x 1.15 for the seat the bot reserved itself.
 // Transport (0x100d3730, 0x1005d840; orderClose): while the bot's order is
 // close, the move isn't counted, nor the weapons when the vehicle is
@@ -5039,15 +5452,9 @@ float BotManager::seatValue(const Bot& bot, const GameWorld::PlayerInfo& self, u
 		}
 		rootAi = seatAi = "";
 	} else {
-		// Reserved by another bot (its whole vehicle, or this seat): not the
-		// seat the bot sits in already (a passenger heading for the
-		// vehicle would otherwise turn its driver out).
-		const bool sitting = self.vehicle == vehicle && self.seat == seat;
-		for (const auto& [id, other] : m_bots) {
-			if (!sitting && id != self.id && other.vehicleTarget == vehicle
-				&& (other.seatTarget < 0 || other.seatTarget == seat)) {
-				return 0;
-			}
+		// Reserved by another bot: not the seat the bot sits in already.
+		if (!(self.vehicle == vehicle && self.seat == seat) && seatHolder(vehicle, seat, self.id) >= 0) {
+			return 0;
 		}
 		const world::Object* object = m_world.objects().find(vehicle);
 		rootAi = object && object->objectTemplate() ? aiTemplateOf(object->objectTemplate()->name()) : "";
@@ -5061,6 +5468,9 @@ float BotManager::seatValue(const Bot& bot, const GameWorld::PlayerInfo& self, u
 		}
 		driverTaken = !occupants.empty() && occupants[0] >= 0 && occupants[0] != self.id;
 		driverPlayer = driverTaken ? occupants[0] : -1;
+		if (seat != 0 && (occupants.empty() || occupants[0] < 0)) {
+			driverPlayer = seatHolder(vehicle, 0, self.id);
+		}
 		const bool seatTaken = static_cast<size_t>(seat) < occupants.size() && occupants[static_cast<size_t>(seat)] >= 0
 			&& occupants[static_cast<size_t>(seat)] != self.id;
 		if (other && (seat == 0 ? driverTaken : seatTaken)) {
@@ -5113,8 +5523,9 @@ float BotManager::seatValue(const Bot& bot, const GameWorld::PlayerInfo& self, u
 			// threat (vt+0x9c) and the seat has no Armament part (+0x34).
 			bool outside = false;
 			const auto& areas = m_settings.strategy.areas;
-			if (mobile && bot.goalOrder >= 0 && static_cast<size_t>(bot.goalOrder) < areas.size()) {
-				const ai::StrategicArea& area = areas[static_cast<size_t>(bot.goalOrder)];
+			const int order = orderArea(bot, self);
+			if (mobile && order >= 0 && static_cast<size_t>(order) < areas.size()) {
+				const ai::StrategicArea& area = areas[static_cast<size_t>(order)];
 				// The template's map by name (IAIPathfindingCourier slot 0x18
 				// 0x10055020 -> 0x10040570; the level's table 0x100442f0 / 0x100441e0).
 				const int map = lower(mobile->pathfindingMap) == "vehicle" ? 1 : 0;
@@ -5173,10 +5584,20 @@ float BotManager::seatValue(const Bot& bot, const GameWorld::PlayerInfo& self, u
 		move = mobile->maxSpeed * f * 0.5f * 0.3f;
 	}
 	float value = (armament ? 2.0f : 1.0f) * weapons + move;
-	if (!soldier && bot.vehicleTarget == vehicle && (bot.seatTarget < 0 || bot.seatTarget == seat)) {
+	if (!soldier && bot.planVehicle == vehicle && bot.planSeat == seat) {
 		value *= 1.15f;
 	}
 	return health * value;
+}
+
+// The area the transport test reads: the squad's (+0x28, 0x100d37af and
+// 0x100d4009; a dropped order leaves it, 0x100c0f00), so a member in the
+// formation still has it, which has no area as its own goal. A bot in no squad:
+// its goal's.
+int BotManager::orderArea(const Bot& bot, const GameWorld::PlayerInfo& self) const
+{
+	const Squad* own = self.squad ? squad(self.team, self.squad) : nullptr;
+	return own ? own->area : bot.goalOrder;
 }
 
 // 0x100d3730. For a ground or naval vehicle (not ITSoldier, ITAir or
@@ -5202,10 +5623,11 @@ bool BotManager::orderClose(const Bot& bot, const GameWorld::PlayerInfo& self, c
 		return false;
 	}
 	const auto& areas = m_settings.strategy.areas;
-	if (bot.goalOrder < 0 || static_cast<size_t>(bot.goalOrder) >= areas.size()) {
+	const int order = orderArea(bot, self);
+	if (order < 0 || static_cast<size_t>(order) >= areas.size()) {
 		return false;
 	}
-	const ai::StrategicArea& area = areas[static_cast<size_t>(bot.goalOrder)];
+	const ai::StrategicArea& area = areas[static_cast<size_t>(order)];
 	for (const GameWorld::ControlPointInfo& point : m_world.controlPointList()) {
 		if (point.id != area.controlPoint || !point.capturable || point.team == self.team) {
 			continue;
@@ -5283,7 +5705,8 @@ bool BotManager::threatened(const Bot& bot, const GameWorld::PlayerInfo& self) c
 //     only that one counts, x5.
 // From a vehicle the other vehicles are weighed too unless the way out is
 // already the best, a bail_out is held, the bot's object is ITAir or it is
-// in a strike spot past 4 s; the bot's own vehicle is left out. A driver of a Mobile
+// in a strike spot past 4 s (that last one holds for a soldier too: he weighs
+// none); the bot's own vehicle is left out. A driver of a Mobile
 // root (and a soldier) takes one with UseNoPathfindingToGetToObject
 // (Unit +0x15, 0x00884eaf), or one without a Mobile part, or one whose
 // spot on the infantry map lies within its radius + the bot's of it (the
@@ -5309,7 +5732,8 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 	};
 	float current = 0, best = 0;
 	uint32_t chosen = 0;
-	int chosenSeat = -1; // -2: out
+	int chosenSeat = -1; // -2: out; -1: another vehicle's, otherSeat
+	int otherSeat = -1;
 	float chosenDistance = 0;
 	bool weighOthers = true;
 	physics::Vec3 from = self.position;
@@ -5406,6 +5830,11 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 	} else {
 		current = 1.2f * seatValue(bot, self, 0, 0, false);
 		best = current;
+		// The strike spot's test is any bot object's that isn't ITAir (0x1006c726), the soldier's own too, and past 4 s
+		// in it no vehicle is weighed (0x1006cd2c), an aircraft neither.
+		float struck = -1;
+		int strikeSide = 0;
+		weighOthers = !(strikeSpotHit(self.team, self.position, strikeSide, &struck) && struck > 4.0f);
 	}
 	// The get_in sender's vehicle when it is the one the bot heads for
 	// (+local_e: only that one, x5).
@@ -5473,6 +5902,7 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 				best = value;
 				chosen = vehicle.object;
 				chosenSeat = -1;
+				otherSeat = static_cast<int>(seat);
 				chosenDistance = std::sqrt(physics::lengthSquared(vehicle.position - from));
 			}
 		}
@@ -5490,10 +5920,11 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 			return 0;
 		}
 		if (chosenSeat >= 0) {
-			bot.vehicleTarget = self.vehicle; // the seat the bot heads for (reserved: +0x2c/+0x30)
+			bot.vehicleTarget = self.vehicle; // the seat the bot heads for
 			bot.seatTarget = chosenSeat;
 		} else if (chosenSeat == -1) {
 			bot.vehicleTarget = chosen; // another vehicle: out, then to it
+			bot.seatTarget = otherSeat;
 		}
 	} else {
 		// The get_in answers (on foot, with a get_in held whose first
@@ -5522,9 +5953,11 @@ float BotManager::changeUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 		}
 		if (best <= current || !chosen) {
 			bot.vehicleTarget = 0;
+			bot.seatTarget = -1;
 			return 0;
 		}
 		bot.vehicleTarget = chosen;
+		bot.seatTarget = otherSeat;
 	}
 	const float urgency = current < 0.001f ? best * weight : best / current * weight * 10;
 	return urgency / (1 + 14 * std::clamp((chosenDistance - 10) / 60, 0.0f, 1.0f));
@@ -5715,6 +6148,7 @@ float BotManager::fire3dUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 		return threat(other->id) * (m_settings.aiTemplates.empty() ? score : score * fire3dUnitScale(units[static_cast<size_t>(ownType)]));
 	};
 	float best = 0, currentScore = 0;
+	bool seen = false;
 	int bestTarget = -1;
 	bool currentInMemory = false;
 	for (const Known& known : bot.known) {
@@ -5761,6 +6195,7 @@ float BotManager::fire3dUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 			const float score = scoreOf(&other, at, 1.0f, alertAt);
 			if (other.id == bot.target) {
 				currentScore = score;
+				seen = true;
 			}
 			if (score > best) {
 				best = score;
@@ -5779,10 +6214,13 @@ float BotManager::fire3dUrgency(Bot& bot, const GameWorld::PlayerInfo& self, flo
 			bot.known.push_back(k);
 		}
 	}
+	// The re-pick flag: no target kept (0x1007ea09, 0x1007ea70).
 	if (best <= 0) {
+		bot.forcePick = !seen;
 		bot.target = -1;
 		return 0;
 	}
+	bot.forcePick = !(bot.target >= 0 && currentScore > 0 && best <= currentScore * 1.2f);
 	if (!(bot.target >= 0 && currentScore > 0 && best <= currentScore * 1.2f)) {
 		if (bestTarget != bot.target) {
 			bot.targetAcquired = m_time;
@@ -6539,6 +6977,7 @@ float BotManager::avoidUrgency(Bot& bot, const GameWorld::PlayerInfo& self, floa
 				if (100 > best) {
 					best = 100;
 					bot.avoidStatic = true;
+					bot.avoidObject = v.object;
 					bot.avoidFrom = v.position;
 					bot.avoidFor = std::max(1.0f, (reach - distance) * 0.2f + 0.5f);
 				}
@@ -6572,6 +7011,7 @@ float BotManager::avoidUrgency(Bot& bot, const GameWorld::PlayerInfo& self, floa
 		if (score > best) {
 			best = score;
 			bot.avoidStatic = false;
+			bot.avoidObject = v.object;
 			bot.avoidFrom = v.position;
 			bot.avoidVelocity = horizontal2(v.velocity) > 0 ? v.velocity : v.forward;
 			bot.avoidFor = hit;
@@ -6588,6 +7028,7 @@ float BotManager::avoidUrgency(Bot& bot, const GameWorld::PlayerInfo& self, floa
 	if (left > 0) {
 		bot.avoidGrenade = true;
 		bot.avoidStatic = true;
+		bot.avoidObject = -1; // the avoided object -1
 		bot.avoidFrom = bot.grenadeAt;
 		bot.avoidFor = left;
 		return 1000;
@@ -6628,7 +7069,7 @@ void BotManager::assist(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInpu
 		}
 	}
 	if (!itself && d <= radii) {
-		const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+		const physics::Vec3 eye = botEye(self);
 		aim(bot, self, target.position + physics::Vec3 {0, kChestHeight, 0}, {}, false, {}, input, seconds);
 		(void)eye;
 	}
@@ -6848,8 +7289,9 @@ AimGains BotManager::aimGainsOf(const GameWorld::PlayerInfo& self) const
 // "towards the target" sense: pitch u = bias + 7 e + 0.01 de + lead,
 // clamped to 4 and halved (at least 0.01); yaw likewise without bias and
 // halving, limited to 3 skill + 1 (4 sprinting; 1.5 with gain 3 when
-// there is nothing to aim at). lead = 0.4 x the aim point's angular speed,
-// halved when it turns the same way as the error. The bias pulls down when
+// there is nothing to aim at). lead = 0.4 x the aim direction's angular speed,
+// halved in yaw when it turns against the error, in pitch when it turns the
+// same way. The bias pulls down when
 // the target has been below on average over the last 10 errors
 // (min(0.75, 20 x the average)). A look at a point (MouseTurretLookAt
 // 0x1008e6a0 / 0x1008e6e0) runs the same controller on the point, its
@@ -6874,7 +7316,7 @@ void BotManager::aim(Bot& bot, const GameWorld::PlayerInfo& self, const physics:
 	// A seat's gun aims from its round's start (the weapon's position,
 	// AIDLL 0x1008e940: FUN_100a4090) along its own forward, which turns with the
 	// hull: the angles are the hull's frame's, as the gun's yaw and pitch.
-	physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	physics::Vec3 eye = botEye(self);
 	physics::Mat3 hull;
 	if (gunning) {
 		m_world.gunFrame(self.vehicle, self.seat, eye, hull);
@@ -6934,10 +7376,12 @@ void BotManager::aim(Bot& bot, const GameWorld::PlayerInfo& self, const physics:
 	bot.lastAimTarget = aimTarget;
 	float wy = 0, wp = 0;
 	if (!aimTargetChanged && seconds > 0 && physics::lengthSquared(bot.lastAimPoint) > 0) {
-		wy = angleBetween(yawOf(bot.lastAimPoint), wantYaw) * kRadians / seconds;
-		wp = (wantPitch - pitchOf(bot.lastAimPoint)) * kRadians / seconds;
+		// The way aimed along last time to this one (0x1008e940: 0x100d99e0's
+		// stored direction before the solve): the bot's own walk counts too.
+		wy = angleBetween(yawOf(eye + bot.lastAimPoint), wantYaw) * kRadians / seconds;
+		wp = (wantPitch - pitchOf(eye + bot.lastAimPoint)) * kRadians / seconds;
 	}
-	bot.lastAimPoint = want;
+	bot.lastAimPoint = want - eye; // from the eye, not a place in the world
 	bot.pitchErrors[static_cast<size_t>(bot.pitchErrorCount++ % 10)] = ep;
 	float average = 0;
 	const int n = std::min(bot.pitchErrorCount, 10);
@@ -6962,7 +7406,7 @@ void BotManager::aim(Bot& bot, const GameWorld::PlayerInfo& self, const physics:
 	const float gain = idleLook ? -3.0f : g.proportional;
 	const float limit = idleLook ? 1.5f : input.sprint ? 4.0f : 3 * m_settings.skill + 1;
 	float yawLead = g.angleSpeed * wy;
-	if ((ey > 0) == (wy > 0)) {
+	if ((ey > 0) != (wy > 0)) { // 0x100e5c15: the error comes negated (0x1008ec0f), the rate does not
 		yawLead *= 0.5f;
 	}
 	const float yawErrorDelta = aimTargetChanged ? 0.0f
@@ -6977,7 +7421,7 @@ void BotManager::aim(Bot& bot, const GameWorld::PlayerInfo& self, const physics:
 	// Zoomed in, a unit turns the soldier by the field of view over the
 	// camera's times mouseSpeedMod (0x00586420).
 	const float zoomScale = !self.vehicle && bot.zoom.level() > 0
-		? bot.fov.current / kBaseFieldOfView * bot.zoomSettings.mouseSpeedMod
+		? bot.fov.current / bot.zoomBaseFov * bot.zoomSettings.mouseSpeedMod
 		: 1.0f;
 	float turn = right * kInputDegreesPerTick * kInputTicksPerSecond * seconds * zoomScale;
 	// Not past the target in one tick.
@@ -7257,9 +7701,29 @@ anim::ZoomSettings zoomSettingsOf(const world::ObjectTemplate* weapon)
 		}
 	}
 	settings.delay = settingNumber(weapon, "zoom.zoomDelay", 0.5f);
+	settings.lod = static_cast<int>(settingNumber(weapon, "zoom.zoomLod", 0));
+	settings.disableMuzzle = settingNumber(weapon, "zoom.disableMuzzleWhenZoomed", 0) != 0;
 	settings.mouseSpeedMod = settingNumber(weapon, "zoom.mouseSpeedMod", 1);
 	settings.zoomOutOnReload = settingNumber(weapon, "zoom.zoomOutOnReload", 1) != 0;
+	settings.useFineTuning = settingNumber(weapon, "zoom.useZoomFineTuning", 0) != 0;
+	settings.fineTuneSteps = static_cast<int>(settingNumber(weapon, "zoom.zoomFineTuneSteps", 1));
+	settings.fineTuningNeedsUnlock = settingNumber(weapon, "zoom.zoomFineTuningNeedsUnlock", 1) != 0;
+	settings.zoomWhenBusy = settingNumber(weapon, "zoom.zoomWhenBusy", 0) != 0;
+	settings.allowZoomOnHeat = settingNumber(weapon, "allowZoomOnHeat", 0) != 0; // 0x004e1f2f, +0x2d0
 	return settings;
+}
+
+float soldierCameraFov(const world::ObjectTemplateManager& templates, const world::ObjectTemplate* soldier)
+{
+	if (soldier) {
+		for (const world::ChildTemplate& child : soldier->children()) {
+			const world::ObjectTemplate* t = templates.find(child.name);
+			if (t && t->typeName() == "Camera") {
+				return settingNumber(t, "insideFOV", 1.1f);
+			}
+		}
+	}
+	return 1.1f;
 }
 
 bool zoomStatementPress(bool moving, bool zoomed, bool ready)
@@ -7275,7 +7739,8 @@ bool zoomStatementPress(bool moving, bool zoomed, bool ready)
 // 0x100d44c0); then the guided fire statements (0x100781e0), else only the
 // guided aim (0x100d4f10). The statements, in a Parallell: the aim
 // (0x100d4f10, destructor 0x100d4f60, its look direction 0x100d4fa0) at the target, and BAPATrigger (0x100d3110) on the weapon's
-// fire input (its slot 0x64) held unless an OR (0x100cf1b0) holds: the
+// fire input (its slot 0x64), pressed on one turn and let go on the next
+// (its release flag +0x30), not pressed while an OR (0x100cf1b0) holds: the
 // chosen weapon not in hand (0x100da090's condition 0x100da0c0); for a
 // heat-seeking or laser-guided weapon (guidance 1, 2) no lock (NOT
 // 0x100d9fd0: the weapon's slot 0xac for the bot gives no object,
@@ -7377,7 +7842,7 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	}
 	const physics::Vec3 targetAt = (inSight ? target.position : known->position)
 		+ physics::Vec3 {0, target.vehicle ? 1.0f : kChestHeight, 0};
-	physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	physics::Vec3 eye = botEye(self);
 	float gunYaw = 0, gunPitch = 0;
 	const bool gunning = self.vehicle && (self.seat > 0 || drivesGun(self)) && m_world.gunAim(self.vehicle, self.seat, gunYaw, gunPitch);
 	physics::Mat3 hull;
@@ -7387,7 +7852,6 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	std::string weaponTemplate;
 	int fireGroup = 0;
 	int seatIndex = -1; // the seat weapon fought with (SeatLayout::weapons)
-	bool transportGun = false;
 	if (gunning) {
 		// The seat's chosen weapon: pressed on its own fire input (the AI
 		// weapon's slot 0x60, BF2142.exe 0x008927c0: the fire component's
@@ -7400,7 +7864,6 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 		seatIndex = chosen;
 		if (static_cast<size_t>(self.seat) < seats.size()) {
 			const GameWorld::SeatLayout& seat = seats[static_cast<size_t>(self.seat)];
-			transportGun = titanTransportGun(self, seat);
 			if (chosen >= 0 && static_cast<size_t>(chosen) < seat.weapons.size()) {
 				const GameWorld::SeatWeapon& w = seat.weapons[static_cast<size_t>(chosen)];
 				weaponTemplate = w.weapon;
@@ -7488,8 +7951,6 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	// The distance kept (on foot); with +0x248 the plan's move goes to the
 	// order's spot instead (MoveToFinding at the Mobile maxSpeed).
 	bool moving = false;
-	float walkYaw = 0;
-	bool walkAside = false;
 	if (!self.vehicle && bot.orderMove) {
 		if (horizontal2(bot.orderSpot - self.position) > 2.0f * 2.0f) {
 			// The walk's own look (steer's aim at its steering point) is not
@@ -7501,10 +7962,8 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 			bot.yawError = yawError;
 			bot.pitchError = pitchError;
 			bot.lastAimPoint = aimPoint;
-			// The way the walk wants; the aim keeps the look, so the walk
-			// goes by throttle and strafe against it (below).
-			walkYaw = self.yaw + input.turn;
-			walkAside = true;
+			// The walk goes by throttle and strafe against the aim's look
+			// (steer, the plan's own steering statement 0x100cd3b0).
 			input.turn = 0;
 			moving = !bot.lobHold;
 		}
@@ -7558,9 +8017,9 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 		// target's motion on x and z over the time to it at the closing
 		// speed (|Vr - Vt|, Vr the bot's facing x 20 without a round) when
 		// that is under 2.5 s. The lead is in the point: the aim leads no more.
-		const Projectile* round = nullptr;
+		const Projectile* round = guidance == 3 ? wiredRound(m_world, self.id) : nullptr;
 		for (const Projectile& p : m_world.projectiles()) {
-			if (p.player == self.id && p.alive && !p.resting && p.settings && (p.settings->seek != ProjectileSettings::Seek::None || p.wireMaxDistance > 0)) {
+			if (guidance != 3 && p.player == self.id && p.alive && !p.resting && p.settings && (p.settings->seek != ProjectileSettings::Seek::None || p.wireMaxDistance > 0)) {
 				round = &p;
 			}
 		}
@@ -7590,16 +8049,6 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	}
 	aim(bot, self, aimPoint, inSight && !lob && !guidedPlan ? target.velocity : physics::Vec3 {}, true,
 		lob || guidedPlan ? std::string() : weaponTemplate, input, seconds);
-	if (walkAside) {
-		// The walk to the spot while the look stays on the target (the
-		// plan's MoveToFinding and aim run side by side; the rewrite's
-		// soldier walks along its look, so the way goes to throttle and
-		// strafe, right positive, against the aim's heading).
-		const float rel = std::remainder(walkYaw - (self.yaw + input.turn), 360.0f) * kRadians;
-		const float m = input.throttle;
-		input.throttle = m * std::cos(rel);
-		input.strafe = m * std::sin(rel);
-	}
 
 	// The firing pose, standing still and not turning (the SoldierPose
 	// statement 0x1008e4e0 / 0x1008e4f0: standing while the throttle, strafe
@@ -7637,17 +8086,17 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	if (gunning) {
 		cur = hull.transform(cur);
 	}
-	const physics::Vec3 wantDir = (bot.lastAimPoint - eye) * (1 / std::max(std::sqrt(physics::lengthSquared(bot.lastAimPoint - eye)), 0.001f));
-	const float r = weapon.allowedDeviation;
-	const float across = (cur.x - wantDir.x) * (cur.x - wantDir.x) * distance * distance
-		+ (cur.z - wantDir.z) * (cur.z - wantDir.z) * distance * distance;
-	const float dy = (cur.y - wantDir.y) * distance;
-	const float upDown = weapon.type == WeaponAi::Sniper ? 0.02f : 0.2f;
-	bool onTarget = across < std::max(0.01f, r * r) && dy * dy < upDown * r * r && lobReach;
-	if (weapon.type != WeaponAi::CloseCombat) {
-		const float angle = std::acos(std::clamp(physics::dot(cur, wantDir), -1.0f, 1.0f));
-		onTarget = onTarget && angle < std::atan(0.02f * std::max(r, 0.1f));
-	}
+	const physics::Vec3 wantDir = bot.lastAimPoint * (1 / std::max(std::sqrt(physics::lengthSquared(bot.lastAimPoint)), 0.001f));
+	// 0x100777a0's reach: the weapon's allowedDeviation, 1 m for a vehicle's
+	// explosive weapon at a soldier (the test: ai::aimOnTarget).
+	ai::AimGate gate;
+	gate.reach = vehicleOnSoldier ? 1.0f : weapon.allowedDeviation;
+	gate.sniper = weapon.type == WeaponAi::Sniper;
+	gate.closeCombat = weapon.type == WeaponAi::CloseCombat;
+	gate.selfSoldier = soldierBot;
+	gate.targetSoldier = targetSoldier;
+	gate.explosiveBonus = bot.explosive;
+	const bool onTarget = lobReach && ai::aimOnTarget(gate, toAi(cur), toAi(wantDir), toAi(targetAt - self.position));
 	// Teammates in the line of fire.
 	bool blocked = false;
 	for (const GameWorld::PlayerInfo& mate : m_players) {
@@ -7670,7 +8119,9 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	}
 	const bool poseSettled = m_time - bot.poseRequested >= 0.8f || self.vehicle;
 	const world::ObjectTemplate* gun = m_world.templates().find(weaponTemplate);
-	if (settingNumber(gun, "heatAddWhenFire", 0) > 0) {
+	// The simple plan's alone: a guided weapon's (0x1007a2e6, 0x1007cc27 -> 0x100781e0) has no heat condition. self.heat
+	// is the seat's PIFire gun's, not that of the walkers' rockets beside it.
+	if (guidanceKind(gun) == 0 && settingNumber(gun, "heatAddWhenFire", 0) > 0) {
 		if (!bot.heatStop && self.heat >= 0.8f) {
 			bot.heatStop = true;
 		} else if (bot.heatStop && self.heat <= 0.5f) {
@@ -7707,9 +8158,15 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	// go on the next.
 	const bool automatic = fireMode(gun) == 2;
 	if (guidedPlan) {
-		input.fire = ready; // BAPATrigger (0x100d3110): held while nothing stops it
+		// BAPATrigger (0x100d3110) with its release flag (+0x30, set at 0x100784dd): pressed on one turn, let go
+		// on the next (0x1008f751); a launcher busyUntilButtonRelease fires its second rocket only after that.
+		input.fire = ready && !bot.tapped;
 	} else if (weapon.type == WeaponAi::FireAndForget) {
 		input.fire = ready && !bot.firedLast;
+	} else if (automatic && guidanceKind(gun) != 0) {
+		// On a seat too (0x1007a2e6, 0x1007cc27 -> 0x100781e0), down over the turns skipped between. By this trigger's
+		// own state: a new plan's starts up, so the gun held before on the other one doesn't delay the walkers' rockets.
+		input.fire = ready && !(fireGroup == 1 ? bot.lastInput.altFire : bot.lastInput.fire);
 	} else if (automatic) {
 		input.fire = ready;
 	} else {
@@ -7721,9 +8178,11 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	}
 	// An empty magazine in hand on foot is reloaded here:
 	//  - a guided weapon's own plan (0x10078570, for a weapon whose +0x6c
-	//    isn't 0; the rewrite runs this plan for it) ends its sequence with
-	//    a press of c_PIReload (BAPATrigger 0x100d3110 with button 0x20
-	//    between the constant conditions 0x101166b0 / 0x10116648);
+	//    isn't 0; the rewrite runs this plan for it) has a press of
+	//    c_PIReload (BAPATrigger 0x100d3110 with button 0x20) under an If
+	//    (0x10079259): the magazine empty (0x100da0c0) and no guided round
+	//    of the weapon in hand within 1000 m of the bot (NOT 0x100da3c0),
+	//    as the reload would take the round's guidance;
 	//  - the simple plan (0x100777a0) has no reload. Its Trigger statements
 	//    are done after a press and release (0x1008f1e0, 0x1008ecd0: the
 	//    outputs 1/1), so the plan ends, the plan maker (0x1007cf10) builds
@@ -7735,8 +8194,10 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 	//    rewrite's stand-in, also for a sidearm the original would only swap
 	//    for the primary there).
 	if (!self.vehicle && self.roundsInMag == 0) {
+		const Projectile* round = wiredRound(m_world, self.id);
 		input.fire = false;
-		input.reload = !bot.reloadedLast;
+		input.reload = !bot.reloadedLast
+			&& !(round && physics::lengthSquared(round->position - self.position) < 1000.0f * 1000.0f);
 	}
 	// A gun of a seat: the vehicle plan (0x100795a0) built while the
 	// weapon's magazine is empty (the AI weapon's slot 0x14 not 1, its
@@ -7751,7 +8212,7 @@ void BotManager::fire(Bot& bot, const GameWorld::PlayerInfo& self, SoldierInput&
 			input.reload = !bot.reloadedLast;
 		}
 	}
-	if (transportGun && automatic && weapon.type != WeaponAi::FireAndForget && (input.fire || input.altFire)) {
+	if (automatic && weapon.type != WeaponAi::FireAndForget && (input.fire || input.altFire)) {
 		bot.continuousFireVehicle = self.vehicle;
 		bot.continuousFireSeat = self.seat;
 	}
@@ -7990,33 +8451,26 @@ bool BotManager::explosiveClear(Bot& bot, const GameWorld::PlayerInfo& self, con
 // condition AIDLL 0x100d0e60, its test 0x100d0e90, ends the move when its object leaves the radius;
 // the 2 m are the rewrite's), plans again. After a failure (no path, or no
 // progress) the next request waits a second (a think's delay in the
-// original, which plans the move anew).
+// original, which plans the move anew). A stuck vehicle's request leaves
+// flag and clocks while its route stands (PathFollower::requestFrom).
 bool BotManager::follow(Bot& bot, const ai::NavMesh& mesh, const ai::MapSpot& start, const physics::Vec3& to, int goalId,
 	const ai::FollowerSettings& settings, const physics::Vec3& position)
 {
 	const bool other = bot.followId != goalId;
 	const bool moved = horizontal2(bot.followTo - to) > 4 && m_time - bot.followAt >= 1;
-	if (!settings.soldier && bot.follower.stuck() && !other && physics::lengthSquared(bot.followTo - to) < 1e-6f) {
-		// A vehicle's no-progress flag (+0xd8, 0x10092bc0) survives a request
-		// for the same goal while the route stands: more than one waypoint,
-		// or the current one on the unit's polygon (0x10095fc0's early
-		// return, 0x100960a6..0x100960fe). Another goal resets it (0x100923a0),
-		// a full replan clears it (0x10096155).
-		const auto& route = bot.follower.waypoints();
-		const size_t at = bot.follower.current();
-		const bool stands = route.size() > 1 || (at < route.size() && route[at].polygon == mesh.findPolygon(start.point));
-		if (stands) {
-			return false;
-		}
-	}
-	if (bot.follower.failed() && m_time - bot.followAt < 1 && !other) {
+	// Not a vehicle's stuck flag (0x10092bc0; the refresh clears it) nor its
+	// lost route (0x100d13a6): those ask again on every step.
+	const bool failed = bot.follower.failed() && (settings.soldier || (!bot.follower.stuck() && !bot.follower.lost()));
+	if (failed && m_time - bot.followAt < 1 && !other) {
 		return false;
 	}
 	if (other) {
 		bot.sidestep = ai::SidestepState(); // a new move object (+0x64 = -1, 0x100ce620)
 	}
 	if (other || moved || !bot.follower.planned() || bot.follower.failed()) {
-		bot.follower.reset();
+		if (settings.soldier) {
+			bot.follower.reset();
+		}
 		const ai::Vec3 own = toAi(position); // the string-pull's (0x10093610: the mover's vslot 0x2c)
 		bot.follower.requestFrom(mesh, start, toAi(to), settings, m_time, &own);
 		bot.followId = goalId;
@@ -8162,11 +8616,13 @@ bool BotManager::steer(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 	bot.look.moveX = d.x;
 	bot.look.moveZ = d.z;
 	bot.look.pausedAt = 0;
-	if (!self.vehicle && !bot.look.paused) {
-		// The look is the agent's (BotsLook.cpp); the steering statement
-		// (0x100cd3b0) turns the way into throttle and strafe against the
-		// view: clamp(sign(c) sqrt|c|) for the forward and the side
-		// components, times the speed.
+	if (!self.vehicle && (!bot.look.paused || (!input.sprint && self.pose != SoldierPose::Prone))) {
+		// The look is the agent's (BotsLook.cpp) or a plan's aim; the
+		// steering statement (0x100cd3b0, the agent's or the plan's own)
+		// turns the way into throttle and strafe against the view:
+		// clamp(sign(c) sqrt|c|) for the forward and the side components,
+		// times the speed. It turns the body instead only for a sprint
+		// (PISprint, mask 0x2000) or prone (pose 4), below.
 		const float fx = std::sin(self.yaw * kRadians), fz = std::cos(self.yaw * kRadians);
 		const float ahead = fx * d.x + fz * d.z, side = fz * d.x - fx * d.z;
 		const auto root = [](float c) { return std::clamp(std::copysign(std::sqrt(std::fabs(c)), c), -1.0f, 1.0f); };
@@ -8183,12 +8639,13 @@ bool BotManager::steer(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 	// zoom out on every step (0x100e5f70): the weapon's zoom key pressed
 	// while it is zoomed and the key was let go, else let go.
 	bot.zoomPress = bot.zoom.level() > 0 && !bot.zoomKey;
-	const physics::Vec3 eye = self.position + physics::Vec3 {0, kEyeHeight, 0};
+	const physics::Vec3 eye = botEye(self);
 	bot.look.quiet = true; // the walk's own look (a plan's aim holds the agent)
-	// The walk's steering statement (0x100cd3b0, a plan's own, 0x10079489)
-	// runs the controller (0x100cd4f3) with its own last errors (+0x18 /
-	// +0x1c) and no lead: the plan's aim keeps its errors, aim point and
-	// pitch history, or its derivative and bias read the walk's look.
+	// Sprinting or prone, the walk's steering statement (0x100cd3b0, a
+	// plan's own, 0x10079489) runs the controller (0x100cd4f3) with its own
+	// last errors (+0x18 / +0x1c) and no lead: the plan's aim keeps its
+	// errors, aim point and pitch history, or its derivative and bias read
+	// the walk's look.
 	const physics::Vec3 aimPoint = bot.lastAimPoint;
 	const int aimTarget = bot.lastAimTarget;
 	const float yawError = bot.yawError, pitchError = bot.pitchError;
@@ -8489,6 +8946,7 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 	};
 	if (radius > 0 && horizontal2(to - at) <= 0.25f * radius * radius) {
 		brake(); // within half the goal's radius (0x10068980)
+		bot.follower.restartClocks(m_time); // 0x100d112c
 		return false;
 	}
 	physics::Vec3 point = to;
@@ -8526,6 +8984,12 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 			brake();
 			return true;
 		}
+		if (m_settings.stuckRecovery() && !bot.follower.stuck() && m_time - bot.drivenAt > 3) {
+			// enhanced.botRecovery: a halt this long isn't refreshed, and the
+			// clocks it leaves behind would put the crew out as it drives on.
+			bot.follower.restartClocks(m_time);
+		}
+		bot.drivenAt = m_time;
 		const bool wedged = bot.wedgedSince >= 0 && m_time - bot.wedgedSeen <= 0.5f && m_time - bot.wedgedSince >= 20;
 		if (m_settings.stuckRecovery() && ((bot.follower.stuck() && bot.followId == goalId) || wedged)) {
 			bot.wedgedSince = -1;
@@ -8534,8 +8998,8 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 			// it the bot asks for the same route again (follow) and a driver
 			// wedged against the mesh's edge stays put; here it gets out (act)
 			// and goes on foot, and the bots riding with it too, or they would
-			// sit in it with no driver. (What retail does with the stuck flag
-			// after 0x10092bc0 is not established.)
+			// sit in it with no driver. Retail's driver lets go, the flag
+			// clears after 0.5 s (0x10092dc6) and it tries the same route on.
 			bot.stuckExit = self.vehicle;
 			for (const GameWorld::PlayerInfo& p : m_players) {
 				if (const auto other = m_bots.find(p.id); other != m_bots.end() && p.alive && p.vehicle == self.vehicle) {
@@ -8548,36 +9012,15 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 			return true;
 		}
 		if (bot.driveObject != vehicle->object) {
+			if (bot.driveObject) {
+				bot.follower.reset(); // another vehicle's route
+			}
 			bot.driveObject = vehicle->object;
 			bot.driveSpot = ai::MapSpot();
 			bot.traceSpot = ai::MapSpot();
 		}
-		// The trace map (the pathfinder's +0x5c: Infantry, set by
-		// AI/AIPathfinding.ai's aiPathfinding.traceMap) is the one the room
-		// rays below run on: map 0 is the infantry mesh, map 1 the vehicle
-		// mesh.
-		const ai::NavMesh* traceMesh = m_settings.traceMap == 0 ? m_navMesh
-			: m_settings.traceMap == 1                     ? m_vehicleNavMesh
-														   : nullptr;
-		// The courier (0x10055650) keeps the vehicle's records on both maps:
-		// first the trace map's, then, only when the vehicle was found on
-		// it, the other map's from the point at the trace mesh's height.
-		physics::Vec3 courierAt = at;
-		bool courierFound = true;
-		if (traceMesh && traceMesh != m_vehicleNavMesh) {
-			courierFound = ai::updateMapSpot(*traceMesh, bot.traceSpot, toAi(at), follower.options.heightTolerance,
-				&follower.options.profile);
-			if (courierFound) {
-				courierAt.y = bot.traceSpot.point.y;
-			}
-		}
-		if (courierFound) {
-			ai::updateMapSpot(*m_vehicleNavMesh, bot.driveSpot, toAi(courierAt), follower.options.heightTolerance,
-				&follower.options.profile);
-		}
-		if (traceMesh == m_vehicleNavMesh) {
-			bot.traceSpot = bot.driveSpot;
-		}
+		const ai::NavMesh* traceMesh = this->traceMesh();
+		updateDriveSpot(bot, at, follower.options);
 		if (!follow(bot, *m_vehicleNavMesh, bot.driveSpot, to, goalId, follower, at)) {
 			brake();
 			if (bot.follower.stuck()) {
@@ -8589,11 +9032,10 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 				bot.moveFailed = true;
 				return false;
 			}
-			// No path. (No progress for 20 s, 0x10092bc0, sets the follower's
-			// +0xd8; follow then asks for the same route at once. The scheduler
-			// 0x100c91c0 hands such a bot to the game, IAIGameEffector vt+0x24
-			// -> 0x0089e940 -> GameLogic slot 0x58, 0x008924f0, a no-op; how
-			// retail's vehicle move ends after it is not established.)
+			// No path. (The scheduler 0x100c91c0 hands such a bot to the game,
+			// IAIGameEffector vt+0x24 -> 0x0089e940 -> GameLogic slot 0x58,
+			// 0x008924f0, a no-op; how retail's vehicle move ends after it is
+			// not established.)
 			return true;
 		}
 		const ai::PathFollower::Steer steer = bot.follower.steer(*m_vehicleNavMesh, toAi(at), m_time, &bot.driveSpot);
@@ -8700,7 +9142,6 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 		const ai::FloatingTankOutput out = ai::floatingTankControl(settings, sense, toAi(way), toAi(acceleration));
 		input.throttle = out.throttle;
 		input.strafe = out.strafe; // PIYaw: sideways on the hover tank
-		bot.follower.progress(toAi(at), std::max(std::fabs(out.throttle), std::fabs(out.strafe)), m_time);
 		return true;
 	}
 	const int stateBefore = bot.drive.state;
@@ -8773,10 +9214,9 @@ bool BotManager::drive(Bot& bot, const GameWorld::PlayerInfo& self, const physic
 	input.throttle = out.throttle;
 	input.strafe = out.turn;
 	input.sprint = input.sprint || out.sprint;
-	bot.follower.progress(toAi(at), std::max(std::fabs(out.throttle), std::fabs(out.turn)), m_time);
 	if (m_settings.stuckRecovery()) {
-		// enhanced.botRecovery (not retail): the follower's test above
-		// restarts with every route request, and a squad member standing
+		// enhanced.botRecovery (not retail): the follower's test restarts
+		// with every request for another spot, and a squad member standing
 		// still is given its goal again every 9 s (0x100c0bb0 with
 		// 0x100bf670's 0.1 m), a new spot and a new request, so a driver
 		// wedged on a wall never reaches 20 s there. This watch, the same
@@ -9244,7 +9684,7 @@ void BotManager::updateStrategy(float seconds)
 			// 0x2c 0x100a9b20), empty vehicles and every seat
 			// included; the strengths count the manned units' battle
 			// strengths x certainty (friendly +0xc0, enemy +0xc8), and the
-			// required strength the enemies' strategic ones (round each,
+			// required strength the enemies' strategic ones (each cut to a whole number,
 			// index 1 in an owned area, 0 elsewhere).
 			float temperature = s.areas[i].temperature;
 			float enemyStrategic = 0;
@@ -9279,7 +9719,7 @@ void BotManager::updateStrategy(float seconds)
 					v.state.friendlyStrength += battle;
 				} else {
 					v.state.enemyStrength += battle;
-					enemyStrategic += std::round(strategic[owned ? 1 : 0]);
+					enemyStrategic += std::trunc(strategic[owned ? 1 : 0]); // 0x1005f692
 				}
 			}
 			for (const GameWorld::VehicleInfo& vehicle : vehicles) {
@@ -9422,7 +9862,7 @@ void BotManager::updateStrategy(float seconds)
 		}
 		const ai::Strategy& strategy = strategyIt->second;
 
-		// Squads: where they are and how strong (2 round(members + 0.5)).
+		// Squads: where they are and how strong.
 		// (AIDLL's squad: constructor 0x100c4080, destructor 0x100c38f0,
 		// members joining 0x100c3f10 and leaving 0x100c3630 / 0x100c36d0 /
 		// 0x100c1de0, the leader from the game's squad 0x100c34d0, its spot
@@ -9504,9 +9944,9 @@ void BotManager::updateStrategy(float seconds)
 		mine.attacks = static_cast<float>(side.attacks.size());
 		mine.defences = static_cast<float>(side.defences.size());
 
-		// Assignment: squads keep areas still chosen; an area releases a squad
-		// it can spare (assigned - its strength >= 1.1 required); an area
-		// short of its strength takes the nearest free squads (below).
+		// Assignment: squads keep areas still chosen, spare ones too: the 1.1
+		// rule (0x1005ece0) takes single bots off an area's own list, never a
+		// squad. Free squads go to the defences, then the attacks (below).
 		const int boss = m_world.commander(team);
 		GameWorld::PlayerInfo bossInfo;
 		if (boss >= 0 && m_world.playerInfo(boss, bossInfo) && !bossInfo.ai) {
@@ -9514,77 +9954,160 @@ void BotManager::updateStrategy(float seconds)
 		}
 		std::vector<int> chosen = side.attacks;
 		chosen.insert(chosen.end(), side.defences.begin(), side.defences.end());
+		// The strength an area has: its squads with an order under way there
+		// (0x10089a20: state 2 and its area), summed in the area pass
+		// (0x1005f26c), so before the releases below.
 		std::map<int, int> assigned;
+		for (const auto& [id, squad] : squads) {
+			const auto own = m_squads.find({team, id});
+			if (own != m_squads.end() && own->second.state == 2 && own->second.area >= 0) {
+				assigned[own->second.area] += strengthFor(id, own->second.area);
+			}
+		}
+		// An area becoming the side's or ceasing to be (0x1005f7ec; one with no
+		// control point only between Owned and Hostile, 0x1005f85a) lets go of
+		// every area's squads (0x1009c7c0), to be shared out again.
+		bool crossed = false;
+		side.statusWas.resize(views.size(), ai::AreaStatus::Neutral);
+		side.attacked.resize(views.size(), 0);
+		for (size_t i = 0; i < views.size(); ++i) {
+			const ai::AreaStatus was = side.statusWas[i], now = views[i].state.status;
+			crossed |= (was == ai::AreaStatus::Owned) != (now == ai::AreaStatus::Owned)
+				&& (views[i].point || (was != ai::AreaStatus::Neutral && now != ai::AreaStatus::Neutral));
+			side.statusWas[i] = now;
+		}
+		if (crossed) {
+			for (const auto& [key, squad] : m_squads) {
+				if (key.first == team && squad.state != 0 && squad.area >= 0) {
+					releaseSquad(team, key.second, squad.area); // 0x100893c0
+				}
+			}
+		}
+		const auto stateOf = [&](int id) {
+			const auto own = m_squads.find({team, id});
+			return own != m_squads.end() ? own->second.state : 0;
+		};
 		for (auto it = side.squadArea.begin(); it != side.squadArea.end();) {
-			// An area counts only its squads with an order under way there
-			// (0x10089a20: state 2 and its area); a squad whose order dropped
-			// (state 0) is free again for the next pick (0x10089730 -> 0x100c0f70).
-			const auto own = m_squads.find({team, it->first});
-			const int state = own != m_squads.end() ? own->second.state : 0;
-			const bool keep = squads.count(it->first) && state != 0
-				&& std::find(chosen.begin(), chosen.end(), it->second) != chosen.end();
-			if (keep) {
-				if (state == 2 && own->second.area == it->second) {
-					assigned[it->second] += strengthFor(it->first, it->second);
-				}
-				++it;
-			} else {
+			// A squad whose order dropped (state 0) is free again for the next
+			// pick (0x10089730 -> 0x100c0f70); one near its spot keeps it.
+			if (!squads.count(it->first) || stateOf(it->first) == 0
+				|| std::find(chosen.begin(), chosen.end(), it->second) == chosen.end()) {
 				releaseSquad(team, it->first, it->second); // 0x100893c0
-				it = side.squadArea.erase(it);
-			}
-		}
-		for (int area : chosen) {
-			const int required = std::max(1, views[static_cast<size_t>(area)].state.required);
-			for (auto it = side.squadArea.begin(); it != side.squadArea.end();) {
-				if (it->second == area && static_cast<float>(assigned[area] - strengthFor(it->first, it->second)) / required >= 1.1f) {
-					assigned[area] -= strengthFor(it->first, it->second);
-					releaseSquad(team, it->first, it->second); // 0x100893c0
+				if (stateOf(it->first) == 0) {
 					it = side.squadArea.erase(it);
-				} else {
-					++it;
+					continue;
 				}
 			}
+			++it;
 		}
-		// Each chosen area short of its required strength takes the nearest
-		// squads with no order (0x10062b80 -> 0x10089730, which skips a squad of
-		// strength 0) until it holds more than it requires.
-		for (int area : chosen) {
-			const int required = std::max(1, views[static_cast<size_t>(area)].state.required);
-			std::vector<std::pair<float, int>> free; // distance², squad, nearest first
+		// The order a squad is given for an area: defend an owned area that
+		// is not contested, attack otherwise.
+		const auto orderFor = [&](int area) {
+			const AreaView& v = views[static_cast<size_t>(area)];
+			GameWorld::SquadOrder order;
+			order.type = v.point->team == team ? GameWorld::OrderType::Defend : GameWorld::OrderType::Attack;
+			order.position = {v.order.x, m_world.terrainHeight(v.order.x, v.order.z), v.order.z};
+			return order;
+		};
+		const auto requiredFor = [&](int area) { return views[static_cast<size_t>(area)].state.required; };
+		// The squads an area can take, nearest first: with no order taken (state
+		// 0, so never one still on an order) and a strength (0x10089730).
+		const auto freeSquads = [&](int area) {
+			std::vector<std::pair<float, int>> free; // distance², squad
 			for (const auto& [id, squad] : squads) {
-				if (!side.squadArea.count(id) && strengthFor(id, area) > 0) {
+				if (!side.squadArea.count(id) && stateOf(id) == 0 && strengthFor(id, area) > 0) {
 					free.push_back({physics::lengthSquared(squad.at - views[static_cast<size_t>(area)].order), id});
 				}
 			}
 			std::stable_sort(free.begin(), free.end());
+			return free;
+		};
+		const auto give = [&](int id, int area) {
+			side.squadArea[id] = area;
+			assigned[area] += 2 * strengthFor(id, area);
+			// Each pick posts the order to the squad (0x10062b80 / 0x10062ce0 ->
+			// 0x100ccc70 / 0x100cccb0), the same spot again included, except when the
+			// squad already has this area (+0x50's +0xf0, 0x100c0f40) and its
+			// leader member has no bot (+0x14, 0x100bf510): a human leader
+			// is not asked for the same area twice. The squad itself takes the
+			// order again either way.
+			const auto own = m_squads.find({team, id});
+			if (own != m_squads.end()) {
+				own->second.seenType = GameWorld::OrderType::None;
+			}
+			const int leader = squads[id].leader;
+			GameWorld::PlayerInfo leaderInfo;
+			const bool humanLeader = leader >= 0 && m_world.playerInfo(leader, leaderInfo) && !leaderInfo.ai;
+			if (own != m_squads.end() && own->second.area == area && humanLeader) {
+				return;
+			}
+			// The retail post goes to the game's commander order for any
+			// squad, bot-led too (IBFCommander slot 0xc 0x008971c0 / 0x14
+			// 0x00897200 -> 0x00897120 -> squad manager slot 0x4c,
+			// 0x004c5530: stored on the squad, 2/0x1a to every member, 2/0x1b
+			// to the commander). No bot commander exists while a human
+			// commands (as 0x10089fa0 checks for the request answer), so
+			// nothing is posted then. The bot leaders still answer in the AI
+			// (the side's orders, squadOrder).
+			if (!humanCommands(team)) {
+				// Slot 0xc is the map attack (type 5), 0x14 the map defend (6).
+				const GameWorld::SquadOrder order = orderFor(area);
+				m_world.issueOrder(team, id,
+					order.type == GameWorld::OrderType::Defend ? GameWorld::OrderType::MapDefend : GameWorld::OrderType::MapAttack,
+					order.position.x, order.position.z);
+			}
+		};
+		// Every free squad, one at a time, to the area with the lowest assigned
+		// over required, whether it needs it or not (0x10062ce0); an area that
+		// finds no squad is out.
+		const auto shareOut = [&](const std::vector<int>& areas) {
+			std::vector<ai::AreaShare> heap;
+			for (int area : areas) {
+				ai::pushArea(heap, {ai::areaRatio(assigned[area], requiredFor(area)), area});
+			}
+			while (!heap.empty()) {
+				const int area = ai::popArea(heap).area;
+				const auto free = freeSquads(area);
+				if (!free.empty()) {
+					give(free.front().second, area);
+					ai::pushArea(heap, {ai::areaRatio(assigned[area], requiredFor(area)), area});
+				}
+			}
+		};
+		// The defences first (0x100a21a0, the best NumberOfDefences): they only share.
+		std::vector<int> serve = side.defences;
+		serve.resize(std::min(serve.size(), static_cast<size_t>(std::max(0, strategy.defences))));
+		for (int area : serve) {
+			side.attacked[static_cast<size_t>(area)] = 0;
+		}
+		shareOut(serve);
+		// Then the attacks (0x100a2630): NumberOfAttacks + 1 areas (0x100a2944,
+		// 0x100a2a37), those attacked already first. Each short of its required
+		// strength takes the nearest free squads until it holds more than it
+		// requires (0x10062b80), then they share what is left.
+		serve = side.attacks;
+		std::stable_partition(serve.begin(), serve.end(), [&](int area) { return side.attacked[static_cast<size_t>(area)] != 0; });
+		serve.resize(std::min(serve.size(), static_cast<size_t>(std::max(0, strategy.attacks)) + 1));
+		for (int area : serve) {
+			side.attacked[static_cast<size_t>(area)] = 1;
+			const auto free = freeSquads(area);
 			std::vector<int> strengths;
 			for (const auto& [d, id] : free) {
 				strengths.push_back(strengthFor(id, area));
 			}
-			const int picks = ai::squadsToPick(assigned[area], required, strengths);
+			const int picks = ai::squadsToPick(assigned[area], requiredFor(area), strengths);
 			for (int k = 0; k < picks; ++k) {
-				const int id = free[static_cast<size_t>(k)].second;
-				side.squadArea[id] = area;
-				assigned[area] += 2 * strengths[static_cast<size_t>(k)];
-				// Each pick posts the order to the squad (0x10062b80 -> 0x100ccc70 /
-				// 0x100cccb0), the same spot again included.
-				if (const auto own = m_squads.find({team, id}); own != m_squads.end()) {
-					own->second.seenType = GameWorld::OrderType::None;
-				}
+				give(free[static_cast<size_t>(k)].second, area);
 			}
 		}
+		shareOut(serve);
 		// The orders: defend an owned area that is not contested, attack
 		// otherwise. (AIDLL's squad takes a new order, 0x100c1eb0 then
-		// 0x100c21b0 / 0x100c1fe0, its leader accepting it.) They stay the
-		// AI's (Side::orders): the game's commander order, which the
-		// squad's HUD shows, is only ever a human commander's.
+		// 0x100c21b0 / 0x100c1fe0, its leader accepting it.) The squads take
+		// them from the AI's (Side::orders); the game's commander order
+		// posted above is what the squad's HUD shows.
 		for (const auto& [id, area] : side.squadArea) {
-			const AreaView& v = views[static_cast<size_t>(area)];
-			const bool defend = v.point->team == team;
-			GameWorld::SquadOrder order;
-			order.type = defend ? GameWorld::OrderType::Defend : GameWorld::OrderType::Attack;
-			order.position = {v.order.x, m_world.terrainHeight(v.order.x, v.order.z), v.order.z};
-			side.orders[id] = order;
+			side.orders[id] = orderFor(area);
 			// The squad takes it at its next update (0x100c1eb0) and its bot
 			// leader answers (0x100c21b0, BotsSquad.cpp).
 		}
@@ -9662,8 +10185,12 @@ void BotManager::command(float seconds)
 			}
 		}
 		m_humanCommander[team] = human;
+		m_virtualCommander[team] = virtualCommands(team);
+		m_world.setVirtualCommander(team, m_virtualCommander[team]);
 	}
 	answerRequests();
+	answerVirtualRequests();
+	answerOrderRequests();
 	const std::vector<GameWorld::ControlPointInfo> points = m_world.controlPointList();
 	for (int team = 1; team <= 2; ++team) {
 		const bool bots = std::any_of(players.begin(), players.end(), [&](const GameWorld::PlayerInfo& p) {
@@ -9758,8 +10285,8 @@ void BotManager::answerRequests()
 				continue;
 			}
 			seen = r.storedAt;
-			if (m_humanCommander[team]) {
-				continue; // 0x1009e020..0x1009e500 return with +0x241 set
+			if (m_humanCommander[team] || m_virtualCommander[team]) {
+				continue; // 0x1009e020..0x1009e500 return with +0x241 set; the virtual commander answers (BotsTitan.cpp)
 			}
 			const auto turnDown = [&](int type) {
 				// The time: (float)word x 2.3283064e-10 x 3 + now + 2.
@@ -9814,7 +10341,7 @@ void BotManager::answerRequests()
 	}
 	// 0x1009ce20: the turn-downs due.
 	for (auto it = m_turnDowns.begin(); it != m_turnDowns.end();) {
-		if (m_humanCommander[it->team]) {
+		if (m_humanCommander[it->team] || m_virtualCommander[it->team]) {
 			it = m_turnDowns.erase(it);
 			continue;
 		}
@@ -9838,7 +10365,6 @@ void registerBotConsoleMethods(Console& console, BotSettings& settings)
 {
 	const uint32_t access = ConsoleAccess::Anyone;
 	BotSettings* s = &settings;
-	bindMethod(console, "aiSettings.setBotSkill", access, [s](float skill) { s->skill = std::clamp(skill, 0.0f, 1.0f); });
 	bindMethod(console, "aiSettings.setMaxNBots", access, [s](int count) { s->maxBots = count; });
 	bindMethod(console, "aiSettings.setDiscoverCloakedEnemiesDistance", access,
 		[s](float distance) { s->discoverCloakedDistance = distance; });

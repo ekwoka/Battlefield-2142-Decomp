@@ -119,9 +119,9 @@ const Field kGeneral[] = {
 	{"GeneralSettings.setCameraShake", "i", "1"},
 	{"GeneralSettings.setColorBlindFriendly", "i", "0"},
 	{"GeneralSettings.setHelpPopups", "i", "1"},
-	{"GeneralSettings.setKillMessagesFilter", "i", "0"},
-	{"GeneralSettings.setRadioMessagesFilter", "i", "0"},
-	{"GeneralSettings.setChatMessagesFilter", "i", "0"},
+	{"GeneralSettings.setKillMessagesFilter", "i", "1"}, // +0x100..0x108 = 1 (0x0049a1a0, the constructor's slot 0x2c)
+	{"GeneralSettings.setRadioMessagesFilter", "i", "1"},
+	{"GeneralSettings.setChatMessagesFilter", "i", "1"},
 	{"GeneralSettings.setLastAwardsCheckDate", "i", "0"},
 	{"GeneralSettings.setAllowPunkBuster", "b", "1"},
 	{"GeneralSettings.setItemSelectionReverseItems", "b", "1"}, // +0xb5 = 1 (0x0049a170, the constructor's slot 0x28)

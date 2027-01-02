@@ -13,12 +13,14 @@
 //    (0x00561b20: 0x005aa030 compares the hit object's root with each
 //    team's Titan; 0x005ad2e0 then keeps {kit, kit position - Titan
 //    position}). A soldier drops his kit when he picks up another
-//    (0x0058b680 calls the drop first) and, dead, once his body has landed:
-//    the soldier's tick (0x0058da3f) asks, on the server, whether his
-//    player is dead and the body landed (0x005eda20: no ragdoll, or one
-//    that touched something ragdollLandedDelay after the death), then the
-//    game logic's slot 0xf4 (0x004b9fd0 -> 0x0058b650) drops it. Until then
-//    the body wears it. A body removed first drops it (0x0058a3b0).
+//    (0x0058b680 calls the drop first) and, man down, once his body has
+//    landed: the soldier's tick (0x0058da3f) asks, on the server, whether
+//    his player is down (slot 0x114) and the body landed (0x005eda20: no
+//    ragdoll, or one that touched something ragdollLandedDelay after the
+//    death), then the game logic's slot 0xf4 (0x004b9fd0 -> 0x0058b650)
+//    drops it. Until then the body wears it. The final death (0x004cd390)
+//    drops it at once (0x0058a590); one in a seat, whose soldier still has a
+//    parent, also deletes it (event 0x1d with no delay).
 //  - Its life on the ground: once let go it is enabled as a kit lying
 //    about (0x0056cf90 for the game mode 0x1d4c1) and the collision
 //    manager's timer (slot 0xd0, event 0x1d) removes it
@@ -123,8 +125,7 @@ bool GameWorld::isDroppedKit(uint32_t object) const
 bool GameWorld::wornKit(uint32_t object) const
 {
 	return object != 0
-		&& (std::any_of(m_players.begin(), m_players.end(), [object](const auto& p) { return p && p->kitObject == object; })
-			|| std::any_of(m_corpses.begin(), m_corpses.end(), [object](const Corpse& c) { return c.kit.object == object; }));
+		&& std::any_of(m_players.begin(), m_players.end(), [object](const auto& p) { return p && p->kitObject == object; });
 }
 
 // The first surface straight down from `from` (up to kDropRay): the nearest

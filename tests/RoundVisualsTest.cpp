@@ -216,3 +216,30 @@ TEST(RoundVisuals_BundlesAndMeshes)
 	tick();
 	CHECK(!manager.emitting(anchor, 1) && !manager.emitting(anchor, 2));
 }
+
+// A round draws its mesh's projectileSubGeom geometry (0x005b6500), or with
+// none set (-1) its exterior: the motion mine bait leaves it; the grenades
+// set 1.
+TEST(RoundVisuals_SubGeometry)
+{
+	world::ObjectTemplateManager templates;
+	templates.create("GenericProjectile", "bait")->setGeometry("bait");
+	templates.create("GenericProjectile", "grenade")->setGeometry("grenade");
+	game::ProjectileSettings bait, grenade;
+	bait.name = "bait";
+	grenade.name = "grenade";
+	grenade.subGeometry = 1;
+	game::Projectile a, b;
+	a.settings = &bait;
+	a.serial = 1;
+	b.settings = &grenade;
+	b.serial = 2;
+	client::RoundVisuals visuals(templates);
+	std::vector<client::RoundVisuals::Mesh> meshes;
+	visuals.meshes({a, b}, meshes);
+	CHECK(meshes.size() == 2);
+	if (meshes.size() == 2) {
+		CHECK(meshes[0].geometryIndex == -1);
+		CHECK(meshes[1].geometryIndex == 1);
+	}
+}

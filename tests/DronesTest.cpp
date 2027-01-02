@@ -3,8 +3,12 @@
 // drone (unl_drone_sentry) and their detonators from Weapons_server.zip.
 #include "Console/Console.h"
 #include "Game/Bots.h"
+#include "Game/GameLogic.h"
 #include "Game/GameWorld.h"
+#include "GunEars.h"
 #include "IO/File/FileManager.h"
+#include "Main/HostedGame.h"
+#include "Net/GameClient.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "TestMain.h"
 #include "World/Object.h"
@@ -12,9 +16,12 @@
 #include "World/WorldConsole.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <set>
+#include <thread>
 
 using namespace dice::hfe;
 
@@ -51,7 +58,8 @@ struct Field {
 				"fire.projectileStartPosition", "ammo.magSize", "ammo.nrOfMags", "ammo.reloadTime", "ammo.autoReload", "velocity",
 				"projectileTemplate", "itemIndex", "pulse.fov", "pulse.viewDistance", "pulse.revealTime", "damage",
 				"minDamage", "distToStartLoseDamage", "distToMinDamage", "timeToLive", "material", "deviation.minDev",
-				"autoControllerTemplateName"});
+				"autoControllerTemplateName", "maxSpeed", "targetType", "minRotation", "maxRotation", "acceleration",
+				"startAutoRotateOnEnter", "networkableInfo", "fire.addFireRate"});
 		std::string out;
 		// The sentry drone's siren (Vehicles_server.zip's Car_horn_Alt, a
 		// root child of unl_drone_sentry before its gun): a GenericFireArm
@@ -70,8 +78,13 @@ struct Field {
 		templates.registerType(2, "SpawnPoint");
 		templates.registerType(3, "Soldier");
 		templates.registerType(6, "Kit");
+		// The shipped soldiers carry a UAVTarget (a TargetObject) 1.5 m over the origin.
+		templates.registerType(7, "TargetObject");
+		templates.create("TargetObject", "UAVTarget")->settings()["targetType"] = "TTUnique";
 		for (const char* name : {"us_light_soldier", "pac_light_soldier"}) {
-			templates.create("Soldier", name)->settings()["armor.maxHitPoints"] = "100";
+			world::ObjectTemplate* soldier = templates.create("Soldier", name);
+			soldier->settings()["armor.maxHitPoints"] = "100";
+			soldier->children().push_back({"UAVTarget", {0, 1.5f, 0}, {}});
 		}
 		for (int team = 1; team <= 2; ++team) {
 			world::ObjectTemplate* point = templates.create("ControlPoint", team == 1 ? "cp_pac" : "cp_eu");
@@ -150,13 +163,14 @@ TEST(Drones_HoverByTheirOwner)
 	CHECK(field.objects.find(drone)->objectTemplate()->name() == "unl_drone_recon");
 
 	// It settles within positionToleranceXZ (1.5 m) across the ground, at
-	// the height of its target's position (the soldier's physics origin, a
-	// metre over the feet), held against gravity a little below it.
+	// the height of its target's position (the soldier's UAVTarget, 1.5 m
+	// over the physics origin, itself a metre over the feet), held against
+	// gravity a little below it.
 	field.run(6);
 	field.world->playerInfo(leader, me);
 	physics::Vec3 hover = field.at(drone);
 	CHECK(across(hover, me.position) < 1.6f);
-	CHECK(std::abs(hover.y - (me.position.y + 1.0f)) < 0.3f);
+	CHECK(std::abs(hover.y - (me.position.y + 2.5f)) < 0.3f);
 	CHECK(!field.world->droneWarning(leader));
 
 	// It follows its owner 8 m off (still inside warningDistance 10).
@@ -261,6 +275,125 @@ static game::GameWorld::PlayerInfo me(Field& field, int player)
 	return info;
 }
 
+// The sentry's camera head turns as its auto controller scans: its yaw
+// bundle is asked for a pose (partPose) and the drone is one that poses
+// parts, though no vehicle; the guns bundle under it only pitches.
+// A carrier without a TargetObject child (a mod's soldier) leaves the drone
+// holding over its physics origin, a metre over the feet.
+TEST(Drones_HoldOverTheOriginWithoutATargetObject)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	field.templates.find("us_light_soldier")->children().clear();
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	game::GameWorld::PlayerInfo me;
+	field.run(6);
+	CHECK(field.world->playerInfo(leader, me));
+	CHECK(std::abs(field.at(drone).y - (me.position.y + 1.0f)) < 0.3f);
+}
+
+// Moved off, the drone keeps its height over the new spot: the target is a
+// child fixed to the soldier, the same whatever the soldier does.
+TEST(Drones_KeepTheirHeightOverAMovedOwner)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	game::GameWorld::PlayerInfo me;
+	field.run(6);
+	CHECK(field.world->playerInfo(leader, me));
+	CHECK(std::abs(field.at(drone).y - (me.position.y + 2.5f)) < 0.3f);
+	field.world->setSoldierPosition(me.soldier, {8, 0, 0});
+	field.run(6);
+	CHECK(field.world->playerInfo(leader, me));
+	CHECK(across(field.at(drone), me.position) < 1.6f);
+	CHECK(std::abs(field.at(drone).y - (me.position.y + 2.5f)) < 0.3f);
+}
+
+// The head points where the gun does: tracking an enemy 20 m ahead, the cam
+// bundle's yaw plus the body's is the bearing to it (0 degrees: +z) and the
+// guns bundle tilts down to it, within its limits (-12 up to 40 down).
+TEST(Drones_SentryHeadTurnsToItsTarget)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = field.world->addPlayer("Pac", 1, true);
+	CHECK(field.world->spawnSoldier(enemy)); // 20 m ahead
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	field.run(1.5f);
+	field.world->reportBattlefieldObjects(leader, {enemy});
+	field.run(0.6f);
+	CHECK(field.world->drone(leader) == drone);
+	world::Vec3 offset, cam, guns;
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_cam", offset, cam));
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_guns", offset, guns));
+	const float body = field.objects.find(drone)->rotation().x;
+	CHECK(std::fabs(std::remainder(cam.x + body, 360.0f)) < 6.0f);
+	// From about 2.5 m up to the enemy's chest 20 m off: a few degrees down.
+	CHECK(guns.y > 0.5f && guns.y < 12.0f);
+}
+
+// The rotor runs from the start (startAutoRotateOnEnter): up to its 500
+// degrees a second.
+TEST(Drones_SentryRotorSpins)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	field.run(1.0f);
+	world::Vec3 offset, first, later;
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_rotor", offset, first));
+	field.run(0.1f);
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_rotor", offset, later));
+	const float turned = std::fmod(later.x - first.x + 540.0f, 360.0f) - 180.0f;
+	CHECK(std::fabs(turned - 50.0f) < 3.0f);
+}
+
+TEST(Drones_SentryHeadScansAsPosed)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	CHECK(field.world->posesParts(drone));
+	world::Vec3 offset, first, later;
+	field.run(3.0f); // settled over its owner: the body's heading steady
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_cam", offset, first));
+	// Scanning only turns the head: the guns bundle is posed, level.
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_guns", offset, later));
+	CHECK(later.x == 0 && later.y == 0);
+	field.run(0.5f);
+	CHECK(field.world->partPose(drone, "unl_drone_sentry_cam/unl_drone_sentry_cam", offset, later));
+	// scanningSpeed 0.13 x 30 = 3.9 rad/s: 0.5 s is 112 degrees (wrapped), the body steady.
+	float turned = std::fmod(later.x - first.x + 540.0f, 360.0f) - 180.0f;
+	CHECK(std::fabs(turned - 111.7f) < 3.0f);
+	CHECK(std::fabs(first.y) < 0.001f && std::fabs(first.z) < 0.001f);
+}
+
 TEST(Drones_SentryShootsEnemies)
 {
 	Field field;
@@ -288,6 +421,326 @@ TEST(Drones_SentryShootsEnemies)
 	game::GameWorld::PlayerInfo me;
 	CHECK(field.world->playerInfo(leader, me) && me.kills == 1);
 	CHECK(field.world->playerInfo(mate, info) && info.alive && field.world->hitPoints(info.soldier) == 100);
+}
+
+// Each round of the sentry's sounds as any gun's: the firearm's shot
+// (0x005c3cb0) plays its DefaultSoundComp (0x005dbdc0) and asks nothing about
+// who holds the trigger. One Fire a round, no player's, at the drone.
+TEST(Drones_SentryRoundsAreHeard)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = field.world->addPlayer("Pac", 1, true);
+	CHECK(field.world->spawnSoldier(enemy));
+	field.world->setHitPoints(me(field, enemy).soldier, 1e9f);
+	field.world->setSoldierPosition(me(field, enemy).soldier, {0, 0, 80}); // its rounds fly a few ticks
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	std::set<uint32_t> rounds;
+	int shots = 0, flashes = 0;
+	const auto listen = [&](float seconds) {
+		for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5f); ++i) {
+			field.run(1 / 30.0f);
+			for (const auto& p : field.world->projectiles()) {
+				if (p.shooter == drone) {
+					rounds.insert(p.serial);
+				}
+			}
+			auto fires = field.world->takeObjectWeaponFires();
+			for (const auto& fire : fires[drone]) {
+				flashes += fire.weapon == "unl_drone_sentry_FireArm" ? 1 : 0;
+			}
+			for (const auto& e : field.world->takeWeaponSounds()) {
+				if (e.weapon == "unl_drone_sentry_FireArm") {
+					++shots;
+					CHECK(e.kind == game::GameWorld::WeaponSoundEvent::Fire && e.player == -1 && e.object == drone);
+					CHECK(physics::lengthSquared(e.position - field.at(drone)) < 1);
+				}
+			}
+		}
+	};
+	listen(1.5f);
+	CHECK(rounds.empty() && shots == 0); // nothing reported: it only looks round
+	field.world->reportBattlefieldObjects(leader, {enemy});
+	listen(2);
+	CHECK(rounds.size() > 15);
+	CHECK(shots == static_cast<int>(rounds.size()));
+	CHECK(flashes == shots); // its event 0 to the muzzle bundles too (0x005f31d0)
+}
+
+// A recon drone's pulse is its gun's round and sounds as one: 10 a minute.
+TEST(Drones_ReconPulsesAreHeard)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_recon_detonator");
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	field.run(15);
+	const auto heard = field.world->takeWeaponSounds();
+	CHECK(std::count_if(heard.begin(), heard.end(), [&](const auto& e) {
+		return e.kind == game::GameWorld::WeaponSoundEvent::Fire && e.weapon == "unl_drone_recon_FireArm" && e.player == -1
+			&& e.object == drone;
+	}) == 3);
+}
+
+// Its fire sound loops while the auto controller holds the trigger and stops
+// as it lets go (0x005dbdc0, 0x005c1010 -> 0x005db6c0): the target shot, EMP
+// (0x005ca2e0 cuts PIFire), the drone gone. A new burst starts it again.
+TEST(Drones_SentryFireLoopIsHeldWithItsTrigger)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	world::ObjectTemplate* emp = field.templates.create("GenericProjectile", "emp_grenade");
+	emp->components().push_back("DefaultDetonationComp");
+	emp->settings()["detonation.isEMPWeapon"] = "1";
+	emp->settings()["detonation.explosionRadius"] = "9";
+	emp->settings()["detonation.explosionMaterial"] = "0";
+	const std::string gun = "unl_drone_sentry_FireArm";
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = field.world->addPlayer("Pac", 1, true);
+	CHECK(field.world->spawnSoldier(enemy)); // 20 m off
+	field.world->setHitPoints(me(field, enemy).soldier, 1e9f);
+	field.launch();
+	const uint32_t drone = field.world->drone(leader);
+	CHECK(drone != 0);
+	field.run(1.5f);
+	test::GunEars ears(*field.world, field.objects, field.templates, {gun});
+	int playing = 0;
+	// Runs a while; how many of its ticks end with the loop playing.
+	const auto heard = [&](float seconds) {
+		int ticks = 0;
+		for (int i = 0; i < static_cast<int>(seconds * 30 + 0.5f); ++i) {
+			field.run(1 / 30.0f);
+			playing = ears.tick();
+			CHECK(playing <= 1);
+			ticks += playing;
+		}
+		return ticks;
+	};
+	// The enemy reported, the head comes round to him and the gun starts.
+	const auto engage = [&] {
+		field.world->reportBattlefieldObjects(leader, {enemy});
+		for (int i = 0; i < 60 && !playing; ++i) {
+			heard(1 / 30.0f);
+		}
+		CHECK(playing == 1);
+	};
+	CHECK(heard(0.5f) == 0);
+	engage();
+	CHECK(heard(1) == 30 && ears.started[gun] == 1); // one loop, no gaps
+	field.world->setHitPoints(me(field, enemy).soldier, 0);
+	heard(2 / 30.0f);
+	CHECK(playing == 0);
+	CHECK(field.world->spawnSoldier(enemy));
+	field.world->setHitPoints(me(field, enemy).soldier, 1e9f);
+	engage();
+	CHECK(heard(0.5f) == 15 && ears.started[gun] == 2);
+	CHECK(field.world->detonate("emp_grenade", field.at(drone)));
+	heard(2 / 30.0f);
+	CHECK(playing == 0);
+	CHECK(heard(9.5f) == 0); // two of its three levels to go
+	heard(1);
+	engage();
+	CHECK(ears.started[gun] == 3);
+	field.world->setHitPoints(drone, 0);
+	heard(2 / 30.0f);
+	CHECK(field.world->drone(leader) == 0 && playing == 0);
+}
+
+// The siren is a gun of its own (PIAltFire): held for the plan's first second
+// beside the gun's loop, neither cutting the other.
+TEST(Drones_SentrySirenIsHeldBesideItsGun)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	const int leader = field.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = field.world->addPlayer("Pac", 1, true);
+	CHECK(field.world->spawnSoldier(enemy));
+	field.world->setHitPoints(me(field, enemy).soldier, 1e9f);
+	field.launch();
+	field.run(1.5f);
+	test::GunEars ears(*field.world, field.objects, field.templates, {"unl_drone_sentry_FireArm", "Car_horn_Alt"});
+	field.world->reportBattlefieldObjects(leader, {enemy});
+	int both = 0, last = 0;
+	for (int i = 0; i < 60; ++i) {
+		field.run(1 / 30.0f);
+		last = ears.tick();
+		both += last == 2 ? 1 : 0;
+	}
+	CHECK(both >= 20 && both <= 30);
+	CHECK(last == 1 && ears.started["Car_horn_Alt"] == 1 && ears.started["unl_drone_sentry_FireArm"] == 1);
+}
+
+// A joined client hears them: the server sends each change of their triggers
+// (0x005ca2e0 -> event 0x3b) and the client's own copy of the gun fires
+// (0x00512ee0 -> 0x005b84e0), here without rounds.
+struct JoinedField {
+	Field host, joined;
+	game::GameLogic logic;
+	std::unique_ptr<host::HostedGame> hosted;
+	net::GameClient client;
+	uint32_t drone = 0, copy = 0;
+	int events = 0; // the triggers' changes the client got
+	bool connect()
+	{
+		logic.startRound();
+		host::HostSetup setup;
+		setup.level = "Field";
+		setup.gameMode = "gpm_cq";
+		setup.gamePort = setup.queryPort = 0;
+		hosted = std::make_unique<host::HostedGame>(*host.world, logic, host.templates, setup);
+		client.world().setGhostTemplates([this](uint32_t id) {
+			const world::ObjectTemplate* t = host.templates.findById(id);
+			return t ? net::ghostTemplateFrom(host.templates, *t) : net::GhostTemplateNode {};
+		});
+		net::GameClientOptions options;
+		options.playerName = "Listener";
+		if (!hosted->start() || !client.connect("127.0.0.1", hosted->gamePort(), options)) {
+			return false;
+		}
+		for (int i = 0; i < 3000 && client.world().localPlayer() < 0; ++i) {
+			tick();
+		}
+		return client.world().localPlayer() >= 0;
+	}
+	// Both rounds' next tick. main.cpp maps the event's ghost to the client's object.
+	void tick()
+	{
+		host.run(1 / 30.0f);
+		hosted->tick();
+		client.update();
+		client.simulatedTick();
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		for (const net::AutoFireInfo& gun : client.world().takeAutoFires()) {
+			++events;
+			CHECK(gun.object != 0 && (!hosted->ghostOfObject(drone) || gun.object == hosted->ghostOfObject(drone)));
+			joined.world->remoteAutoFire(copy, gun.fire, gun.altFire);
+		}
+		joined.world->tick(1 / 30.0f);
+	}
+	// The host's drone and the client's copy of it.
+	bool launch(int leader, const char* name)
+	{
+		host.launch();
+		drone = host.world->drone(leader);
+		world::Object* placed = joined.objects.create(joined.templates.find(name), {0, 3, 0});
+		copy = placed ? placed->id() : 0;
+		return drone && copy;
+	}
+};
+
+TEST(Drones_JoinedClientHearsTheSentry)
+{
+	JoinedField net;
+	if (!net.host.loaded || !net.joined.loaded) {
+		return;
+	}
+	const std::string gun = "unl_drone_sentry_FireArm", siren = "Car_horn_Alt";
+	const int leader = net.host.spawnLeader("unl_drone_sentry_detonator");
+	const int enemy = net.host.world->addPlayer("Pac", 1, true);
+	CHECK(net.host.world->spawnSoldier(enemy));
+	net.host.world->setHitPoints(me(net.host, enemy).soldier, 1e9f);
+	CHECK(net.connect());
+	CHECK(net.launch(leader, "unl_drone_sentry"));
+	test::GunEars ears(*net.joined.world, net.joined.objects, net.joined.templates, {gun, siren});
+	int playing = 0;
+	const auto run = [&](int ticks) {
+		int most = 0;
+		for (int i = 0; i < ticks; ++i) {
+			net.tick();
+			playing = ears.tick();
+			most = std::max(most, playing);
+		}
+		return most;
+	};
+	CHECK(run(45) == 0 && net.events == 0 && net.hosted->ghostOfObject(net.drone) != 0);
+	for (int burst = 1; burst <= 2; ++burst) {
+		net.events = 0;
+		net.host.world->reportBattlefieldObjects(leader, {enemy});
+		CHECK(run(75) == 2); // the siren's second beside the gun
+		CHECK(playing == 1 && ears.started[gun] == burst && ears.started[siren] == burst);
+		CHECK(net.events >= 2 && net.events <= 3); // its changes, not its rounds
+		CHECK(net.joined.world->projectiles().empty());
+		net.host.world->setHitPoints(me(net.host, enemy).soldier, 0);
+		run(15);
+		CHECK(playing == 0);
+		CHECK(net.host.world->spawnSoldier(enemy));
+		net.host.world->setHitPoints(me(net.host, enemy).soldier, 1e9f);
+	}
+	// The drone gone in mid-burst: no release comes, its copy just goes.
+	net.host.world->reportBattlefieldObjects(leader, {enemy});
+	run(75);
+	CHECK(playing == 1);
+	net.joined.objects.remove(net.copy);
+	run(1);
+	CHECK(playing == 0);
+}
+
+TEST(Drones_JoinedClientHearsTheReconPulses)
+{
+	JoinedField net;
+	if (!net.host.loaded || !net.joined.loaded) {
+		return;
+	}
+	const int leader = net.host.spawnLeader("unl_drone_recon_detonator");
+	CHECK(net.connect());
+	CHECK(net.launch(leader, "unl_drone_recon"));
+	net.host.world->takeWeaponSounds();
+	net.joined.world->takeWeaponSounds();
+	for (int i = 0; i < 15 * 30; ++i) {
+		net.tick();
+	}
+	const auto pulses = [](const std::vector<game::GameWorld::WeaponSoundEvent>& heard) {
+		return std::count_if(heard.begin(), heard.end(), [](const auto& e) { return e.weapon == "unl_drone_recon_FireArm"; });
+	};
+	CHECK(net.hosted->ghostOfObject(net.drone) != 0);
+	const auto there = pulses(net.host.world->takeWeaponSounds()), here = pulses(net.joined.world->takeWeaponSounds());
+	CHECK(there >= 2 && here == there);
+	// The press and the release in one packet still make the round, and only it.
+	net.joined.world->remoteAutoFire(net.copy, true, false);
+	net.joined.world->remoteAutoFire(net.copy, false, false);
+	for (int i = 0; i < 30; ++i) {
+		net.joined.world->tick(1 / 30.0f);
+	}
+	CHECK(pulses(net.joined.world->takeWeaponSounds()) == 1);
+}
+
+// The client's copy of a drone flies on through a burst: each round, and the
+// siren's press, sounds where the drone is then.
+TEST(Drones_JoinedGunSoundFollowsItsDrone)
+{
+	Field field;
+	if (!field.loaded) {
+		return;
+	}
+	world::Object* drone = field.objects.create(field.templates.find("unl_drone_sentry"), {0, 3, 0});
+	CHECK(drone != nullptr);
+	if (!drone) {
+		return;
+	}
+	field.world->remoteAutoFire(drone->id(), true, false);
+	for (int i = 0; i < 30; ++i) {
+		drone->setPosition({i * 0.5f, 3, 0});
+		if (i == 20) {
+			field.world->remoteAutoFire(drone->id(), true, true);
+		}
+		field.world->tick(1 / 30.0f);
+		for (const auto& e : field.world->takeWeaponSounds()) {
+			CHECK(physics::lengthSquared(e.position - field.at(drone->id())) < 1);
+		}
+	}
 }
 
 TEST(Drones_EmpSilencesTheSentry)

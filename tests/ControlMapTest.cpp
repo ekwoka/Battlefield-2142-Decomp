@@ -21,6 +21,43 @@ input::ControlMaps::IsDown pressedKeys(std::set<std::string> keys)
 	return [keys](const std::string& control) { return keys.count(control) != 0; };
 }
 
+// c_PIAltSprint of the infantry map over a row of key states ('1' down),
+// `step` game ticks each (as the last of them has it).
+std::string altSprint(const input::ControlMaps& maps, const std::string& keys, int step = 1)
+{
+	std::string on;
+	for (const char key : keys) {
+		input::ControlMaps::Source source;
+		source.down = [key](const input::Binding&) { return key == '1'; };
+		for (int i = 0; i < step; ++i) {
+			maps.tick(source);
+		}
+		on += maps.triggered(input::ControlMaps::kInfantry, "c_PIAltSprint", source) ? '1' : '0';
+	}
+	return on;
+}
+
+void runLines(input::ControlMaps& maps, const std::string& script)
+{
+	Console console;
+	input::registerControlMapConsoleMethods(console, maps);
+	std::string out;
+	for (size_t start = 0; start < script.size();) {
+		const size_t end = std::min(script.find('\n', start), script.size());
+		CHECK(console.execute(script.substr(start, end - start), out, ConsoleAccess::Anyone) != ConsoleResult::Error);
+		start = end + 1;
+	}
+}
+
+// The maps of a c_PIAltSprint line's tail ("IDFKeyboard IDKey_W 1000 0").
+input::ControlMaps altSprintOn(const std::string& tail)
+{
+	input::ControlMaps maps;
+	runLines(maps, "ControlMap.create InfantryPlayerInputControlMap\nControlMap.add" +
+		std::string(tail.find("IDButton_") != std::string::npos ? "Button" : "Key") + "ToTriggerMapping c_PIAltSprint " + tail);
+	return maps;
+}
+
 bool near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
 
 } // namespace
@@ -160,6 +197,13 @@ TEST(ControlMap_Shipped)
 	const std::string infantry = input::ControlMaps::kInfantry;
 	CHECK(maps.firstControl(infantry, "c_PIFire") == "IDButton_0");
 	CHECK(maps.firstControl(infantry, "c_PISprint") == "IDKey_LeftShift");
+	// Aircraft double tap W; the infantry's does in the Remaster's file.
+	for (const char* map : {input::ControlMaps::kAir, input::ControlMaps::kHelicopter}) {
+		const input::Binding* alt = maps.binding(map, "c_PIAltSprint", 0, 1);
+		CHECK(alt && alt->control == "IDKey_W" && alt->doubleTap && !alt->hold);
+	}
+	const input::Binding* alt = maps.binding(infantry, "c_PIAltSprint", 0, 1);
+	CHECK(alt && alt->control == "IDKey_LeftShift" && !alt->doubleTap && !alt->hold);
 	CHECK(maps.firstControl(infantry, "c_PIUse") == "IDKey_E");
 	CHECK(maps.firstControl(infantry, "c_GILeader") == "IDKey_Capital");
 	CHECK(maps.value(infantry, "c_PIYaw", pressedKeys({"IDKey_D"})) == 1);
@@ -170,6 +214,30 @@ TEST(ControlMap_Shipped)
 	CHECK(maps.withKeyNames(help, bare, input::ControlMaps::playerMapFor(false, "")) == help);
 	CHECK(maps.withKeyNames(help, bare, input::ControlMaps::playerMapFor(true, "VCLand")) == "Press X to deploy Countermeasures.");
 	CHECK(std::string(input::ControlMaps::playerMapFor(true, "VCHelicopter")) == input::ControlMaps::kHelicopter);
+}
+
+// The Remaster's file has the infantry double tap forward as well.
+TEST(ControlMap_ShippedRemasterAltSprint)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	const char* mod = "mods/Project_Remaster_v17_Final";
+	if (!gameDir || !test::runs(mod)) {
+		return;
+	}
+	io::FileManager files;
+	files.setRootPath(gameDir);
+	files.addSearchPath(mod);
+	Console console(&files);
+	input::ControlMaps maps;
+	input::registerControlMapConsoleMethods(console, maps);
+	std::string out;
+	CHECK(console.run("Settings/Controls.con", {}, out));
+	for (const char* map : {input::ControlMaps::kInfantry, input::ControlMaps::kAir, input::ControlMaps::kHelicopter}) {
+		const input::Binding* alt = maps.binding(map, "c_PIAltSprint", 0, 1);
+		CHECK(alt && alt->control == "IDKey_W" && alt->doubleTap && !alt->hold);
+	}
+	CHECK(altSprint(maps, "0111111") == "0000000");
+	CHECK(altSprint(maps, "010111") == "000111");
 }
 
 // The maps written out (ControlMaps::script) build the same maps again.
@@ -203,6 +271,118 @@ TEST(ControlMap_ScriptRoundTrip)
 	CHECK(copy.value(infantry, "c_PIThrottle", [](const std::string& c) { return c == "IDKey_S"; }) == -1);
 	CHECK(copy.pressed(infantry, "c_PIFire", [](const std::string& c) { return c == "IDKey_Q"; }));
 	CHECK(!copy.find(infantry)->at("c_PIReload")[0].hold);
+}
+
+// A trigger's delay (0x006803f0). The rows are what BF2142.exe 1.51's own
+// 0x00680dc0 answered a tick at a time for the same keys.
+TEST(ControlMap_TriggerDelays)
+{
+	const auto check = [](const char* tail, const char* keys, const char* expected, int step = 1) {
+		const std::string on = altSprint(altSprintOn(tail), keys, step);
+		if (on != expected) {
+			std::fprintf(stderr, "  %s, keys %s: %s, not %s\n", tail, keys, on.c_str(), expected);
+		}
+		CHECK(on == expected);
+	};
+	const char* hold = "IDFKeyboard IDKey_W 0 0";
+	const char* tap = "IDFKeyboard IDKey_W 1000 0";
+	const char* once = "IDFKeyboard IDKey_W 10000 0";
+	check(hold, "011001111000", "011001111000");
+	check(once, "011001111000", "010001000000");
+	check(tap, "01111111111000", "00000000000000"); // one long press
+	check(tap, "011001111000", "000001111000");     // on until let go
+	// The window, press to press: 5 ticks, not 6.
+	check(tap, "10111100", "00111100");
+	check(tap, "10000111100", "00000111100");
+	check(tap, "100000111100", "000000000000");
+	check(tap, "11111111110111100", "00000000000000000"); // from the press, not the release
+	check(tap, "1011111111110111100", "0011111111110000000"); // over: two new taps
+	check(tap, "100100111100", "000100111100"); // the press that fired counts as a first
+	check(tap, "100000100100", "000000000100"); // so does the one too late
+	// Frames of several ticks: the ticks count, not the frames.
+	check(once, "0110", "0000", 2); // over by the second
+	check(tap, "1011", "0011", 2);
+	check(tap, "1011", "0000", 3);
+	// Other devices: 0.1 s, so 2 ticks.
+	check("IDFMouse IDButton_3 1000 0", "1011", "0011");
+	check("IDFMouse IDButton_3 1000 0", "10011", "00000");
+	// BF2's words.
+	check("IDFKeyboard IDKey_W c_CMDoubleTap", "010110", "000110");
+	check("IDFKeyboard IDKey_W c_CMNonRepetive", "010110", "010100");
+	check("IDFKeyboard IDKey_W c_CMPushAndHold", "010110", "010110");
+}
+
+// Taps from before a menu don't count after it, nor a key held through it.
+TEST(ControlMap_ResetTriggers)
+{
+	const input::ControlMaps maps = altSprintOn("IDFKeyboard IDKey_W 1000 0");
+	CHECK(altSprint(maps, "10") == "00");
+	maps.resetTriggers();
+	CHECK(altSprint(maps, "011") == "000");
+	CHECK(altSprint(maps, "01") == "01");
+	maps.resetTriggers(); // on, the key still down
+	CHECK(altSprint(maps, "111") == "000");
+	CHECK(altSprint(maps, "0101") == "0001");
+}
+
+// The delays as a profile keeps them: each comes back as it was, a
+// 10000 on forward's key too.
+TEST(ControlMap_DelaysRoundTrip)
+{
+	const std::string infantry = input::ControlMaps::kInfantry;
+	for (const char* delay : {"0", "1000", "10000"}) {
+		const std::string line = std::string("ControlMap.addKeyToTriggerMapping c_PIAltSprint IDFKeyboard IDKey_W ") + delay + " 0\n";
+		const input::ControlMaps maps = altSprintOn(std::string("IDFKeyboard IDKey_W ") + delay + " 0");
+		CHECK(maps.script().find(line) != std::string::npos);
+		input::ControlMaps copy;
+		runLines(copy, maps.script());
+		CHECK(copy.script() == maps.script());
+	}
+	// Reading a profile sets nothing but its lines (forward moves the
+	// alternate sprint only when the player binds it).
+	input::ControlMaps old;
+	runLines(old, "ControlMap.create InfantryPlayerInputControlMap\n"
+		"ControlMap.addKeyToTriggerMapping c_PIAltSprint IDFKeyboard IDKey_W 10000 0\n"
+		"ControlMap.addKeysToAxisMapping c_PIThrottle IDFKeyboard IDKey_W IDKey_S 0");
+	CHECK(!old.find(infantry)->at("c_PIAltSprint")[0].doubleTap);
+	CHECK(altSprint(old, "01111") == "01000"); // never held
+	// Forward itself reads the key, tapped or not.
+	const auto w = pressedKeys({"IDKey_W"});
+	CHECK(old.value(infantry, "c_PIThrottle", w) == 1);
+	CHECK(!altSprintOn("IDFKeyboard IDKey_W 1000 0").pressed(infantry, "c_PIAltSprint", w));
+}
+
+// Binding forward (0x00693bc3): a key on the primary takes the alternate
+// sprint along as a double tap; nothing else does.
+TEST(ControlMap_ForwardMovesAltSprint)
+{
+	const auto alt = [](const input::ControlMaps& maps, const char* map) {
+		const input::Binding* b = maps.binding(map, "c_PIAltSprint", 0, 1);
+		return b ? b->control + (b->hold ? " 0" : b->doubleTap ? " 1000" : " 10000") : std::string();
+	};
+	using input::ControlMaps;
+	for (const char* before : {"IDFKeyboard IDKey_LeftShift 10000 0", "IDFKeyboard IDKey_W 10000 0", "IDFKeyboard IDKey_W 1000 0"}) {
+		ControlMaps maps = altSprintOn(before);
+		const std::string was = alt(maps, ControlMaps::kInfantry);
+		maps.bind(ControlMaps::kInfantry, "c_PIThrottle", "IDKey_X", 0, -1);
+		maps.bind(ControlMaps::kInfantry, "c_PIThrottle", "IDKey_Up", 1, 1);
+		maps.bind(ControlMaps::kInfantry, "c_PIYaw", "IDKey_D", 0, 1);
+		maps.bind(ControlMaps::kInfantry, "c_PIThrottle", "IDButton_3", 0, 1);
+		maps.bind(ControlMaps::kInfantry, "c_PIThrottle", "IDFGameController_0", "IDAxis_1", 0, 1);
+		CHECK(alt(maps, ControlMaps::kInfantry) == was);
+		maps.bind(ControlMaps::kInfantry, "c_PIThrottle", "IDKey_T", 0, 1);
+		CHECK(alt(maps, ControlMaps::kInfantry) == "IDKey_T 1000");
+		CHECK(maps.find(ControlMaps::kInfantry)->at("c_PIAltSprint").size() == 1);
+		CHECK(altSprint(maps, "010110") == "000110");
+	}
+	ControlMaps maps;
+	maps.bind(ControlMaps::kAir, "c_PIThrottle", "IDKey_T", 0, 1); // none before
+	CHECK(alt(maps, ControlMaps::kAir) == "IDKey_T 1000");
+	maps.bind(ControlMaps::kGame, "c_PIThrottle", "IDKey_T", 0, 1);
+	CHECK(alt(maps, ControlMaps::kGame).empty());
+	// The alternate sprint rebound itself keeps its kind.
+	maps.bind(ControlMaps::kAir, "c_PIAltSprint", "IDKey_G", 0, 1);
+	CHECK(alt(maps, ControlMaps::kAir) == "IDKey_G 1000");
 }
 
 TEST(ControlMap_WheelBindingFallsBackToDefaultPlayerMap)

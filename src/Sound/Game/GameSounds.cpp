@@ -43,6 +43,12 @@ struct GameSounds::Loop {
 	bool refreshed = true;
 };
 
+struct GameSounds::Held {
+	ISound* sound = nullptr;
+	Transform transform;
+	int lastTick = 0; // a bundle's last start
+};
+
 GameSounds::GameSounds(SoundManager& manager) : m_manager(manager)
 {
 	const char* log = std::getenv("BF2142_SOUND_LOG");
@@ -57,6 +63,10 @@ void GameSounds::stopAll()
 		release(state);
 	}
 	m_weapons.clear();
+	for (auto& [key, state] : m_stowed) {
+		release(state);
+	}
+	m_stowed.clear();
 	for (auto& [key, loop] : m_loops) {
 		if (loop->sound) {
 			loop->sound->stopImmediately();
@@ -64,6 +74,92 @@ void GameSounds::stopAll()
 		}
 	}
 	m_loops.clear();
+	for (auto& [key, held] : m_held) {
+		if (held->sound) {
+			held->sound->stopImmediately();
+			held->sound->release();
+		}
+	}
+	m_held.clear();
+	for (auto& [key, held] : m_bundles) {
+		if (held->sound) {
+			held->sound->stopImmediately();
+			held->sound->release();
+		}
+	}
+	m_bundles.clear();
+}
+
+void GameSounds::playOn(uint32_t object, const std::string& templateName, const Vec3& position, const Matrix4& rotation)
+{
+	if (m_manager.hasSound(templateName)) {
+		replay(m_held[{object, templateName}], object, templateName, position, rotation);
+	}
+}
+
+void GameSounds::playBundle(uint64_t bundle, const std::string& templateName, const Vec3& position)
+{
+	if (m_manager.hasSound(templateName)) {
+		auto& held = m_bundles[{bundle, templateName}];
+		replay(held, 0, templateName, position, {});
+		held->lastTick = m_tick;
+	}
+}
+
+void GameSounds::replay(std::unique_ptr<Held>& held, uint32_t object, const std::string& templateName, const Vec3& position,
+	const Matrix4& rotation)
+{
+	if (!held) {
+		held = std::make_unique<Held>();
+		held->sound = create(templateName, object);
+		if (held->sound) {
+			held->sound->setTransform(&held->transform);
+		}
+	}
+	held->transform.matrix = rotation;
+	held->transform.matrix.m[3][0] = position.x;
+	held->transform.matrix.m[3][1] = position.y;
+	held->transform.matrix.m[3][2] = position.z;
+	if (m_log) {
+		std::printf("sound: %s on %u at %.1f %.1f %.1f\n", templateName.c_str(), object, position.x, position.y, position.z);
+	}
+	if (onTrigger) {
+		onTrigger({templateName, position, false, -1});
+	}
+	if (held->sound) {
+		held->sound->play();
+	}
+}
+
+void GameSounds::placeHeld(const std::function<bool(uint32_t object, Vec3& position, Matrix4& rotation)>& where)
+{
+	uint32_t last = 0;
+	bool here = false;
+	Vec3 position;
+	Matrix4 rotation;
+	for (auto it = m_held.begin(); it != m_held.end();) {
+		const uint32_t object = it->first.first;
+		if (it == m_held.begin() || object != last) {
+			last = object;
+			rotation = {};
+			here = where(object, position, rotation);
+		}
+		Held& held = *it->second;
+		if (here) {
+			held.transform.matrix = rotation;
+			held.transform.matrix.m[3][0] = position.x;
+			held.transform.matrix.m[3][1] = position.y;
+			held.transform.matrix.m[3][2] = position.z;
+			++it;
+			continue;
+		}
+		// Released, a playing one-shot detaches (Sound::detach copies the
+		// matrix) and plays out there.
+		if (held.sound) {
+			held.sound->release();
+		}
+		it = m_held.erase(it);
+	}
 }
 
 ISound* GameSounds::create(const std::string& templateName, uint32_t owner)
@@ -279,10 +375,24 @@ void GameSounds::endTick()
 	// Weapon components not heard from in a minute (players gone) go,
 	// unless an automatic loop still waits for its trigger.
 	if (m_tick % 64 == 0) {
-		for (auto it = m_weapons.begin(); it != m_weapons.end();) {
-			if (!it->second.looping && m_tick - it->second.lastTick > 1800) {
-				release(it->second);
-				it = m_weapons.erase(it);
+		const auto drop = [this](auto& weapons) {
+			for (auto it = weapons.begin(); it != weapons.end();) {
+				if (!it->second.looping && m_tick - it->second.lastTick > 1800) {
+					release(it->second);
+					it = weapons.erase(it);
+				} else {
+					++it;
+				}
+			}
+		};
+		drop(m_weapons);
+		drop(m_stowed);
+		for (auto it = m_bundles.begin(); it != m_bundles.end();) {
+			if (m_tick - it->second->lastTick > 1800) {
+				if (it->second->sound) {
+					it->second->sound->release();
+				}
+				it = m_bundles.erase(it);
 			} else {
 				++it;
 			}
@@ -297,9 +407,9 @@ void GameSounds::endTick()
 
 void GameSounds::release(WeaponState& state)
 {
+	// 0x005dbd10: each slot is released; a shot plays out, a loop is cut.
 	for (ISound*& sound : state.fire) {
 		if (sound) {
-			sound->stop();
 			sound->release();
 			sound = nullptr;
 		}
@@ -337,7 +447,7 @@ void GameSounds::releaseTrigger(uint64_t user)
 	// 0x005db6c0: a looping fire sound stops (slot 13, its stop type's end),
 	// and reason 4 is lifted. The instances stay held: releasing one still
 	// looping would cut it (BF2142Audio 0x10017900: no detach for a loop),
-	// so a tapped shot plays out until the next fire or the component goes.
+	// so a tapped shot plays out, under the next ones too.
 	const auto it = m_weapons.find(user);
 	if (it != m_weapons.end() && it->second.looping) {
 		for (ISound* sound : it->second.fire) {
@@ -390,12 +500,8 @@ void GameSounds::fire(WeaponState& state, const std::string& prefix, bool firstP
 	// when the camera changes mid-loop.
 	if (enhancedAudioEnabled() && state.looping && state.loopSlot != slot) {
 		const int oldSlot = state.loopSlot;
-		for (ISound*& sound : state.fire) {
-			if (sound) {
-				sound->stopImmediately();
-				sound->release();
-				sound = nullptr;
-			}
+		if (ISound* sound = state.fire[static_cast<size_t>(oldSlot)]) {
+			sound->stopImmediately();
 		}
 		state.looping = false;
 		state.loopSlot = -1;
@@ -426,13 +532,11 @@ void GameSounds::fire(WeaponState& state, const std::string& prefix, bool firstP
 	const std::string& name = names[slot];
 	const int samples = sampleCount(name);
 	int sample = -1, loops = 1;
-	bool keep = false;
 	if (samples == 1) {
 		if (info.mode == 2) {
 			// Automatic: the sample loops until the trigger is let go.
 			state.looping = true;
 			state.loopSlot = slot;
-			keep = true;
 			loops = 0;
 		} else if (info.burstRounds > 1) {
 			// A burst: a slow gun (+0x42, under 301 rounds a minute) a
@@ -467,22 +571,21 @@ void GameSounds::fire(WeaponState& state, const std::string& prefix, bool firstP
 	if (onTrigger) {
 		onTrigger({name, head ? m_manager.listenerPosition() : position, head, sample});
 	}
-	ISound* sound = create(name, head ? 0 : object);
+	// The set-up (0x005dc450) makes each slot's sound once, and every shot
+	// plays that one: of its two voices (BF2142Audio 0x10017950) a shot takes
+	// the free or the older one, so the last shot, or a burst's tail, rings on
+	// under it, and a gun never holds more.
+	ISound*& sound = state.fire[static_cast<size_t>(slot)];
+	if (!sound) {
+		sound = create(name, 0);
+	}
 	if (!sound) {
 		return;
 	}
-	if (keep && state.fire[static_cast<size_t>(slot)]) {
-		state.fire[static_cast<size_t>(slot)]->stopImmediately();
-		state.fire[static_cast<size_t>(slot)]->release();
-		state.fire[static_cast<size_t>(slot)] = nullptr;
-	}
+	sound->setParameter(0, head ? 0 : object);
+	sound->setHeadRelative(head);
 	if (head) {
-		sound->setHeadRelative(true);
-		if (sample >= 0) {
-			sound->playSampleLooped(sample, 1);
-		} else {
-			sound->playLooped(loops);
-		}
+		sound->setTransform(nullptr);
 	} else {
 		// Retail plays these with no position (slots 4 / 8): the sound sits
 		// on its object's transform, so a loop moves with the gun. A copied
@@ -492,20 +595,11 @@ void GameSounds::fire(WeaponState& state, const std::string& prefix, bool firstP
 		}
 		moveWeapon(state, position, state.place->m_velocity);
 		sound->setTransform(state.place.get());
-		if (sample >= 0) {
-			sound->playSampleLooped(sample, 1);
-		} else {
-			sound->playLooped(loops);
-		}
 	}
-	if (keep) {
-		if (state.fire[static_cast<size_t>(slot)]) {
-			state.fire[static_cast<size_t>(slot)]->stop();
-			state.fire[static_cast<size_t>(slot)]->release();
-		}
-		state.fire[static_cast<size_t>(slot)] = sound;
+	if (sample >= 0) {
+		sound->playSampleLooped(sample, 1);
 	} else {
-		sound->release();
+		sound->playLooped(loops);
 	}
 }
 
@@ -588,10 +682,23 @@ void GameSounds::weapon(WeaponEvent event, const std::string& weaponTemplate, bo
 	const std::string prefix = "S_" + weaponTemplate + "_";
 	WeaponState& state = m_weapons[user];
 	if (state.weapon != weaponTemplate) {
-		// Another weapon in hand: the last one's component is done with.
-		release(state);
-		state = WeaponState {};
+		// Another weapon in hand. The last one's component stays with it in the
+		// kit: putting it away (0x005dc2d0) lets its loop go and cuts its
+		// reload. A draw starts the counters afresh (0x005dc1d0).
+		if (!state.weapon.empty()) {
+			releaseTrigger(user);
+			for (ISound* sound : state.reload) {
+				if (sound) {
+					sound->stopImmediately();
+				}
+			}
+			m_stowed[{user, state.weapon}] = std::move(state);
+		}
+		auto kept = m_stowed.extract({user, weaponTemplate});
+		state = kept ? std::move(kept.mapped()) : WeaponState {};
 		state.weapon = weaponTemplate;
+		state.skip = state.reloadPart = 0;
+		state.burst = state.reloaded = false;
 	}
 	state.lastTick = m_tick;
 	const auto person = [&](const char* first, const char* third) {

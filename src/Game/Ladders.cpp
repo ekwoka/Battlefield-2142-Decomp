@@ -268,8 +268,8 @@ void GameWorld::climbLadder(Player& player, SoldierInput& input, float seconds)
 	const float pitch = -input.aimPitch;
 	float sign = pitch >= kDownAngle ? -1.0f : 1.0f;
 	float in = std::clamp(input.throttle, -1.0f, 1.0f);
-	// 0x0059f1f0: sprinting while going down, short of the top: a skid.
-	if (input.sprint && player.ladderY <= ladder.top - kStartGetOff && sign * in < 0) {
+	// 0x0059f1f0: sprinting (either input) while going down, short of the top: a skid.
+	if ((input.sprint || input.altSprint) && player.ladderY <= ladder.top - kStartGetOff && sign * in < 0) {
 		in = kSkidSpeed;
 		sign = -1;
 	}
@@ -460,7 +460,7 @@ bool GameWorld::onLadder(int id) const
 bool GameWorld::weaponHidden(int id) const
 {
 	const Player* player = findPlayer(id);
-	return player && player->weapon && player->weapon->hidden();
+	return player && player->weapon && player->weapon->hidden() && !player->detonatorDrawn;
 }
 
 bool GameWorld::zoomUpgrade(int id) const

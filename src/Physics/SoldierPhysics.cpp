@@ -212,15 +212,18 @@ void SoldierBody::collideWithObjects(float seconds)
 // into a crowd, whose zero-velocity contacts drag the mean contact
 // velocity the grip compares with the wanted one towards 0, was otherwise
 // thrown at 20 m/s and road-killed by the hull. The other's push waits
-// in its response for its next solve: this tick's if still to come, else
-// the next (only entering the world clears it, slot 0x1c 0x006c1ad0).
+// in its response for its solve this tick; what comes after that solve is
+// dropped by its next update (0x0058dc9b: slot 0x1c, 0x006c1ad0; moveNode).
 // `pass`: only the soldiers whose pass is still to come.
 void SoldierBody::collideWithSoldiers(float scale, bool pass)
 {
 	const float top = position.y - 1.0f + soldier::stanceHeight(stance);
 	for (const Neighbour& neighbour : soldiers) {
 		SoldierBody& other = *neighbour.body;
-		if (pass && neighbour.passed) {
+		// The first pass admits other soldiers even with overlapping masks
+		// (0x006dce87). Solve tests the candidate's bit before type dispatch
+		// (0x006c4b48), independently of the stamp and our own mask.
+		if (pass ? neighbour.passed : (neighbour.body->collisionGroups & 0x10) != 0) {
 			continue;
 		}
 		const float otherTop = other.position.y - 1.0f + soldier::stanceHeight(other.stance);
@@ -577,26 +580,57 @@ void SoldierBody::runOver()
 	}
 }
 
-// The server's segment test (0x006c48c0's end, game logic slot 0x144):
-// the origin's way from before the last integration to now, less each
-// moving object's own motion, crossing a face of an object's soldier LOD
-// from the front (collision mesh slot 22 0x006e5920 with LOD 2): the
-// soldier is killed (1000, no one credited).
+bool SoldierBody::hasStanceClearance(int nextStance) const
+{
+	const float currentTop = stance == 2 ? 2 * soldier::kRadius : soldier::stanceHeight(stance);
+	const float nextTop = nextStance == 2 ? 2 * soldier::kRadius : soldier::stanceHeight(nextStance);
+	if (nextTop <= currentTop) {
+		return true;
+	}
+	const Vec3 from = position + Vec3 {0, currentTop - soldier::kRadius - 1, 0};
+	const Vec3 to = position + Vec3 {0, nextTop - soldier::kRadius - 1, 0};
+	std::vector<SphereContact> contacts;
+	if (world) {
+		world->sweepSphere(from, to, soldier::kRadius * soldier::kSolveScale, contacts);
+	}
+	for (const Mover& mover : movers) {
+		if (!contacts.empty()) {
+			return false;
+		}
+		if (mover.mesh && !mover.ignoresThis) {
+			mover.mesh->sweepSphere(mover.rotation.untransform(from - mover.position),
+				mover.rotation.untransform(to - mover.position), soldier::kRadius * soldier::kSolveScale, contacts);
+		}
+	}
+	return contacts.empty();
+}
+
+// The server's segment test (0x006c48c0's end, top-level solve only,
+// game logic slot 0x144): the origin's way from before the last
+// integration to now, less the object's own motion, crossing a face of a
+// Titan's soldier LOD (slot 0xc4(2), mesh slot 0x58 with LOD 2) kills the
+// soldier (1000, no one credited). Only the Titans: the object manager's
+// query (slot 0x134 = 0x006feec0) returns the two teams' Titans
+// (0x005628f0 -> 0x00561d50) whose radius holds the soldier, nothing
+// else; the static world and other movers (a thrown medic pack) are never
+// tested. While prone, trace the centre of the contact sphere: retail's
+// fixed origin can cross a low overhang that the sphere clears.
 void SoldierBody::segmentTest(float seconds)
 {
 	if (!server || !onCrushed) {
 		return;
 	}
+	const Vec3 offset {0, stance == 2 ? soldier::kRadius - 1.0f : 0, 0};
+	const Vec3 from = m_lastPosition + offset;
 	const Vec3 way = position - m_lastPosition;
 	SphereContact contact;
-	if (world && lengthSquared(way) > 0 && world->segmentContact(m_lastPosition, position, contact)) {
-		onCrushed(0);
-		return;
-	}
 	for (const Mover& mover : movers) {
+		if (!mover.titan || mover.part || !mover.mesh) {
+			continue;
+		}
 		const Vec3 relative = way - mover.pointVelocity(mover.position) * seconds;
-		if (mover.mesh && lengthSquared(relative) > 0
-			&& mover.mesh->segmentContact(m_lastPosition, m_lastPosition + relative, mover.rotation, mover.position, contact)) {
+		if (lengthSquared(relative) > 0
+			&& mover.mesh->segmentContact(from, from + relative, mover.rotation, mover.position, contact)) {
 			onCrushed(0);
 			return;
 		}
@@ -773,6 +807,12 @@ void SoldierBody::moveNode(float seconds, float gravity)
 	carry(); // 0x006ca660 reads +0x120 set by the previous tick's object pass
 	integrate(seconds);
 	acceleration.y += gravity * gravityModifier;
+	// Every soldier's reset comes before any pass: a push given in another's
+	// pass this tick is kept.
+	m_pushOut = {};
+	m_cancel = {};
+	m_contactVelocity = {};
+	m_contacts = 0;
 	m_onGround = false;
 	m_groundNormal = {0, 0.5f, 0}; // reset 0x006c1ad0, threshold set by 0x008edda0
 	groundVelocity = {};

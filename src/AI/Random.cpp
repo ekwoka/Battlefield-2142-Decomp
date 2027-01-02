@@ -1,5 +1,6 @@
 #include "AI/Random.h"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace dice::hfe::ai {

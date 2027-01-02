@@ -9,6 +9,7 @@
 #include "TestMain.h"
 
 #ifdef BF2142_RENDER_TESTS
+#include "Render/Enhanced/RayTracing/RtGpu.h"
 #include "Render/GpuContext.h"
 #include "Render/PostProduction.h"
 
@@ -129,6 +130,8 @@ TEST(ShaderUniforms_NoBlockOutrunsItsPush)
 		{"undergrowth.vert", 0, "Undergrowth", sizeof(UndergrowthUniforms)},
 		{"particle.vert", 0, "Particles", sizeof(ParticleUniforms)},
 		{"enh_particle.vert", 0, "Particles", sizeof(ParticleUniforms)},
+		{"enh_particle_vs.vert", 0, "Particles", sizeof(ParticleUniforms)},
+		{"enh_particle_vs.vert", 1, "Shadows", sizeof(EnhancedShadowUniforms)},
 		{"mesh.frag", 0, "Lighting", sizeof(LightingUniforms)},
 		{"enh_mesh.frag", 0, "Lighting", sizeof(LightingUniforms)},
 		{"terrain.frag", 0, "Lighting", sizeof(LightingUniforms)},
@@ -142,6 +145,8 @@ TEST(ShaderUniforms_NoBlockOutrunsItsPush)
 		{"water.frag", 0, "Lighting", sizeof(LightingUniforms)},
 		{"particle.frag", 0, "Lighting", sizeof(LightingUniforms)},
 		{"enh_particle.frag", 0, "Lighting", sizeof(LightingUniforms)},
+		{"enh_particle.frag", 1, "Shadows", sizeof(EnhancedShadowUniforms)},
+		{"enh_particle_vs.frag", 0, "Lighting", sizeof(LightingUniforms)},
 		{"mesh.frag", 1, "Shadows", sizeof(ShadowUniforms)},
 		{"terrain.frag", 2, "Shadows", sizeof(ShadowUniforms)},
 		{"road.frag", 2, "Shadows", sizeof(ShadowUniforms)},
@@ -155,6 +160,11 @@ TEST(ShaderUniforms_NoBlockOutrunsItsPush)
 		{"sky.frag", 0, "Sky", sizeof(SkyUniforms)},
 		{"post.frag", 0, "Post", sizeof(PostUniforms)},
 		{"bloom.frag", 0, "Bloom", sizeof(BloomUniforms)},
+		{"rtao.comp", 0, "RtAo", sizeof(rt::RtAoUniforms)},
+		{"bma_sample.comp", 0, "RtAo", sizeof(rt::RtAoUniforms)},
+		{"bma_map.comp", 0, "RtAo", sizeof(rt::RtAoUniforms)},
+		{"rtao_temporal.comp", 0, "RtDenoise", sizeof(rt::RtDenoiseUniforms)},
+		{"rtao_atrous.comp", 0, "RtDenoise", sizeof(rt::RtDenoiseUniforms)},
 	};
 	for (const auto& push : pushes) {
 		const auto& block = shaders[push.shader][push.binding];

@@ -5,6 +5,7 @@
 // (0x004d8b90, 0x004d7950, 0x004d8110, 0x0042e0c0), and what GameAudio
 // hands the sound layer from a round. With $BF2142_GAME_DIR, also the
 // shipped Sound/VoiceMessages.con.
+#include "Animation/AnimationSystem.h"
 #include "Console/Console.h"
 #include <chrono>
 #include <thread>
@@ -15,12 +16,14 @@
 #include "Main/GameAudio.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "Sound/Game/GameSounds.h"
+#include "Sound/SoundEngine/BfSoundEngine.h"
 #include "Sound/SoundEngine/EnhancedAudio.h"
 #include "Sound/Game/SoundConsole.h"
 #include "Sound/Game/SoundManager.h"
 #include "Sound/Game/SoundObjectTemplate.h"
 #include "Sound/Game/VoiceMessages.h"
 #include "Sound/SoundEngine/ISoundEngine.h"
+#include "SilentWav.h"
 #include "TestMain.h"
 #include "World/Object.h"
 #include "World/ObjectTemplateManager.h"
@@ -30,6 +33,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -115,6 +119,71 @@ TEST(GameSounds_DetachedOneShotObstructionUsesWorldPosition)
 	sound::shutdownSoundEngine();
 }
 
+// A soldier's footstep set (0x007fd840) keeps one sound a slot on the
+// soldier: its owner the soldier, riding the soldier's body-centre matrix
+// (0x007fd830, 1 m above the feet), played again each step. The template's
+// 0/-0.9/0.4 is in that frame (facing +x here), so the obstruction rays end
+// 0.1 m above the feet, ahead, and follow him; the soldier gone, it is let go.
+TEST(GameSounds_FootstepSoundRidesItsSoldier)
+{
+	const char* dir = std::getenv("BF2142_SOUND_TEST_DIR");
+	if (!dir) return;
+	test::setEnv("ALSOFT_DRIVERS", "null");
+	auto* engine = sound::getSoundEngine();
+	CHECK(engine->initialize(0, "Software Audio", 16) == 0);
+	{
+		world::ObjectTemplateManager templates;
+		sound::SoundManager manager(engine, templates);
+		manager.registerTemplateType();
+		addSoundTemplate(templates, "S_Sprint_Dirt", std::string(dir) + "/Cockpits/Missile_Warning.wav");
+		if (auto* t = manager.soundTemplate("S_Sprint_Dirt")) {
+			t->setIs3dSound(true);
+			t->setLoopCount(1);
+			const sound::Vec3 offset {0, -0.9f, 0.4f};
+			t->setPosition(&offset);
+		}
+		engine->reloadSoundFiles();
+		manager.setListener({100, 11.6f, 100}, {1, 0, 0}, {0, 1, 0}, {}, false);
+		std::vector<sound::Vec3> ends;
+		manager.setObstructionTest([&](const sound::Vec3&, const sound::Vec3& to, uint32_t, sound::SoundManager::RayHit& hit) {
+			ends.push_back(to);
+			hit.root = 0;
+			return true;
+		});
+		sound::GameSounds sounds(manager);
+		sound::Matrix4 facingX;
+		facingX.m[0][0] = 0, facingX.m[0][2] = -1; // right -z
+		facingX.m[2][0] = 1, facingX.m[2][2] = 0;  // forward +x
+		sounds.playOn(42, "S_Sprint_Dirt", {100, 10, 100}, facingX);
+		sounds.playOn(42, "S_Sprint_Dirt", {100, 10, 100}, facingX);
+		CHECK(sounds.held() == 1);
+		for (int i = 0; i < 3; ++i) manager.update(1);
+		CHECK(!ends.empty());
+		if (!ends.empty()) {
+			const sound::Vec3 end = ends.back();
+			std::fprintf(stderr, "  ray end %.2f %.2f %.2f\n", end.x, end.y, end.z);
+			CHECK(end.y < 9.9f && end.x > 100 && std::fabs(end.z - 100) < 0.6f);
+		}
+		bool alive = true;
+		sounds.placeHeld([&](uint32_t object, sound::Vec3& position, sound::Matrix4& rotation) {
+			CHECK(object == 42);
+			position = {106, 10, 100};
+			rotation = facingX;
+			return alive;
+		});
+		ends.clear();
+		for (int i = 0; i < 40 && ends.empty(); ++i) manager.update(1);
+		CHECK(!ends.empty());
+		if (!ends.empty()) CHECK(ends.back().x > 105);
+		alive = false;
+		sounds.placeHeld([&](uint32_t, sound::Vec3&, sound::Matrix4&) { return alive; });
+		CHECK(sounds.held() == 0);
+		for (int i = 0; i < 60; ++i) manager.update(1);
+	}
+	engine->shutdown();
+	sound::shutdownSoundEngine();
+}
+
 // A tapped automatic gun (the static AA cannon, stopType 1): the trigger's
 // release (0x005db6c0) only stops its looping fire sound, keeping the
 // instance, so the shot plays out; releasing it would cut it (the engine
@@ -160,6 +229,216 @@ TEST(GameSounds_TappedAutomaticShotPlaysOutAfterRelease)
 	}
 	engine->shutdown();
 	sound::shutdownSoundEngine();
+}
+
+namespace {
+
+// Guns on the null device. Their sounds are silence, and a stopped loop plays
+// its pass out, as the shipped rifles' (stop type 1).
+struct Guns {
+	std::filesystem::path wav;
+	sound::ISoundEngine* engine = nullptr;
+	world::ObjectTemplateManager templates;
+	std::optional<sound::SoundManager> manager;
+	std::optional<sound::GameSounds> sounds;
+	explicit Guns(uint32_t seconds) : wav(test::silentWav(seconds))
+	{
+		test::setEnv("ALSOFT_DRIVERS", "null");
+		engine = sound::getSoundEngine();
+		CHECK(engine->initialize(0, "Software Audio", 32) == 0);
+		manager.emplace(engine, templates);
+		manager->registerTemplateType();
+		for (const char* event : {"rifle_Fire3P", "pistol_Fire3P", "rifle_Reload3P"}) {
+			addSoundTemplate(templates, std::string("S_") + event, wav.string());
+			if (auto* t = manager->soundTemplate(std::string("S_") + event)) {
+				t->setIs3dSound(true);
+				t->setStopType(1);
+			}
+		}
+		engine->reloadSoundFiles();
+		sounds.emplace(*manager);
+	}
+	~Guns()
+	{
+		sounds.reset();
+		manager.reset();
+		engine->shutdown();
+		sound::shutdownSoundEngine();
+		std::error_code ignored;
+		std::filesystem::remove(wav, ignored);
+	}
+	// A game tick with a shot in it, or with none for an empty name.
+	void tick(const std::string& gun = {}, int mode = 0, uint64_t user = 1)
+	{
+		if (!gun.empty()) {
+			sound::GameSounds::FireInfo info;
+			info.mode = mode;
+			sounds->weapon(sound::GameSounds::WeaponEvent::Fire, gun, false, {3, 0, 0}, true, user, 0, &info);
+		}
+		sounds->endTick();
+		manager->update(1);
+	}
+	void wait(int ms)
+	{
+		for (int t = 0; t < ms; t += 20) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			tick();
+		}
+	}
+	int playing() { return engine->statistics()->playingSamples; }
+	int alive() { return engine->statistics()->soundsAlive; }
+};
+
+} // namespace
+
+// A weapon plays each slot's one sound again and again (made at set-up,
+// 0x005dc450, played by 0x005dbdc0), and a sound has two voices (BF2142Audio
+// 0x10017950): a fast pistol holds two, not one for every shot still ringing.
+TEST(GameSounds_ShotsOfOneGunHoldTwoVoices)
+{
+	Guns g(2);
+	for (int i = 0; i < 6; ++i) {
+		g.tick("pistol");
+	}
+	CHECK(g.playing() == 2);
+	// Another shooter's pistol is another weapon.
+	for (int i = 0; i < 6; ++i) {
+		g.tick("pistol", 0, 2);
+	}
+	CHECK(g.playing() == 4);
+	// And so is the same shooter's gun in another seat slot.
+	g.tick("rifle", 0, 3);
+	CHECK(g.playing() == 5);
+}
+
+// The next burst takes the sound's other voice (0x005dbdc0 stops nothing), so
+// the last one's tail rings on under it; the third takes the oldest.
+TEST(GameSounds_BurstPlaysOverTheLastOnesTail)
+{
+	Guns g(2);
+	g.tick("rifle", 2);
+	sound::ISound* const first = g.sounds->fireSound(1, 2);
+	CHECK(first && g.playing() == 1);
+	for (int burst = 0; burst < 3; ++burst) {
+		g.sounds->releaseTrigger(1);
+		g.tick();
+		g.tick("rifle", 2);
+		CHECK(g.sounds->fireLooping(1) && g.sounds->fireSound(1, 2) == first);
+		CHECK(g.playing() == 2);
+	}
+	g.sounds->releaseTrigger(1);
+	CHECK(!g.sounds->fireLooping(1));
+}
+
+// Putting a weapon away lets its loop go (0x005dc2d0 through 0x005db6c0) and
+// keeps its sounds: the tail rings on beside the next weapon's shot, then
+// ends. The reload's sound stops at once, so the next reload is heard.
+TEST(GameSounds_WeaponPutAwayKeepsItsTail)
+{
+	using E = sound::GameSounds::WeaponEvent;
+	Guns g(1);
+	g.tick("rifle", 2);
+	CHECK(g.playing() == 1);
+	g.sounds->weapon(E::Deploy, "pistol", false, {}, true, 1);
+	CHECK(!g.sounds->fireLooping(1));
+	g.tick("pistol");
+	CHECK(g.playing() == 2);
+	g.wait(1500);
+	CHECK(g.playing() == 0);
+	int reloads = 0;
+	g.sounds->onTrigger = [&](const sound::GameSounds::Triggered& t) { reloads += t.name == "S_rifle_Reload3P"; };
+	for (int i = 0; i < 2; ++i) {
+		g.sounds->weapon(E::Reload, "rifle", false, {}, true, 1);
+		g.tick();
+		CHECK(reloads == i + 1 && g.playing() == 1);
+		g.sounds->weapon(E::Deploy, "pistol", false, {}, true, 1);
+		CHECK(g.playing() == 0);
+	}
+}
+
+// A burst's rounds still to skip (+0x3c) are forgotten when the weapon is
+// drawn again (0x005dc1d0).
+TEST(GameSounds_DrawnWeaponFiresItsFirstShot)
+{
+	Sounds s;
+	addSoundTemplate(s.templates, "S_rifle_Fire3P");
+	sound::GameSounds::FireInfo burst;
+	burst.mode = 1;
+	burst.burstRounds = 3;
+	using E = sound::GameSounds::WeaponEvent;
+	s.game.weapon(E::Fire, "rifle", false, {}, true, 1, 0, &burst);
+	CHECK(s.triggered.size() == 1);
+	s.game.weapon(E::Deploy, "pistol", false, {}, true, 1);
+	s.game.weapon(E::Deploy, "rifle", false, {}, true, 1);
+	s.game.weapon(E::Fire, "rifle", false, {}, true, 1, 0, &burst);
+	CHECK(s.triggered.size() == 2);
+}
+
+// The sounds go with the component (0x005dbd10): a minute after the last
+// event, carried or put away, and all at once with the round.
+TEST(GameSounds_WeaponSoundsGoWithTheirWeapons)
+{
+	Guns g(1);
+	const int before = g.alive();
+	for (uint64_t user = 1; user <= 3; ++user) {
+		g.tick("rifle", 0, user);
+		g.tick("pistol", 0, user);
+	}
+	CHECK(g.alive() == before + 6);
+	g.wait(1500);
+	CHECK(g.playing() == 0 && g.alive() == before + 6);
+	for (int i = 0; i < 1900; ++i) {
+		g.sounds->endTick();
+	}
+	g.tick();
+	CHECK(g.alive() == before);
+	g.tick("rifle", 2);
+	g.tick("pistol");
+	g.sounds->stopAll();
+	g.wait(1500); // a shot already out is heard to its end
+	CHECK(g.playing() == 0 && g.alive() == before);
+}
+
+// A gun's muzzle bundle has one start sound (0x00619700), played at each of
+// its starts (0x0061a1c0): the far layer of a cannon's shots, seconds long,
+// holds two voices and not one for every shot. Another gun's holds its own.
+TEST(GameSounds_MuzzleBundleHoldsTwoVoices)
+{
+	Guns g(2);
+	const int before = g.alive();
+	for (const uint64_t gun : {1, 2}) {
+		for (int i = 0; i < 6; ++i) {
+			g.sounds->playBundle(gun, "S_rifle_Fire3P", {3, 0, 0});
+			g.tick();
+		}
+	}
+	CHECK(g.playing() == 4 && g.alive() == before + 2);
+	g.wait(2500);
+	for (int i = 0; i < 1900; ++i) {
+		g.sounds->endTick();
+	}
+	CHECK(g.playing() == 0 && g.alive() == before);
+}
+
+// A weapon without a 1P sound plays its Fire3P at the listener's head for its
+// own shooter with enhanced audio, and at the gun once he is seen from
+// outside: one sound now serves both.
+TEST(GameSounds_StandInSoundGoesBackToTheGun)
+{
+	sound::setEnhancedAudio(true);
+	{
+		Guns g(1);
+		using E = sound::GameSounds::WeaponEvent;
+		const sound::GameSounds::FireInfo single;
+		g.sounds->weapon(E::Fire, "rifle", true, {3, 0, 0}, true, 1, 7, &single);
+		sound::ISound* const shot = g.sounds->fireSound(1, 2);
+		CHECK(shot && shot->headRelative() && shot->parameter(0) == 0);
+		g.tick();
+		g.sounds->weapon(E::Fire, "rifle", false, {9, 0, 0}, true, 1, 7, &single);
+		CHECK(shot && g.sounds->fireSound(1, 2) == shot && !shot->headRelative() && shot->parameter(0) == 7);
+		CHECK(shot && shot->transform()->worldTransform()->m[3][0] == 9);
+	}
+	sound::setEnhancedAudio(false);
 }
 
 // 0x005dbdc0 plays the fire sounds with no position (slots 4 / 8): a 3P
@@ -277,6 +556,42 @@ TEST(SoundConsole_GlobalEffectLevelIsTheEnginesOcclusionFactor)
 	CHECK(sound && sound->engineTemplate() && sound->engineTemplate()->occlusionFactor() == 0.25f);
 	CHECK(console.execute("ObjectTemplate.globalEffectLevel", out, ConsoleAccess::Anyone) != ConsoleResult::Error);
 	CHECK(out.find("0.25") != std::string::npos);
+}
+
+// A blast's ringing (SoundManager slot 0x7c, 0x007f9720 -> BF2142Audio
+// 0x10004830, updated by 0x10004ce0): Sound.tinnitusSetup's 1 2 4 0.82 is
+// a 1 s rise to 0.82, a 2 s hold and a 4 s fade, 7 x 30 ticks in all; the
+// level is what muffles the other sounds (0x10013f76).
+TEST(SoundManager_TinnitusEnvelope)
+{
+	const char* dir = std::getenv("BF2142_SOUND_TEST_DIR");
+	if (!dir) return;
+	test::setEnv("ALSOFT_DRIVERS", "null");
+	auto* engine = sound::getSoundEngine();
+	CHECK(engine->initialize(0, "Software Audio", 16) == 0);
+	{
+		world::ObjectTemplateManager templates;
+		sound::SoundManager manager(engine, templates);
+		const auto* bf = dynamic_cast<sound::BfSoundEngine*>(engine);
+		CHECK(bf != nullptr);
+		manager.setupTinnitus(std::string(dir) + "/Soldier/States/Tinnitus.wav", 1, 2, 4, 0.82f);
+		engine->reloadSoundFiles();
+		manager.startTinnitus();
+		// Tick by tick, as the game updates it (the level trails a tick).
+		const auto ticks = [&](int n) {
+			for (int i = 0; i < n; ++i) manager.update(1);
+			return bf ? bf->tinnitusLevel() : -1.0f;
+		};
+		float level = ticks(16);
+		std::fprintf(stderr, "  tinnitus at 0.5 s %.3f\n", level);
+		CHECK(std::fabs(level - 0.41f) < 0.03f); // half the rise
+		CHECK(std::fabs(ticks(45) - 0.82f) < 1e-3f); // held
+		level = ticks(120);
+		CHECK(level > 0.1f && level < 0.82f); // fading
+		CHECK(ticks(31) == 0); // stopped after 7 s
+	}
+	engine->shutdown();
+	sound::shutdownSoundEngine();
 }
 
 // DefaultSoundComp (0x005dbdc0, 0x005dbfe0, 0x005dc1d0): the shooter's own
@@ -1300,6 +1615,42 @@ TEST(GameAudio_ConstantEffectLoopFollowsPod)
 	CHECK(effects.bundleLoops().empty());
 }
 
+TEST(GameAudio_TitanMuzzleFireSkipsEmptyLoop)
+{
+	Sounds sounds;
+	Console console;
+	sound::registerSoundConsoleMethods(console, sounds.manager);
+	auto* silent = sounds.templates.create(sound::SoundObjectTemplate::kClassId, "S_e_muzz_titan_aa_Start");
+	CHECK(silent != nullptr);
+	std::string out;
+	CHECK(console.execute("ObjectTemplate.soundFilename \"\"", out) == ConsoleResult::Ok);
+	CHECK(console.execute("ObjectTemplate.loopCount 0", out) == ConsoleResult::Ok);
+
+	auto* muzzle = sounds.templates.create("EffectBundle", "muzzle");
+	muzzle->children().push_back({"S_e_muzz_titan_aa_Start", {}, {}});
+	auto* flash = sounds.templates.create("SpriteParticleSystem", "flash");
+	flash->settings()["textureName"] = "flash";
+	muzzle->children().push_back({"flash", {}, {}});
+	auto* gun = sounds.templates.create("GenericFireArm", "aa_gun");
+	gun->children().push_back({"muzzle", {}, {}});
+	auto* titan = sounds.templates.create("Bundle", "titan");
+	titan->children().push_back({"aa_gun", {}, {}});
+
+	effects::EffectManager manager(sounds.templates);
+	effects::ObjectEffects objects(sounds.templates);
+	effects::ObjectEffects::ObjectState state;
+	state.id = 7;
+	state.objectTemplate = titan;
+	objects.update({state}, manager);
+	state.firedWeapons = {{"aa_gun", ""}};
+	for (int shot = 0; shot < 32; ++shot) {
+		objects.update({state}, manager);
+	}
+	CHECK(manager.emitterList().size() == 32);
+	CHECK(manager.takeSounds().empty());
+	CHECK(manager.bundleLoops().empty());
+}
+
 // A magazine-sized burst (the Titan ground cannon: burst 10, magazine 10)
 // starts its reload with the last round. The reload sound (0x005dbfe0) ends
 // the burst's skips, so it must follow that round's fire sound: one play per
@@ -1388,3 +1739,122 @@ TEST(EnhancedAudio_DopplerSpeedHeldBelowTheSingularity)
 	CHECK(near(sound::enhancedDopplerVelocity(dive, 2.0f).length(), 0.25f * sound::kOpenAlSpeedOfSound));
 	CHECK(near(sound::enhancedDopplerVelocity(dive, 0.0f).y, -299)); // no Doppler: nothing to hold
 }
+
+// Shipped footstep templates sit at 0/-0.9/0.4 (soundRadius 0.5) in the
+// soldier's body-centre frame (feet + 1.0 m, 0x007fd830). On flat terrain
+// GameAudio must place the held sound at the body centre so the world origin
+// is +0.1 m above ground and terrain obstruction rays stay clear (not -0.9 m
+// underground where every ray hits the ground).
+TEST(GameAudio_SoldierFootstepsOnFlatTerrainAreUnobstructed)
+{
+	const char* dir = std::getenv("BF2142_SOUND_TEST_DIR");
+	if (!dir) return;
+	test::setEnv("ALSOFT_DRIVERS", "null");
+	for (const char* provider : {"Software Audio", "Software Audio + EAX"}) {
+		auto* engine = sound::getSoundEngine();
+		if (engine->initialize(0, provider, 16) != 0) {
+			sound::shutdownSoundEngine();
+			continue;
+		}
+		{
+			world::ObjectTemplateManager templates;
+			world::ObjectManager objects;
+			templates.registerType(1, "ControlPoint");
+			templates.registerType(2, "SpawnPoint");
+			templates.registerType(3, "Soldier");
+			for (const char* name : {"us_light_soldier", "pac_light_soldier"}) {
+				world::ObjectTemplate* soldier = templates.create("Soldier", name);
+				soldier->settings()["armor.maxHitPoints"] = "100";
+				soldier->settings()["animationSystem3p"] = "stub.inc";
+				soldier->settings()["sprintRecoverTime"] = "1";
+				soldier->settings()["sprintDissipationTime"] = "10";
+				soldier->settings()["sprintLimit"] = "0.2";
+			}
+			world::ObjectTemplate* point = templates.create("ControlPoint", "cp_eu");
+			point->settings()["controlPointId"] = "2";
+			point->settings()["team"] = "2";
+			point->settings()["unableToChangeTeam"] = "1";
+			objects.create(point, {0, 0, 0});
+			world::ObjectTemplate* spawn = templates.create("SpawnPoint", "sp");
+			objects.create(spawn, {0, 0, 0}, {0, 0, 0})->setControlPointId(2);
+
+			sound::SoundManager manager(engine, templates);
+			manager.registerTemplateType();
+			addSoundTemplate(templates, "S_Sprint_Dirt", std::string(dir) + "/Cockpits/Missile_Warning.wav");
+			if (auto* t = manager.soundTemplate("S_Sprint_Dirt")) {
+				t->setIs3dSound(true);
+				t->setLoopCount(1);
+				t->setSoundRadius(0.5f);
+				const sound::Vec3 offset {0, -0.9f, 0.4f};
+				t->setPosition(&offset);
+			}
+			engine->reloadSoundFiles();
+
+			physics::MaterialManager materials;
+			materials.createCell(5500, 0).soundTemplates = {
+				"S_Sprint_Dirt", "S_Sprint_Dirt", "S_Sprint_Dirt", "S_Sprint_Dirt"};
+			io::FileManager files;
+			physics::CollisionTemplateManager collisionTemplates;
+			physics::Ground ground;
+			ground.height = [](float, float) { return 0.0f; };
+			ground.heightAndNormal = [](float, float, physics::Vec3& normal) {
+				normal = {0, 1, 0};
+				return 0.0f;
+			};
+
+			anim::AnimationSystems systems(nullptr);
+			game::GameWorld world(templates, objects);
+			world.setAnimationSystems(&systems, [&](const std::string& path) { return systems.get(path, [] {}); });
+			world.enablePhysics(files, collisionTemplates, ground, &materials);
+			world.startRound();
+			CHECK(world.spawnPlayer(2) != nullptr);
+			const int local = world.localPlayer();
+
+			int rayCalls = 0;
+			int rayHits = 0;
+			float minEndY = 1e9f;
+			manager.setObstructionTest([&](const sound::Vec3& from, const sound::Vec3& to, uint32_t,
+				sound::SoundManager::RayHit& hit) {
+				++rayCalls;
+				minEndY = std::min(minEndY, to.y);
+				float fraction = 0;
+				uint32_t owner = 0;
+				const bool blocked = world.segmentHit(
+					{from.x, from.y, from.z}, {to.x, to.y, to.z}, 0, fraction, owner);
+				if (blocked) {
+					++rayHits;
+					hit.root = owner;
+				}
+				return blocked;
+			});
+
+			sound::GameSounds gameSounds(manager);
+			GameAudio audio(world, objects, templates, manager, gameSounds, nullptr);
+			game::SoldierInput sprint;
+			sprint.throttle = 1;
+			sprint.sprint = true;
+			GameAudio::Camera camera;
+			camera.firstPerson = true;
+			for (int i = 0; i < 60; ++i) {
+				world.setInput(local, sprint);
+				world.setFirstPersonWalkCycle(local, 0.6f, std::fmod(i / 30.0f, 0.6f));
+				world.tick(1 / 30.0f);
+				game::GameWorld::PlayerInfo info;
+				CHECK(world.playerInfo(local, info));
+				camera.position = {info.position.x, info.position.y + 1.47f, info.position.z};
+				camera.forward = {0, 0, 1};
+				camera.up = {0, 1, 0};
+				audio.tick(camera);
+				manager.update(1 / 30.0f);
+			}
+			std::fprintf(stderr, "  [%s] flat-ground footstep obstruction: rays=%d hits=%d minEndY=%.2f\n",
+				provider, rayCalls, rayHits, minEndY);
+			CHECK(rayCalls > 0);
+			CHECK(rayHits == 0);
+			CHECK(minEndY > 0.0f);
+		}
+		engine->shutdown();
+		sound::shutdownSoundEngine();
+	}
+}
+

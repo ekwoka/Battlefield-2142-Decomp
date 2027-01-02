@@ -310,3 +310,38 @@ TEST(RigidBody_StuckPush)
 		CHECK(pushed(client, body, 0.6f, false) == 0);
 	}
 }
+
+// The ground pass's contacts take each point's material against the
+// terrain's (0x006b9260 -> the response's slot 0x2c, 0x006ba4c0: the pair's
+// friction, the mean elasticity) when it is given: a box landing at a slant
+// on frictionless contacts keeps its slide, on the default (0.8) loses some.
+TEST(RigidBody_GroundContactsTakeThePointsMaterial)
+{
+	const auto slide = [](const physics::GroundMaterial& materialAt) {
+		physics::RigidBody body;
+		body.setBounds({4, 2, 6});
+		body.position = {0, 6.5f, 0};
+		body.velocity = {10, -20, 0};
+		physics::ContactResponse response;
+		const auto points = boxCorners();
+		for (int i = 0; i < 3; ++i) {
+			body.step(1 / 30.0f);
+			physics::collideWithGround(body, response, points, flatGround(5), {}, {}, materialAt);
+			response.solve(body);
+		}
+		return body.velocity.x;
+	};
+	std::vector<size_t> asked;
+	const float frictionless = slide([&asked](size_t index, const physics::Vec3& point) {
+		asked.push_back(index);
+		CHECK(index < 8 && std::fabs(point.y - 5) < 1e-4f);
+		physics::ContactMaterial material;
+		material.friction = 0;
+		return material;
+	});
+	const float standard = slide({});
+	std::fprintf(stderr, "  slide after landing: %.2f m/s frictionless, %.2f m/s at the default friction\n", frictionless, standard);
+	CHECK(!asked.empty());
+	CHECK(frictionless > 9.5f);
+	CHECK(standard < frictionless - 1);
+}

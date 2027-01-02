@@ -896,6 +896,7 @@ TEST(PathFollower_BlockedFlagHoldsUntilTheReroute)
 		now += 0.1f;
 		follower.steer(m, at, now);
 		follower.refresh(at, now);
+		follower.search(at, now); // as the bot manager does after the refresh
 	};
 	for (int i = 0; i < 3; ++i) {
 		tick({2, 0, 2});
@@ -907,7 +908,198 @@ TEST(PathFollower_BlockedFlagHoldsUntilTheReroute)
 	}
 	CHECK(!follower.failed() && !follower.waypoints().empty());
 	CHECK(std::fabs(follower.waypoints().front().p.x - 6) < 0.01f); // planned again from where the bot is
+	for (int i = 0; i < 4; ++i) {
+		tick({6, 0, 2}); // the next segment's search over: none is refreshed while one runs
+	}
+	CHECK(!follower.searching());
 	CHECK(follower.refreshDue(now + 2.9f) && !follower.refreshDue(now + 3.1f));
+}
+
+// A vehicle's searches run in the pass after the refresh (0x100c6ee0): a
+// path of 100 m or less is there at the end of the frame that asked for it,
+// a longer one (the cluster search first) two frames later; the driver waits.
+TEST(PathFollower_VehicleSearchesAfterTheRefresh)
+{
+	const ai::NavMesh m = buildCorridor(40, 4, 20); // 160 x 8 m, the wall at x 80-84
+	ai::FollowerSettings settings;
+	settings.soldier = false;
+	const auto frames = [&](const Vec3& from, const Vec3& to) {
+		ai::PathFollower follower;
+		ai::MapSpot spot;
+		ai::updateMapSpot(m, spot, from, 5, nullptr);
+		follower.requestFrom(m, spot, to, settings, 1);
+		for (int frame = 0; frame < 9; ++frame) {
+			const ai::PathFollower::Steer steer = follower.steer(m, from, 1 + frame / 30.0f, &spot);
+			CHECK(steer.ok && steer.wait);
+			CHECK(!follower.refreshDue(1 + frame / 30.0f)); // nothing to refresh yet
+			follower.search(from, 1 + frame / 30.0f);
+			if (!follower.searching()) {
+				CHECK(!follower.waypoints().empty());
+				return frame;
+			}
+		}
+		return -1;
+	};
+	CHECK(frames({70, 0, 1}, {95, 0, 1}) == 0); // round the wall: no straight walk
+	CHECK(frames({2, 0, 2}, {158, 0, 2}) == 2);
+	// A soldier's path is there at once.
+	ai::PathFollower soldier;
+	ai::MapSpot spot;
+	ai::updateMapSpot(m, spot, {2, 0, 2}, 5, nullptr);
+	soldier.requestFrom(m, spot, {158, 0, 2}, ai::FollowerSettings(), 1);
+	CHECK(!soldier.searching() && !soldier.waypoints().empty());
+}
+
+// The no-progress test in a vehicle's refresh (0x10095ae9 -> 0x10092bc0):
+// the flag after 20 s of input without 4 m, down again once the input is
+// gone for over 0.5 s, and the refresh stays due to do that for 3 s after
+// the last steer.
+TEST(PathFollower_VehicleStuckClearsItself)
+{
+	const ai::NavMesh m = buildCorridor(40, 4, -1);
+	ai::FollowerSettings settings;
+	settings.soldier = false;
+	const Vec3 at {2, 0, 2}, goal {150, 0, 2};
+	ai::PathFollower follower;
+	follower.request(m, at, goal, settings, 100);
+	float now = 100;
+	const auto frame = [&](float input) {
+		now += 0.1f;
+		const bool ok = follower.steer(m, at, now).ok;
+		if (follower.refreshDue(now)) {
+			follower.refresh(at, now, input);
+		}
+		follower.search(at, now);
+		return ok;
+	};
+	while (now < 119.9f) {
+		CHECK(frame(1) && !follower.stuck());
+	}
+	while (now < 120.5f) {
+		frame(1);
+	}
+	CHECK(follower.stuck() && follower.failed());
+	const float stuckAt = now;
+	CHECK(!frame(0)); // refused while the flag stands
+	CHECK(follower.stuck());
+	while (follower.stuck() && now < stuckAt + 5) {
+		frame(0);
+	}
+	CHECK(now - stuckAt > 0.4f && now - stuckAt < 0.9f);
+	CHECK(frame(1) && !follower.failed()); // on along the same path
+	// Another 20 s from the moment it cleared, not at once.
+	const float clearedAt = now;
+	while (!follower.stuck() && now < clearedAt + 30) {
+		frame(1);
+	}
+	CHECK(std::fabs(now - clearedAt - 20) < 0.7f);
+	// Moved 4 m: cleared too, with the input held.
+	follower.refresh({7, 0, 2}, now, 1);
+	CHECK(!follower.stuck() && !follower.failed());
+	// Not steered for 3 s: no refresh, the flag would stay.
+	CHECK(!follower.refreshDue(now + 25));
+}
+
+// The same goal asked for again (0x10095fc0): a stuck vehicle's flag stays
+// while its path stands; a new path to that goal clears it but leaves the
+// 20 s clock running; another goal starts the clock. A path that can't be
+// found isn't the progress test's to clear.
+TEST(PathFollower_VehicleRequestKeepsTheClocks)
+{
+	const ai::NavMesh m = buildCorridor(40, 4, 20); // the wall at x 80-84: no straight walk past it
+	ai::FollowerSettings settings;
+	settings.soldier = false;
+	const auto spotAt = [&](const Vec3& at) {
+		ai::MapSpot spot;
+		ai::updateMapSpot(m, spot, at, 5, nullptr);
+		return spot;
+	};
+	const Vec3 at {2, 0, 2}, goal {60, 0, 2};
+	const auto stuck = [&] { // a straight walk of one waypoint, 20 s without 4 m
+		ai::PathFollower follower;
+		follower.request(m, at, goal, settings, 100);
+		follower.progress(at, 1, 100);
+		follower.progress(at, 1, 121);
+		CHECK(follower.waypoints().size() == 1 && follower.stuck());
+		return follower;
+	};
+	ai::PathFollower again = stuck();
+	CHECK(m.findPolygon(at) != again.waypoints()[0].polygon);
+	again.requestFrom(m, spotAt(at), goal, settings, 121); // one waypoint, not on its polygon: planned anew
+	CHECK(!again.stuck() && !again.failed());
+	again.progress(at, 1, 121.1f);
+	CHECK(again.stuck()); // the old clock
+	ai::PathFollower other = stuck();
+	other.requestFrom(m, spotAt(at), {64, 0, 2}, settings, 121);
+	CHECK(!other.stuck());
+	other.progress(at, 1, 121.1f);
+	other.progress(at, 1, 140.9f);
+	CHECK(!other.stuck());
+	other.progress(at, 1, 141.2f);
+	CHECK(other.stuck());
+	// On the path of several waypoints: flag and path stand.
+	ai::PathFollower standing;
+	standing.request(m, at, {150, 0, 2}, settings, 100);
+	standing.progress(at, 1, 100);
+	standing.progress(at, 1, 121);
+	const size_t count = standing.waypoints().size();
+	CHECK(count > 1 && standing.stuck());
+	standing.requestFrom(m, spotAt(at), {150, 0, 2}, settings, 121);
+	CHECK(standing.stuck() && !standing.searching() && standing.waypoints().size() == count);
+	// No path at all: input or not, it stays failed and is never refreshed.
+	ai::PathFollower none;
+	none.request(m, at, {400, 0, 2}, settings, 100);
+	CHECK(none.failed() && !none.stuck() && !none.refreshDue(100));
+	none.progress(at, 0, 110);
+	CHECK(none.failed());
+}
+
+// Blocked for 0.5 s at the wheel (0x10095a55): the tick of the reroute still
+// steers for the old waypoint, and at most one search follows a tick. A
+// reroute without a way steers that tick for the path's first waypoint and
+// the next request runs at once (0x100d13a6).
+TEST(PathFollower_VehicleRerouteSteersOnThatTick)
+{
+	const ai::NavMesh m = buildCorridor(40, 4, 20);
+	ai::FollowerSettings settings;
+	settings.soldier = false;
+	const Vec3 from {2, 0, 2}, beyond {100, 0, 2}; // out of sight past the wall
+	ai::PathFollower follower;
+	follower.request(m, from, {158, 0, 2}, settings, 1);
+	float now = 1;
+	int reroutes = 0;
+	for (int i = 0; i < 40; ++i) {
+		now += 0.1f;
+		const Vec3 old = follower.current() < follower.waypoints().size() ? follower.waypoints()[follower.current()].p : Vec3 {};
+		const ai::PathFollower::Steer steer = follower.steer(m, beyond, now);
+		const bool standing = !follower.waypoints().empty();
+		follower.refresh(beyond, now);
+		follower.search(beyond, now);
+		if (standing && follower.waypoints().empty()) { // the pass dropped the old path
+			CHECK(++reroutes > 1 || now > 1.55f);
+			CHECK(steer.ok && !steer.wait);
+			CHECK(std::fabs(steer.point.x - old.x) < 1e-4f && std::fabs(steer.point.z - old.z) < 1e-4f);
+		}
+	}
+	// The refresh between the reroute and its search looks along the old path
+	// and may raise the flag once more, with its clock still old.
+	CHECK(reroutes >= 1 && reroutes <= 2);
+	CHECK(!follower.failed() && follower.waypoints().front().p.x > 90);
+	ai::PathFollower shortTrip; // no cluster path to go on along
+	shortTrip.request(m, from, {40, 0, 2}, settings, 1);
+	const Vec3 first = shortTrip.waypoints().front().p;
+	bool lost = false;
+	for (int i = 0; i < 20 && !lost; ++i) {
+		now = 1.1f + i * 0.1f;
+		const ai::PathFollower::Steer steer = shortTrip.steer(m, beyond, now);
+		lost = shortTrip.lost();
+		CHECK(steer.ok && (!lost || std::fabs(steer.point.x - first.x) < 1e-4f));
+		if (!lost) {
+			shortTrip.refresh(beyond, now);
+		}
+	}
+	CHECK(lost && shortTrip.failed() && !shortTrip.stuck() && !shortTrip.refreshDue(now));
+	CHECK(!shortTrip.steer(m, beyond, now).ok);
 }
 
 // The infantry steering's sidestep (0x100ce860, 0x100e63c0) round a

@@ -1049,6 +1049,40 @@ TEST(MenuBindings_StartGame)
 			&& started->maps[0].size == 32);
 		CHECK(started->ticketRatio == 200 && started->bots == 8 && started->botSkill == 0.75f);
 	}
+
+	// Friendly fire: the box starts ticked (it shows tkPunishEnabled,
+	// 0x10055ef0), but until setFriendlyFire the percentages are the
+	// settings files'; reset (0x100549b0) goes back to them.
+	const auto friendlyFire = [&]() -> std::optional<bool> {
+		started.reset();
+		call(vm, natives, "dice.bf2.Multiplay", "createServer");
+		return started ? started->friendlyFire : std::nullopt;
+	};
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.ServerSettings", "getFriendlyFire")));
+	CHECK(!friendlyFire() && started);
+	call(vm, natives, "dice.bf2.ServerSettings", "setFriendlyFire", {avm1::Value(false)});
+	CHECK(!avm1::toBoolean(call(vm, natives, "dice.bf2.ServerSettings", "getFriendlyFire")));
+	CHECK(friendlyFire() == false);
+	call(vm, natives, "dice.bf2.ServerSettings", "cancel"); // not applied
+	CHECK(!friendlyFire() && started);
+	call(vm, natives, "dice.bf2.ServerSettings", "setFriendlyFire", {avm1::Value(true)});
+	call(vm, natives, "dice.bf2.ServerSettings", "apply");
+	call(vm, natives, "dice.bf2.ServerSettings", "cancel");
+	CHECK(friendlyFire() == true);
+	call(vm, natives, "dice.bf2.ServerSettings", "reset");
+	CHECK(!friendlyFire() && started);
+	call(vm, natives, "dice.bf2.ServerSettings", "setFriendlyFire", {avm1::Value(true)});
+	call(vm, natives, "dice.bf2.ServerSettings", "apply");
+	CHECK(friendlyFire() == true);
+	const auto scratch = std::filesystem::temp_directory_path() / "bf2142-friendly-fire-profiles-test";
+	std::filesystem::remove_all(scratch);
+	menu::SettingsObjects objects;
+	menu::LocalProfileManager profiles(objects);
+	profiles.setDirectory(scratch.string());
+	bindings.setLocalProfiles(&profiles);
+	CHECK(avm1::toBoolean(call(vm, natives, "dice.bf2.Profile", "createOfflineAccount", {avm1::Value("Other")}))); // 0x0048f7ce
+	CHECK(!friendlyFire() && started);
+	std::filesystem::remove_all(scratch);
 }
 
 // enhanced.singleplayAllModes: the singleplayer page lists every mode and
@@ -1369,6 +1403,7 @@ TEST(MenuBindings_InstantAction)
 	}
 	if (started) {
 		CHECK(started->bots == 16 && started->botsIncludeHumans && started->ticketRatio == 200 && started->spawnTime == 15);
+		CHECK(started->friendlyFire == true); // the page's setFriendlyFire(true)
 	}
 	bool disconnected = false;
 	bindings.onDisconnect = [&] { disconnected = true; };
@@ -1428,6 +1463,7 @@ TEST(MenuBindings_StartLevel)
 		CHECK(started->maps[0].level == "Cerbere_Landing" && started->maps[0].gameMode == "gpm_sp" && started->maps[0].size == 16);
 		CHECK(started->bots == 8 && started->botsIncludeHumans && started->botSkill == 0.25f && started->ticketRatio == 150);
 		CHECK(menu::playersForMap(*started, 16).bots == 7);
+		CHECK(!started->botsGiven && !started->botSkillGiven); // the AI scripts may override them
 	}
 
 	// The command line's: that many bots, its skill and time limit.
@@ -1442,6 +1478,7 @@ TEST(MenuBindings_StartLevel)
 		const menu::MapPlayers players = menu::playersForMap(*started, 32);
 		CHECK(players.bots == 40 && players.maxPlayers >= 41);
 		CHECK(started->botSkill == 0.75f && started->timeLimit == 600);
+		CHECK(started->botsGiven && started->botSkillGiven);
 	}
 	start.bots = 0;
 	CHECK(bindings.startLevel(start));
@@ -1477,6 +1514,7 @@ TEST(MenuBindings_DirectStartSignIn)
 	start.bots = 5;
 	CHECK(bindings.startLevel(start));
 	CHECK(started && !started->maps.empty() && started->maps[0].level == "Cerbere_Landing");
+	CHECK(started && !started->friendlyFire); // the page's script hasn't run its setFriendlyFire
 	menu::updateMenuGameState(menu.player, bindings, true);
 	menu.run(1);
 	CHECK(!menu.click("singleplay.mc_singleplayer.btnInstantAction"));
@@ -1686,6 +1724,64 @@ TEST(MenuBindings_Controls)
 	call(vm, natives, "dice.bf2.ControlSettings", "setActiveControlMap", {avm1::Value("5")});
 	CHECK(shown(55, false, false) == "Tab");
 	CHECK(menu::MenuBindings::controlHeader(input::ControlMaps::kGame, "c_GIShowScoreboard", false) == "HEADER_scoreboard");
+}
+
+// The alternate sprint on forward's key (1000, a double tap): never the
+// duplicate the page asks about (0x00683a26), gone when forward loses the
+// key (0x00693a7e), back when forward gets one (0x00693bc3).
+TEST(MenuBindings_ForwardAndAltSprint)
+{
+	Fake fake;
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, fake.services());
+	input::ControlMaps controls;
+	const std::string infantry = input::ControlMaps::kInfantry;
+	input::ControlMaps::Map& map = controls.create(infantry);
+	map["c_PIThrottle"] = {{input::Binding::Kind::Key, "IDFKeyboard", "IDKey_W", 1},
+		{input::Binding::Kind::Key, "IDFKeyboard", "IDKey_S", -1}};
+	map["c_PIAltSprint"] = {{input::Binding::Kind::Key, "IDFKeyboard", "IDKey_W", 1, false}};
+	map["c_PIAltSprint"][0].doubleTap = true;
+	map["c_PIFire"] = {{input::Binding::Kind::Button, "IDFMouse", "IDButton_0"}};
+	bindings.setControls(&controls);
+	natives.setLocalizer([](const std::string& key) { return key; });
+	avm1::Interpreter vm;
+	call(vm, natives, "dice.bf2.ControlSettings", "setActiveControlMap", {avm1::Value("0")});
+	const double throttle = input::inputNumber("c_PIThrottle"), fire = input::inputNumber("c_PIFire");
+	const auto mapInput = [&](double id, bool negative, const char* key) {
+		bindings.setLastInput(key);
+		return vm.toNumber(call(vm, natives, "dice.bf2.ControlSettings", "mapInput",
+			{avm1::Value(id), avm1::Value(false), avm1::Value(negative), avm1::Value(false)}));
+	};
+	const auto force = [&] { call(vm, natives, "dice.bf2.ControlSettings", "forceSetLastInput"); };
+	const auto alt = [&] { return controls.binding(infantry, "c_PIAltSprint", 0, 1); };
+	// W again: no question.
+	CHECK(mapInput(throttle, false, "IDKey_W") == 0);
+	CHECK(alt() && alt()->control == "IDKey_W" && alt()->doubleTap);
+	// Fire on W: the question names forward, and both lose the key.
+	CHECK(mapInput(fire, false, "IDKey_W") == 1);
+	CHECK(vm.toString(call(vm, natives, "dice.bf2.ControlSettings", "getLastDuplicateInput")) == "HEADER_forward");
+	CHECK(alt() != nullptr);
+	force();
+	CHECK(!controls.binding(infantry, "c_PIThrottle", 0, 1) && !alt());
+	// Forward on another key brings it back there.
+	CHECK(mapInput(throttle, false, "IDKey_T") == 0);
+	CHECK(alt() && alt()->control == "IDKey_T" && alt()->doubleTap);
+	// Backward's key taken leaves it alone.
+	CHECK(mapInput(fire, false, "IDKey_S") == 1);
+	force();
+	CHECK(alt() && alt()->control == "IDKey_T");
+	// A profile with 10000 on forward's key: binding forward to
+	// its own key asks once, then the double tap is back.
+	map["c_PIThrottle"][0].control = "IDKey_W";
+	map["c_PIAltSprint"] = {{input::Binding::Kind::Key, "IDFKeyboard", "IDKey_W", 1, false}};
+	CHECK(mapInput(throttle, false, "IDKey_W") == 1);
+	force();
+	CHECK(alt() && alt()->control == "IDKey_W" && alt()->doubleTap);
+	CHECK(controls.script().find("c_PIAltSprint IDFKeyboard IDKey_W 1000 0") != std::string::npos);
+	// By way of a free key it doesn't ask.
+	map["c_PIAltSprint"][0].doubleTap = false;
+	CHECK(mapInput(throttle, false, "IDKey_Up") == 0 && mapInput(throttle, false, "IDKey_W") == 0);
+	CHECK(alt() && alt()->control == "IDKey_W" && alt()->doubleTap);
 }
 
 // The audio page's radios (0x100108c0, 0x100109c0): the provider and the
@@ -2571,6 +2667,108 @@ TEST(MenuBindings_CreateServerGameMode)
 	// The available maps follow the mode (SwiffHost slot 0x170, 0x00479e80).
 	CHECK(menu.player.natives().listRows("mapListAvailable").size() == 1);
 	CHECK(menu.player.scriptErrors().empty());
+}
+
+// The same page with a mod of many modes (Project Remaster): the box shows
+// 3 rows ("gameModes 3 0", 0x10065610's +0x1c), so the fill's late choice
+// (gpm_ti found at row 3 before gpm_sp left the list) is out of view, is
+// never released, and the page stays on Titan; with every row clip counted
+// the late row was released and the page moved on to another mode.
+TEST(MenuBindings_CreateServerManyGameModes)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	Fake fake;
+	fake.reachable = false;
+	Menu menu;
+	menu::MenuBindings bindings(menu.player.natives(), fake.services());
+	// Levels with no .desc in the game: each adds its mode in level order.
+	bindings.setMaps({{"Zz1", "gpm_coop", 16}, {"Zz2", "gpm_sp", 16}, {"Zz3", "gpm_cq", 32}, {"Zz4", "gpm_ti", 48},
+		{"Zz5", "gpm_nv", 32}, {"Zz6", "gpm_sl", 32}});
+	CHECK(menu.load(gameDir));
+	menu.run(3);
+	CHECK(menu.click("login.mcAccountName.mcInput.inputField"));
+	menu.type("tester");
+	CHECK(menu.click("login.btnLogin"));
+	menu.run(0.5);
+	bindings.finishJobs();
+	menu.run(2);
+	CHECK(menu.click("MessageHandler.btnOk"));
+	menu.run(2);
+	CHECK(menu.click("login.ScrollTainer.m_mcContainer.contents.holder_list.holder_list.row0"));
+	CHECK(menu.click("login.btnLogin"));
+	menu.run(5);
+	CHECK(menu.click("FlashMenu.btnMultiplay"));
+	menu.run(3);
+	CHECK(menu.click("FlashMenu.local_join"));
+	menu.run(3);
+	menu.player.mouseMove(470, 61);
+	menu.player.tick();
+	menu.player.mouseDown();
+	menu.player.tick();
+	menu.player.mouseUp();
+	menu.run(3);
+	const std::string page = "multiplay.mc_local_create.";
+	avm1::Interpreter& vm = *menu.player.interpreter();
+	CHECK(menu.player.natives().listRows("gameModes").size() == 5); // coop, cq, ti, nv, sl
+	CHECK(vm.toString(call(vm, menu.player.natives(), "dice.bf2.ServerSettings", "getGameMode")) == "gpm_ti");
+	CHECK(menu.text(page + "mcGameMode.mcSelectBox.labelSelectBox.text") == menu.strings.text("TEXT_gpm_ti"));
+	// Rows past the third are hidden, as 0x10065610 hides them.
+	const avm1::Value row3 = menu.player.evaluate(page + "mcGameMode.m_mcContainer.contents.holder_list.holder_list.row3");
+	CHECK(row3.isObject() && !avm1::toBoolean(vm.getMember(row3, "_visible")));
+	// No password: "" (0 showed as "*" in the masked box).
+	CHECK(vm.toString(call(vm, menu.player.natives(), "dice.bf2.ServerSettings", "getPassword")).empty());
+	CHECK(menu.player.scriptErrors().empty());
+}
+
+// The maps a mode offers come from the levels' .desc files (0x00479e80
+// over 0x00462750's records), read as TinyXML keeps them: a level whose
+// server.zip has a mode its .desc doesn't list offers none, and a .desc
+// broken by an end tag without '>' loses every mode after it (Remaster's
+// Camp_Gibraltar: gpm_ti after its Deathmatch "</maptype").
+TEST(MenuBindings_AvailableMapsFromLevelDescriptions)
+{
+	const std::string broken = "<map><name>Camp</name><modes>"
+		"<mode type=\"gpm_cq\"><maptype players=\"16\">a</maptype><maptype players=\"32\">b</maptype></mode>"
+		"<mode type=\"Deathmatch\">\n<maptype players=\"12\" locid=\"x\">c</maptype\n</mode>"
+		"<mode type=\"gpm_ti\"><maptype players=\"48\">d</maptype></mode></modes></map>";
+	const menu::LevelDescription camp = menu::parseLevelDescription(broken, "Deathmatch", 12);
+	CHECK(camp.modes == std::vector<std::string>({"gpm_cq", "Deathmatch"}));
+	CHECK(camp.modeSizes.size() == 2 && camp.modeSizes[0] == std::vector<int>({16, 32}) && camp.modeSizes[1] == std::vector<int>({12}));
+	CHECK(camp.gameModeText == "c");
+	// A well-formed file is read whole (declarations, comments, quoted '>').
+	const std::string good = "<?xml version=\"1.0\"?><!-- x --><map a=\"1 > 0\"><modes><mode type=\"gpm_ti\">"
+		"<maptype players=\"48\"/></mode></modes></map>";
+	CHECK(menu::tinyXmlKept(good) == good);
+
+	Fake fake;
+	NativeRegistry natives;
+	menu::MenuBindings bindings(natives, fake.services());
+	avm1::Interpreter vm;
+	natives.install(vm);
+	// server.zip: Belgrade, Camp, Minsk and NoDesc all have gpm_ti 48.
+	bindings.setMaps({{"Belgrade", "gpm_cq", 32}, {"Belgrade", "gpm_ti", 48}, {"Camp", "gpm_cq", 16}, {"Camp", "gpm_ti", 48},
+		{"Minsk", "gpm_ti", 48}, {"NoDesc", "gpm_ti", 48}});
+	bindings.readFile = [&broken](const std::string& path, std::string& text) {
+		if (path == "Levels/Camp/Info/Camp.desc") {
+			text = broken;
+		} else if (path == "Levels/Belgrade/Info/Belgrade.desc") {
+			text = "<map><modes><mode type=\"gpm_cq\"><maptype players=\"16\"/><maptype players=\"32\"/></mode></modes></map>";
+		} else if (path == "Levels/Minsk/Info/Minsk.desc") {
+			text = "<map><modes><mode type=\"gpm_ti\"><maptype players=\"48\"/></mode></modes></map>";
+		} else {
+			return false;
+		}
+		return true;
+	};
+	const avm1::Value mp = vm.getMember(vm.getMember(vm.getMember(avm1::Value(vm.global()), "dice"), "bf2"), "Multiplay");
+	vm.callMember(mp, "setFilterGameMode", {avm1::Value("gpm_ti")});
+	CHECK(natives.listRows("mapListAvailable") == NativeRegistry::Rows({{"Minsk - 48"}, {"NoDesc - 48"}}));
+	vm.callMember(mp, "setFilterGameMode", {avm1::Value("gpm_cq")});
+	CHECK(natives.listRows("mapListAvailable")
+		== NativeRegistry::Rows({{"Belgrade - 16"}, {"Belgrade - 32"}, {"Camp - 16"}, {"Camp - 32"}}));
 }
 
 // The LAN server's rules in the info popup (0x10068150 / 0x10068380), the

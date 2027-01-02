@@ -98,6 +98,9 @@ public:
 	const ConsoleMethod* findMethod(const std::string& object, const std::string& method) const;
 	// Whether any method of that exact name is registered, active or not.
 	bool hasMethod(const std::string& name) const;
+	// The "object.method" names a line with `access` may call (active, authorised), in name order,
+	// for the console window's Tab completion (0x00675100).
+	std::vector<std::string> methodNames(uint32_t access) const;
 
 	// Executes one line. `access` is a ConsoleAccess mask.
 	ConsoleResult execute(const std::string& line, std::string& output, uint32_t access = ConsoleAccess::User);

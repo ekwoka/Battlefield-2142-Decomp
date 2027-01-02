@@ -1,0 +1,22 @@
+#version 450
+// RTAO at half resolution (enhanced.rtaoResolutionScale 0.5; not retail):
+// the G-buffer's texel (2x, 2y) for each half texel (x, y), picked and not
+// averaged, since an average of depths across an edge is a surface that
+// isn't there. The trace and the denoiser then run on this one.
+#extension GL_GOOGLE_include_directive : require
+#include "rt_layout.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+RT_BIND(0, 0, 0) uniform sampler2D normalDepth;
+RT_BIND(1, 0, 1) uniform writeonly image2D halfNormalDepth;
+#include "rt_upsample.glsl"
+
+void main()
+{
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (pixel.x >= int(size.z) || pixel.y >= int(size.w)) {
+		return;
+	}
+	imageStore(halfNormalDepth, pixel, texelFetch(normalDepth, rtFullPixel(pixel), 0));
+}

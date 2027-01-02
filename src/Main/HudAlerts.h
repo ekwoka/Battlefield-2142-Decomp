@@ -72,10 +72,14 @@
 
 namespace dice::hfe {
 class Console;
+namespace game {
+class GameWorld;
+}
 namespace hud {
 class HudManager;
 }
 namespace world {
+class Object;
 class ObjectTemplate;
 class ObjectTemplateManager;
 } // namespace world
@@ -112,9 +116,9 @@ void closeToObject(hud::HudManager& hud, int type, bool on);
 class WarningHud {
 public:
 	struct Seeker {
-		uint32_t id = 0;       // the projectile
+		uint32_t id = 0;       // the projectile or the locking launcher
 		int targetType = 0;    // its seek's TargetType
-		bool chasing = false;  // past its tracking delay: the second warning
+		bool chasing = false;  // a round past its tracking delay: the second warning
 	};
 	// The warning sounds: start (true) or stop (false) a sound by name.
 	using SoundHook = std::function<void(const std::string& sound, bool start)>;
@@ -123,6 +127,12 @@ public:
 	// One frame: the player's vehicle's template (nullptr on foot) and the
 	// projectiles locked on it.
 	void update(hud::HudManager& hud, const world::ObjectTemplate* vehicle, const std::vector<Seeker>& seekers);
+	// What the game logic's slot 0x9c sends the vehicle as event 0x2f: an
+	// enemy launcher tracking or locked on it, the first warning
+	// (0x005f63e0 -> 0x005f5df0, its +0x55 always set); a round locked on
+	// it (0x005ebd10), the first in its tracking delay and the second once
+	// it chases (that split is the rewrite's). None on foot (nullptr).
+	static std::vector<Seeker> seekersOn(const game::GameWorld& world, const world::Object* vehicle);
 	bool warning() const { return !m_warning.empty(); }
 	const std::string& playing() const { return m_playing; }
 

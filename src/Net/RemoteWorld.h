@@ -215,6 +215,12 @@ struct ChatLine {
 
 struct KillReport {
 	int victim = -1, attacker = -1;
+	// Raw killer id byte from kEvKilledBy (0x0050d620), kept even when
+	// !hasAttacker so the HUD can check 0xfd/0xfe (0x0075a6ba..0x0075a8d3).
+	uint8_t rawAttacker = 0;
+	// Set by kNePlayerDead when payload[4] != 0 (0x004b6630 case 10 ->
+	// 0x007518d0 case 8): a no-attacker death prints HUD_HUD_KILLEDBY_MYSELF.
+	bool selfDeath = false;
 	int weapon = -1; // KilledBy: its armor byte (KilledByInfo::armorValue)
 	Vec3f from;
 	// KilledBy's template ids (ObjectTemplate::id()): the killer's vehicle or
@@ -306,6 +312,9 @@ public:
 	// Whether the last ghost block carried a record (the server sends one
 	// while we have a living soldier).
 	bool controlInLastBlock() const { return m_controlInLastBlock; }
+	// A record within the last half second (15 ticks): the server sends one only for a move
+	// taken since the last, so single blocks without it are normal and no loss of the soldier.
+	bool controlRecent() const { return m_hasControl && m_tick - m_controlTick <= 15; }
 	// Records received, and how many of them had a decoded state.
 	uint32_t controlRecords() const { return m_controlRecords; }
 	uint32_t controlStates() const { return m_controlStates; }
@@ -531,6 +540,8 @@ public:
 	// the client's handler 0x0050eeb0): the client fires the asset's
 	// firearm there itself, for its effects (client::RemoteStrikes).
 	std::vector<StrikeFireInfo> takeStrikeFires() { return std::exchange(m_strikeFires, {}); }
+	// The auto-controlled guns' triggers as the server gives them (0x00512ee0).
+	std::vector<AutoFireInfo> takeAutoFires() { return std::exchange(m_autoFires, {}); }
 	std::vector<KickInfo> takeKicks() { return std::exchange(m_kicks, {}); }
 
 	// The teams' networkable (ghost kTeamStateGhost, Networkables.h): each
@@ -538,7 +549,7 @@ public:
 	const TeamNetState& teamState() const { return m_teamState; }
 	int tickets(int team) const { return m_teamState.tickets(team); }
 	// The spawn groups the server offers (CreateSpawnGroup / RemoveSpawnGroup), by id,
-	// as their networkables (ghost updates of `ghost`) last set them.
+	// as their networkables (ghost updates of `netId`) last set them.
 	const std::map<int, SpawnGroupInfo>& spawnGroups() const { return m_spawnGroups; }
 	// A group a player of this team can spawn at now (--play on a server): the
 	// lowest id of the team's groups with points (a squad's has none until
@@ -548,12 +559,18 @@ public:
 	int spawnGroupFor(int team) const
 	{
 		for (const auto& [id, group] : m_spawnGroups) {
-			if (group.team == team && group.hasPoints && id > 0) {
+			if (group.team == team && group.active && id > 0) {
 				return id;
 			}
 		}
 		return -1;
 	}
+	const SpawnGroupInfo* spawnGroup(int compactId) const
+	{
+		const auto it = m_spawnGroups.find(compactId);
+		return it == m_spawnGroups.end() ? nullptr : &it->second;
+	}
+	void setTerrainBounds(float originX, float originZ, float sizeX, float sizeZ);
 	// The squads' requests to their commander (IssueSquadOrder with store 2,
 	// kept one a kind per squad as the squad's record does, 0x004c3f20;
 	// SetAcceptOrder for store 2 takes one off). team 0: every team's.
@@ -572,9 +589,16 @@ public:
 		uint16_t object = 0;
 		Vec3f point;
 		bool accepted = false;
+		uint32_t serial = 0; // each IssueSquadOrder received, an identical one again included
 	};
 	std::vector<SquadOrder> squadOrders(int team = 0) const;
 	const SquadOrder* squadOrder(int team, int squad, int store) const;
+	// The map node's squad state from 2/0x19 (squad, -, state; 0x007918d0): 1 asking for orders, 2 / 3 answered.
+	int squadOrderState(int squad) const
+	{
+		const auto it = m_orderStates.find(squad);
+		return it == m_orderStates.end() ? 0 : it->second;
+	}
 
 	// The local player's input, sent with each tick by the GameClient.
 	void setInput(const PlayerInput& input) { m_input = input; }
@@ -583,8 +607,6 @@ public:
 	void clear();
 
 private:
-	// The spawn group whose networkable is this ghost (none for a created object's).
-	SpawnGroupInfo* spawnGroupByGhost(uint16_t ghost);
 	RemotePlayer& playerSlot(int id);
 	void applyStringBlock(const DataBlockChunk& chunk);
 	void applyDataBlock(const DataBlockChunk& chunk);
@@ -661,11 +683,18 @@ private:
 	std::vector<GameEvent> m_unhandled;
 	std::vector<KickInfo> m_kicks;
 	std::vector<StrikeFireInfo> m_strikeFires;
+	std::vector<AutoFireInfo> m_autoFires;
 	PlayerInput m_input;
 	TeamNetState m_teamState;
 	std::map<int, SpawnGroupInfo> m_spawnGroups;
+	std::map<uint16_t, uint32_t> m_spawnGroupCreatedAfterTick;
+	std::map<uint16_t, uint32_t> m_spawnGroupLatestStateTick;
+	std::map<uint16_t, uint32_t> m_spawnGroupRetiredAtTick;
+	float m_terrainOriginX = 0, m_terrainOriginZ = 0, m_terrainSizeX = 0, m_terrainSizeZ = 0;
 	std::map<std::pair<int, int>, std::array<std::optional<SquadRequest>, 4>> m_requests; // (team, squad)
 	std::map<std::tuple<int, int, int>, SquadOrder> m_orders; // (team, squad, store)
+	uint32_t m_orderSerial = 0;
+	std::map<int, int> m_orderStates; // squad: the map node's state (2/0x19)
 };
 
 } // namespace dice::hfe::net

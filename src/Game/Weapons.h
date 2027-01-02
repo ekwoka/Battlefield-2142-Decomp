@@ -5,7 +5,8 @@
 // input is held (SingleFireComp, defaults in 0x005f2ad0: 600 rounds per
 // minute), from a magazine of magSize rounds; an empty magazine is replaced
 // after reloadTime seconds while magazines last (DefaultAmmoComp, defaults
-// in 0x005f4340: 30 rounds, 5 magazines, 2 s; nrOfMags -1 never runs out). Projectiles leave at the
+// in 0x005f4340: 30 rounds, 5 magazines, 2 s; nrOfMags counts the loaded
+// magazine, -1 never runs out). Projectiles leave at the
 // firearm's velocity and fly with point physics (node type 1: no damping,
 // gravity times gravityModifier) until they hit something or their time to
 // live runs out. Their damage falls off linearly from
@@ -208,8 +209,8 @@ struct ProjectileSettings {
 	bool allowLiquidPenetration = true;
 	// Mines: an enemy inside triggerRadius and triggerAngle (degrees either
 	// side of the mine's facing) moving faster than triggerVictimMinSpeed
-	// sets it off; the blast reaches explosionConeAngle either side of the
-	// facing (0: all round).
+	// sets it off; the blast reaches the soldiers within explosionConeAngle
+	// of the facing (0: all round; blastConeReaches).
 	float triggerRadius = 0;
 	float triggerAngle = 0; // +0x78: 0 or less the box form (GameWorld's radius trigger)
 	float triggerMinSpeed = 0;
@@ -284,6 +285,14 @@ struct ProjectileSettings {
 	// Projectiles don't sleep (the class 0x9493 test of 0x006c9060).
 	bool basicNode = false;
 	physics::Vec3 boxSize;
+	physics::Vec3 boxLow; // that box's low corner (object space)
+	// projectileSubGeom (template +0x350): the mesh geometry the round
+	// draws; -1 (unset) leaves the object's own, the exterior (the object's
+	// update 0x005b6500 sets it only when not -1). The exterior, not the
+	// render object's constructed 0 (0x100c35c0): the portable shield's and
+	// the spawn beacon's geometry 0 is a one-triangle placeholder, and
+	// neither sets this. The grenades and mines set 1.
+	int subGeometry = -1;
 	physics::Vec3 dragModifier {1, 1, 1};
 	// A ForceObject child that holds the round over the ground (the IFV's
 	// mine, eu_ifv_laserguided_mine_FO; template defaults 0x0062d4f0; the
@@ -582,6 +591,12 @@ struct FireArmSettings {
 
 	static FireArmSettings fromTemplate(const world::ObjectTemplate& firearm);
 	int ticksBetweenShots() const { return roundsPerMinute > 0 ? 1800 / roundsPerMinute : 1; }
+	// What a reload takes: one of reloadTime 0 is through at the next tick.
+	float reloadSeconds() const { return std::max(reloadTime, 1 / 30.0f); }
+	// A full weapon's spare magazines and rounds in all, as FireArm's
+	// magsLeft and roundsInAll: one of nrOfMags is loaded (0x005f4c70).
+	int spareMagazines() const { return nrOfMags < 0 ? -1 : std::max(0, nrOfMags - 1); }
+	int roundsInAll() const { return magSize + std::max(spareMagazines(), 0) * std::max(magSize, 0); }
 };
 
 // The fire modes (the fire component's +0x28, FireArm::fireMode).
@@ -605,7 +620,16 @@ public:
 			| (m_animationFireHeld ? 1u : 0u)
 			| (m_settings.reloadAmount > 0 && m_reloadStageLeft > 0 ? 2u : 0u);
 	}
+	// The spare magazines (with reloadAmount, the spare rounds), without the
+	// loaded one; -1 without end.
 	int magsLeft() const { return m_mags; }
+	// The magazines with the loaded one, as the HUD (slot 0xb0) and the
+	// player's own state (0x00595e50) have them; -1 without end.
+	int magazines() const { return m_settings.nrOfMags < 0 ? -1 : m_mags + 1; }
+	// The rounds in all magazines, as the HUD's total (0x007c247e: slot 0xb0
+	// less 1, times slot 0xb8, a spare round of reloadAmount too); -1 without
+	// a magazine, the loaded one's with magazines without end (0x005f4c70).
+	int roundsInAll() const { return m_rounds + std::max(m_mags, 0) * std::max(m_settings.magSize, 0); }
 	bool reloading() const { return m_reloadLeft > 0; }
 	// A thrown round on its way out (ThrownFireComp states 2 and 3).
 	bool throwing() const { return m_settings.thrown && m_launchIn >= 0; }
@@ -631,15 +655,20 @@ public:
 	void enable(bool soldier);
 	bool readying() const { return m_readyIn > 0; }
 	// A placed round picked up again (the firearm's slot 0x84(1, ...), from
-	// 0x004bce30): one round back, into the magazine if there is room,
-	// else a magazine's worth on the spares.
+	// 0x004bce30; the ammo's slot 0xac, 0x005f50d0): nothing when full
+	// (canReplenish), else a round into the magazine with nrOfMags 1 or
+	// -1, a spare magazine with more.
 	void giveRoundBack()
 	{
-		if (m_settings.magSize >= 0 && m_rounds < m_settings.magSize) {
-			++m_rounds;
-		} else if (m_settings.nrOfMags >= 0) {
-			++m_mags;
+		if (canReplenish()) {
+			++(roundsAreLoad() ? m_rounds : m_mags);
 		}
+	}
+	// The ammo's slot 0x9c (0x005f4520): room for a refill. Never with
+	// magSize -1 or nrOfMags 0.
+	bool canReplenish() const
+	{
+		return m_settings.magSize >= 0 && (roundsAreLoad() ? m_rounds < m_settings.magSize : m_mags < spareLimit());
 	}
 	// toggleWhenNoAmmo's test (0x005f39c0): false with an empty magazine
 	// that can't be reloaded.
@@ -651,12 +680,33 @@ public:
 		}
 		return m_reloadLeft;
 	}
+	// The weapon HUD's reload share left (firearm slot 0x9c -> the ammo's
+	// 0x005f3910). With autoReload the minimumTimeUntilReload wait counts:
+	// a round that empties the magazine (slot 0x98, 0x005f37e0) with one to
+	// take marks shot + wait (0x005f4a40), and the share is
+	// (mark + reloadTime - now) / (wait + reloadTime), so the bar fills
+	// from the last shot. Else the reload's own share
+	// (0x005f3830). shortcut: a reload held past the wait's end (busy) shows
+	// no bar here where retail's mark keeps running; track the mark if seen.
+	float reloadShareLeft() const
+	{
+		const float reload = m_settings.reloadTime;
+		const float wait = m_settings.autoReload ? m_settings.minimumReloadTicks / 30.0f : 0;
+		if (wait + reload <= 0) {
+			return 0;
+		}
+		if (reloading()) {
+			return std::min(reloadLeft() / (wait + reload), 1.0f);
+		}
+		const bool canReload = m_settings.magSize > 0 && m_rounds <= 0 && (m_mags > 0 || m_settings.nrOfMags < 0);
+		if (wait > 0 && m_reloadIn > 0 && canReload) {
+			return std::min((m_reloadIn / 30.0f + reload) / (wait + reload), 1.0f);
+		}
+		return 0;
+	}
 	float heat() const { return std::min(m_heat, 1.0f); } // 0..1
-	// Resupply (ammo hubs): adds magazines up to the kit's number; false
-	// when full.
-	bool addMagazine();
-	// A SupplyObject's refill (the ammo's slot 0xa8, 0x005f5110): `percent`
-	// of the whole load at engine tick `now`. With nrOfMags 1 or -1 the load
+	// A refill by a SupplyObject or a soldier's hub (the ammo's slot 0xa8,
+	// 0x005f5110): `percent` of the whole load at engine tick `now`. With nrOfMags 1 or -1 the load
 	// is magSize rounds topped into the magazine (0x005f4ef0's first path),
 	// else nrOfMags magazines added as spares (no instant fill: autoReload
 	// takes one in). The fraction is kept on the weapon and dropped after 30
@@ -683,8 +733,8 @@ public:
 	// the trigger until it is out (the fire component's trigger 0x005f1370
 	// keeps the press at +0x6c; the round's count 0x005f1820 ends the burst
 	// at burstSize - 1, +0x24). A press that finds the gun busy (between
-	// rounds) waits for it; one that finds it reloading, overheated or
-	// empty is dropped.
+	// rounds) waits for it, except a MultiFireComp's, which is lost; one
+	// that finds it reloading, overheated or empty is dropped.
 	bool tick(float seconds, bool trigger, bool altTrigger = false);
 	// The power of the thrown round that left last (1 unless thrown soft).
 	float throwPower() const { return m_power; }
@@ -731,6 +781,13 @@ public:
 private:
 	bool fire(float seconds, bool trigger, bool soft = false); // tick's rounds
 	bool launch();
+	// nrOfMags 1 or -1: a refill tops up the magazine's rounds (0x005f4ef0).
+	bool roundsAreLoad() const { return m_settings.nrOfMags == 1 || m_settings.nrOfMags == -1; }
+	// The most spares: nrOfMags with the loaded magazine, an empty one not
+	// counted (0x005f4ef0).
+	int spareLimit() const { return std::max(0, m_settings.nrOfMags - (m_rounds == 0 ? 0 : 1)); }
+	// reloadAmount's ticks a round; a reloadTime of 0 still takes its turn.
+	int reloadStageTicks() const { return std::max(1, static_cast<int>(m_settings.reloadTime * 30)); }
 	FireArmSettings m_settings;
 	int m_rounds;
 	int m_mags;
@@ -864,6 +921,7 @@ struct Projectile {
 	const ProjectileSettings* settings = nullptr;
 	uint32_t shooter = 0;
 	int player = -1; // who fired it (-1 for none)
+	bool autoController = false; // fired by one: unowned, retail's service player's (0x004c1110)
 	bool resting = false; // a grenade lying still
 	// Stuck (StickyCollisionComp's +0x14, 0x005e83d0): it lies where it
 	// met the face, its up along the face's normal (stuckNormal). On a
@@ -906,6 +964,9 @@ struct Projectile {
 	uint32_t wireWeapon = 0;  // the hand weapon that fired it
 	std::string weaponName;   // its template: the kill line names it (0x005b7130 takes the weapon object that dealt the damage)
 	uint32_t wireVehicle = 0; // the vehicle the shooter sat in when it fired (0 on foot)
+	// The serial of its volley's main round (0: it is the main one). LPTargetComp guides only that one
+	// (0x005c3cb0 registers it, 0x005e30a0); its end (0x005e32e0) takes the target from the rest.
+	uint32_t wireLead = 0;
 	bool newTarget = false; // the follow's +0x94: its target set since its last turn
 	bool followTurned = false; // the follow steered it this tick (0x005ed1a0's result)
 	// SeekClosestTargetComp's relock: armed at each shot (0x005b2e70 ->
@@ -983,8 +1044,7 @@ std::vector<FireBundle> fireBundles(const world::ObjectTemplateManager& template
 // or less, all but soldiers need the point min(distance, triggerRadius)
 // from the mine towards the origin inside the box (0x005a60a0), and one
 // touching nothing radiusDetonateWithAirVehicles; above 0, the origin in
-// the mine's frame `mineFrame` (rows x, y, z) ahead and within tan(angle)
-// x z of its axis across and up, less half the box's width and height.
+// the mine's frame `mineFrame` (rows x, y, z) by blastConeReaches' rule.
 // Then its speed at least triggerVictimMinSpeed.
 struct TriggerCandidate {
 	physics::Vec3 origin;
@@ -996,6 +1056,13 @@ struct TriggerCandidate {
 };
 bool radiusTriggerShape(const ProjectileSettings& mine, const physics::Vec3& minePosition, const physics::Mat3& mineFrame,
 	const TriggerCandidate& candidate);
+
+// Whether a directional charge's blast reaches a soldier (0x005a6370), his
+// origin (a metre over his feet) at `local` in its frame: ahead (z >= 0) and
+// within tan(coneAngle) x z of the axis across and up, less half his box's
+// width and height, the edge included. 0 or less reaches all round. No other
+// object is asked.
+bool blastConeReaches(float coneAngle, const physics::Vec3& local, float boxWidth, float boxHeight);
 
 // A round's frame once it sticks (StickyCollisionComp, 0x005e83d0): its
 // up the face's normal, its x axis as near the frame it had as that

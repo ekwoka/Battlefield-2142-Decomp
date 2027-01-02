@@ -70,7 +70,8 @@ int GameWorld::propGeometry(uint32_t object) const
 // and 0x006539f0. A later wreckDelay (the bridge's 0.05) posts event 0x27
 // for the same. The armour's explosion (explosionDamage above 0: the game
 // logic's slot 0xe8 -> 0x005a9090 at the object, its own object left out,
-// the giver +0x24 the attacker) and the armour effects of level 0
+// the giver +0x24 the attacker, no team (0x00654342) and, a prop being no
+// control object, none as it is dealt: no friendly fire) and the armour effects of level 0
 // (0x00654730 / 0x006549a0: left in the world where it stands). The wreck
 // drains (0x00652380) only with canBeDestroyed and a timeToStayAsWreck
 // other than -1 (the rail bars: 20 s, then removed, 0x00651db0); the
@@ -126,7 +127,7 @@ bool GameWorld::breakProp(uint32_t object, int attacker)
 		blast.endEffect = effect->second;
 	}
 	if (blast.explosionDamage > 0 && blast.explosionRadius > 0) {
-		explode(at, blast, attacker, 0, object);
+		explode(at, blast, attacker, 0, object, 0, nullptr, 0);
 	}
 	return true;
 }

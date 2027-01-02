@@ -31,3 +31,18 @@ TEST(MaterialManager_ScriptsAndFriction)
 	CHECK(materials.damageMod(38, 2) == 0.5f && materials.damageMod(2, 38) == 1.0f);
 	CHECK(materials.cell(38, 2)->soundTemplates.at(0) == "S_Bullet_Sand");
 }
+
+TEST(MaterialManager_GroundEffectUsesDefaultSurface)
+{
+	physics::MaterialManager materials;
+	materials.createCell(28, 0).effectTemplates = {"default_effect"};
+	materials.createCell(28, 58);
+	materials.createCell(28, 122).effectTemplates = {"surface_effect"};
+	materials.createCell(28, 123).effectTemplates = {"", "other_slot"};
+	CHECK(materials.groundEffectTemplate(28, 122) == "surface_effect");
+	CHECK(materials.groundEffectTemplate(28, 58) == "default_effect");
+	CHECK(materials.groundEffectTemplate(28, 123) == "default_effect");
+	CHECK(materials.groundEffectTemplate(28, 99) == "default_effect");
+	CHECK(materials.groundEffectTemplate(28, 0) == "default_effect");
+	CHECK(materials.groundEffectTemplate(29, 58).empty());
+}

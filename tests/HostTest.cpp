@@ -4,15 +4,21 @@
 
 #include "Console/Console.h"
 #include "Console/ConsoleBinding.h"
+#include "Animation/FirstPerson.h"
+#include "Game/Bots.h"
 #include "Game/CombatAreas.h"
 #include "Game/GameLogic.h"
 #include "Game/GameWorld.h"
+#include "Game/TickTimer.h"
 #include "IO/File/FileManager.h"
+#include "Input/ControlMap.h"
 #include "Main/HostedGame.h"
 #include "Main/HudMenusComm.h"
 #include "Main/HudWorld.h"
 #include "Main/Prediction.h"
 #include "Main/RemoteGuns.h"
+#include "Main/SpawnGroupMarkers.h"
+#include "Main/Viewer.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "Physics/MaterialManager.h"
 #include "Net/BitStream.h"
@@ -26,18 +32,24 @@
 #include "World/ObjectTemplateManager.h"
 #include "World/TemplateFiles.h"
 #include "World/WorldConsole.h"
+#include "TitanLevel.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <cmath>
+#include <limits>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <thread>
 #include <tuple>
 
@@ -215,6 +227,14 @@ TEST(NetHost_ReportedRules)
 	CHECK(report.keys["bf2142_friendlyfire"] == "0" && report.keys["bf2142_ticketratio"] == "100");
 	CHECK(std::atof(report.keys["bf2142_spawntime"].c_str()) == 15.0 && std::atof(report.keys["bf2142_teamratio"].c_str()) == 100.0);
 
+	// Without settings (the menu's server): the round's own friendly fire.
+	setup.settings = nullptr;
+	for (const int percent : {100, 25}) {
+		setup.soldierFriendlyFire = percent;
+		host::HostedGame local(round, logic, templates, setup);
+		CHECK(local.report().keys["bf2142_friendlyfire"] == (percent == 100 ? "1" : "0"));
+	}
+
 	// The keys travel: the game's own ids (0x005785b0) by name, asked by the LAN search.
 	CHECK(net::qr2KeyId("bf2142_friendlyfire") == 0x3b && net::qr2KeyId("bf2142_allow_spectators") == 0x51);
 	CHECK(net::qr2KeyId("") == -1);
@@ -336,6 +356,7 @@ TEST(NetHost_HostedGameJoin)
 	CHECK(pumpUntil(step, [&] { return client.world().hasLevel(); }));
 	CHECK(client.world().level().mapName == "Camp_Gibraltar" && client.world().level().gameMode == "gpm_cq");
 	CHECK(client.world().serverName() == setup.serverName && client.world().mapList().size() == 1);
+	CHECK(client.world().settings().friendlyFireWithMines); // no server settings: the round's own (HostSetup)
 	// The client answers the level with LoadComplete (GameClient's autoAnswer).
 	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().roundStarted(); }));
 	CHECK(client.world().localPlayer() >= 0 && client.world().playerList().size() == 2);
@@ -394,6 +415,10 @@ TEST(NetHost_HostedGameJoin)
 TEST(NetHost_JoinedHudStateAndRequests)
 {
 	dice::hfe::world::ObjectTemplateManager templates;
+	templates.registerType(1, "SupplyObject");
+	auto* targetTemplate = templates.create("SupplyObject", "order_target");
+	targetTemplate->settings()["sharedStorageSize"] = "500";
+	targetTemplate->settings()["networkableInfo"] = "BasicInfo";
 	dice::hfe::world::ObjectManager objects;
 	dice::hfe::game::GameWorld round(templates, objects);
 	dice::hfe::game::GameLogic logic;
@@ -471,6 +496,50 @@ TEST(NetHost_JoinedHudStateAndRequests)
 	CHECK(pumpUntil(step, [&] { return client.world().squadRequests(1).size() == 1; }));
 	round.removeSquadRequest(1, 1, 3);
 	CHECK(pumpUntil(step, [&] { return client.world().squadRequests(1).empty(); }));
+	// The leader's Request event of kind 1 (0x00512100): in a mode the AI answers (co-op) it reaches the AI as an event
+	// for his squad; in conquest nothing follows.
+	round.setAiRunning(true);
+	round.setGameMode("gpm_coop");
+	client.squadRequest(1);
+	std::vector<std::pair<int, int>> asked;
+	CHECK(pumpUntil(step, [&] {
+		for (const auto& a : round.takeNewOrderRequests()) {
+			asked.push_back(a);
+		}
+		return !asked.empty();
+	}));
+	CHECK(asked[0] == std::make_pair(1, 1));
+	round.setGameMode("gpm_cq");
+	for (int i = 0; i < 30; ++i) {
+		step();
+	}
+	round.takeNewOrderRequests();
+	client.squadRequest(1);
+	for (int i = 0; i < 60; ++i) {
+		step();
+	}
+	CHECK(round.takeNewOrderRequests().empty());
+	// A leader's order on an object (the record's object bit and ghost, no point): the host keeps the object and the
+	// object's position, and sends the ghost back to everyone.
+	{
+		dice::hfe::world::Object* target = objects.create(targetTemplate, {40, 0, 50});
+		CHECK(target != nullptr);
+		const uint32_t targetId = target ? target->id() : 0;
+		CHECK(pumpUntil(step, [&] { return hosted.ghostOfObject(targetId) != 0; }));
+		const uint16_t ghost = hosted.ghostOfObject(targetId);
+		CHECK(ghost != 0);
+		if (ghost != 0) {
+			client.issueOrder(0, 1, 5, {0, 0, 0}, ghost);
+			CHECK(pumpUntil(step, [&] {
+				const auto* o = round.squadLeaderOrder(1, 1);
+				return o && o->object == targetId && std::fabs(o->position.x - 40) < 0.01f;
+			}));
+			CHECK(pumpUntil(step, [&] {
+				const net::RemoteWorld::SquadOrder* o = client.world().squadOrder(1, 1, 0);
+				return o && o->object == ghost && o->kind == 5;
+			}));
+		}
+	}
 	// The host's own player's votes: its replies come to onVoteReply (here
 	// the bot stands in for the host's player: a kick vote, refused or
 	// started, answers it).
@@ -507,6 +576,17 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 		camera->settings()["height"] = "260";
 		camera->settings()["networkableInfo"] = "GhostAlwaysWithPrediction";
 	}
+	templates.registerType(3, "SimpleObject");
+	templates.registerType(4, "RemoteControlledObject");
+	templates.registerType(5, "GenericFireArm");
+	auto* station = templates.create("SimpleObject", "emp_station");
+	auto* control = templates.create("RemoteControlledObject", "emp_control");
+	control->settings()["rcType"] = "RCOrbitalStrike";
+	control->settings()["minTimeBetweenActivation"] = "5";
+	auto* fireArm = templates.create("GenericFireArm", "emp_firearm");
+	fireArm->settings()["fire.fireLaunchDelay"] = "2";
+	station->children().push_back({control->name(), {}, {}});
+	station->children().push_back({fireArm->name(), {}, {}});
 	dice::hfe::world::ObjectManager objects;
 	dice::hfe::game::GameWorld round(templates, objects);
 	dice::hfe::game::GameLogic logic;
@@ -547,7 +627,7 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 	options.playerName = "Bravo";
 	CHECK(b.connect("127.0.0.1", hosted.gamePort(), options));
 	std::vector<net::GameEvent> heardA, heardB;
-	std::vector<net::PostRemoteInfo> messagesA;
+	std::vector<net::PostRemoteInfo> messagesA, messagesB;
 	const auto step = [&] {
 		a.update();
 		b.update();
@@ -561,6 +641,9 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 		}
 		for (const net::PostRemoteInfo& m : a.world().takeMessages()) {
 			messagesA.push_back(m);
+		}
+		for (const net::PostRemoteInfo& m : b.world().takeMessages()) {
+			messagesB.push_back(m);
 		}
 	};
 	CHECK(pumpUntil(step, [&] {
@@ -678,6 +761,38 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 	CHECK(pumpUntil(step, [&] { return tools.size() == 2; }));
 	CHECK(tools.size() == 2 && !std::get<2>(tools[1]));
 
+	// A refusal goes to the requesting commander alone and must produce a
+	// reply too, without scheduling or starting a strike timer.
+	const auto strikeStatuses = [](const std::vector<net::PostRemoteInfo>& messages) {
+		std::vector<net::CommanderStrikeStatus> statuses;
+		for (const auto& message : messages) {
+			if (net::CommanderStrikeStatus status; net::parseCommanderStrikeStatus(message, status)) {
+				statuses.push_back(status);
+			}
+		}
+		return statuses;
+	};
+	a.commanderTool(net::CommanderToolUse::OrbitalStrike, 75, -25);
+	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesA).size() == 1; }));
+	const auto refused = strikeStatuses(messagesA);
+	CHECK(refused.size() == 1 && refused[0].tool == net::CommanderToolUse::OrbitalStrike && !refused[0].accepted);
+	CHECK(round.strikes().empty());
+	objects.create(station, {0, 0, 0})->setTeam(team);
+	for (int i = 0; i < 35; ++i) {
+		step();
+	}
+	b.commanderTool(net::CommanderToolUse::OrbitalStrike, -100, -100);
+	a.commanderTool(net::CommanderToolUse::OrbitalStrike, 75, -25);
+	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesA).size() == 2; }));
+	const auto replies = strikeStatuses(messagesA);
+	CHECK(replies.size() == 2 && replies[1].accepted && replies[1].target.x == 75 && replies[1].target.z == -25);
+	// A strike taken goes to the whole team (0x005a0980): B, A's teammate, gets the accepted status; refusals only A.
+	CHECK(pumpUntil(step, [&] { return strikeStatuses(messagesB).size() == 1; }) && strikeStatuses(messagesB)[0].accepted);
+	CHECK(round.strikes().size() == 1);
+	using Ability = dice::hfe::game::GameWorld::CommanderAbility;
+	CHECK(round.abilityState(team, Ability::OrbitalStrike).timeUntilReady > 0);
+	CHECK(round.abilityState(team, Ability::OrbitalStrike).timeUntilReady <= 5);
+
 	// B makes squad 1 by naming it and invites a bot: the invite only marks
 	// the bot's mask (0x004c3190; no AI path answers it), so he stays out
 	// until he joins; then B removes him (LeaveSquad with the member).
@@ -707,10 +822,44 @@ TEST(NetHost_RadioCommanderToolsAndSquads)
 		const net::RemoteWorld::SquadOrder* o = b.world().squadOrder(team, 1, 1);
 		return round.squadOrder(team, 1) && o && o->kind == 6 && std::abs(o->point.z - 60) < 0.01f && !o->accepted;
 	}));
+	// The squad's leader hears 2/0x1a with the squad (0x004c5530's member loop).
+	const auto orderNotices = [&](const std::vector<net::PostRemoteInfo>& heard) {
+		return std::count_if(heard.begin(), heard.end(), [](const net::PostRemoteInfo& m) {
+			return m.category == 2 && m.id == 0x1a && m.payloadInt(0) == 1;
+		});
+	};
+	CHECK(pumpUntil(step, [&] { return orderNotices(messagesB) == 1; }));
+	// The commander hears 2/0x1b with the squad (0x004c5530's order sent).
+	CHECK(pumpUntil(step, [&] {
+		return std::any_of(messagesA.begin(), messagesA.end(), [](const net::PostRemoteInfo& m) {
+			return m.category == 2 && m.id == 0x1b && m.payloadInt(0) == 1;
+		});
+	}));
+	const uint32_t firstSerial = b.world().squadOrder(team, 1, 1)->serial;
 	b.answerOrder(1, 6, true);
 	CHECK(pumpUntil(step, [&] {
 		const net::RemoteWorld::SquadOrder* o = a.world().squadOrder(team, 1, 1);
 		return round.squadOrder(team, 1) && round.squadOrder(team, 1)->accepted && o && o->accepted;
+	}));
+	// An identical order issued again is a new one (retail sends it again):
+	// the answer is gone, the notice comes again.
+	a.issueOrder(1, 1, 6, {50, 0, 60});
+	CHECK(pumpUntil(step, [&] {
+		const net::RemoteWorld::SquadOrder* o = b.world().squadOrder(team, 1, 1);
+		return orderNotices(messagesB) == 2 && o && o->serial != firstSerial && !o->accepted;
+	}));
+	// The host relays a leader's Request to the commander as 2/0x19 (squad, -, state): B asks for
+	// orders (1), A's map node holds the state.
+	b.squadRequest(1);
+	CHECK(pumpUntil(step, [&] { return a.world().squadOrderState(1) == 1; }));
+	// A client leader's yes (0x0079d6e0 case 2): his own order to the squad
+	// (store 0), then the commander's cleared (SetAcceptOrder 0): here and there.
+	b.issueOrder(0, 1, 6, {50, 0, 60});
+	b.answerOrder(1, 6, false);
+	CHECK(pumpUntil(step, [&] {
+		const net::RemoteWorld::SquadOrder* o = a.world().squadOrder(team, 1, 0);
+		return round.squadLeaderOrder(team, 1) && !round.squadOrder(team, 1) && o && o->kind == 6
+			&& !a.world().squadOrder(team, 1, 1);
 	}));
 	b.issueOrder(0, 1, 4, {-20, 0, 5});
 	CHECK(pumpUntil(step, [&] {
@@ -799,6 +948,225 @@ float distance(const net::Vec3f& a, const dice::hfe::physics::Vec3& b)
 
 } // namespace
 
+// Frames of 1 to 5 ticks, from the clock through the control map to the
+// host's own soldier and to a joined client's moves (input 12): a delay of
+// 10000 is one tick of c_PIAltSprint however many the frame runs, 1000
+// every tick from the second tap until the key is let go.
+TEST(NetHost_AltSprintOverFramesOfSeveralTicks)
+{
+	namespace hfe = dice::hfe;
+	HostRange range;
+	hfe::game::GameWorld& round = *range.round;
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+	CHECK(round.spawnPlayer(2) != nullptr);
+	net::GameClient client;
+	client.sendOnTicks = true;
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), {}));
+	const auto pump = [&] {
+		client.update();
+		hosted.tick();
+		round.tick(1.0f / 30);
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	};
+	CHECK(pumpUntil(pump, [&] { return client.world().localPlayer() >= 0; }, 6000));
+
+	std::string wire, sprint;
+	std::vector<int16_t> look;
+	client.onMoveSent = [&](const net::PlayerMove& move) {
+		wire += move.trigger(net::kPIAltSprint) ? '1' : '0';
+		look.push_back(move.axes[net::kPIMouseLookX]);
+		CHECK(!move.trigger(net::kPISprint));
+	};
+	hfe::ViewerOptions viewer;
+	viewer.onPlayerInput = [&](const hfe::ViewerOptions::PlayerInput& in) {
+		hfe::game::SoldierInput input;
+		input.throttle = in.throttle;
+		input.altSprint = in.altSprint;
+		round.setPlayerInput(input);
+		input.turn = in.turnDegrees;
+		client.setInput(net::playerInputFrom(input));
+	};
+	int frames = 0; // what onTicks does once a frame, after its ticks
+	viewer.onTicks = [&](int ticks, bool altSprintEnds) {
+		hfe::runFrameTicks(ticks, altSprintEnds, [&] {
+			client.simulatedTick();
+			round.tick(1.0f / 30);
+			sprint += round.soldierControl(round.localPlayer())->stamina().sprinting() ? '1' : '0';
+		}, [&] {
+			round.endAltSprint();
+			client.endAltSprint();
+		});
+		++frames;
+	};
+	const std::string infantry = hfe::input::ControlMaps::kInfantry;
+	for (const bool doubleTap : {false, true}) {
+		for (int n = 1; n <= 5; ++n) {
+			hfe::input::ControlMaps maps;
+			maps.bind(infantry, "c_PIThrottle", "IDKey_W", 0, 1);
+			maps.create(infantry)["c_PIAltSprint"][0].doubleTap = doubleTap;
+			hfe::TickTimer timer(10, 30.0f);
+			timer.advance(0);
+			int due = 0;
+			wire.clear();
+			sprint.clear();
+			look.clear();
+			const auto frame = [&](bool w, int ticks) {
+				due += ticks;
+				const int elapsed = timer.advance((due + 0.5) / 30);
+				CHECK(elapsed == ticks);
+				hfe::input::ControlMaps::Source keys;
+				keys.down = [w](const hfe::input::Binding& b) { return w && b.control == "IDKey_W"; };
+				hfe::ViewerOptions::PlayerInput in;
+				in.throttle = maps.value(infantry, "c_PIThrottle", keys);
+				in.turnDegrees = 5;
+				const bool ends = hfe::tickAltSprint(maps, infantry, keys, elapsed, in.altSprint);
+				viewer.onPlayerInput(in);
+				if (elapsed > 0) {
+					const int before = frames;
+					viewer.onTicks(elapsed, ends);
+					CHECK(frames == before + 1);
+				}
+			};
+			for (int i = 0; i < 6; ++i) {
+				frame(false, 1);
+			}
+			frame(true, 1);
+			frame(false, 1);
+			frame(true, n);
+			frame(true, 0); // drawn between ticks
+			frame(true, n);
+			frame(false, n);
+			const std::string rest(static_cast<size_t>(n), '0');
+			const std::string expected = doubleTap ? "00000000" + std::string(static_cast<size_t>(2 * n), '1') + rest
+												   : "000000101" + rest.substr(1) + rest + rest;
+			if (wire != expected || sprint != expected) {
+				std::fprintf(stderr, "  %s, %d ticks: moves %s, soldier %s, not %s\n", doubleTap ? "1000" : "10000", n,
+					wire.c_str(), sprint.c_str(), expected.c_str());
+			}
+			CHECK(wire == expected);
+			CHECK(sprint == expected);
+			// Each frame's turn still goes once, on its first tick.
+			int turned = 0;
+			for (const int16_t x : look) turned += x;
+			CHECK(turned == 12 * 100);
+		}
+	}
+}
+
+// CP groups use compact spawn-manager ids on the wire (the 6/6 key), while
+// using the group's own networkable position even when no carrying CP ghost is present.
+TEST(NetHost_ControlPointSpawnGroupsUseCompactIdsAndMapBytes)
+{
+	HostRange range;
+	dice::hfe::world::ObjectManager objects;
+	auto* spawn = range.templates.find("sp");
+	CHECK(spawn != nullptr);
+	std::map<int, dice::hfe::physics::Vec3> spawnAt;
+	std::map<int, dice::hfe::physics::Vec3> groupAt;
+	dice::hfe::physics::Vec3 second905;
+	for (int i = 0; i < 7; ++i) {
+		const int cpId = 901 + i;
+		const float x = -300.0f + 100.0f * i;
+		const float z = 250.0f - 50.0f * i;
+		auto* cp = range.templates.create("ControlPoint", "suez_cp_" + std::to_string(cpId));
+		cp->settings()["controlPointId"] = std::to_string(cpId);
+		cp->settings()["team"] = "2";
+		cp->settings()["unableToChangeTeam"] = "1";
+		objects.create(cp, {x, 0, z});
+		objects.create(spawn, {x + 3.0f, 0, z + 5.0f})->setControlPointId(cpId);
+		spawnAt[cpId] = {x + 3.0f, 0, z + 5.0f};
+		groupAt[cpId] = spawnAt[cpId];
+		if (cpId == 905) {
+			second905 = {x + 7.0f, 0, z + 9.0f};
+			objects.create(spawn, {second905.x, second905.y, second905.z})->setControlPointId(cpId);
+			groupAt[cpId] = {x + 5.0f, 0, z + 7.0f};
+		}
+	}
+	dice::hfe::game::GameWorld round(range.templates, objects);
+	dice::hfe::physics::Ground ground;
+	ground.height = [](float, float) { return 0.0f; };
+	ground.heightAndNormal = [](float, float, dice::hfe::physics::Vec3& normal) {
+		normal = {0, 1, 0};
+		return 0.0f;
+	};
+	round.enablePhysics(range.files, range.collisionTemplates, ground);
+	round.startRound();
+	range.logic.startRound();
+	host::HostSetup setup;
+	setup.level = "Suez_Canal";
+	setup.gameMode = "gpm_ti";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	hosted.setTerrainExtent(-512.0f, -512.0f, 1024.0f);
+	CHECK(hosted.start());
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "CP group joiner";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	const auto step = [&] {
+		client.update();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	client.world().setTerrainBounds(-512.0f, -512.0f, 1024.0f, 1024.0f);
+	CHECK(client.world().spawnGroups().size() == 7);
+	std::map<uint16_t, uint32_t> ghostObjects;
+	host::RemoteHudWorld remoteHud(client.world(), round, ghostObjects);
+	CHECK(remoteHud.spawnablePoints(2).size() == 7);
+	const auto remoteGroups = remoteHud.spawnGroups();
+	const auto available = round.spawnableGroups(2);
+	for (const auto& entry : spawnAt) {
+		const int cpId = entry.first;
+		const auto local = std::find_if(available.begin(), available.end(),
+			[cpId](const auto& group) { return group.controlPoint == cpId; });
+		CHECK(local != available.end());
+		if (local == available.end()) continue;
+		const auto remote = client.world().spawnGroups().find(local->id);
+		CHECK(remote != client.world().spawnGroups().end());
+		if (remote == client.world().spawnGroups().end()) continue;
+		const auto mapped = std::find_if(remoteGroups.begin(), remoteGroups.end(), [id = local->id](const auto& group) {
+			return group.id == id;
+		});
+		CHECK(mapped != remoteGroups.end());
+		if (mapped != remoteGroups.end()) {
+			const float decodedX = -512.0f + remote->second.mapX / 255.0f * 1024.0f;
+			const float decodedZ = -512.0f + remote->second.mapZ / 255.0f * 1024.0f;
+			CHECK(mapped->team == 2 && std::abs(mapped->x - decodedX) < 0.01f
+				&& std::abs(mapped->z - decodedZ) < 0.01f);
+		}
+		const auto expectedGroupAt = groupAt.at(cpId);
+		CHECK(remote->second.mapX == std::clamp(static_cast<int>((expectedGroupAt.x + 512.0f) / 1024.0f * 255), 0, 255));
+		CHECK(remote->second.mapZ == std::clamp(static_cast<int>((expectedGroupAt.z + 512.0f) / 1024.0f * 255), 0, 255));
+		CHECK(remote->second.netId == net::spawnGroupNetId(local->id));
+	}
+	const int me = client.world().localPlayer();
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	client.selectTeam(2);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
+	const auto availableToPlayer = round.spawnableGroups(2, me);
+	const auto target = std::find_if(availableToPlayer.begin(), availableToPlayer.end(),
+		[](const auto& group) { return group.controlPoint == 905; });
+	CHECK(target != availableToPlayer.end());
+	if (target != availableToPlayer.end()) {
+		client.selectSpawnGroup(target->id);
+		CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }));
+		if (info.alive) {
+			const net::Vec3f landed {info.position.x, info.position.y, info.position.z};
+			CHECK(std::min(distance(landed, spawnAt.at(905)), distance(landed, second905)) < 4.0f);
+		}
+	}
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
+}
+
 // PlayerHealth on the local game's HUD (0x007a0f80): the soldier's hit
 // points over its maxHitPoints, not a constant full bar.
 TEST(Host_LocalHudHealthIsTheSoldiers)
@@ -809,6 +1177,125 @@ TEST(Host_LocalHudHealthIsTheSoldiers)
 	CHECK(std::abs(local.health() - 1.0f) < 1e-4f);
 	range.round->setHitPoints(range.round->playerObject(), 48.7f);
 	CHECK(std::abs(local.health() - 0.487f) < 1e-4f);
+}
+
+// HudWorld::onLadder, which takes the weapon's gui index (its crosshair) off
+// the HUD: the control object on a ladder is the LadderContainer (0x0059fbf0),
+// whose VehicleHud has no guiIndex (0x007a01e0: 0). True going up, holding
+// still and going down, false once off, in the local round, for a joined
+// client's own soldier and for the player it follows (viewedPlayer).
+TEST(NetHost_HudKnowsTheLadder)
+{
+	namespace hfe = dice::hfe;
+	HostRange range;
+	hfe::game::GameWorld& round = *range.round;
+	hfe::physics::CollisionSubGeometry part;
+	for (uint32_t type = 0; type < 3; ++type) {
+		hfe::physics::CollisionLod lod;
+		lod.collisionType = type;
+		lod.vertices = {{-0.3f, 0, -0.05f}, {0.3f, 0, -0.05f}, {0.3f, 6, -0.05f}, {-0.3f, 6, -0.05f}};
+		lod.faces = {{{0, 1, 2}, 0}, {{0, 2, 3}, 0}};
+		lod.boundsMin = lod.vertices[0];
+		lod.boundsMax = lod.vertices[2];
+		part.lods.push_back(lod);
+	}
+	hfe::physics::CollisionGeometry geometry;
+	geometry.subGeometries = {part};
+	hfe::physics::CollisionMeshFile mesh;
+	mesh.version = 10;
+	mesh.geometries = {geometry};
+	range.collisionTemplates.add("ladder_mesh", mesh);
+	range.templates.registerType(8, "Ladder");
+	hfe::world::ObjectTemplate* ladder = range.templates.create("Ladder", "ladder_5m_c");
+	ladder->settings()["collisionMesh"] = "ladder_mesh";
+	range.objects.create(ladder, {0, 0, 40});
+	range.objects.create(ladder, {10, 0.2f, 40});
+	round.startRound();
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+	CHECK(round.spawnPlayer(2) != nullptr);
+	const int host = round.localPlayer();
+	net::GameClient client;
+	client.world().setGhostTemplates([&range](uint32_t id) {
+		const hfe::world::ObjectTemplate* t = range.templates.findById(id);
+		return t ? net::ghostTemplateFrom(range.templates, *t) : net::GhostTemplateNode {};
+	});
+	client.sendOnTicks = true;
+	net::GameClientOptions options;
+	options.playerName = "Climber";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	// Both climbers get the same input: the host's by the round, the client's by its moves.
+	hfe::game::SoldierInput input;
+	float sentPitch = 0;
+	const auto step = [&] {
+		round.setPlayerInput(input);
+		client.setInput(net::playerInputFrom(input, sentPitch));
+		sentPitch = input.aimPitch;
+		input.turn = 0;
+		client.update();
+		client.simulatedTick();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int me = client.world().localPlayer();
+	CHECK(me != host);
+	round.setPlayerTeam(me, 2);
+	CHECK(round.spawnSoldier(me));
+
+	const host::LocalHudWorld local(round, range.logic);
+	std::map<uint16_t, uint32_t> ghostObjects;
+	host::RemoteHudWorld own(client.world(), round, ghostObjects), followed(client.world(), round, ghostObjects);
+	followed.viewedPlayer = host;
+	const auto shown = [&](bool on) { return local.onLadder() == on && own.onLadder() == on && followed.onLadder() == on; };
+	hfe::game::GameWorld::PlayerInfo info;
+	const auto height = [&](int player) {
+		CHECK(round.playerInfo(player, info));
+		return info.position.y;
+	};
+	CHECK(pumpUntil(step, [&] { return own.playerInfo(me, info) && info.alive && followed.playerInfo(host, info) && info.alive; }));
+	CHECK(shown(false));
+
+	// Facing the ladders (+z) and looking up, on they go.
+	for (const int player : {host, me}) {
+		CHECK(round.playerInfo(player, info));
+		round.setSoldierPosition(info.soldier, {player == host ? 0.0f : 10.0f, player == host ? 0.0f : 0.2f, 39.5f});
+		CHECK(std::abs(std::remainder(info.yaw, 360.0f)) < 1);
+	}
+	input.aimPitch = 20;
+	input.throttle = 1;
+	CHECK(pumpUntil(step, [&] { return round.onLadder(host) && round.onLadder(me) && shown(true); }));
+	const float low = height(host), lowMine = height(me);
+	for (int i = 0; i < 30; ++i) { // up
+		step();
+		CHECK(shown(true));
+	}
+	const float high = height(host), highMine = height(me);
+	CHECK(high > low + 0.5f && highMine > lowMine + 0.5f);
+	input.throttle = 0;
+	for (int i = 0; i < 30; ++i) { // still
+		step();
+		CHECK(shown(true));
+	}
+	input.throttle = -1;
+	for (int i = 0; i < 15; ++i) { // down
+		step();
+		CHECK(shown(true));
+	}
+	CHECK(height(host) < high - 0.3f && height(me) < highMine);
+	// Off with the jump key.
+	input.throttle = 0;
+	input.jump = true;
+	step();
+	input.jump = false;
+	CHECK(pumpUntil(step, [&] { return !round.onLadder(host) && !round.onLadder(me) && shown(false); }));
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
 }
 
 // The weapon feel reads the soldier as a move finds him (0x005de980, before
@@ -830,6 +1317,101 @@ TEST(NetHost_PredictionFeelIsBeforeTheStep)
 	CHECK(up.getUp == 0 && up.onGround);
 	CHECK(prediction.control().getUpTime() > 0);
 	CHECK(prediction.step(net::PlayerMove {}).getUp > 0);
+}
+
+// A record's angles are raw floats: a misread one's NaN is left out, so the
+// look (the view's pitch, the moves sent from it) holds and the next good
+// record is taken.
+TEST(NetHost_PredictionLeavesOutARecordsNonFiniteAngles)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState level;
+	level.mask = 0x10 | 2;
+	level.aimPitch = 4;
+	level.yaw = 30;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, level, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 4.0f) < 1e-3f);
+	net::NetworkableState bad = level;
+	bad.aimPitch = std::numeric_limits<float>::quiet_NaN();
+	bad.yaw = std::numeric_limits<float>::infinity();
+	prediction.reconcile(0, bad, {0, 0, 0});
+	CHECK(std::isfinite(prediction.aimPitch()) && std::isfinite(prediction.lookYaw()));
+	net::NetworkableState good = level;
+	good.aimPitch = 6;
+	prediction.reconcile(0, good, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 6.0f) < 1e-3f);
+}
+
+// Our recoil rides on the moves the server hasn't answered: 0x0058a6d0
+// adds the firearm's kick to +0x270 on whichever machine steps the soldier,
+// the client's replay (0x004b5000) too. A record's pitch holds the server's
+// own kicks for the moves it took, so only the later moves' are added again
+// (the view's climb at once, not twice once the server answers).
+TEST(NetHost_PredictionCarriesOurRecoilUntilTheRecord)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState level;
+	level.mask = 0x10;
+	level.aimPitch = 0;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, level, {0, 0, 0});
+	net::PlayerInput up;
+	up.set(net::kPIMouseLookY, -0.2f); // the mouse up 1 degree a move
+	prediction.step(up.toMove(1), 2.0f);
+	prediction.step(up.toMove(2), 1.5f);
+	prediction.step(up.toMove(3), 0.5f);
+	CHECK(std::fabs(prediction.aimPitch() - 7.0f) < 1e-3f); // 3 of mouse, 4 of kick
+	net::NetworkableState server = level;
+	server.aimPitch = 5.4f; // moves 1 and 2: 2 of mouse, the server's 3.4 of kick
+	prediction.reconcile(2, server, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 6.9f) < 1e-3f); // move 3's mouse and kick on top
+	server.aimPitch = 7.1f;
+	prediction.reconcile(3, server, {0, 0, 0});
+	CHECK(std::fabs(prediction.aimPitch() - 7.1f) < 1e-3f);
+	// The soldier's limit (0x005890a0).
+	prediction.step(up.toMove(4), 100.0f);
+	CHECK(prediction.aimPitch() == dice::hfe::game::kSoldierLookPitchLimit);
+}
+
+// The left-right kick rides on the moves too: 0x0058a6d0 adds 0x00586140's
+// (the firearm's vt+0x120) to the turn after the zoom's look scale, so
+// standing it twists the look (+0x278) within the 40 degrees and past them
+// the body turns, as a mouse turn does. The up kick and the mouse's change
+// go on +0x270 in one sum that 0x005890a0 clamps once: a kick down from
+// the top takes off the sum, not the limit.
+TEST(NetHost_PredictionCarriesOurTurnKickAndClampsThePitchOnce)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState ahead;
+	ahead.mask = 0x2 | 0x4 | 0x8 | 0x10;
+	ahead.yaw = 10;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, ahead, {0, 0, 0});
+	const net::PlayerInput still;
+	prediction.step(still.toMove(1), 0, 2.0f);
+	prediction.step(still.toMove(2), 0, 1.5f);
+	prediction.step(still.toMove(3), 0, 0.5f);
+	CHECK(std::fabs(prediction.control().twist() - 4.0f) < 1e-3f); // the look's twist, the body stays
+	CHECK(std::fabs(prediction.yaw() - 10.0f) < 1e-3f);
+	CHECK(std::fabs(prediction.lookYaw() - 14.0f) < 1e-3f);
+	net::NetworkableState server = ahead;
+	server.pitch = 3.4f; // the twist after moves 1 and 2, the server's own kicks in it
+	prediction.reconcile(2, server, {0, 0, 0});
+	CHECK(std::fabs(prediction.control().twist() - 3.9f) < 1e-3f); // move 3's kick on top
+	// Past the twist's limit the body takes the turn (as the mouse's).
+	prediction.step(still.toMove(4), 0, 50.0f);
+	CHECK(prediction.control().twist() == 40.0f);
+	CHECK(prediction.yaw() > 10.0f + 50.0f);
+
+	// The single clamp: at 84 degrees, the mouse 2 up and the kick 3 down.
+	server.mask = 0x10;
+	server.aimPitch = 84;
+	prediction.reconcile(4, server, {0, 0, 0});
+	net::PlayerInput up;
+	up.set(net::kPIMouseLookY, -0.4f);
+	prediction.step(up.toMove(5), -3.0f);
+	CHECK(std::fabs(prediction.aimPitch() - 83.0f) < 1e-3f); // not 85 - 3
 }
 
 // A record's health and pose (mask 0x40, 0x20) hold for the moves on top
@@ -1085,6 +1667,7 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	setup.gamePort = 0;
 	setup.queryPort = 0;
 	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	hosted.setTerrainExtent(-512.0f, -512.0f, 1024.0f);
 	CHECK(hosted.start());
 	// The squad's leader, a bot of team 2, walks away from the team's spawn
 	// point (0, 0, 0).
@@ -1097,7 +1680,7 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	options.playerName = "Joiner";
 	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
 	int ticks = 0;
-	bool leaderWalks = true;
+	bool leaderWalks = false;
 	const auto step = [&] {
 		client.update();
 		dice::hfe::game::SoldierInput walk;
@@ -1108,6 +1691,7 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 		++ticks;
 	};
 	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	client.world().setTerrainBounds(-512.0f, -512.0f, 1024.0f, 1024.0f);
 	const int me = client.world().localPlayer();
 	dice::hfe::game::GameWorld::PlayerInfo info;
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.name == "Joiner"; }));
@@ -1127,6 +1711,22 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
 	client.joinSquad(1);
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.squad == 1; }));
+	int group = -1;
+	CHECK(pumpUntil(step, [&] {
+		for (const auto& [id, g] : client.world().spawnGroups()) {
+			group = g.squad == 1 && g.team == 2 ? id : group;
+		}
+		return group >= 0;
+	}));
+	CHECK(pumpUntil(step, [&] { const auto* g = client.world().spawnGroup(group); return g && g->active; }));
+	CHECK(group >= 0xc0 && group <= 0xff);
+	const auto initialMobileGroup = client.world().spawnGroups().find(group);
+	CHECK(initialMobileGroup != client.world().spawnGroups().end());
+	CHECK(initialMobileGroup != client.world().spawnGroups().end()
+		&& initialMobileGroup->second.mapX == 127 && initialMobileGroup->second.mapZ == 127
+		&& initialMobileGroup->second.netId == net::spawnGroupNetId(group)
+		&& initialMobileGroup->second.squad == 1 && initialMobileGroup->second.active);
+	leaderWalks = true;
 	for (int i = 0; i < 30 * 6; ++i) {
 		step();
 	}
@@ -1134,19 +1734,11 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	dice::hfe::game::GameWorld::PlayerInfo lead;
 	CHECK(round.playerInfo(leader, lead) && lead.alive && lead.squadLeader);
 	CHECK(std::hypot(lead.position.x, lead.position.z) > 12);
-	// The squad's group, at the leader's soldier ghost.
-	uint16_t leaderGhost = 0;
-	int group = -1;
-	CHECK(pumpUntil(step, [&] {
-		for (const net::RemotePlayer& p : client.world().playerList()) {
-			leaderGhost = p.name == "Leader" ? p.soldierGhost : leaderGhost;
-		}
-		for (const auto& [id, g] : client.world().spawnGroups()) {
-			group = leaderGhost && g.ghost == leaderGhost && g.team == 2 ? id : group;
-		}
-		return group >= 0;
-	}));
-	CHECK(group >= 0xc0 && group <= 0xff);
+	// The squad's own networkable follows its leader's position.
+	CHECK(client.world().spawnGroup(group) != nullptr);
+	CHECK(client.world().spawnGroup(group)
+		&& distance({client.world().spawnGroup(group)->position.x, client.world().spawnGroup(group)->position.y,
+			client.world().spawnGroup(group)->position.z}, lead.position) < 8);
 	client.selectSpawnGroup(group);
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }));
 	round.playerInfo(leader, lead);
@@ -1166,6 +1758,136 @@ TEST(NetHost_NameSquadSpawnAndSpawnWait)
 	client.selectSpawnGroup(-1);
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }));
 	CHECK(ticks - diedAt >= 2 * 30 - 1);
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
+}
+
+// A thrown squad beacon takes over the squad spawn point when its leader
+// dies (0x004c7f10). The member chooses that same group through 6/6 and
+// lands beside the beacon, even though the leader's corpse is elsewhere.
+TEST(NetHost_SquadBeaconGroupMovesAfterLeaderDies)
+{
+	HostRange range;
+	range.templates.registerType(4, "GenericFireArm");
+	range.templates.registerType(5, "GenericProjectile");
+	range.templates.registerType(6, "Kit");
+	auto* beaconWeapon = range.templates.create("GenericFireArm", "test_beacon");
+	beaconWeapon->settings()["itemIndex"] = "8";
+	beaconWeapon->settings()["projectileTemplate"] = "test_spawn_beacon";
+	beaconWeapon->settings()["ammo.magSize"] = "1";
+	range.templates.create("GenericProjectile", "test_spawn_beacon")->settings()["armor.holdsSlBeacon"] = "1";
+	auto* kit = range.templates.create("Kit", "test_beacon_kit");
+	kit->children().push_back({"test_beacon", {}, {}});
+	auto& round = *range.round;
+	round.autoRespawn = false;
+	round.setManDownTime(0);
+	round.setSpawnTime(0);
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	hosted.setTerrainExtent(-512.0f, -512.0f, 1024.0f);
+	CHECK(hosted.start());
+	const int leader = round.addPlayer("Leader", 2, true);
+	CHECK(round.joinSquad(leader, 1));
+	round.setKit(leader, "test_beacon_kit", "us_light_soldier");
+	CHECK(round.spawnSoldier(leader));
+	dice::hfe::game::GameWorld::PlayerInfo lead;
+	CHECK(round.playerInfo(leader, lead));
+	round.setSoldierPosition(lead.soldier, {100, 0, 100});
+
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Beacon member";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	client.world().setTerrainBounds(-512.0f, -512.0f, 1024.0f, 1024.0f);
+	const auto step = [&] {
+		client.update();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int member = client.world().localPlayer();
+	dice::hfe::game::GameWorld::PlayerInfo mate;
+	client.selectTeam(2);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(member, mate) && mate.team == 2; }));
+	client.joinSquad(1);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(member, mate) && mate.squad == 1; }));
+
+	dice::hfe::game::SoldierInput input;
+	input.selectItem = 8;
+	round.setInput(leader, input);
+	step();
+	round.setInput(leader, {});
+	step();
+	input = {};
+	input.fire = true;
+	round.setInput(leader, input);
+	step();
+	round.setInput(leader, {});
+	step();
+	const uint32_t beaconId = round.squadBeacon(2, 1);
+	CHECK(beaconId != 0);
+	const dice::hfe::world::Object* beacon = round.objects().find(beaconId);
+	CHECK(beacon != nullptr);
+	if (!beacon) {
+		client.disconnect();
+		return;
+	}
+	const auto beaconWorldPosition = beacon->position();
+	const dice::hfe::physics::Vec3 beaconPosition {
+		beaconWorldPosition.x, beaconWorldPosition.y, beaconWorldPosition.z};
+	// Move the leader far enough that a successful landing cannot be mistaken
+	// for a spawn on the leader.
+	round.setSoldierPosition(lead.soldier, {300, 0, 300});
+	CHECK(pumpUntil(step, [&] {
+		for (const auto& [id, group] : client.world().spawnGroups()) {
+			if (id >= 0xc0 && group.team == 2 && group.squad == 1 && group.active) return true;
+		}
+		return false;
+	}));
+	int squadGroup = -1;
+	for (const auto& [id, group] : client.world().spawnGroups()) {
+		if (id >= 0xc0 && group.team == 2 && group.squad == 1) squadGroup = id;
+	}
+	CHECK(squadGroup >= 0xc0);
+	const net::SpawnGroupInfo* initialGroup = client.world().spawnGroup(squadGroup);
+	CHECK(initialGroup != nullptr);
+	if (initialGroup) {
+		CHECK(initialGroup->netId == static_cast<uint16_t>(0x202 + squadGroup - 0x80));
+		CHECK(initialGroup->active && initialGroup->squad == 1);
+	}
+	round.suicide(lead.soldier);
+	CHECK(pumpUntil(step, [&] {
+		return round.playerInfo(leader, lead) && !lead.alive;
+	}));
+	// F2 replicates the moving group's own position and state. Its map bytes
+	// and decoded position should point to the beacon after the leader dies.
+	const auto expectedByte = [](float coordinate) {
+		return std::clamp(static_cast<int>((coordinate + 512.0f) / 1024.0f * 255), 0, 255);
+	};
+	CHECK(pumpUntil(step, [&] {
+		const net::SpawnGroupInfo* group = client.world().spawnGroup(squadGroup);
+		return group && group->mapX == expectedByte(beaconPosition.x)
+			&& group->mapZ == expectedByte(beaconPosition.z)
+			&& std::abs(group->position.x - (-512.0f + group->mapX / 255.0f * 1024.0f)) < 0.01f
+			&& std::abs(group->position.z - (-512.0f + group->mapZ / 255.0f * 1024.0f)) < 0.01f
+			&& group->squad == 1 && group->active;
+	}));
+	const net::SpawnGroupInfo* beaconGroup = client.world().spawnGroup(squadGroup);
+	CHECK(beaconGroup != nullptr);
+	if (beaconGroup) {
+		CHECK(beaconGroup->netId == static_cast<uint16_t>(0x202 + squadGroup - 0x80));
+		CHECK(distance(beaconGroup->position, beaconPosition) < 5.0f);
+	}
+	client.selectSpawnGroup(squadGroup);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(member, mate) && mate.alive; }));
+	if (mate.alive) {
+		CHECK(distance({mate.position.x, mate.position.y, mate.position.z}, beaconPosition) < 10.0f);
+		CHECK(distance({mate.position.x, mate.position.y, mate.position.z}, lead.position) > 100.0f);
+	}
 	client.disconnect();
 	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
 }
@@ -1213,14 +1935,10 @@ TEST(NetHost_RejectedSpawnGroupDropsTheRequest)
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
 	client.joinSquad(1);
 	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.squad == 1; }));
-	uint16_t leaderGhost = 0;
 	int group = -1;
 	CHECK(pumpUntil(step, [&] {
-		for (const net::RemotePlayer& p : client.world().playerList()) {
-			leaderGhost = p.name == "Leader" ? p.soldierGhost : leaderGhost;
-		}
 		for (const auto& [id, g] : client.world().spawnGroups()) {
-			group = leaderGhost && g.ghost == leaderGhost && g.team == 2 ? id : group;
+			group = g.squad == 1 && g.team == 2 ? id : group;
 		}
 		return group >= 0;
 	}));
@@ -1230,12 +1948,187 @@ TEST(NetHost_RejectedSpawnGroupDropsTheRequest)
 	round.setHitPoints(lead.soldier, 0);
 	CHECK(round.playerInfo(leader, lead) && !lead.alive);
 	client.selectSpawnGroup(group);
-	CHECK(pumpUntil(step, [&] { return cleared == 1; })); // 6/6 back: the group is gone
+	CHECK(pumpUntil(step, [&] { return cleared == 1; })); // 6/6 back: the group is unavailable
+	CHECK(pumpUntil(step, [&] {
+		const auto* inactive = client.world().spawnGroup(group);
+		return inactive && !inactive->active;
+	})); // inactive groups keep their marker and identity
 	CHECK(round.playerInfo(me, info) && !info.alive);
 	// Back, the leader isn't spawned on: the request went with the group.
 	CHECK(round.spawnSoldier(leader));
 	for (int i = 0; i < 60; ++i) step();
 	CHECK(round.playerInfo(me, info) && !info.alive && cleared == 1);
+	// -1 is not a rejected pick: it asks the host for a random team spawn.
+	// The joined UI must therefore suppress it when an explicit marker fails
+	// to resolve, as covered by DeploymentScreen_UnmatchedJoinedPickStaysOpen.
+	client.selectSpawnGroup(-1);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }));
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
+}
+
+// A CP group removed from the client's received state is a genuinely stale
+// compact ID. Unlike an inactive squad group, it no longer exists in the map.
+TEST(NetHost_RemovedControlPointSpawnGroupDropsTheRequest)
+{
+	HostRange range;
+	dice::hfe::game::GameWorld& round = *range.round;
+	round.autoRespawn = false;
+	round.setManDownTime(0);
+	round.setSpawnTime(0);
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Removed group joiner";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	int rejected = 0;
+	client.onEvent = [&rejected](const net::GameEvent& e) {
+		net::PostRemoteInfo post;
+		rejected += net::parsePostRemote(e, post) && post.category == net::kMsgNetworkCategory
+			&& post.id == net::kNeSelectSpawnGroup;
+	};
+	const auto step = [&] {
+		client.update();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int me = client.world().localPlayer();
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	client.selectTeam(2);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
+	int staleGroup = -1;
+	CHECK(pumpUntil(step, [&] {
+		for (const auto& [id, group] : client.world().spawnGroups()) {
+			if (id < 0xc0 && group.team == 2) staleGroup = id;
+		}
+		return staleGroup >= 0;
+	}));
+	CHECK(client.world().spawnGroup(staleGroup) != nullptr);
+
+	// A neutral CP is not held by either playable team, so the host removes
+	// its compact group instead of retaining an inactive marker.
+	round.setControlPointTeam(2, 0);
+	CHECK(pumpUntil(step, [&] { return client.world().spawnGroup(staleGroup) == nullptr; }));
+	client.selectSpawnGroup(staleGroup);
+	CHECK(pumpUntil(step, [&] { return rejected == 1; }));
+	for (int i = 0; i < 60; ++i) step();
+	CHECK(round.playerInfo(me, info) && !info.alive);
+	CHECK(client.world().spawnGroup(staleGroup) == nullptr);
+	client.disconnect();
+	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
+}
+
+TEST(NetHost_TitanMobileSpawnGroupsAndInteriorSelection)
+{
+	using namespace dice::hfe;
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	titantest::TitanLevel level(gameDir, "Suez_Canal", 48);
+	CHECK(level.loaded);
+	if (!level.loaded) return;
+	game::GameLogic logic;
+	logic.startRound();
+	level.world->setSpawnTime(0);
+	level.world->autoRespawn = false;
+	host::HostSetup setup;
+	setup.level = "Suez_Canal";
+	setup.gameMode = "gpm_ti";
+	setup.gamePort = setup.queryPort = 0;
+	host::HostedGame hosted(*level.world, logic, level.templates, setup);
+	hosted.setTerrainExtent(-1024.0f, -1024.0f, 2048.0f);
+	CHECK(hosted.start());
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Titan deploy";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	const auto step = [&] {
+		client.update();
+		hosted.tick();
+		level.world->tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	client.world().setTerrainBounds(-1024.0f, -1024.0f, 2048.0f, 2048.0f);
+	const int player = client.world().localPlayer();
+	client.selectTeam(1);
+	game::GameWorld::PlayerInfo info;
+	CHECK(pumpUntil(step, [&] { return level.world->playerInfo(player, info) && info.team == 1; }));
+	std::map<uint32_t, int> titanGroups;
+	CHECK(pumpUntil(step, [&] {
+		titanGroups.clear();
+		for (const auto& titan : level.world->titans()) {
+			if (titan.team != 1 && titan.team != 2) continue;
+			const auto localGroups = level.world->spawnGroups(titan.team);
+			const auto local = std::find_if(localGroups.begin(), localGroups.end(), [&](const auto& entry) {
+				return entry.mobileObject == titan.object;
+			});
+			if (local == localGroups.end()) continue;
+			for (const auto& [id, group] : client.world().spawnGroups()) {
+				const float dx = group.position.x - local->position.x;
+				const float dz = group.position.z - local->position.z;
+				if (id >= 0xc0 && group.team == titan.team && group.squad < 0 && dx * dx + dz * dz < 100.0f) {
+					titanGroups[titan.object] = id;
+				}
+			}
+		}
+		return titanGroups.size() == 2;
+	}));
+	CHECK(titanGroups.size() == 2);
+	std::set<int> allocatedTitanGroups;
+	for (const auto& [object, group] : titanGroups) {
+		(void)object;
+		CHECK(group >= 0xc0 && group <= 0xff);
+		CHECK(allocatedTitanGroups.insert(group).second);
+	}
+	const auto titans = level.world->titans();
+	for (const auto& titan : titans) {
+		const auto selectedGroup = titanGroups.find(titan.object);
+		if (selectedGroup == titanGroups.end()) continue;
+		const auto networkGroup = client.world().spawnGroups().find(selectedGroup->second);
+		CHECK(networkGroup != client.world().spawnGroups().end());
+		if (networkGroup != client.world().spawnGroups().end()) {
+			const auto localGroups = level.world->spawnGroups(titan.team);
+			const auto local = std::find_if(localGroups.begin(), localGroups.end(), [&](const auto& entry) {
+				return entry.mobileObject == titan.object;
+			});
+			CHECK(local != localGroups.end());
+			if (local != localGroups.end()) {
+				const int expectedX = std::clamp(static_cast<int>((local->position.x + 1024.0f) / 2048.0f * 255), 0, 255);
+				const int expectedZ = std::clamp(static_cast<int>((local->position.z + 1024.0f) / 2048.0f * 255), 0, 255);
+				CHECK(networkGroup->second.mapX == expectedX && networkGroup->second.mapZ == expectedZ);
+			}
+		}
+	}
+	const auto pac = std::find_if(titans.begin(), titans.end(), [](const auto& titan) { return titan.team == 1; });
+	CHECK(pac != titans.end() && titanGroups.count(pac->object));
+	if (pac != titans.end() && titanGroups.count(pac->object)) {
+		const auto interiors = level.world->titanSpawnPoints(1);
+		for (int i = 0; i < 6; ++i) {
+			client.selectSpawnGroup(titanGroups[pac->object]);
+			CHECK(pumpUntil(step, [&] { return level.world->playerInfo(player, info) && info.alive; }));
+			CHECK(level.world->spawnTitan(player) == pac->object);
+			float nearest = std::numeric_limits<float>::max();
+			for (uint32_t point : interiors) {
+				const world::Object* spawn = level.objects.find(point);
+				if (spawn) {
+					const physics::Vec3 at {spawn->position().x, spawn->position().y, spawn->position().z};
+					nearest = std::min(nearest, std::sqrt(physics::lengthSquared(info.position - at)));
+				}
+			}
+			CHECK(nearest < 2.0f);
+			if (i != 5) {
+				client.suicide();
+				CHECK(pumpUntil(step, [&] { return level.world->playerInfo(player, info) && !info.alive; }));
+			}
+		}
+	}
 	client.disconnect();
 	CHECK(pumpUntil(step, [&] { return hosted.clientCount() == 0; }));
 }
@@ -2208,6 +3101,252 @@ TEST(NetHost_JoinedRepairCells)
 	client.disconnect();
 }
 
+// A drop pod seen from a joined client: the map's list (0x005cf6d0 puts a Parachute in it as a
+// PlayerControlObject's 0x005cd4f0 does) has the pod once with its rider, a teammate or the client's own player,
+// from the launch until he is out, and he is on foot again after it.
+TEST(NetHost_JoinedPodOnTheMap)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	HostGarage garage(gameDir, "eu_apc_pods", {0, 0, 12});
+	CHECK(garage.round != nullptr);
+	if (!garage.round) {
+		return;
+	}
+	dice::hfe::game::GameWorld& round = *garage.round;
+	host::HostSetup setup;
+	setup.level = "Garage";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, garage.logic, garage.templates, setup);
+	CHECK(hosted.start());
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Watcher";
+	client.world().setGhostTemplates([&garage](uint32_t id) {
+		const dice::hfe::world::ObjectTemplate* t = garage.templates.findById(id);
+		return t ? net::ghostTemplateFrom(garage.templates, *t) : net::GhostTemplateNode {};
+	});
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	const auto step = [&] {
+		client.update();
+		client.simulatedTick();
+		hosted.tick();
+		round.tick(1.0f / 30);
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().localPlayer() >= 0 && client.world().player(client.world().localPlayer()); }, 8000));
+	const int me = client.world().localPlayer();
+	round.setPlayerTeam(me, 2);
+	const int mate = round.addPlayer("Mate", 2, false);
+	std::map<uint16_t, uint32_t> ghostObjects;
+	const host::RemoteHudWorld hud(client.world(), round, ghostObjects);
+	for (const int rider : {mate, me}) {
+		round.setSpawnVehicle(rider, garage.vehicle);
+		CHECK(round.spawnSoldier(rider));
+		const auto seats = round.vehicleSeats(garage.vehicle);
+		int seat = -1;
+		for (size_t i = 0; i < seats.size() && seat < 0; ++i) {
+			std::string name = seats[i].name;
+			std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			seat = name.find("podcannon") != std::string::npos ? static_cast<int>(i) : -1;
+		}
+		CHECK(seat > 0);
+		dice::hfe::game::SoldierInput input;
+		input.switchSeat = seat + 1;
+		round.setInput(rider, input);
+		round.tick(1.0f / 30);
+		round.setInput(rider, {});
+		for (int i = 0; i < 10; ++i) {
+			step();
+		}
+		CHECK(round.launchPod(rider) && !round.pods().empty());
+		if (round.pods().empty()) {
+			break;
+		}
+		const uint32_t pod = round.pods().back().object;
+		const dice::hfe::world::Object* object = round.objects().find(pod);
+		const uint32_t podTemplate = object->objectTemplate()->id();
+		int known = 0, good = 0, steps = 0;
+		bool landed = false;
+		for (; steps < 900 && !landed; ++steps) {
+			step();
+			if (steps == 20) {
+				round.setBodyVelocity(pod, {15, -15, 0}); // down, clear of the APC
+			}
+			for (const net::RemoteObject& o : client.world().objectList()) {
+				if (o.part == 0 && o.templateId == podTemplate) {
+					ghostObjects[o.ghost] = pod;
+				}
+			}
+			dice::hfe::game::GameWorld::PlayerInfo info;
+			CHECK(hud.playerInfo(rider, info));
+			if (info.vehicle == pod && round.objects().find(pod)) { // (the host's object stands in for the client's)
+				++known;
+				const auto list = hud.vehicleList();
+				good += std::count_if(list.begin(), list.end(), [pod](const auto& v) { return v.object == pod; }) == 1
+					&& hud.vehicleOccupants(pod) == std::vector<int> {rider} ? 1 : 0;
+			} else if (info.vehicle == pod) {
+				continue; // the client's own control record is a few ticks behind
+			} else if (known > 0) {
+				landed = true;
+				CHECK(info.alive && info.vehicle == 0);
+			}
+		}
+		std::fprintf(stderr, "  %s in the pod for %d of the client's ticks, on its map in %d; out after %d\n",
+			rider == me ? "the client" : "a mate", known, good, steps);
+		CHECK(landed && known > 20 && good == known);
+		dice::hfe::game::GameWorld::PlayerInfo out;
+		CHECK(round.playerInfo(rider, out));
+		round.setSoldierPosition(out.soldier, {60, 0, 60}); // clear of the next pod
+		for (int i = 0; i < 15; ++i) {
+			step();
+		}
+		ghostObjects.clear();
+	}
+	client.disconnect();
+}
+
+// A client that joins later is told who sits where: after the objects, each
+// player's kit and then the seat he holds (0x0057dda0, EnterVehicle at
+// 0x0057e3eb with the bit 0), as the server has it then. Someone who gets
+// out while the client loads, or in the tick it is told, is on foot there.
+TEST(NetHost_LateJoinerKnowsWhoSits)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		return;
+	}
+	HostGarage garage(gameDir, "eu_apc_pods", {0, 0, 12});
+	CHECK(garage.round != nullptr);
+	if (!garage.round) {
+		return;
+	}
+	dice::hfe::game::GameWorld& round = *garage.round;
+	host::HostSetup setup;
+	setup.level = "Garage";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, garage.logic, garage.templates, setup);
+	CHECK(hosted.start());
+	std::vector<int> crew;
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	const auto hostTick = [&] {
+		round.tick(1.0f / 30);
+		hosted.tick();
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	};
+	for (int i = 0; i < 10; ++i) { // the APC has its body after a tick
+		hostTick();
+	}
+	const auto board = [&](int seat) { // the next one spawns into the APC
+		crew.push_back(round.addPlayer("Crew" + std::to_string(crew.size()), 2, false));
+		round.setSpawnVehicle(crew.back(), garage.vehicle);
+		CHECK(round.spawnSoldier(crew.back()));
+		CHECK(round.playerInfo(crew.back(), info) && info.vehicle == garage.vehicle && info.seat == seat);
+	};
+	board(0);
+	board(1);
+	int neverIn = 0, inThenOut = 0;
+	// His tick: before the client has loaded (-3 to -1), from the packet that
+	// says so on (0 to 6, a race with the host's answer either may win), and
+	// once the client has been told he is in.
+	constexpr int kOnceTold = 7;
+	for (int leaves = -3; leaves <= kOnceTold; ++leaves) {
+		board(2);
+		const int leaver = crew.back();
+		for (int i = 0; i < 45; ++i) { // (the use key leaves after a second in the seat)
+			hostTick();
+		}
+		net::GameClient client;
+		client.answerLoadAfterLevel = true;
+		client.world().setGhostTemplates([&garage](uint32_t id) {
+			const dice::hfe::world::ObjectTemplate* t = garage.templates.findById(id);
+			return t ? net::ghostTemplateFrom(garage.templates, *t) : net::GhostTemplateNode {};
+		});
+		int told = 0, gone = 0;
+		client.onEvent = [&](const net::GameEvent& e) {
+			if (e.type == net::kEvExitVehicle && e.i(0) == leaver) {
+				CHECK(++gone <= told);
+			}
+			if (e.type != net::kEvEnterVehicle) {
+				return;
+			}
+			const net::RemotePlayer* who = client.world().player(e.i(0));
+			CHECK(client.world().object(static_cast<uint16_t>(e.u(1))) && who && who->soldierGhost); // both known by then
+			told += e.i(0) == leaver ? 1 : 0;
+		};
+		CHECK(client.connect("127.0.0.1", hosted.gamePort(), {}));
+		CHECK(pumpUntil([&] { client.update(); hostTick(); }, [&] { return client.world().hasLevel(); }));
+		const auto isOut = [&] { return round.playerInfo(leaver, info) && info.alive && info.vehicle == 0; };
+		int tick = -3;
+		std::optional<size_t> sent; // the client's packets as it had loaded: the next says so, by its own clock
+		const auto step = [&] {
+			if (tick == 0 && !sent) {
+				CHECK(isOut() == (leaves < 0));
+				client.levelLoaded();
+				sent = client.packetsSent();
+			}
+			client.update();
+			const bool counts = tick < 0 || client.packetsSent() > *sent;
+			dice::hfe::game::SoldierInput input;
+			input.use = leaves == kOnceTold ? told > 0 && !isOut() : counts && tick == leaves;
+			round.setInput(leaver, input);
+			tick += counts ? 1 : 0;
+			hostTick();
+		};
+		const bool settled = pumpUntil(step, [&] {
+			const net::RemotePlayer* there = client.world().player(leaver);
+			return tick >= kOnceTold && client.world().roundStarted() && isOut() && there && there->vehicleGhost == 0;
+		}, 8000);
+		CHECK(settled);
+		if (!settled) {
+			return;
+		}
+		for (int i = 0; i < 10; ++i) { // and it stays so
+			step();
+		}
+		CHECK(isOut() && told == gone && told <= 1);
+		CHECK((leaves >= 0 || told == 0) && (leaves < kOnceTold || told == 1));
+		(told ? inThenOut : neverIn) += 1;
+		const uint16_t root = hosted.ghostOfObject(garage.vehicle);
+		const std::vector<int> seated = round.vehicleOccupants(garage.vehicle);
+		CHECK(client.world().roundStarted() && seated.size() > 3);
+		for (const int player : crew) {
+			CHECK(round.playerInfo(player, info));
+			const net::RemotePlayer* there = client.world().player(player);
+			CHECK(there && there->alive && there->vehicleGhost == (info.vehicle ? root + info.seat : 0));
+		}
+		for (size_t seat = 0; seat < seated.size(); ++seat) {
+			const net::RemoteObject* there = client.world().object(static_cast<uint16_t>(root + seat));
+			CHECK(there && there->occupant == seated[seat]);
+		}
+		// The way out told before the vehicle's ghost is there: nobody is in it
+		// once it comes.
+		net::GameEvent in, out;
+		in.type = net::kEvEnterVehicle;
+		in.values = {static_cast<uint32_t>(crew[0]), 60000, 0};
+		out.type = net::kEvExitVehicle;
+		out.values = {static_cast<uint32_t>(crew[0]), 0};
+		net::CreateObjectInfo late;
+		late.templateId = round.objects().find(garage.vehicle)->objectTemplate()->id();
+		late.ghost = 60000;
+		late.count = 1;
+		for (const net::GameEvent& e : {in, out, net::makeCreateObject(late)}) {
+			client.world().apply(e);
+		}
+		CHECK(client.world().object(60000) && client.world().object(60000)->occupant == -1);
+		CHECK(client.world().player(crew[0])->vehicleGhost == 0);
+		client.disconnect();
+	}
+	std::fprintf(stderr, "  out before the client was told: %d times; told in, then out: %d\n", neverIn, inThenOut);
+	CHECK(neverIn > 0 && inThenOut > 0);
+}
+
 // A ducking seat seen from a joined client: the host's player in a bipod
 // (allowDucking) crouches, the seat ducks (0x005ca2e0 -> setDucking,
 // 0x005c7cf0), and the vehicle root's networkable carries it (SimpleObject
@@ -2297,6 +3436,194 @@ TEST(NetHost_JoinedDuckingSeat)
 // GameWorld::removePlayer (the game server's destroyPlayer, 0x004acfb0):
 // the soldier dies and lies, the squad and the command are left, the id is
 // free for the next player.
+// The own state's rounds and magazines (0x00595e50: slot 0xb0, the loaded
+// one with them, -1 without end) against the host's own HUD, through a shot,
+// a reload and a change of weapon.
+TEST(NetHost_JoinedAmmunitionIsTheHosts)
+{
+	using namespace dice::hfe;
+	HostRange range;
+	game::GameWorld& round = *range.round;
+	range.templates.registerType(4, "GenericFireArm");
+	range.templates.registerType(6, "Kit");
+	world::ObjectTemplate* kit = range.templates.create("Kit", "test_kit");
+	const struct {
+		const char *name, *slot, *mags;
+	} guns[] = {{"test_rifle", "3", "4"}, {"test_pistol", "2", "1"}, {"test_endless", "4", "-1"}};
+	for (const auto& gun : guns) {
+		world::ObjectTemplate* t = range.templates.create("GenericFireArm", gun.name);
+		t->settings()["itemIndex"] = gun.slot;
+		t->settings()["ammo.magSize"] = "5";
+		t->settings()["ammo.nrOfMags"] = gun.mags;
+		t->settings()["ammo.reloadTime"] = "0.1";
+		kit->children().push_back({gun.name, {}, {}});
+	}
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+	net::GameClient client;
+	client.world().setGhostTemplates([&range](uint32_t id) {
+		const world::ObjectTemplate* t = range.templates.findById(id);
+		return t ? net::ghostTemplateFrom(range.templates, *t) : net::GhostTemplateNode {};
+	});
+	client.sendOnTicks = true;
+	net::GameClientOptions options;
+	options.playerName = "Rifleman";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	game::SoldierInput input;
+	const auto step = [&] {
+		client.setInput(net::playerInputFrom(input));
+		client.update();
+		client.simulatedTick();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int me = client.world().localPlayer();
+	round.setKit(me, "test_kit", "us_light_soldier");
+	CHECK(round.spawnSoldier(me));
+	host::LocalHudWorld local(round, range.logic);
+	local.viewedPlayer = me;
+	// The host's gun as expected, and the client told the same.
+	const auto agree = [&](const char* name, int rounds, int mags) {
+		const bool same = pumpUntil(step, [&] {
+			const host::HudWorld::Weapon held = local.heldWeapon();
+			const net::ControlState* state = client.world().lastRecordState();
+			return held.gun && !held.gun->reloading() && held.weapon && held.weapon->name() == name && held.rounds == rounds
+				&& held.mags == mags && state && state->hasOwn && state->own.weapons[0].active
+				&& state->own.weapons[0].ammo == rounds && state->own.weapons[0].magazines == mags;
+		}, 2000);
+		if (!same) {
+			const host::HudWorld::Weapon held = local.heldWeapon();
+			const net::ControlState* state = client.world().lastRecordState();
+			std::fprintf(stderr, "  %s: host %d x %d, client %d x %d, wanted %d x %d\n", name, held.rounds, held.mags,
+				state ? state->own.weapons[0].ammo : -9, state ? state->own.weapons[0].magazines : -9, rounds, mags);
+		}
+		return same;
+	};
+	const auto until = [&](auto done) {
+		CHECK(pumpUntil(step, done, 5000));
+		input = {};
+	};
+	CHECK(agree("test_rifle", 5, 4));
+	input.fire = true;
+	until([&] { return local.heldWeapon().rounds == 0; });
+	CHECK(agree("test_rifle", 0, 4));
+	input.reload = true;
+	until([&] { return local.heldWeapon().rounds == 5; });
+	CHECK(agree("test_rifle", 5, 3));
+	input.selectItem = 2;
+	until([&] { return local.heldWeapon().weapon == range.templates.find("test_pistol"); });
+	CHECK(agree("test_pistol", 5, 1));
+	input.selectItem = 4;
+	until([&] { return local.heldWeapon().weapon == range.templates.find("test_endless"); });
+	CHECK(agree("test_endless", 5, -1));
+	input.selectItem = 3;
+	until([&] { return local.heldWeapon().weapon == range.templates.find("test_rifle"); });
+	CHECK(agree("test_rifle", 5, 3));
+	client.disconnect();
+}
+
+// The same for a seat's weapon groups: the shipped gunship's pilot, his
+// cannon without end and his rockets (10 x 6).
+TEST(NetHost_JoinedSeatAmmunitionIsTheHosts)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) {
+		std::printf("  (BF2142_GAME_DIR not set: skipped)\n");
+		return;
+	}
+	HostGarage garage(gameDir, "us_ag", {0, 3, 6});
+	CHECK(garage.round != nullptr);
+	if (!garage.round) {
+		return;
+	}
+	dice::hfe::game::GameWorld& round = *garage.round;
+	host::HostSetup setup;
+	setup.level = "Garage";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, garage.logic, garage.templates, setup);
+	CHECK(hosted.start());
+	net::GameClient client;
+	client.world().setGhostTemplates([&garage](uint32_t id) {
+		const dice::hfe::world::ObjectTemplate* t = garage.templates.findById(id);
+		return t ? net::ghostTemplateFrom(garage.templates, *t) : net::GhostTemplateNode {};
+	});
+	client.sendOnTicks = true;
+	net::GameClientOptions options;
+	options.playerName = "Pilot";
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	dice::hfe::game::SoldierInput input;
+	const auto step = [&] {
+		client.setInput(net::playerInputFrom(input));
+		client.update();
+		client.simulatedTick();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int me = client.world().localPlayer();
+	client.selectTeam(2);
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.team == 2; }));
+	client.selectSpawnGroup(-1);
+	CHECK(pumpUntil(step, [&] { return round.playerInfo(me, info) && info.alive; }, 6000));
+	// Beside the gunship, then in, as in NetHost_VehiclePrediction.
+	int frame = 0;
+	for (int tries = 0; tries < 40 && !(round.playerInfo(me, info) && info.vehicle); ++tries) {
+		const float a = static_cast<float>(tries % 8) * 0.785398f, r = 2.0f + static_cast<float>(tries / 8);
+		const auto at = garage.objects.find(garage.vehicle)->position();
+		round.setSoldierPosition(info.soldier, {at.x + r * std::sin(a), 0, at.z + r * std::cos(a)});
+		for (int i = 0; i < 8; ++i) {
+			input.use = i < 4;
+			pumpUntil(step, [] { return true; });
+			std::this_thread::sleep_for(std::chrono::milliseconds(33));
+		}
+	}
+	input = {};
+	const auto agree = [&] {
+		int groups = 0;
+		const net::ControlState* state = client.world().lastRecordState();
+		for (int g = 0; state && state->hasOwn && g < 3; ++g) {
+			const int index = round.seatWeaponIndex(info.vehicle, info.seat, g);
+			const dice::hfe::game::FireArm* arm = index >= 0 ? round.seatFireArm(info.vehicle, info.seat, index) : nullptr;
+			if (!arm) {
+				continue;
+			}
+			const auto& own = state->own.weapons[g];
+			if (!own.active || own.ammo != arm->roundsInMag() || own.magazines != arm->magazines()) {
+				return 0;
+			}
+			++groups;
+		}
+		return groups;
+	};
+	CHECK(round.playerInfo(me, info) && info.seat == 0);
+	CHECK(pumpUntil(step, [&] { return agree() >= 2; }, 5000));
+	const dice::hfe::game::FireArm* rockets = nullptr;
+	for (int g = 0; g < 3; ++g) {
+		const int index = round.seatWeaponIndex(info.vehicle, info.seat, g);
+		const auto* arm = index >= 0 ? round.seatFireArm(info.vehicle, info.seat, index) : nullptr;
+		rockets = arm && arm->settings().magSize == 10 ? arm : rockets;
+	}
+	CHECK(rockets && rockets->magazines() == 6 && rockets->roundsInAll() == 60);
+	if (rockets) {
+		CHECK(pumpUntil(step, [&] {
+			input.fire = ++frame % 4 < 2;
+			return rockets->magazines() == 5;
+		}, 20000));
+		input = {};
+		CHECK(pumpUntil(step, [&] { return !rockets->reloading() && agree() >= 2; }, 5000));
+	}
+	client.disconnect();
+}
+
 TEST(GameWorld_RemovePlayerFreesItsSlot)
 {
 	HostRange range;
@@ -2761,6 +4088,10 @@ TEST(NetHost_JoinedAbilityBar)
 		copy.apply(none);
 		CHECK(!copy.controlState() && copy.lastRecordState() && copy.lastRecordState()->hasOwn
 			&& copy.lastRecordState()->own.flag168 && !copy.controlInLastBlock());
+		// The HUD keeps its bars through it (they blinked off with each such block).
+		game::GameWorld::AbilityBarInfo kept;
+		client.world().apply(none);
+		CHECK(!client.world().controlInLastBlock() && hud.abilityBar(kept) && kept.healFlag);
 	}
 	CHECK(bar.replenishingType == 0 && bar.active && bar.targets.size() == 1);
 	const float health = round.hitPoints(mine.soldier) / 100.0f;
@@ -3451,6 +4782,203 @@ TEST(Host_RemoteSeatGunsFireFromTheFireState)
 	seat.rounds[1] = -1;
 	guns.step(round, {seat}, 1 / 30.0f);
 	CHECK(fires("tank_coax") == 1);
+	// A reloadTime of 0 reloads the main gun too: a round a press.
+	gun->settings()["ammo.reloadTime"] = "0";
+	client::RemoteSeatGuns quick;
+	seat.firing[1] = false;
+	rounds = 0;
+	for (int i = 0; i < 40 * 3; ++i) {
+		seat.firing[0] = i % 40 == 1;
+		quick.step(round, {seat}, 1 / 30.0f);
+		rounds += fires("tank_gun");
+	}
+	CHECK(rounds == 3);
+}
+
+// fire.fireStartDelay on a joined client: the client's copy of a seat's gun
+// gets the press as the server's does (0x00590e10 -> 0x004cc7a0) and its own
+// fire component (0x005d4d80) waits the spin-up out, a release within it
+// (0x005f1630) firing nothing; a MultiFireComp (0x005d6e10) starts none. So
+// its rounds leave on the ticks the server's FireArm has them.
+TEST(Host_RemoteSeatGunsWaitForTheStartDelay)
+{
+	namespace world = dice::hfe::world;
+	namespace game = dice::hfe::game;
+	namespace client = dice::hfe::client;
+	for (const int kind : {0, 1, 2}) { // automatic, burst, a MultiFireComp
+		const bool multi = kind == 2;
+		world::ObjectTemplateManager templates;
+		world::ObjectManager objects;
+		world::ObjectTemplate* tank = templates.create("PlayerControlObject", "tank");
+		tank->settings()["seatInformation"] = "tank 0/1/0 0/0/0";
+		tank->children().push_back({"tank_gun", {0, 2, 1}, {}});
+		world::ObjectTemplate* gun = templates.create("GenericFireArm", "tank_gun");
+		gun->components().push_back(multi ? "MultiFireComp" : "SingleFireComp");
+		gun->settings()["fire.roundsPerMinute"] = "600";
+		gun->settings()["fire.fireStartDelay"] = "CRD_NONE/0.6/0/0";
+		if (kind == 1) {
+			gun->settings()["fire.addFireRate.list"] = "1";
+			gun->settings()["fire.burstSize"] = "4";
+		}
+		gun->settings()["ammo.magSize"] = "-1";
+		client::RemoteSeatGuns::Seat seat;
+		seat.player = 3;
+		seat.vehicle = objects.create(tank, {10, 0, 10})->id();
+		game::GameWorld round(templates, objects);
+		client::RemoteSeatGuns guns;
+		game::FireArm server(game::FireArmSettings::fromTemplate(*gun));
+		std::vector<int> here, there;
+		for (int tick = 0; tick < 120; ++tick) {
+			// Let go within the spin-up, then two bursts.
+			seat.firing[0] = tick < 12 || (tick >= 20 && tick < 60) || (tick >= 70 && tick < 110);
+			guns.step(round, {seat}, 1 / 30.0f);
+			if (!round.takeWeaponSounds().empty()) here.push_back(tick);
+			if (server.tick(1 / 30.0f, seat.firing[0])) there.push_back(tick);
+		}
+		CHECK(here == there);
+		CHECK(!there.empty() && there.front() == (multi ? 0 : 38)); // 20 and 18 ticks' spin-up
+	}
+}
+
+// A press that comes while a round's interval runs, the tick it ends
+// included, is refused (0x005c50e0,
+// busy by 0x005d3c40) and the held trigger fires on without a spin-up (the
+// repeat 0x005b8a80 sends, 0x005f1370, 0x005d4d80); one after it waits the
+// spin-up out. The server's gun and the client's copies do the same. A release
+// that reaches the client a tick late is a round more there, and a press
+// within that round's interval starts no spin-up though the server's gun has
+// one: 1.51's client too, its event has no time or count (0x005b84e0).
+TEST(Host_RemoteSeatGunsPressedAgainInTheInterval)
+{
+	namespace world = dice::hfe::world;
+	namespace game = dice::hfe::game;
+	namespace client = dice::hfe::client;
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	world::ObjectTemplate* tank = templates.create("PlayerControlObject", "tank");
+	tank->settings()["seatInformation"] = "tank 0/1/0 0/0/0";
+	tank->children().push_back({"tank_gun", {0, 2, 1}, {}});
+	world::ObjectTemplate* gun = templates.create("GenericFireArm", "tank_gun");
+	gun->components().push_back("SingleFireComp");
+	gun->settings()["fire.roundsPerMinute"] = "600"; // every 3 ticks
+	gun->settings()["fire.fireStartDelay"] = "CRD_NONE/0.6/0/0"; // 18
+	gun->settings()["ammo.magSize"] = "-1";
+	struct Case {
+		int off, on, late;             // ticks after a round: let go, pressed again; the release's on the way
+		std::vector<int> there, here; // the rounds from that one on, the server's and the auto controlled copy's
+	};
+	for (const Case& c : std::vector<Case> {
+			 {1, 2, 0, {0, 3, 6}, {0, 3, 6}},
+			 {1, 3, 0, {0, 3, 6}, {0, 3, 6}}, // on the tick it ends
+			 {2, 3, 0, {0, 3, 6}, {0, 3, 6}},
+			 {1, 4, 0, {0, 22, 25}, {0, 22, 25}},
+			 {3, 4, 0, {0, 22, 25}, {0, 22, 25}},
+			 {3, 4, 1, {0, 22, 25}, {0, 3, 6}},
+			 {3, 6, 1, {0, 24, 27}, {0, 3, 6}},
+			 {3, 7, 1, {0, 25, 28}, {0, 3, 25}},
+		 }) {
+		const uint32_t manned = objects.create(tank, {10, 0, 10})->id(), hub = objects.create(tank, {40, 0, 10})->id();
+		game::GameWorld round(templates, objects);
+		client::RemoteSeatGuns guns;
+		client::RemoteSeatGuns::Seat seat;
+		seat.player = 3;
+		seat.vehicle = manned;
+		game::FireArm server(game::FireArmSettings::fromTemplate(*gun));
+		bool firing = false;
+		std::multimap<int, bool> wire; // the server's fire state as it changes, by the tick it arrives
+		std::vector<int> there, person, here;
+		for (int tick = 0; tick < 60; ++tick) {
+			const int since = tick - 18; // the first round's tick
+			seat.firing[0] = since < c.off || since >= c.on;
+			if (server.tick(1 / 30.0f, seat.firing[0])) there.push_back(since);
+			if (server.cycling() != firing) {
+				firing = !firing;
+				wire.emplace(tick + (firing ? 0 : c.late), firing);
+			}
+			for (auto [event, end] = wire.equal_range(tick); event != end; ++event) {
+				round.remoteAutoFire(hub, event->second, false, 0);
+			}
+			guns.step(round, {seat}, 1 / 30.0f);
+			for (const auto& e : round.takeWeaponSounds()) (e.object == hub ? here : person).push_back(since);
+		}
+		CHECK(person == there);
+		CHECK(c.late > 0 || here == there);
+		there.resize(3);
+		here.resize(3);
+		CHECK(there == c.there && here == c.here);
+	}
+}
+
+// A hub's gun the server's auto controller holds (GameWorld::remoteAutoFire,
+// event 0x3b): a burst a press, and no second gun where the event comes again
+// (the server sends it too as only the gun's reload changes) or where a
+// person fires the seat, whose own fire state has it already.
+TEST(Host_AutoControlledSeatFiresOncePerPress)
+{
+	namespace world = dice::hfe::world;
+	namespace game = dice::hfe::game;
+	namespace client = dice::hfe::client;
+	world::ObjectTemplateManager templates;
+	world::ObjectManager objects;
+	world::ObjectTemplate* ship = templates.create("PlayerControlObject", "ship");
+	ship->children().push_back({"ship_hub", {0, 2, 0}, {}});
+	world::ObjectTemplate* hub = templates.create("PlayerControlObject", "ship_hub");
+	hub->settings()["seatInformation"] = "hub 0/1/0 0/0/0";
+	hub->children().push_back({"hub_gun", {0, 0, 1}, {}});
+	world::ObjectTemplate* gun = templates.create("GenericFireArm", "hub_gun");
+	gun->components().push_back("MultiFireComp");
+	gun->settings()["fire.roundsPerMinute"] = "600";
+	gun->settings()["fire.burstSize"] = "10";
+	gun->settings()["fire.addFireRate.list"] = "1;0";
+	gun->settings()["ammo.magSize"] = "10";
+	gun->settings()["ammo.reloadTime"] = "2";
+	gun->settings()["ammo.autoReload"] = "1";
+	gun->settings()["projectileTemplate"] = "hub_shell";
+	templates.create("GenericProjectile", "hub_shell")->settings()["timeToLive"] = "5";
+	const uint32_t id = objects.create(ship, {10, 0, 10})->id();
+	game::GameWorld round(templates, objects);
+	CHECK(round.vehicleSeats(id).size() == 1 && round.vehicleSeats(id)[0].name == "ship_hub");
+	client::RemoteSeatGuns guns;
+	std::vector<client::RemoteSeatGuns::Seat> people;
+	const auto fired = [&](int ticks, int player) {
+		int n = 0;
+		for (int i = 0; i < ticks; ++i) {
+			guns.step(round, people, 1 / 30.0f);
+			for (const auto& e : round.takeWeaponSounds()) {
+				CHECK(e.player == player && e.object == id && e.weapon == "hub_gun");
+				CHECK(player >= 0 || (e.gun == 0 && e.fireMode == game::kFireBurst));
+				++n;
+			}
+		}
+		return n;
+	};
+	CHECK(fired(30, -1) == 0);
+	round.remoteAutoFire(id, true, false, 0);
+	CHECK(round.autoTriggerHeld(id, 0, false) && fired(10, -1) == 4);
+	round.remoteAutoFire(id, true, false, 0);
+	CHECK(fired(60, -1) == 6);
+	round.remoteAutoFire(id, false, false, 0);
+	CHECK(!round.autoTriggerHeld(id, 0, false) && fired(30, -1) == 0);
+	// The press and the release in one packet still make the burst.
+	round.remoteAutoFire(id, true, false, 0);
+	round.remoteAutoFire(id, false, false, 0);
+	CHECK(fired(60, -1) == 10);
+	for (const game::Projectile& p : round.projectiles()) {
+		CHECK(p.visual && p.shooter == id);
+	}
+	CHECK(round.projectiles().size() == 20);
+	// A person at the hub, whose firing 1.51's server sends both ways.
+	fired(60, -1);
+	people.resize(1);
+	people[0].player = 3;
+	people[0].vehicle = id;
+	people[0].firing[0] = true;
+	round.remoteAutoFire(id, true, false, 0);
+	CHECK(fired(60, 3) == 10);
+	// The hub's object gone: its gun goes with it.
+	objects.remove(id);
+	round.tick(1 / 30.0f);
+	CHECK(round.remoteAutoSeats().empty());
 }
 
 // The commander's strike on a joined client: the server's 0x005a0e50 sends
@@ -3495,17 +5023,50 @@ TEST(Host_StrikeFireEventAndRemoteStrikes)
 	client::RemoteStrikes rounds;
 	rounds.fired(templates, 7, *asset, 120.5f, -64, 500);
 	std::vector<client::RemoteStrikes::Round> due = rounds.step(1 / 30.0f);
-	CHECK(due.size() == 1 && due[0].asset == 7 && due[0].fireArm == "test_strike_arm" && due[0].at.y == 500
+	CHECK(due.size() == 2 && due[0].asset == 7 && due[0].fireArm == "test_strike_arm" && due[0].at.y == 500
 		&& due[0].at.x == 120.5f && due[0].at.z == -64);
 	int later = 0;
 	for (int i = 0; i < 30 * 3; ++i) {
 		later += static_cast<int>(rounds.step(1 / 30.0f).size());
 	}
 	CHECK(later == 2); // the burst's other two, a second apart
+	// With a launch delay the burst waits its ticks + 1 after the extra round.
+	arm->settings()["fire.fireLaunchDelay"] = "1.5";
+	arm->settings()["fire.burstSize"] = "1";
+	rounds.fired(templates, 7, *asset, 0, 0, 500);
+	CHECK(rounds.step(1 / 30.0f).size() == 1);
+	int ticks = 1;
+	while (rounds.step(1 / 30.0f).empty() && ticks < 120) {
+		++ticks;
+	}
+	CHECK(ticks == 46); // the burst on the 46th tick after the extra round
 	// An asset without a firearm fires nothing.
 	world::ObjectTemplate* bare = templates.create("PlayerControlObject", "test_bare");
 	rounds.fired(templates, 8, *bare, 0, 0, 500);
 	CHECK(rounds.step(1 / 30.0f).empty());
+}
+
+// kEvAutoControllerFire: the ghost and the two triggers there and back; the
+// form that only reloads (the bit after the ghost) is no trigger.
+TEST(Host_AutoControllerFireEvent)
+{
+	for (int triggers = 0; triggers < 4; ++triggers) {
+		net::BitWriter out;
+		CHECK(net::writeGameEvent(out, net::makeAutoFire({913, (triggers & 1) != 0, (triggers & 2) != 0})));
+		net::BitReader in(out.data().data(), out.data().size());
+		net::GameEvent read;
+		net::RemoteWorld remote;
+		CHECK(net::readGameEvent(in, read) && remote.apply(read));
+		const auto fires = remote.takeAutoFires();
+		CHECK(fires.size() == 1 && fires[0].object == 913 && fires[0].fire == ((triggers & 1) != 0)
+			&& fires[0].altFire == ((triggers & 2) != 0) && remote.takeAutoFires().empty());
+	}
+	net::GameEvent reload;
+	reload.type = net::kEvAutoControllerFire;
+	reload.values = {913, 1};
+	net::RemoteWorld remote;
+	remote.apply(reload);
+	CHECK(remote.takeAutoFires().empty());
 }
 
 // The rounds of those guns on the client (GameWorld::fireRemoteSeatRound):
@@ -3585,6 +5146,83 @@ TEST(Host_RemoteSeatGunsFireRoundsFromTheTurret)
 	CHECK(round.takeWeaponSounds().size() == 1); // its sound and effects still
 }
 
+// A batch from a seat's gun (the heavy IFV's fire.batchSize 20): twenty
+// rounds from one place for one round of the magazine and one sound, the
+// sub-projectiles by subProjectileDev, the last one's offset kept for the
+// next shot's main round; zoomed, the main round flies straight
+// (0x005dedb0). A networked batch is the server's ghosts.
+TEST(Host_RemoteSeatGunsFireBatches)
+{
+	namespace world = dice::hfe::world;
+	namespace game = dice::hfe::game;
+	namespace client = dice::hfe::client;
+	for (const bool zoomed : {false, true}) {
+		world::ObjectTemplateManager templates;
+		world::ObjectManager objects;
+		world::ObjectTemplate* tank = templates.create("PlayerControlObject", "tank");
+		tank->settings()["seatInformation"] = "tank 0/1/0 0/0/0";
+		tank->children().push_back({"tank_gun", {0, 2, 0}, {}});
+		world::ObjectTemplate* gun = templates.create("GenericFireArm", "tank_gun");
+		gun->components().push_back("SimpleDeviationComp");
+		gun->settings()["deviation.minDev"] = "0.02";
+		gun->settings()["deviation.subProjectileDev"] = "8";
+		gun->settings()["fire.batchSize"] = "20";
+		gun->settings()["fire.roundsPerMinute"] = "600";
+		gun->settings()["fire.addFireRate.list"] = "0";
+		gun->settings()["ammo.magSize"] = "2";
+		gun->settings()["projectileTemplate"] = "tank_round";
+		gun->settings()["velocity"] = "100";
+		world::ObjectTemplate* pellet = templates.create("GenericProjectile", "tank_round");
+		pellet->settings()["timeToLive"] = "5";
+		templates.create("GenericProjectile", "round_tracer")->setGeometry("tracer_mesh");
+		pellet->settings()["tracerTemplate"] = "round_tracer";
+		pellet->settings()["tracerInterval"] = "4";
+		const uint32_t id = objects.create(tank, {0, 0, 0})->id();
+		game::GameWorld round(templates, objects);
+		client::RemoteSeatGuns guns;
+		client::RemoteSeatGuns::Seat seat;
+		seat.player = 2;
+		seat.vehicle = id;
+		seat.zoomed = zoomed;
+		const auto shoot = [&] {
+			const size_t had = round.projectiles().size();
+			for (int i = 0; i < 5; ++i) {
+				seat.firing[0] = i == 0;
+				guns.step(round, {seat}, 1 / 30.0f);
+			}
+			return std::vector<game::Projectile>(round.projectiles().begin() + static_cast<std::ptrdiff_t>(had),
+				round.projectiles().end());
+		};
+		const auto first = shoot(), second = shoot();
+		CHECK(first.size() == 20 && second.size() == 20);
+		CHECK(round.takeWeaponSounds().size() == 2);
+		if (first.size() != 20 || second.size() != 20) {
+			continue;
+		}
+		int tracers = 0;
+		for (size_t i = 0; i < 20; ++i) {
+			const game::Projectile& p = first[i];
+			CHECK(p.visual && p.ghostObject == 0 && p.shooter == id);
+			CHECK(p.origin.x == first[0].origin.x && p.origin.y == first[0].origin.y && p.origin.z == first[0].origin.z);
+			CHECK(i == 0 ? std::hypot(p.velocity.x, p.velocity.y) < 0.2f : std::hypot(p.velocity.x, p.velocity.y) > 1e-4f);
+			tracers += p.tracer;
+		}
+		CHECK(tracers == 5);
+		const auto &last = first[19].velocity, &main = second[0].velocity;
+		if (zoomed) {
+			CHECK(std::fabs(main.x) < 1e-4f && std::fabs(main.y) < 1e-4f);
+		} else {
+			CHECK(std::fabs(last.x / last.z - main.x / main.z) < 0.002f && std::fabs(last.y / last.z - main.y / main.z) < 0.002f);
+		}
+		CHECK(shoot().empty()); // two rounds in the magazine, not forty
+		// Networked: none made here.
+		pellet->settings()["networkableInfo"] = "BasicInfo";
+		guns = {};
+		CHECK(shoot().empty());
+		CHECK(round.takeWeaponSounds().size() == 1);
+	}
+}
+
 // Their deviation on the client: nothing networks or seeds it, so the
 // client's own SimpleDeviationComp (minDev, setFireDev; 0x005dedb0 /
 // 0x005f5540) strays its rounds, as fireSeatWeapon does on the server.
@@ -3637,12 +5275,8 @@ TEST(Host_RemoteSeatGunsStrayByTheClientsDeviation)
 	}
 }
 
-// A retail server's control point spawn group names its place only in its
-// map bytes (its ghost is the group's own networkable, 0x00632e50 sends
-// its netId): the joined spawn screen's point takes the group whose bytes
-// are the point's, so clicking it asks for that group (6/6), not 1000 +
-// the point's ghost, which no server spawns at.
-TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
+// Joined deployment draws the group's own map bytes and submits its compact id.
+TEST(Host_JoinedSpawnMarkersUseTheGroupMapBytes)
 {
 	using namespace dice::hfe;
 	net::RemoteWorld world;
@@ -3665,7 +5299,7 @@ TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
 		g.hasPoints = true;
 		g.mapX = x;
 		g.mapZ = z;
-		g.ghost = ghost;
+		g.netId = ghost;
 		world.apply(net::makeCreateSpawnGroup(g));
 	};
 	// Map origin -512, size 1024: x 100 -> 152.4, z -200 -> 77.7.
@@ -3676,12 +5310,18 @@ TEST(Host_JoinedSpawnPointTakesTheGroupAtItsMapBytes)
 	game::GameWorld round(templates, objects);
 	std::map<uint16_t, uint32_t> ghostObjects;
 	host::RemoteHudWorld hud(world, round, ghostObjects);
-	auto points = hud.controlPointList();
-	CHECK(points.size() == 1 && points[0].id == 1000 + 1530); // no map yet: unmatched
-	hud.mapOrigin[0] = hud.mapOrigin[1] = -512;
-	hud.mapSize[0] = hud.mapSize[1] = 1024;
-	points = hud.controlPointList();
-	CHECK(points.size() == 1 && points[0].id == 3);
+	world.setTerrainBounds(-512, -512, 1024, 1024);
+	const auto points = hud.controlPointList();
+	CHECK(points.size() == 1 && points[0].id == 1000 + 1530);
+	const auto markers = main::joinedSpawnGroupMarkers(hud.spawnGroups(), 2, 0, 3);
+	CHECK(markers.size() == 2);
+	const auto selected = std::find_if(markers.begin(), markers.end(), [](const auto& marker) { return marker.selected; });
+	CHECK(selected != markers.end());
+	if (selected != markers.end()) {
+		CHECK(selected->id == 3);
+		CHECK(std::abs(selected->x - point.position.x) < 4);
+		CHECK(std::abs(selected->z - point.position.z) < 4);
+	}
 }
 
 // A joined client's round has no players: the ghosts' soldiers and kits
@@ -3743,4 +5383,661 @@ TEST(Host_SoldierPlaceIsItsOrigin)
 	net::NetworkableState shifted;
 	CHECK(net::decodeNetworkable(again, hints, lower, shifted));
 	CHECK(shifted.hasPosition && std::abs(shifted.position.y - 49) < 0.002f);
+}
+
+namespace {
+
+// What a run of decoded moves does, in order: each held key's press (+) and
+// release (-) (F fire, A alt fire, R reload, L lie, T toggle weapon, S
+// sprint), each use (U), seat (s) and item (i) choice, wheel step (> <).
+// `turn` sums the turns; `pitch` is the last aim pitch.
+std::string actionsOf(const std::vector<dice::hfe::game::SoldierInput>& inputs, float& turn, float& pitch)
+{
+	std::string out;
+	dice::hfe::game::SoldierInput was;
+	turn = 0;
+	for (const dice::hfe::game::SoldierInput& in : inputs) {
+		for (const auto& [name, now, before] : {std::tuple {'F', in.fire, was.fire}, std::tuple {'A', in.altFire, was.altFire},
+				 std::tuple {'R', in.reload, was.reload}, std::tuple {'L', in.lieKey, was.lieKey},
+				 std::tuple {'T', in.toggleWeapon, was.toggleWeapon}, std::tuple {'S', in.sprint, was.sprint}}) {
+			if (now != before) {
+				out += std::string {name} + (now ? "+" : "-");
+			}
+		}
+		out += in.use ? "U" : "";
+		out += in.switchSeat ? "s" + std::to_string(in.switchSeat) : "";
+		out += in.selectItem ? "i" + std::to_string(in.selectItem) : "";
+		out += in.itemStep > 0 ? ">" : in.itemStep < 0 ? "<" : "";
+		out += ' ';
+		turn += in.turn;
+		pitch = in.aimPitch;
+		was = in;
+	}
+	return out;
+}
+
+// A run of inputs a backlog must not lose any of: four keys tapped down/up
+// twice together, competing seat and item choices (seat 8 and item 9, then
+// 1 and 1), two wheel steps, fire held across two weapon switches and two
+// ticks more, the look up past the soldier's 85 and back down, then a steady
+// turn (the moves that fold first: they ask nothing but a look). 28 moves: a
+// burst inside the client's 30-packet send window.
+std::vector<dice::hfe::game::SoldierInput> backlogInputs()
+{
+	std::vector<dice::hfe::game::SoldierInput> inputs;
+	const auto add = [&inputs](auto&& set) {
+		dice::hfe::game::SoldierInput in;
+		in.aimPitch = inputs.empty() ? 0.0f : inputs.back().aimPitch;
+		set(in);
+		inputs.push_back(in);
+	};
+	for (int i = 0; i < 4; ++i) {
+		add([i](auto& in) { in.fire = in.use = in.lieKey = in.reload = i % 2 == 0; });
+	}
+	add([](auto& in) { in.switchSeat = 8, in.selectItem = 9; });
+	add([](auto& in) { in.switchSeat = 1, in.selectItem = 1; });
+	add([](auto& in) { in.itemStep = 1; });
+	add([](auto& in) { in.itemStep = 1; });
+	add([](auto& in) { in.fire = true, in.selectItem = 2; });
+	add([](auto& in) { in.fire = true, in.selectItem = 3; });
+	add([](auto& in) { in.fire = true; });
+	add([](auto& in) { in.fire = true; });
+	add([](auto&) {});
+	add([](auto& in) { in.aimPitch = 95; }); // the server holds it to 85
+	add([](auto& in) { in.aimPitch = 85; }); // then 75
+	for (int i = 0; i < 13; ++i) {
+		add([](auto& in) { in.turn = 2; });
+	}
+	return inputs;
+}
+
+} // namespace
+
+// The backlog's drain (net::drainBacklog) folds only moves with the same
+// keys: the decoded run does what the unfolded one does, press for press.
+TEST(NetGame_DrainBacklogKeepsEveryPressAndChoice)
+{
+	std::deque<net::PlayerMove> moves;
+	float pitch = 0;
+	for (const dice::hfe::game::SoldierInput& in : backlogInputs()) {
+		moves.push_back(net::playerInputFrom(in, pitch).toMove(static_cast<int32_t>(moves.size())));
+		pitch = in.aimPitch;
+	}
+	const auto decode = [](const std::deque<net::PlayerMove>& queue, float& turn, float& lastPitch) {
+		net::MoveInputState state;
+		std::vector<dice::hfe::game::SoldierInput> inputs;
+		for (const net::PlayerMove& move : queue) {
+			inputs.push_back(net::soldierInputFromMove(move, state));
+		}
+		return actionsOf(inputs, turn, lastPitch);
+	};
+	float turn = 0, lastPitch = 0, drainedTurn = 0, drainedPitch = 0;
+	const std::string control = decode(moves, turn, lastPitch);
+	CHECK(control.find("F+") != std::string::npos && std::abs(lastPitch - 75) < 0.01f);
+	std::deque<net::PlayerMove> drained = moves;
+	int folds = 0;
+	while (net::drainBacklog(drained, 3)) {
+		++folds;
+	}
+	CHECK(folds > 0 && drained.size() + static_cast<size_t>(folds) == moves.size());
+	CHECK(drained.back().index == moves.back().index);
+	const std::string actions = decode(drained, drainedTurn, drainedPitch);
+	auto squeeze = [](std::string s) { s.erase(std::remove(s.begin(), s.end(), ' '), s.end()); return s; };
+	CHECK(squeeze(actions) == squeeze(control));
+	CHECK(std::abs(drainedTurn - turn) < 0.01f && std::abs(drainedPitch - lastPitch) < 0.01f);
+	// Each fold left the rest alone: nothing at or under `kept` folds.
+	std::deque<net::PlayerMove> three(moves.begin(), moves.begin() + 3);
+	CHECK(!net::drainBacklog(three, 3) && three.size() == 3);
+	// A move asking nothing but a look folds before a held key's.
+	net::PlayerMove fire, look;
+	fire.setTrigger(net::kPIFire, true);
+	look.setAxis(net::kPIMouseLookX, 0.4f);
+	std::deque<net::PlayerMove> heldThenIdle {fire, fire, look, look};
+	CHECK(net::drainBacklog(heldThenIdle, 3) && heldThenIdle.size() == 3 && heldThenIdle[1].trigger(net::kPIFire)
+		&& heldThenIdle[2].axes[net::kPIMouseLookX] == 80);
+}
+
+// A joined player's moves arriving at once (a host behind by the burst):
+// the host drains the backlog, folding some, and steps every press, choice
+// and turn the client sent, ending on the client's last move.
+TEST(NetHost_MoveBacklogKeepsEveryPressAndChoice)
+{
+	HostRange range;
+	dice::hfe::game::GameWorld& round = *range.round;
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Joiner";
+	client.sendOnTicks = true;
+	bool burst = false;
+	int32_t firstBurst = -1;
+	std::deque<net::PlayerMove> sent;
+	client.onMoveSent = [&](const net::PlayerMove& move) {
+		if (burst) {
+			firstBurst = firstBurst < 0 ? move.index : firstBurst;
+			sent.push_back(move);
+		}
+	};
+	std::vector<dice::hfe::game::SoldierInput> stepped;
+	int32_t lastStepped = -1;
+	hosted.onMoveStepped = [&](int, int32_t index, const dice::hfe::game::SoldierInput& input) {
+		if (firstBurst >= 0 && index >= firstBurst) {
+			stepped.push_back(input);
+			lastStepped = index;
+		}
+	};
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	const auto step = [&] {
+		client.update();
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	// Its keep-alive moves stepped and none waiting.
+	for (int i = 0; i < 20; ++i) {
+		step();
+	}
+
+	const std::vector<dice::hfe::game::SoldierInput> inputs = backlogInputs();
+	burst = true;
+	float pitch = 0;
+	for (const dice::hfe::game::SoldierInput& in : inputs) {
+		client.setInput(net::playerInputFrom(in, pitch));
+		pitch = in.aimPitch;
+		client.simulatedTick();
+	}
+	burst = false;
+	CHECK(sent.size() == inputs.size() && sent.size() == 28);
+	CHECK(pumpUntil([&] { hosted.tick(); round.tick(1.0f / 30); }, [&] { return !sent.empty() && lastStepped == sent.back().index; }));
+	CHECK(!stepped.empty() && stepped.size() < sent.size()); // some folded
+
+	net::MoveInputState state;
+	std::vector<dice::hfe::game::SoldierInput> control;
+	for (const net::PlayerMove& move : sent) {
+		control.push_back(net::soldierInputFromMove(move, state));
+	}
+	float turn = 0, lastPitch = 0, hostTurn = 0, hostPitch = 0;
+	auto squeeze = [](std::string s) { s.erase(std::remove(s.begin(), s.end(), ' '), s.end()); return s; };
+	const std::string expected = squeeze(actionsOf(control, turn, lastPitch));
+	const std::string actual = squeeze(actionsOf(stepped, hostTurn, hostPitch));
+	if (actual != expected) {
+		std::printf("host stepped \"%s\", the client sent \"%s\"\n", actual.c_str(), expected.c_str());
+	}
+	CHECK(actual == expected);
+	// Every tick of held fire stepped: the folds took the moves asking nothing.
+	const auto firing = [](const std::vector<dice::hfe::game::SoldierInput>& run) {
+		return std::count_if(run.begin(), run.end(), [](const dice::hfe::game::SoldierInput& in) { return in.fire; });
+	};
+	if (firing(stepped) != firing(control)) {
+		std::printf("host stepped %d ticks of fire, the client sent %d\n", static_cast<int>(firing(stepped)), static_cast<int>(firing(control)));
+	}
+	CHECK(firing(control) == 6 && firing(stepped) == firing(control));
+	CHECK(std::abs(hostTurn - turn) < 0.01f && std::abs(hostPitch - lastPitch) < 0.01f && std::abs(hostPitch - 75) < 0.01f);
+}
+
+// A joined client's stalls (its process stopped, then its ticks caught up
+// in a burst): the host starves through the first, and the burst left past
+// kMoveCushion (6, 0.2 s) is drained, the 6 kept as a cushion. A second stall
+// of 5 ticks then starves no tick and the turning client's prediction isn't
+// corrected: with 3 kept (cfa254a) it starved 3 ticks, the host repeated the
+// last move's turn (0x004ac6ca) and the record snapped the look by them.
+TEST(NetHost_MoveCushionAbsorbsASecondShortStall)
+{
+	HostRange range;
+	dice::hfe::game::GameWorld& round = *range.round;
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Joiner";
+	client.sendOnTicks = true;
+	client.world().setGhostTemplates([&range](uint32_t id) {
+		const dice::hfe::world::ObjectTemplate* t = range.templates.findById(id);
+		return t ? net::ghostTemplateFrom(range.templates, *t) : net::GhostTemplateNode {};
+	});
+	host::SoldierPrediction prediction(round);
+	client.onMoveSent = [&prediction](const net::PlayerMove& move) { prediction.step(move); };
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	bool stepped = false, measuring = false;
+	int starved = 0;
+	float worstError = 0;
+	hosted.onMoveStepped = [&](int, int32_t, const dice::hfe::game::SoldierInput&) { stepped = true; };
+	uint32_t records = 0;
+	dice::hfe::game::SoldierInput input;
+	const auto clientTick = [&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1)); // the host's packets in (see hostTick)
+		client.setInput(net::playerInputFrom(input));
+		client.update();
+		const net::RemoteWorld& world = client.world();
+		const net::ControlState* state = world.controlRecords() != records ? world.controlState() : nullptr;
+		records = world.controlRecords();
+		if (state && !state->groups.empty() && state->groups.front().kind == net::NetworkableKind::Soldier) {
+			if (!prediction.active()) {
+				prediction.start(range.templates.find("us_light_soldier"), world.controlObject().lastMove, state->groups.front(),
+					world.controlObject().position);
+			} else {
+				prediction.reconcile(world.controlObject().lastMove, state->groups.front(), world.controlObject().position);
+				const host::SoldierPrediction::Stats& e = prediction.stats();
+				// The look's (yaw and twist summed, as the view takes them): a folded
+				// pair's two turns in one tick can split them differently, the look the same.
+				if (measuring && e.lastErrorKnown) {
+					worstError = std::max(worstError, std::fabs(e.lastErrorYaw + e.lastErrorTwist));
+				}
+			}
+		}
+		client.simulatedTick();
+	};
+	const auto hostTick = [&] {
+		// Every move sent is in the host's socket (loopback) by its tick: the queue
+		// is then the same each run, not a move short or (caught up) over the
+		// cushion and folding as the second stall begins.
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		stepped = false;
+		hosted.tick();
+		round.tick(1.0f / 30);
+		starved += measuring && !stepped;
+	};
+	const auto step = [&] {
+		clientTick();
+		hostTick();
+	};
+	// The client stopped for `ticks`, then making them all at once.
+	const auto stall = [&](int ticks) {
+		for (int i = 0; i < ticks; ++i) {
+			hostTick();
+		}
+		for (int i = 0; i < ticks; ++i) {
+			clientTick();
+		}
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int id = client.world().localPlayer();
+	CHECK(round.spawnSoldier(id));
+	CHECK(pumpUntil(step, [&] { return prediction.active(); }));
+	input.turn = 2; // turning all along: every move foldable, so the drain reaches what it keeps
+	for (int i = 0; i < 30; ++i) {
+		step();
+	}
+	stall(9); // 0.3 s
+	for (int i = 0; i < 60; ++i) {
+		step();
+	}
+	measuring = true;
+	stall(5); // under 0.2 s
+	for (int i = 0; i < 30; ++i) {
+		step();
+	}
+	if (starved || worstError > 0.05f) {
+		std::printf("second stall: host starved %d ticks, worst look correction %f degrees\n", starved, worstError);
+	}
+	CHECK(starved == 0 && worstError < 0.05f);
+}
+
+// The shipped sniper rifles' scopes fine-tune (zoom.useZoomFineTuning): the
+// press knows levels 0 and 1 (0x005da670), on the host and the bots as on
+// the camera, all through game::zoomSettingsOf. The soldier's camera's field
+// of view, the zoom's look scale's base (0x00586420): 1.0 Vanilla, 1.22
+// Project Remaster. A three-level scope without fine tuning (none ships)
+// still steps through every level.
+TEST(Host_ShippedScopesFineTuneAndTheSoldierCameraFov)
+{
+	const char* gameDir = std::getenv("BF2142_GAME_DIR");
+	if (!gameDir) return;
+	for (const auto& [mod, cameraFov] : {std::pair {"mods/bf2142", 1.0f}, std::pair {"mods/Project_Remaster_v17_Final", 1.22f}}) {
+		if (!test::runs(mod)) continue;
+		dice::hfe::io::FileManager files;
+		files.setRootPath(gameDir);
+		files.addSearchPath(mod);
+		if (std::string(mod) != "mods/bf2142") {
+			files.addSearchPath("mods/bf2142");
+		}
+		files.setMountingAllowed(true);
+		dice::hfe::Console console(&files);
+		dice::hfe::bindMethod(console, "fileManager.mountArchive", dice::hfe::ConsoleAccess::Anyone,
+			[&files](std::string archive, std::string mountPoint, bool) { files.mountArchive(archive, mountPoint); }, 2);
+		std::string out;
+		CHECK(console.run("ServerArchives.con", {}, out));
+		files.setMountingAllowed(false);
+		dice::hfe::world::ObjectTemplateManager templates;
+		dice::hfe::world::ObjectManager objects;
+		dice::hfe::world::registerWorldConsoleMethods(console, templates, objects);
+		templates.setCurrentFileProvider([&console] { return console.currentFile(); });
+		std::vector<std::string> untyped;
+		std::ifstream table(std::string(BF2142_SOURCE_DIR) + "/symbols/BF2142.exe.console.csv");
+		std::string line;
+		std::getline(table, line);
+		while (std::getline(table, line)) {
+			std::vector<std::string> cols;
+			std::stringstream row(line);
+			for (std::string col; std::getline(row, col, ',');) {
+				cols.push_back(col);
+			}
+			if (cols.size() >= 6 && cols[0] == "ObjectTemplate" && !console.hasMethod("ObjectTemplate." + cols[1])
+				&& (cols[2] == "property" || (cols[2] == "method" && cols[4] == "1" && cols[5] == "1"))) {
+				untyped.push_back(cols[1]);
+			}
+		}
+		dice::hfe::world::registerUntypedTemplateProperties(console, templates, untyped);
+		templates.setLoading(true);
+		dice::hfe::world::loadObjectTemplates(console, files, "Objects/", false);
+		templates.setLoading(false);
+		for (const char* rifle : {"as_sni", "eu_sni", "unl_adv_sni"}) {
+			const dice::hfe::anim::ZoomSettings zoom = dice::hfe::game::zoomSettingsOf(templates.find(rifle));
+			CHECK(zoom.useFineTuning && zoom.factors.size() == 3);
+			dice::hfe::anim::ZoomState state;
+			zoom.factors.size() == 3 ? state.cycle(zoom) : 0.0f;
+			const int first = state.level();
+			state.cycle(zoom);
+			if (first != 1 || state.level() != 0) {
+				std::printf("%s %s: presses gave levels %d then %d\n", mod, rifle, first, state.level());
+			}
+			CHECK(first == 1 && state.level() == 0);
+		}
+		for (const char* soldier : {"us_light_soldier", "pac_light_soldier"}) {
+			const float fov = dice::hfe::game::soldierCameraFov(templates, templates.find(soldier));
+			if (std::abs(fov - cameraFov) > 1e-5f) {
+				std::printf("%s %s: camera field of view %f\n", mod, soldier, fov);
+			}
+			CHECK(std::abs(fov - cameraFov) < 1e-5f);
+		}
+	}
+	dice::hfe::anim::ZoomSettings threeLevels;
+	threeLevels.factors = {0, 0.5f, 0.25f};
+	dice::hfe::anim::ZoomState state;
+	int levels[3];
+	for (int& level : levels) {
+		state.cycle(threeLevels);
+		level = state.level();
+	}
+	CHECK(levels[0] == 1 && levels[1] == 2 && levels[2] == 0);
+}
+
+// A joined player's sniper scope on the host (HostedGame::stepZoom): two
+// alternate fire presses zoom in and out, as the client's camera does
+// (fine tuning: levels 0 and 1), and the look's scale, the crouched zoomed
+// speed's, is the factor over the soldier's camera's field of view, not 1.1.
+// Zoomed, the moves' raw look turns the soldier by that scale (0x0058ac51
+// calls 0x00586420), as much as the host's own player's look the window has
+// scaled, and our prediction, zoomed alike, turns the same (no correction).
+TEST(NetHost_JoinedScopeFineTunesOverTheSoldierCamera)
+{
+	HostRange range;
+	dice::hfe::game::GameWorld& round = *range.round;
+	range.templates.registerType(4, "GenericFireArm");
+	range.templates.registerType(6, "Kit");
+	range.templates.registerType(7, "Camera");
+	dice::hfe::world::ObjectTemplate* camera = range.templates.create("Camera", "test_soldier_camera");
+	camera->settings()["insideFOV"] = "1.22";
+	for (const char* name : {"us_light_soldier", "pac_light_soldier"}) {
+		range.templates.find(name)->children().push_back({"test_soldier_camera", {}, {}});
+	}
+	dice::hfe::world::ObjectTemplate* rifle = range.templates.create("GenericFireArm", "test_sni");
+	rifle->components().push_back("DefaultZoomComp");
+	rifle->settings()["zoom.addZoomFactor.list"] = "0 0.312 0.106";
+	rifle->settings()["zoom.useZoomFineTuning"] = "1";
+	rifle->settings()["zoom.zoomDelay"] = "0";
+	rifle->settings()["itemIndex"] = "1";
+	rifle->settings()["fire.roundsPerMinute"] = "60";
+	rifle->settings()["ammo.magSize"] = "4";
+	dice::hfe::world::ObjectTemplate* kit = range.templates.create("Kit", "test_recon_kit");
+	kit->children().push_back({"test_sni", {}, {}});
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Joiner";
+	client.sendOnTicks = true;
+	client.world().setGhostTemplates([&range](uint32_t id) {
+		const dice::hfe::world::ObjectTemplate* t = range.templates.findById(id);
+		return t ? net::ghostTemplateFrom(range.templates, *t) : net::GhostTemplateNode {};
+	});
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	host::SoldierPrediction prediction(round);
+	uint32_t records = 0;
+	bool looking = false;
+	float worstError = 0;
+	dice::hfe::game::SoldierInput input;
+	const auto step = [&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1)); // as NetHost_RecordAimPitchIsItsMoves
+		client.setInput(net::playerInputFrom(input));
+		client.update();
+		const net::RemoteWorld& world = client.world();
+		const net::ControlState* state = world.controlRecords() != records ? world.controlState() : nullptr;
+		records = world.controlRecords();
+		if (state && !state->groups.empty() && state->groups.front().kind == net::NetworkableKind::Soldier) {
+			if (!prediction.active()) {
+				prediction.start(range.templates.find("us_light_soldier"), world.controlObject().lastMove, state->groups.front(),
+					world.controlObject().position);
+			} else {
+				prediction.reconcile(world.controlObject().lastMove, state->groups.front(), world.controlObject().position);
+				const host::SoldierPrediction::Stats& e = prediction.stats();
+				if (looking && e.lastErrorKnown) {
+					worstError = std::max({worstError, std::fabs(e.lastErrorYaw), std::fabs(e.lastErrorTwist), std::fabs(e.lastErrorPitch)});
+				}
+			}
+		}
+		client.simulatedTick();
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int id = client.world().localPlayer();
+	round.setKit(id, "test_recon_kit", "us_light_soldier");
+	CHECK(round.spawnSoldier(id));
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	const auto infoNow = [&] { return round.playerInfo(id, info) ? info : dice::hfe::game::GameWorld::PlayerInfo {}; };
+	client.onMoveSent = [&](const net::PlayerMove& move) {
+		prediction.setZoomed(infoNow().zoomLevel > 0, infoNow().lookScale); // the camera's, as the host's
+		prediction.step(move);
+	};
+	CHECK(pumpUntil(step, [&] { return infoNow().alive; }));
+	input.selectItem = 1; // the rifle in hand (the 1 key)
+	CHECK(pumpUntil(step, [&] { return infoNow().inHandSlot == 1; }));
+	input.selectItem = 0;
+	for (int i = 0; i < 5; ++i) {
+		step();
+	}
+	std::vector<int> levels;
+	float scaleIn = 0;
+	for (int press = 0; press < 2; ++press) {
+		input.altFire = true;
+		CHECK(pumpUntil(step, [&] { return infoNow().zoomLevel != (press == 0 ? 0 : 1); }, 2000));
+		levels.push_back(infoNow().zoomLevel);
+		if (press == 0) {
+			step(); // the field of view's step after the press (zoomDelay 0)
+			scaleIn = infoNow().lookScale;
+		}
+		input.altFire = false;
+		for (int i = 0; i < 10; ++i) {
+			step();
+		}
+	}
+	if (levels != std::vector<int> {1, 0} || std::abs(scaleIn - 0.312f / 1.22f) > 1e-4f) {
+		std::printf("host zoom levels %d %d, look scale %f (want %f)\n", levels.size() > 0 ? levels[0] : -1,
+			levels.size() > 1 ? levels[1] : -1, scaleIn, 0.312f / 1.22f);
+	}
+	CHECK(levels == (std::vector<int> {1, 0}));
+	CHECK(std::abs(scaleIn - 0.312f / 1.22f) < 1e-4f);
+	CHECK(std::abs(infoNow().lookScale - 1.0f) < 1e-6f);
+
+	input.altFire = true;
+	CHECK(pumpUntil(step, [&] { return infoNow().zoomLevel == 1; }, 2000));
+	input.altFire = false;
+	for (int i = 0; i < 10; ++i) {
+		step();
+	}
+	const float scale = infoNow().lookScale;
+	const float yaw0 = infoNow().yaw, pitch0 = infoNow().aimPitch, predictedYaw0 = prediction.lookYaw();
+	looking = true;
+	input.turn = 2; // 0.4 PIMouseLookX a move, raw
+	input.aimPitch = 1; // -0.2 PIMouseLookY a move (playerInputFrom's change from 0)
+	for (int i = 0; i < 10; ++i) {
+		step();
+	}
+	input.turn = input.aimPitch = 0;
+	for (int i = 0; i < 15; ++i) {
+		step();
+	}
+	const float turned = std::remainder(infoNow().yaw - yaw0, 360.0f), pitched = infoNow().aimPitch - pitch0;
+	const float predictedTurn = std::remainder(prediction.lookYaw() - predictedYaw0, 360.0f);
+	const float want = 10 * 2 * scale, wantPitch = 10 * 1 * scale;
+	if (std::fabs(turned - want) > 0.05f || std::fabs(pitched - wantPitch) > 0.05f || std::fabs(predictedTurn - want) > 0.05f
+		|| worstError > 0.05f) {
+		std::printf("zoomed look: server turned %f pitched %f, predicted %f (want %f, %f at scale %f), worst correction %f\n",
+			turned, pitched, predictedTurn, want, wantPitch, scale, worstError);
+	}
+	CHECK(scale < 0.5f);
+	CHECK(std::fabs(turned - want) < 0.05f && std::fabs(pitched - wantPitch) < 0.05f); // the local player's turn
+	CHECK(std::fabs(predictedTurn - want) < 0.05f && worstError < 0.05f);
+}
+
+// The record's aim pitch is the soldier's after the record's move: retail's
+// writer takes the soldier's +0x270 (0x005fc4e0), which only the input step
+// sets (0x0058ad35), never the move the host has taken for the next tick
+// (HostedGame::applyMoves runs before the records go). A look's pitch
+// starting and stopping, unzoomed, then corrects the prediction by nothing.
+TEST(NetHost_RecordAimPitchIsItsMoves)
+{
+	HostRange range;
+	dice::hfe::game::GameWorld& round = *range.round;
+	host::HostSetup setup;
+	setup.level = "Range";
+	setup.gameMode = "gpm_cq";
+	setup.gamePort = 0;
+	setup.queryPort = 0;
+	host::HostedGame hosted(round, range.logic, range.templates, setup);
+	CHECK(hosted.start());
+
+	net::GameClient client;
+	net::GameClientOptions options;
+	options.playerName = "Joiner";
+	client.sendOnTicks = true;
+	client.world().setGhostTemplates([&range](uint32_t id) {
+		const dice::hfe::world::ObjectTemplate* t = range.templates.findById(id);
+		return t ? net::ghostTemplateFrom(range.templates, *t) : net::GhostTemplateNode {};
+	});
+	host::SoldierPrediction prediction(round);
+	client.onMoveSent = [&prediction](const net::PlayerMove& move) { prediction.step(move); };
+	CHECK(client.connect("127.0.0.1", hosted.gamePort(), options));
+	uint32_t records = 0, compared = 0;
+	bool looking = false;
+	float worstPitch = 0;
+	dice::hfe::game::SoldierInput input;
+	// A millisecond before each side reads its socket (loopback): the host's last
+	// packet in for the client's update (two in one update reconcile once, fewer
+	// records compared) and the client's move in for the host's tick.
+	const auto step = [&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		client.setInput(net::playerInputFrom(input));
+		client.update();
+		const net::RemoteWorld& world = client.world();
+		const net::ControlState* state = world.controlRecords() != records ? world.controlState() : nullptr;
+		records = world.controlRecords();
+		if (state && !state->groups.empty() && state->groups.front().kind == net::NetworkableKind::Soldier) {
+			if (!prediction.active()) {
+				prediction.start(range.templates.find("us_light_soldier"), world.controlObject().lastMove, state->groups.front(),
+					world.controlObject().position);
+			} else {
+				prediction.reconcile(world.controlObject().lastMove, state->groups.front(), world.controlObject().position);
+				const host::SoldierPrediction::Stats& e = prediction.stats();
+				if (looking && e.lastErrorKnown) {
+					worstPitch = std::max(worstPitch, std::fabs(e.lastErrorPitch));
+					++compared;
+				}
+			}
+		}
+		client.simulatedTick();
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		hosted.tick();
+		round.tick(1.0f / 30);
+	};
+	CHECK(pumpUntil(step, [&] { return client.world().gameState() == 1 && client.world().localPlayer() >= 0; }, 6000));
+	const int id = client.world().localPlayer();
+	CHECK(round.spawnSoldier(id));
+	CHECK(pumpUntil(step, [&] { return prediction.active(); }));
+	for (int i = 0; i < 10; ++i) {
+		step();
+	}
+	// Three moves ahead of the host (under kMoveCushion, none folded): a move whose
+	// loopback packet isn't in the host's socket by its tick then doesn't starve it
+	// (its repeat of the last move's look would correct the client by a move's pitch).
+	for (int i = 0; i < 3; ++i) {
+		client.simulatedTick();
+	}
+	dice::hfe::game::GameWorld::PlayerInfo info;
+	CHECK(round.playerInfo(id, info));
+	const float pitch0 = info.aimPitch;
+	looking = true;
+	for (const float rate : {1.0f, -2.0f}) { // up 10 degrees, then down 20: starting and stopping each
+		input.aimPitch = rate; // playerInputFrom's change from 0: `rate` degrees a move
+		for (int i = 0; i < 10; ++i) {
+			step();
+		}
+		input.aimPitch = 0;
+		for (int i = 0; i < 10; ++i) {
+			step();
+		}
+	}
+	CHECK(round.playerInfo(id, info));
+	if (worstPitch > 0.01f || std::fabs(info.aimPitch - pitch0 + 10) > 0.05f) {
+		std::printf("record pitch: worst correction %f degrees over %u records, server pitched %f (want -10)\n", worstPitch,
+			compared, info.aimPitch - pitch0);
+	}
+	CHECK(compared > 20 && std::fabs(info.aimPitch - pitch0 + 10) < 0.05f);
+	CHECK(worstPitch < 0.01f);
+}
+
+// The client's replay after a record (SoldierPrediction::reconcile): each
+// move again with the zoom it was stepped with. Crouched, the zoomed speed
+// is the look's scale's (0x00588420), so moves sent zoomed after the
+// acknowledged one replay as slowly as they were predicted.
+TEST(NetHost_PredictionReplaysEachMovesZoom)
+{
+	HostRange range;
+	host::SoldierPrediction prediction(*range.round);
+	net::NetworkableState none;
+	prediction.start(range.templates.find("pac_light_soldier"), 0, none, {0, 0, 0});
+	dice::hfe::game::SoldierInput crouchedWalk;
+	crouchedWalk.pose = dice::hfe::game::SoldierPose::Crouch;
+	crouchedWalk.throttle = 1;
+	int32_t index = 1;
+	for (; index <= 15; ++index) {
+		prediction.step(net::playerInputFrom(crouchedWalk).toMove(index));
+	}
+	const int32_t acknowledged = index - 1;
+	const net::Vec3f there = prediction.feet();
+	prediction.setZoomed(true, 0.25f);
+	for (; index <= 30; ++index) {
+		prediction.step(net::playerInputFrom(crouchedWalk).toMove(index));
+	}
+	const net::Vec3f predicted = prediction.feet();
+	prediction.reconcile(acknowledged, none, there);
+	const net::Vec3f replayed = prediction.feet();
+	const float off = std::sqrt((replayed.x - predicted.x) * (replayed.x - predicted.x) + (replayed.z - predicted.z) * (replayed.z - predicted.z));
+	const float walked = std::sqrt((predicted.x - there.x) * (predicted.x - there.x) + (predicted.z - there.z) * (predicted.z - there.z));
+	if (off > 1e-3f) {
+		std::printf("replayed %f m off the prediction (walked %f m zoomed)\n", off, walked);
+	}
+	CHECK(walked > 0.05f && off < 1e-3f);
+	CHECK(prediction.control().zoomed() && std::abs(prediction.control().lookScale() - 0.25f) < 1e-6f);
 }

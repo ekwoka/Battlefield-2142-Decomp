@@ -522,6 +522,13 @@ void GameClient::setInput(const PlayerInput& input)
 	m_look[1] += input.get(kPIMouseLookY);
 }
 
+void GameClient::endAltSprint()
+{
+	PlayerInput input = m_world.input();
+	input.set(kPIAltSprint, 0);
+	m_world.setInput(input);
+}
+
 void GameClient::replayMoves(const std::vector<uint8_t>& datagram)
 {
 	const std::vector<uint8_t> payload = dataPayload(datagram);
@@ -564,6 +571,11 @@ void GameClient::sendTick(bool newMove)
 		PlayerInput input = m_world.input();
 		input.set(kPIMouseLookX, m_look[0]);
 		input.set(kPIMouseLookY, m_look[1]);
+		if (beforeMove) {
+			beforeMove(input);
+			m_look[0] = input.get(kPIMouseLookX);
+			m_look[1] = input.get(kPIMouseLookY);
+		}
 		m_moves.push_back(input.toMove(m_moveIndex++));
 		m_look[0] -= m_moves.back().axis(kPIMouseLookX);
 		m_look[1] -= m_moves.back().axis(kPIMouseLookY);
@@ -698,6 +710,12 @@ void GameClient::joinSquad(int squad)
 	sendEvent(eventOf(kEvJoinSquad, {u8(me ? me->team : 0), u8(m_world.localPlayer()), u8(squad)}));
 }
 
+void GameClient::setSquadLeader(int squad)
+{
+	const RemotePlayer* me = m_world.player(m_world.localPlayer());
+	sendEvent(eventOf(kEvSetSquadLeader, {u8(me ? me->team : 0), u8(m_world.localPlayer()), u8(squad)}));
+}
+
 void GameClient::leaveSquad(int squad, int player, bool flag)
 {
 	const RemotePlayer* me = m_world.player(m_world.localPlayer());
@@ -772,7 +790,7 @@ void GameClient::answerRequest(int squad, int kind)
 	sendEvent(makeAcceptOrder(answer));
 }
 
-void GameClient::issueOrder(int store, int squad, int kind, const Vec3f& point)
+void GameClient::issueOrder(int store, int squad, int kind, const Vec3f& point, uint16_t ghost)
 {
 	const RemotePlayer* me = m_world.player(m_world.localPlayer());
 	SquadOrderInfo order;
@@ -782,6 +800,7 @@ void GameClient::issueOrder(int store, int squad, int kind, const Vec3f& point)
 	order.floats[0] = point.x;
 	order.floats[1] = point.y;
 	order.floats[2] = point.z;
+	order.object = ghost;
 	order.store = store;
 	sendEvent(makeSquadOrder(order));
 }

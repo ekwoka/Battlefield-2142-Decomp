@@ -2,7 +2,9 @@
 
 #include "Console/Console.h"
 #include "Console/ConsoleBinding.h"
+#include "Game/GameWorld.h"
 #include "Hud/Hud.h"
+#include "World/Object.h"
 #include "World/ObjectTemplateManager.h"
 
 #include <algorithm>
@@ -107,6 +109,33 @@ void WarningHud::play(const std::string& sound)
 	if (m_sound && !m_playing.empty()) {
 		m_sound(m_playing, true);
 	}
+}
+
+std::vector<WarningHud::Seeker> WarningHud::seekersOn(const game::GameWorld& world, const world::Object* vehicle)
+{
+	std::vector<Seeker> seekers;
+	if (!vehicle) {
+		return seekers;
+	}
+	for (const auto& other : world.playerList()) {
+		const game::GameWorld::WeaponLockInfo lock = world.weaponLock(other.id);
+		if (lock.target == vehicle->id() && lock.state >= 1) {
+			seekers.push_back({0x80000000u | static_cast<uint32_t>(other.id), lock.targetType, false});
+		}
+	}
+	const auto& flying = world.projectiles();
+	for (size_t i = 0; i < flying.size(); ++i) {
+		const game::Projectile& p = flying[i];
+		if (!p.alive || !p.settings || p.lockedOn != vehicle->id()) {
+			continue;
+		}
+		using Seek = game::ProjectileSettings::Seek;
+		const int type = p.settings->seek == Seek::Magnet ? 3 : p.settings->seek == Seek::Aim ? 4
+			: p.settings->seek == Seek::Beacon ? 5
+			: p.settings->seek == Seek::Closest && p.settings->seekTargetType >= 0 ? p.settings->seekTargetType : 2;
+		seekers.push_back({static_cast<uint32_t>(i + 1), type, p.followFrom >= 0 && p.age >= p.followFrom});
+	}
+	return seekers;
 }
 
 // 0x007a2100's case 0x2f, an event per seeker each frame.

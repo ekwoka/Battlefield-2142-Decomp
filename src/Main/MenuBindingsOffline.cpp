@@ -1223,6 +1223,9 @@ void MenuBindings::bindDemos()
 
 const MenuBindings::LevelText* MenuBindings::levelText(const std::string& level) const
 {
+	if (!readFile) {
+		return nullptr; // not cached: the files may be bound later (setMaps runs first)
+	}
 	auto it = m_levelTexts.find(level);
 	if (it == m_levelTexts.end()) {
 		std::optional<LevelText> text;
@@ -1231,7 +1234,7 @@ const MenuBindings::LevelText* MenuBindings::levelText(const std::string& level)
 			// 0x00462750: <name> (+0x1c), <briefing> (+0x38) and its locid
 			// (+0x54).
 			const LevelDescription desc = parseLevelDescription(xml, "", 0);
-			text = LevelText {desc.name, desc.briefing, desc.briefingKey, desc.modes};
+			text = LevelText {desc.name, desc.briefing, desc.briefingKey, desc.modes, desc.modeSizes};
 		}
 		it = m_levelTexts.emplace(level, text).first;
 	}
@@ -1593,6 +1596,17 @@ void MenuBindings::bindPendingInput()
 		input::ControlMaps::Map& map = m_controls->create(p.duplicateMap);
 		if (const auto it = map.find(p.duplicateInput); it != map.end()) {
 			auto& bindings = it->second;
+			// The primary forward's key takes the alternate sprint's with it (0x00693a7e).
+			if (p.duplicateInput == "c_PIThrottle" && p.duplicateMap != input::ControlMaps::kGame
+				&& std::any_of(bindings.begin(), bindings.end(), [&](const input::Binding& b) {
+					   return b.slot == 0 && b.sign > 0 && b.device == p.device && b.control == p.control;
+				   })) {
+				if (const auto alt = map.find("c_PIAltSprint"); alt != map.end()) {
+					alt->second.erase(std::remove_if(alt->second.begin(), alt->second.end(),
+										  [](const input::Binding& b) { return b.slot == 0; }),
+						alt->second.end());
+				}
+			}
 			bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
 							   [&](const input::Binding& b) { return b.device == p.device && b.control == p.control; }),
 				bindings.end());

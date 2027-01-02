@@ -1,0 +1,71 @@
+#version 450
+// BMA's sampling (enhanced.rtaoBma; not retail): one thread per tile, the
+// tile's centre pixel's ray traced from the root, its hit leaf's ancestors
+// written for bma_map.comp (rt::rtao's first step). Which ray: the pixel's
+// first AO ray, or the camera ray to its surface (bma.w).
+#extension GL_GOOGLE_include_directive : require
+#define RT_RECORD_PATH
+#include "rt_layout.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+RT_BIND(0, 0, 0) uniform sampler2D normalDepth;
+RT_BUFFER(0, 1, 1) readonly buffer Nodes { RtNode nodes[]; };
+RT_BUFFER(0, 2, 2) readonly buffer Triangles { RtTriangle triangles[]; };
+RT_BUFFER(0, 3, 3) readonly buffer Instances { RtInstance instances[]; };
+RT_BUFFER(0, 4, 4) readonly buffer Noise { uint noise[]; };
+// Per tile: RT_MAX_PATH nodes, then (length, 0).
+RT_BUFFER(1, 0, 5) writeonly buffer Paths { uvec2 paths[]; };
+layout(std140, set = 2, binding = 0) uniform RtAo {
+	vec4 right;
+	vec4 up;
+	vec4 forward;
+	vec4 eye;
+	vec4 projection;
+	uvec4 size;
+	uvec4 bma; // w: 1 to sample with the camera ray
+	vec4 terrain;
+	vec4 terrainSize;
+};
+
+#define RT_NODES nodes
+#define RT_TRIANGLES triangles
+#define RT_INSTANCES instances
+#define RT_NOISE noise
+#include "rt_trace.glsl"
+#include "rt_ao.glsl"
+
+void main()
+{
+	uint tilesX = bma.z, tilesY = (size.y + bma.y - 1u) / bma.y;
+	uvec2 tile = gl_GlobalInvocationID.xy;
+	if (tile.x >= tilesX || tile.y >= tilesY) {
+		return;
+	}
+	uint base = (tile.y * tilesX + tile.x) * uint(RT_MAX_PATH + 1);
+	ivec2 pixel = ivec2(min(tile * bma.y + bma.y / 2u, size.xy - 1u));
+	int length = 0;
+	vec3 origin, normal;
+	if (rtaoSurface(pixel, origin, normal)) {
+		vec3 o = origin, d = rtaoDirection(normal, rtaoSample(pixel, 0u, max(size.z, 1u), size.w));
+		float tMin = 0.0, tMax = right.w;
+		bool anyHit = true;
+		if (bma.w == 1u) {
+			vec2 uv = (vec2(pixel) + 0.5) / vec2(size.xy);
+			vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0) - projection.zw;
+			vec3 v = vec3(ndc * projection.xy, 1.0);
+			o = eye.xyz;
+			d = right.xyz * v.x + up.xyz * v.y + forward.xyz * v.z;
+			tMin = 0.1;
+			tMax = up.w / 0.98;
+			anyHit = false;
+		}
+		RtHit hit = rtTrace(o, d, tMin, tMax, anyHit, uvec2(RT_TLAS, 0u), uvec2(RT_TLAS, RT_NONE), floatBitsToUint(eye.w),
+			false, uvec4(0u)); // the static tree's paths alone
+		length = hit.hit ? rt_pathLength : 0;
+	}
+	for (int k = 0; k < RT_MAX_PATH; ++k) {
+		paths[base + uint(k)] = k < length ? rt_path[k] : uvec2(0u);
+	}
+	paths[base + uint(RT_MAX_PATH)] = uvec2(uint(length), 0u);
+}

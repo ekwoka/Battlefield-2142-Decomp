@@ -147,6 +147,22 @@ bool Console::hasMethod(const std::string& name) const
 	return m_methods.count(toLower(name)) != 0;
 }
 
+std::vector<std::string> Console::methodNames(uint32_t access) const
+{
+	std::vector<std::string> names;
+	for (const auto& [key, method] : m_methods) {
+		if (method.isActive && !method.isActive()) {
+			continue;
+		}
+		const bool allowed = (method.access & ConsoleAccess::Developer) ? m_developerMode && (access & ConsoleAccess::Script)
+																		 : (method.access & access) != 0;
+		if (allowed && (names.empty() || toLower(names.back()) != key)) {
+			names.push_back(method.name);
+		}
+	}
+	return names;
+}
+
 const ConsoleMethod* Console::findMethod(const std::string& object, const std::string& method) const
 {
 	const auto lookup = [&](const std::string& name) -> const ConsoleMethod* {

@@ -29,6 +29,8 @@ std::string slashes(std::string s)
 }
 
 const char* kTextureRoot = "Menu/HUD/Texture/";
+constexpr float kSatelliteSweepWidth = 150.0f;
+constexpr float kMapPulsePeriod = 3.14159265f * 0.5f;
 
 enum NodeType {
 	kSplit,
@@ -132,7 +134,7 @@ struct HudManager::Node {
 	int barType = 3;
 	std::string barTextures[2];
 	std::string valueVariable;
-	int snap = 0;
+	int snap = 1; // pixels; the bar constructor's default (0x007eac2c)
 	bool inverse = false;
 	float spanMin = 0, spanMax = 1;
 	// Lists (Bf2NewListBoxNode): rows from the game's data source
@@ -492,7 +494,8 @@ std::vector<HudQuad> HudManager::frame(float seconds)
 	m_buttonHits.clear();
 	m_listHits.clear();
 	m_mouseOverHits.clear();
-	// A hidden mini-map (the commander's collapsed tab) takes no clicks.
+	// Hidden map / mini-map views (e.g. CustomInfo covering Minimap) take no clicks.
+	m_mapHits.clear();
 	m_miniMapView.drawn = false;
 	m_clock += seconds;
 	++m_frameNumber;
@@ -503,6 +506,9 @@ std::vector<HudQuad> HudManager::frame(float seconds)
 		for (Node* root : m_roots) {
 			draw(*root, 0, 0, 1, nullptr, seconds, quads);
 		}
+	}
+	if (m_mapView.frame != m_frameNumber) {
+		m_mapView.drawn = false;
 	}
 	m_numbers["affectedbyempshow"] = 0;
 	// Run after drawing (commands may change the tree); leaves before enters, so moving
@@ -754,15 +760,29 @@ void HudManager::draw(Node& node, float originX, float originY, float alpha, con
 		}
 		value = std::clamp(node.inverse ? 1 - value : value, 0.0f, 1.0f);
 		const float sweepValue = value; // the wedge takes the unsnapped value (0x007eb2c0 -> 0x007eafc0)
-		if (node.snap > 0) {
-			value = std::floor(value * static_cast<float>(node.snap) + 0.5f) / static_cast<float>(node.snap);
-		}
 		// The border (top, bottom, left, right): the fill takes the inner
 		// rectangle, filling it along the bar (the conquest screens' point
 		// bars split one node, "0 0 17 76" from the right and "0 0 77 15"
 		// from the left, 152 wide).
 		const float bx0 = x + static_cast<float>(node.border[2]), bx1 = x + w - static_cast<float>(node.border[3]);
 		const float by0 = y + static_cast<float>(node.border[0]), by1 = y + h - static_cast<float>(node.border[1]);
+		// Snap is in HUD pixels (0x007eb3b7..0x007eb676): the empty length
+		// len (1 - value) / snap is floored filling up or from the right and
+		// ceiled filling down or from the left (snapDir swaps), times snap;
+		// at value 0 the whole bar is empty. The 105-pixel snap-4 bars move
+		// in 4-pixel steps, not quarters.
+		if (node.snap > 0) {
+			const float len = node.barType == 0 || node.barType == 1 ? by1 - by0 : bx1 - bx0;
+			if (len > 0) {
+				float empty = std::trunc(len);
+				if (value > 0) {
+					const float cells = len * (1 - value) / static_cast<float>(node.snap);
+					const bool ceiled = (node.barType == 1 || node.barType >= 3) != node.barSnapDir;
+					empty = (ceiled ? std::ceil(cells) : std::floor(cells)) * static_cast<float>(node.snap);
+				}
+				value = std::max(0.0f, len - empty) / len;
+			}
+		}
 		const float u0 = w > 0 ? (bx0 - x) / w : 0, u1 = w > 0 ? (bx1 - x) / w : 1;
 		const float v0 = h > 0 ? (by0 - y) / h : 0, v1 = h > 0 ? (by1 - y) / h : 1;
 		if (value > 0 && bx1 > bx0 && by1 > by0) {
@@ -1488,19 +1508,102 @@ void HudManager::drawCell(const Node& node, const std::string& text, float x, fl
 void HudManager::setMap(const std::string& texture, float originX, float originZ, float width, float depth)
 {
 	m_mapTexture = texture;
+	m_satelliteContacts.clear();
+	m_uavContacts.clear();
+	m_satelliteSweep.reset();
+	m_previousSatelliteSweep.reset();
 	m_mapOrigin[0] = originX;
 	m_mapOrigin[1] = originZ;
 	m_mapSize[0] = std::max(width, 1.0f);
 	m_mapSize[1] = std::max(depth, 1.0f);
 }
 
+bool HudManager::appendSatelliteContacts(std::vector<MapMarker>& markers, int commanderTeam, double now,
+	const std::vector<SatelliteTarget>& targets)
+{
+	if (commanderTeam != m_satelliteTeam) {
+		m_satelliteContacts.clear();
+		m_previousSatelliteSweep.reset();
+		m_satelliteTeam = commanderTeam;
+	}
+	const auto previous = std::exchange(m_previousSatelliteSweep, m_satelliteSweep);
+	if (commanderTeam == 0) {
+		return false;
+	}
+	for (auto it = m_satelliteContacts.begin(); it != m_satelliteContacts.end();) {
+		if (it->second <= now) {
+			it = m_satelliteContacts.erase(it);
+		} else {
+			++it;
+		}
+	}
+	// 0x00791480 tests the east edge of the strip, in world X. Use
+	// the previous frame's edge for every contact so a long frame covers
+	// the skipped section. The first sample uses retail's 10 m fallback.
+	const float width = m_mapSize[0] + kSatelliteSweepWidth;
+	const float edge = m_mapOrigin[0] + m_satelliteSweep.value_or(0) * width;
+	const bool advanced = m_satelliteSweep && (!previous || *m_satelliteSweep > *previous);
+	const float from = previous ? m_mapOrigin[0] + *previous * width : edge - 10.0f;
+	bool beep = false;
+	for (const SatelliteTarget& target : targets) {
+		if (advanced && target.x >= from && target.x < edge) {
+			// 0x00790d60/0x007840c0 hold for 7 seconds (gameLogic
+			// +0x240), then 0x00784475 fades the contact over 2 seconds.
+			beep |= m_satelliteContacts.try_emplace(target.object, now + 9.0).second;
+		}
+		const auto hit = m_satelliteContacts.find(target.object);
+		if (hit != m_satelliteContacts.end()) {
+			MapMarker dot {"Ingame/Player/Icons/Minimap/mini_SatelliteObject.dds", target.x, target.z, 16};
+			dot.upright = true;
+			dot.color[1] = dot.color[2] = 0;
+			dot.color[3] = std::min(1.0, (hit->second - now) / 2.0);
+			markers.push_back(std::move(dot));
+		}
+	}
+	return beep;
+}
+
+bool HudManager::appendUavContacts(int team, double now, float x, float z, float radius, const std::vector<UavTarget>& targets)
+{
+	if (team != m_uavTeam) {
+		m_uavContacts.clear();
+		m_uavTeam = team;
+	}
+	for (auto it = m_uavContacts.begin(); it != m_uavContacts.end();) {
+		if (it->second <= now) {
+			it = m_uavContacts.erase(it);
+		} else {
+			++it;
+		}
+	}
+	// 0x00791660: use the same expanding ground ring as drawMap.
+	// The marker holds for 0.3 s, then fades over 0.5 s.
+	const float edge = radius * m_mapPulseTime / kMapPulsePeriod;
+	bool detected = false;
+	for (const UavTarget& target : targets) {
+		const float distance = std::hypot(target.marker.x - x, target.marker.z - z);
+		if (radius > 0 && distance <= radius && std::fabs(distance - edge) < 2.5f) {
+			detected |= m_uavContacts.try_emplace(target.object, now + 0.8).second;
+		}
+		const auto hit = m_uavContacts.find(target.object);
+		if (hit != m_uavContacts.end()) {
+			MapMarker marker = target.marker;
+			marker.color[1] = marker.color[2] = 0;
+			marker.color[3] = std::min(1.0, (hit->second - now) / 0.5);
+			m_mapMarkers.push_back(std::move(marker));
+		}
+	}
+	return detected;
+}
+
 // The left button's release: the mouse-over nodes under the pointer run
 // their event 3 commands (the kit screen's drop targets, 0x00798cf0).
 void HudManager::release(float x, float y)
 {
-	for (const MouseOverHit& hit : m_mouseOverHits) {
-		if (x >= hit.x0 && x <= hit.x1 && y >= hit.y0 && y <= hit.y1) {
-			runCommands(hit.node->mouseOverCommands, 3);
+	// Reverse draw order so topmost overlapping drop targets win first.
+	for (auto it = m_mouseOverHits.rbegin(); it != m_mouseOverHits.rend(); ++it) {
+		if (x >= it->x0 && x <= it->x1 && y >= it->y0 && y <= it->y1) {
+			runCommands(it->node->mouseOverCommands, 3);
 		}
 	}
 }
@@ -1680,7 +1783,7 @@ void HudManager::tickMapTurn(float seconds, bool alive)
 {
 	// The pulse clock (+0xaa4, 4 rad/s): wrapped at its period, as the
 	// exe's fmod and its reset past 100 s keep it small.
-	m_mapPulseTime = std::fmod(m_mapPulseTime + seconds, 3.14159265f * 0.5f);
+	m_mapPulseTime = std::fmod(m_mapPulseTime + seconds, kMapPulsePeriod);
 	const bool settled = m_mapSizeSettled; // the update's local copy of +0x816
 	// MapStatic's change (the map's event 10, 0x00779890): the angles to 0.
 	const bool isStatic = number("MapStatic") != 0;
@@ -1888,7 +1991,6 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 	// The size update (0x0078fd8e) waits for the turn to settle at north.
 	const bool commander = number("CommanderShow") != 0;
 	const bool full = (number("MapFullSize") != 0 || commander) && m_mapTurn == 0;
-	const bool spawning = number("SpawnShow") != 0;
 	const float* pos = full ? node.maxiPos : node.miniPos;
 	const float* size = full ? node.maxiSize : node.miniSize;
 	// The commander screen's map at setCommanderPos/Size (-300/-300,
@@ -1934,8 +2036,11 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 	}
 	// The zoom level.
 	static const float kFoot[3] = {0.5f, 1.5f, 2.5f}, kVehicle[3] = {0, 1, 2}, kTitan[3] = {1, 2, 2.3f};
-	const float target = full ? 0.0f
-							  : (m_mapInVehicle ? kVehicle : kFoot)[m_mapZoomIndex] *
+	// The commander map uses its own zoom levels (0x0077a390, defaults at
+	// 0x00787b96). At level 2 the live camera sets the scale below.
+	const float target = commander ? static_cast<float>(m_commanderZoomIndex)
+		: full ? 0.0f
+		: (m_mapInVehicle ? kVehicle : kFoot)[m_mapZoomIndex] *
 				(m_mapInsideTitan ? kTitan[m_mapZoomIndex] : 1.0f);
 	if (!m_mapLevelSet) {
 		m_mapLevel = target;
@@ -2014,10 +2119,39 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 			out.push_back(layer);
 		}
 	}
-	m_mapView = {true, nx, ny, nx + nw, ny + nh, mapX, mapY, mapW, mapH, mapTurn};
-	std::vector<Hit> labelRects;
-	std::vector<HudQuad> tooltips; // drawn last, over the later markers' icons
+	m_mapView = {true, nx, ny, nx + nw, ny + nh, mapX, mapY, mapW, mapH, mapTurn, m_frameNumber};
+	// A world point on the screen: on the map, then turned with it about the node's centre.
+	const auto screenPoint = [&](float x, float z, float& sx, float& sy) {
+		sx = mapX + (x - m_mapOrigin[0]) / m_mapSize[0] * mapW;
+		sy = mapY + (1 - (z - m_mapOrigin[1]) / m_mapSize[1]) * mapH;
+		if (turnDegrees != 0) {
+			const float c = std::cos(mapTurn), s = std::sin(mapTurn);
+			const float dx = sx - centreX, dy = sy - centreY;
+			sx = centreX + dx * c + dy * s;
+			sy = centreY + dy * c - dx * s;
+		}
+	};
 	for (const MapMarker& marker : m_mapMarkers) {
+		if (marker.line) {
+			// 0x0077bfd0 / 0x0077c610: the strip on the midpoint of its two points, `size` wide by their distance,
+			// its top towards the second (0x0077bfd0 turns it -pi/2 - atan2 of the two, then 0x00791090 adds the map's turn).
+			float ax, ay, bx, by;
+			screenPoint(marker.x, marker.z, ax, ay);
+			screenPoint(marker.toX, marker.toZ, bx, by);
+			const float length = std::hypot(bx - ax, by - ay);
+			if (length < 1) {
+				continue;
+			}
+			const float side = std::floor(marker.size), tall = std::floor(length);
+			const float x0 = std::floor((ax + bx) * 0.5f - marker.size * 0.5f), y0 = std::floor((ay + by) * 0.5f - length * 0.5f);
+			HudQuad q {kTextureRoot + slashes(marker.texture), x0, y0, x0 + side, y0 + tall, 0, 0, 1, 1,
+				{marker.color[0], marker.color[1], marker.color[2], marker.color[3] * alpha * (marker.iconAlpha ? iconAlpha : 1.0f)},
+				std::atan2(bx - ax, ay - by) * 57.29578f};
+			if (clipTo(q, nx, ny, nx + nw, ny + nh)) {
+				out.push_back(q);
+			}
+			continue;
+		}
 		float u = (marker.x - m_mapOrigin[0]) / m_mapSize[0];
 		float v = 1 - (marker.z - m_mapOrigin[1]) / m_mapSize[1];
 		if (marker.clamp && m_mapZoomShown[1] > 0) {
@@ -2043,7 +2177,7 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 		const float scaleX = marker.zoomWithMap ? 0.7f * mapW / m_mapReference[0] : 1.0f;
 		const float scaleY = marker.zoomWithMap ? 0.7f * mapH / m_mapReference[1] : 1.0f;
 		// shortcut: the ring's phase is the map's pulse clock, not one reset when the UAV goes up (retail +0xb5c); the same 4 rad/s.
-		const float radar = marker.radar ? 4 * m_mapPulseTime / 6.2831853f : 1.0f;
+		const float radar = marker.radar ? m_mapPulseTime / kMapPulsePeriod : 1.0f;
 		const float pulse = (marker.pulse ? mapPulseScale() : 1.0f) * radar;
 		const float pixels = (marker.worldSize > 0 ? marker.worldSize / m_mapSize[0] * mapW : marker.size * scaleX) * pulse;
 		const float height = marker.height > 0 ? marker.height * scaleY * pulse : pixels;
@@ -2070,64 +2204,61 @@ void HudManager::drawMap(const Node& node, float alpha, float seconds, std::vect
 			continue;
 		}
 		out.push_back(q);
-		// The retail deployment map draws the spawn points as bare icons, no
-		// text. The name is the port's addition to tell the points apart, so
-		// it shows only under the pointer (a tooltip), not beside every icon.
-		const bool hovered = m_pointer[0] >= x0 && m_pointer[0] <= x0 + side && m_pointer[1] >= y0 && m_pointer[1] <= y0 + tall;
-		if (!marker.label.empty() && spawning && hovered) {
-			std::string label = marker.label;
-			if (m_localize) {
-				const std::string localized = m_localize(label);
-				if (localized != label) {
-					label = localized;
-				}
-			}
-			label = spawnLabelText(std::move(label));
-			const std::string fontPath = "Fonts/hudFontLocalBold_9.dif";
-			if (const HudFont* f = font(fontPath)) {
-				const float textWidth = f->width(label);
-				float labelX = x0 + side + 3;
-				if (labelX + textWidth > nx + nw - 2) {
-					labelX = x0 - textWidth - 3;
-				}
-				if (textWidth <= nw - 4) {
-					labelX = std::clamp(labelX, nx + 2, nx + nw - textWidth - 2);
-				}
-				const float lastLabelY = std::max(ny + 1, ny + nh - f->lineHeight - 1);
-				float labelY = std::clamp(sy - f->lineHeight * 0.5f, ny + 1, lastLabelY);
-				// Titan bases can have several spawn choices at one map point.
-				// Stack their names so each stays readable and independently clickable.
-				for (size_t attempt = 0; attempt <= labelRects.size(); ++attempt) {
-					const auto collision = std::find_if(labelRects.begin(), labelRects.end(), [&](const Hit& r) {
-						return labelX < r.x1 + 2 && labelX + textWidth + 2 > r.x0
-							&& labelY < r.y1 + 2 && labelY + f->lineHeight + 2 > r.y0;
-					});
-					if (collision == labelRects.end()) break;
-					labelY = collision->y1 + 2;
-					if (labelY > lastLabelY) labelY = ny + 1;
-				}
-				labelRects.push_back({labelX, labelY, labelX + textWidth, labelY + f->lineHeight, marker.id});
-				const float shadow[4] = {0, 0, 0, alpha};
-				const float text[4] = {1, 1, 1, alpha};
-				std::vector<HudQuad> labelQuads;
-				drawString(fontPath, label, labelX + 1, labelY + 1, 0, 0, shadow, labelQuads);
-				drawString(fontPath, label, labelX, labelY, 0, 0, text, labelQuads);
-				for (HudQuad& glyph : labelQuads) {
-					if (clipTo(glyph, nx, ny, nx + nw, ny + nh)) tooltips.push_back(std::move(glyph));
-				}
-			}
-		}
 		if (marker.id >= 0) {
 			m_mapHits.push_back({std::max(x0, nx), std::max(y0, ny), std::min(x0 + side, nx + nw),
 				std::min(y0 + tall, ny + nh), marker.id});
 		}
 	}
-	out.insert(out.end(), tooltips.begin(), tooltips.end());
+	// The control points' names (Bf2MenuMapNode 0x0078bd00, map layer 0x29,
+	// drawn after the other layers). The layer is on in every preset the map
+	// loads (0x00780310 / 0x00780940) except while playing at zoom index 0
+	// (the slot 0x104 bitset is [mode][zoom], 0x0077f680; the constructor
+	// 0x00784cf0 clears 0x29 from each preset's first slot). Each name is a
+	// 100 x 10 box at the point plus (-50, +5) (0x43af0000 / 0x43988000 from
+	// centred HUD space), centred in it, in setCPFont's font and
+	// setCPFontColor's colour (map +0xd1c, default white) at MenuMapIconAlpha;
+	// the authored alpha is never read. One pass over the names already
+	// placed (0x007814f0): within 80 x 10 of one, moved to its y + 10 when
+	// at least 1 below it, else to its y - 10. Cut to the screen, not the map,
+	// except while playing: slot 0x10c (0x0077a450) then puts the map's alpha
+	// mask (+0x9cc) on them, which the node rect stands in for as for the icons.
+	const std::string cpFont = string("HudBuilder.CPFont");
+	if ((!playing || m_mapZoomIndex >= 1) && !cpFont.empty()) {
+		const auto authored = m_settings.find("HudBuilder.setCPFontColor");
+		float color[4] = {1, 1, 1, alpha * std::clamp(number("MenuMapIconAlpha"), 0.0f, 1.0f)};
+		if (authored != m_settings.end()) {
+			// shortcut: Remaster's "23 232 0" draws green in retail (screenshot), so channels above 1 read as
+			// 0..255; the renderer's own conversion isn't traced (RendDX9), trace it if another colour disagrees.
+			const auto& c = authored->second;
+			const float scale = std::max({c[0], c[1], c[2]}) > 1 ? 1.0f / 255.0f : 1.0f;
+			for (int i = 0; i < 3; ++i) color[i] = std::clamp(c[i] * scale, 0.0f, 1.0f);
+		}
+		std::vector<std::array<float, 2>> placed;
+		for (const MapMarker& marker : m_mapMarkers) {
+			if (marker.label.empty()) continue;
+			float sx, sy;
+			screenPoint(marker.x, marker.z, sx, sy);
+			float x = sx - 50, y = sy + 5;
+			for (const auto& p : placed) {
+				if (std::abs(x - p[0]) < 80 && std::abs(y - p[1]) < 10) {
+					y = y - p[1] >= 1 ? p[1] + 10 : p[1] - 10;
+				}
+			}
+			placed.push_back({x, y});
+			std::string name = m_localize ? m_localize(marker.label) : marker.label;
+			std::vector<HudQuad> glyphs;
+			drawString(cpFont, name, x, y, 100, 2, color, glyphs);
+			for (HudQuad& glyph : glyphs) {
+				const bool kept = playing ? clipTo(glyph, nx, ny, nx + nw, ny + nh) : clipTo(glyph, 0, 0, 800, 600);
+				if (kept) out.push_back(std::move(glyph));
+			}
+		}
+	}
 	if (m_satelliteSweep && number("CommanderShow") != 0) {
 		// 0x00779250 / 0x0077d8e0: a 150 m strip travels east until its
 		// trailing edge reaches the map's far side. It extends 30 m past
 		// each north/south edge and follows the same map projection.
-		const float width = 150 * mapW / m_mapSize[0];
+		const float width = kSatelliteSweepWidth * mapW / m_mapSize[0];
 		const float margin = 30 * mapH / m_mapSize[1];
 		const float right = mapX + *m_satelliteSweep * (mapW + width);
 		HudQuad scan {"Menu/HUD/Texture/Ingame/Minimap/map_SatelliteScanLine.dds",

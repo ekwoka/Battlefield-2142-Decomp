@@ -80,6 +80,9 @@ struct HudQuad {
 	// a round bar's fill is a part of the node, masked about its middle.
 	bool sweepAbout = false;
 	float sweepCentre[2] = {0, 0};
+	// A 3D name tag: RendDX9 draws those before its EMP pass (0x1002e35d),
+	// so the renderer gives it that pass's colour (render::empTagColor).
+	bool underPost = false;
 };
 
 // The parts of a convex polygon (x, y, u, v corners) inside the wedge of
@@ -240,7 +243,7 @@ public:
 		// the radar rings, 0x0078f060), over `size`.
 		float worldSize = 0;
 		bool upright = false; // stays screen-up on a turned map (the silos' baked-in numbers)
-		std::string label;    // readable label beside a deployment spawn marker
+		std::string label;    // a control point's name key, drawn by the CP names layer (0x0078bd00)
 		// Kept on the map (the record's +0x30; 0x0077efb0 -> 0x0077e100):
 		// its point at least 0.02 / the zoom (+0x7cc over 0x0077b7b0's y)
 		// of the map's side in from the map's edges, about 3 pixels of
@@ -259,10 +262,16 @@ public:
 		// while fading out, f = the pulse clock's phase (4 rad/s over 2 pi):
 		// side times f, alpha times 1 - f.
 		bool radar = false;
+		// A segment from (x, z) to (toX, toZ): the strip `size` wide, long
+		// as the two points are apart, its top end at the second point,
+		// turned with the map (0x0077bfd0, the order line of 0x00791090).
+		bool line = false;
+		float toX = 0, toZ = 0;
 	};
 	// BF2142.exe 0x0078e95d: spawn groups use a 16 x 16 HUD-unit icon.
 	static constexpr float kSpawnMarkerSize = 16.0f;
 	void setMap(const std::string& texture, float originX, float originZ, float width, float depth);
+	float clock() const { return m_clock; } // seconds of frames drawn
 	void setMapFocus(float x, float z) { m_mapFocus[0] = x; m_mapFocus[1] = z; }
 	// The zoom (0x00779600: an index into the zoom levels, 1 at start), the
 	// player's seat (a vehicle's minimap levels are lower) and whether the
@@ -281,6 +290,19 @@ public:
 	const std::string& mapLayer() const { return m_mapLayer; }
 	void setMapMarkers(std::vector<MapMarker> markers) { m_mapMarkers = std::move(markers); }
 	void setSatelliteSweep(std::optional<float> progress) { m_satelliteSweep = progress; }
+	bool satelliteSweepActive() const { return m_satelliteSweep.has_value(); }
+	struct SatelliteTarget {
+		uint32_t object;
+		float x, z;
+	};
+	bool appendSatelliteContacts(std::vector<MapMarker>& markers, int commanderTeam, double now,
+		const std::vector<SatelliteTarget>& targets);
+	struct UavTarget {
+		uint32_t object;
+		MapMarker marker;
+	};
+	bool hasUavContacts() const { return !m_uavContacts.empty(); }
+	bool appendUavContacts(int team, double now, float x, float z, float radius, const std::vector<UavTarget>& targets);
 	// The map's turn with the player (the map node's update 0x0078f680).
 	// setMapHeading is 0x00778ea0: the camera's heading (radians clockwise
 	// from north, atan2 of its direction's x and z; 0 when the local player
@@ -522,6 +544,11 @@ private:
 	float m_mapFocus[2] = {0, 0};
 	std::vector<MapMarker> m_mapMarkers;
 	std::optional<float> m_satelliteSweep;
+	std::optional<float> m_previousSatelliteSweep;
+	std::map<uint32_t, double> m_satelliteContacts;
+	int m_satelliteTeam = 0;
+	std::map<uint32_t, double> m_uavContacts;
+	int m_uavTeam = 0;
 	struct Hit {
 		float x0, y0, x1, y1;
 		int id;
@@ -534,6 +561,7 @@ private:
 		float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
 		float mapX = 0, mapY = 0, mapW = 1, mapH = 1;
 		float turn = 0; // radians at draw time
+		uint64_t frame = 0;
 	} m_mapView, m_miniMapView;
 	float m_mapReference[2] = {0, 0}; // the big map's size (setMaxiSize), the shown area's pixels
 	float m_mapZoomShown[2] = {1, 1}; // the map's zoom as last drawn (2.3^level / the area)

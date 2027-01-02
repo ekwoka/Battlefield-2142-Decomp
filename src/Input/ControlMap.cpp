@@ -130,7 +130,7 @@ float ControlMaps::slotValue(const std::string& map, const std::string& input, c
 				up |= v * binding.sign > 0.001f;
 				down |= v * binding.sign < -0.001f;
 			}
-		} else if (source.down && source.down(binding)) {
+		} else if (binding.doubleTap ? binding.on : source.down && source.down(binding)) {
 			(binding.sign > 0 ? up : down) = true;
 		}
 	}
@@ -170,6 +170,54 @@ float ControlMaps::value(const std::string& map, const std::string& input, const
 		return std::clamp(secondary, -1.0f, 1.0f);
 	}
 	return std::clamp(primary, -1.0f, 1.0f);
+}
+
+void ControlMaps::tick(const Source& source) const
+{
+	for (const auto& [name, map] : m_maps) {
+		for (const auto& [input, list] : map) {
+			for (const Binding& b : list) {
+				if (b.hold || (b.kind != Binding::Kind::Key && b.kind != Binding::Kind::Button)) {
+					continue;
+				}
+				const bool down = source.down && source.down(b);
+				const bool press = down && !b.wasDown;
+				b.wasDown = down;
+				b.ticksSincePress = std::min(b.ticksSincePress + 1, Binding::kLongAgo);
+				if (!b.doubleTap) {
+					b.on = press;
+				} else if (b.on) {
+					b.on = down;
+				} else if (press) {
+					// The ticks of 1/30 s (0x3d088889) add up to just over 0.2 s at 6, 0.1 s at 3.
+					b.on = b.ticksSincePress <= (b.device == "IDFKeyboard" ? 5 : 2);
+					b.ticksSincePress = 0;
+				}
+			}
+		}
+	}
+}
+
+bool ControlMaps::triggered(const std::string& map, const std::string& input, const Source& source) const
+{
+	const std::vector<Binding>* list = bindings(map, input);
+	return list && std::any_of(list->begin(), list->end(), [&source](const Binding& b) {
+		return b.kind != Binding::Kind::Axis && b.kind != Binding::Kind::Pov
+			&& (b.hold ? source.down && source.down(b) : b.on);
+	});
+}
+
+void ControlMaps::resetTriggers() const
+{
+	for (const auto& [name, map] : m_maps) {
+		for (const auto& [input, list] : map) {
+			for (const Binding& b : list) {
+				b.ticksSincePress = Binding::kLongAgo;
+				b.wasDown = true;
+				b.on = false;
+			}
+		}
+	}
 }
 
 void ControlMaps::addPovToAxisMapping(const std::string& map, const std::string& inputX, const std::string& inputY,
@@ -235,6 +283,7 @@ void ControlMaps::bind(const std::string& map, const std::string& input, const s
 	if (!list.empty()) {
 		const auto trigger = std::find_if(list.begin(), list.end(), [](const Binding& b) { return b.kind != Binding::Kind::Axis; });
 		binding.hold = trigger != list.end() ? trigger->hold : true;
+		binding.doubleTap = trigger != list.end() && trigger->doubleTap;
 	}
 	// A key replaces an axis mapping in its slot.
 	list.erase(std::remove_if(list.begin(), list.end(),
@@ -246,6 +295,13 @@ void ControlMaps::bind(const std::string& map, const std::string& input, const s
 		*at = binding;
 	} else {
 		list.insert(slot == 0 ? list.begin() : list.end(), binding);
+	}
+	if (input == "c_PIThrottle" && slot == 0 && sign > 0 && device == "IDFKeyboard" && map != kGame) {
+		binding.hold = false;
+		binding.doubleTap = true;
+		std::vector<Binding>& alt = m_maps[map]["c_PIAltSprint"];
+		alt.erase(std::remove_if(alt.begin(), alt.end(), [](const Binding& b) { return b.slot == 0; }), alt.end());
+		alt.insert(alt.begin(), binding);
 	}
 }
 
@@ -381,7 +437,7 @@ std::string ControlMaps::script() const
 				} else {
 					out += std::string("ControlMap.") +
 						(b.kind == Binding::Kind::Button ? "addButtonToTriggerMapping " : "addKeyToTriggerMapping ") + input +
-						" " + b.device + " " + b.control + " " + (b.hold ? "0" : "10000") + " " + slot + "\n";
+						" " + b.device + " " + b.control + " " + (b.hold ? "0" : b.doubleTap ? "1000" : "10000") + " " + slot + "\n";
 				}
 			}
 		}
@@ -436,15 +492,19 @@ const Binding* ControlMaps::binding(const std::string& map, const std::string& i
 namespace {
 
 // The trailing arguments of a trigger mapping: BF2's c_CM... word, or
-// 2142's repeat delay (10000 once per press, 0 while held) and slot.
+// 2142's repeat delay (10000 once per press, 1000 a double tap, 0 while
+// held) and slot.
 void readTriggerTail(const std::vector<std::string>& args, size_t at, Binding& binding)
 {
 	if (args.size() > at && args[at].compare(0, 4, "c_CM") == 0) {
 		binding.hold = args[at] == "c_CMPushAndHold";
+		binding.doubleTap = args[at] == "c_CMDoubleTap";
 		return;
 	}
 	if (args.size() > at) {
-		binding.hold = std::atoi(args[at].c_str()) == 0;
+		const int delay = std::atoi(args[at].c_str());
+		binding.hold = delay == 0;
+		binding.doubleTap = delay >= 1000 && delay < 10000; // 0x006803f0's bounds
 	}
 	if (args.size() > at + 1) {
 		binding.slot = std::atoi(args[at + 1].c_str());

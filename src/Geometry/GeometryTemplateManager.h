@@ -27,9 +27,10 @@ struct GeometryTemplate {
 	// 1) are added (SrcBlend SRCALPHA, DestBlend ONE) rather than blended
 	// over (RendDX9 0x100c3880 reads it at the bundled template's +0x268).
 	bool hasAdditiveAlpha = false;
-	// GeometryTemplate.simpleUVTranslation u/v: the additive materials'
-	// texture coordinates scroll by this per second (RaShaderBMadditive.fx:
-	// frac(GlobalTime * simpleUVTranslation); template +0x26c/+0x270).
+	// GeometryTemplate.simpleUVTranslation u/v: the blended and additive
+	// materials' (alpha mode 1) texture coordinates scroll by this per
+	// second (RaShaderBM.fx / RaShaderBMadditive.fx: frac(GlobalTime *
+	// simpleUVTranslation); template +0x26c/+0x270).
 	float simpleUVTranslation[2] = {0, 0};
 	// A MeshParticleMesh (the meshes MeshParticleSystems emit; bundled-mesh
 	// files).

@@ -41,6 +41,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
@@ -76,6 +77,10 @@ public:
 	// text id or name), coloured as the killer.
 	void addKill(const std::string& killer, const std::string& victim, const std::string& weapon, bool teamKill,
 		Speaker color);
+	// Unresolved-killer kEvKilledBy (0x0075a6ba..0x0075a8d3): only raw killer
+	// ids 0xfd (kills) and 0xfe (teamkills) emit a line (" " +
+	// HUD_TEXT_COMMANDER_ARTILLERY); all other values (including 0) emit none.
+	bool addUnresolvedKill(uint8_t rawAttacker, const std::string& victim);
 	// The kill line's weapon from the KilledBy templates (0x0075a2b8..0x0075a3c6):
 	// a soldier, ladder or parachute "vehicle" names the weapon's
 	// weaponHud.hudName; another vehicle its vehicleHud.hudName, even empty
@@ -271,8 +276,9 @@ void updateVoipList(hud::HudManager& hud, const std::vector<VoipSpeaker>& talkin
 // leader's squad (HUD_HUD_SQUAD_HAS_ASKED_TO_JOIN), 1 an invite to a squad
 // (message 2/0x10 with the squad: HUD_HUD_SQUAD_INVITED_TO, #SQUADNAME#),
 // 2 the commander's order to the leader, 3 the offer of command (message
-// 2/0x23: HUD_HUD_COMMANDER_ACCEPTED, #TEAMNAME#), 4 the squad's
-// leadership, 5 a team kill's forgive or punish, 6 a vote.
+// 2/0x23: HUD_HUD_COMMANDER_ACCEPTED, #TEAMNAME#), 4 the offer of a
+// bot-led squad's leadership (2/0x24 to a player who joined it,
+// HUD_HUD_SQUADLEADER_ACCEPTED; only a yes acts, 0x0079d6e0), 5 a team kill's forgive or punish, 6 a vote.
 // - ask (0x0079e440): the kind's question replaced by the new one, its
 //   time started; the front shown.
 // - The front (0x0079d1b0): the question with the least time left. Shown
@@ -315,14 +321,51 @@ public:
 	// then the squad leader questions (shown next); an offer of command
 	// (kind 3) stays.
 	void becameCommander();
+	// The local player left his squad (2/0x15 for him, 0x00757f01..27): the
+	// commander orders, squad invites and then join requests answered no,
+	// quietly, the next question shown after the last. Leadership offers
+	// (kind 4) stay.
+	void leftSquad();
 	void answer(bool yes);
 	void tick(float seconds);
 	const Question* front() const;
+	// 0x0079d170: whether the kind has a question.
+	bool has(Kind kind) const { return m_questions[static_cast<size_t>(kind)].has_value(); }
 	static float seconds(Kind kind);
 
 private:
 	void show() const;
 	std::array<std::optional<Question>, 7> m_questions {};
+};
+
+// The squad leader's question for the commander's order (kind 2), asked
+// on 2/0x1a (0x00756b60: only for a squad leader; 0x0079e440 with kind 2,
+// value 1, shown). 0x004c5530 sends it with every order it writes, an
+// identical re-issue included, and a new one replaces the question. The
+// answer is checked against the order it was asked for: a cancelled or
+// replaced order, or another squad, takes none.
+class CommanderOrderPrompt {
+public:
+	// A 2/0x1a received (a joined game; a local round has no messages).
+	void notice() { m_notice = true; }
+	// Each frame with the local player's squad store-1 order (`serial` 0:
+	// none). True: ask now. A joined game asks on a notice once the order
+	// is there (state and notice arrive separately); a local round asks
+	// when the order is issued again while we lead the squad.
+	bool poll(bool joined, bool leader, int team, int squad, uint32_t serial);
+	bool current(int team, int squad, uint32_t serial) const
+	{
+		return m_asked && m_askedTeam == team && m_askedSquad == squad && m_askedSerial == serial;
+	}
+	void clear() { m_asked = false; }
+	// +0x261 of the HUD: the c_GIAutoAccept latch (0x00754290), set while a
+	// question is up; the next orders are taken without one.
+	bool autoAccept = false;
+
+private:
+	bool m_notice = false, m_leader = false, m_asked = false;
+	int m_team = 0, m_squad = 0, m_askedTeam = 0, m_askedSquad = 0;
+	uint32_t m_serial = 0, m_askedSerial = 0;
 };
 
 // Commander HUD notifications: the immediate application acknowledgement

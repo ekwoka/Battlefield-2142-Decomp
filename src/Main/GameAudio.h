@@ -7,6 +7,8 @@
 //   - the engines' idle and rpm loops of the vehicles that have someone
 //     aboard (the engine audio, 0x007fe050: S_<engine>_Idle, _Rpm1, _Rpm2
 //     at |rpm| x 0.8333, 0x007fe740), while the engine runs;
+//   - the local pilot's authored EMPShutdown loop in first person above
+//     EMP level 1;
 //   - the vehicles' rolling-surface loops (groundContactVolume:
 //     GameWorld::rollingSounds);
 //   - the projectiles' flight loops (DefaultProjSoundComp's
@@ -63,7 +65,7 @@ public:
 		bool firstPerson = false; // the local player's own eyes (its weapon's 1P sounds)
 	};
 	// A sound some effect started this tick (S_<bundle>_Start).
-	void effectSound(const std::string& name, const sound::Vec3& position);
+	void effectSound(const effects::EffectManager::StartedSound& started);
 	// An effect bundle's looping start sound, kept on while it is asked for
 	// each tick, its envelopes read at the bundle's sound intensity
 	// (EffectManager::bundleLoops).
@@ -240,6 +242,8 @@ private:
 		int interval = 2;
 		uint32_t object = 0; // the gun's mobile object, its fire sounds follow
 		physics::Vec3 offset; // the shot's place from that object's (world axes)
+		int gun = -1;         // an auto controller's (WeaponSoundEvent)
+		bool altFire = false;
 	};
 	std::map<uint64_t, Trigger> m_triggers;
 	int m_tick = 0;

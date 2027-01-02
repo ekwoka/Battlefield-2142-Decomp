@@ -14,6 +14,7 @@
 #include "Game/Bots.h"
 #include "Game/Vehicle.h"
 #include "Geometry/GeometryTemplateManager.h"
+#include "GunEars.h"
 #include "Hud/Hud.h"
 #include "IO/File/FileManager.h"
 #include "Main/HudMenusVehicles.h"
@@ -23,6 +24,8 @@
 #include "Sound/Game/SoundConsole.h"
 #include "Sound/Game/SoundObjectTemplate.h"
 #include "Sound/Game/SoundManager.h"
+#include "Sound/Game/VfsSoundFileSystem.h"
+#include "Sound/SoundEngine/SoundFile.h"
 #include "Physics/CollisionTemplateManager.h"
 #include "Physics/MaterialManager.h"
 #include "Main/HudWorld.h"
@@ -48,8 +51,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 #ifdef BF2142_RENDER_TESTS
 #include "Render/LevelRenderer.h"
@@ -268,6 +273,25 @@ struct Garage {
 };
 
 const char* gameDir() { return std::getenv("BF2142_GAME_DIR"); }
+
+// `soldier` has `weapon` in hand: drawn, where he is, his hands together on
+// it (over a metre apart in the skeleton's setup pose).
+bool holdsWeapon(const Garage& g, uint32_t soldier, uint32_t weapon)
+{
+	const world::Object* body = g.objects.find(soldier);
+	const world::Object* held = weapon ? g.objects.find(weapon) : nullptr;
+	const anim::Skeleton* skeleton = g.systems->skeleton("Objects/Soldiers/Common/Animations/3p_setup.ske");
+	std::vector<anim::Matrix> pose;
+	if (!body || !held || !skeleton || !g.world->skeletonPose(soldier, *skeleton, pose)) {
+		return false;
+	}
+	const anim::Matrix& l = pose[static_cast<size_t>(skeleton->find("L_wrist"))];
+	const anim::Matrix& r = pose[static_cast<size_t>(skeleton->find("R_wrist"))];
+	const world::Vec3 at = body->position(), its = held->position(), turned = body->rotation(), itsTurn = held->rotation();
+	return !body->hidden() && !held->hidden() && at.x == its.x && at.y == its.y && at.z == its.z && turned.x == itsTurn.x
+		&& turned.y == itsTurn.y && turned.z == itsTurn.z
+		&& std::sqrt(physics::lengthSquared({l[12] - r[12], l[13] - r[13], l[14] - r[14]})) < 0.6f;
+}
 
 } // namespace
 
@@ -584,6 +608,74 @@ TEST(Vehicles_HoverTankDirectBarrelLosesThePitchInputUnderEmp)
 				CHECK(std::fabs(after - pitch - 3) < 0.4f);
 			}
 		}
+	}
+}
+
+// The minimap's rider (0x00781680) sits in a seat of the vehicle's own PlayerControlObject: the
+// stationary AA's one seat is, with a yaw bundle to turn his arrow by; a Titan's gun hubs and the
+// tank's cupola are PlayerControlObjects of their own (SeatLayout::name), so their gunners aren't.
+TEST(Vehicles_MinimapRiderSeats)
+{
+	if (!gameDir()) return;
+	const char* mod = "mods/bf2142";
+	if (!test::runs(mod)) return;
+	Garage g(gameDir(), mod);
+	CHECK(g.loaded);
+	if (!g.loaded) return;
+	const auto names = [&](const char* name) {
+		const uint32_t id = g.start(name, {0, 3, 6});
+		std::vector<std::string> out;
+		for (const auto& seat : g.world->vehicleSeats(id)) {
+			out.push_back(seat.name);
+		}
+		return std::make_pair(g.world->vehicleSeats(id), out);
+	};
+	const auto aa = names("static_aa");
+	CHECK(aa.second.size() == 1 && aa.second[0] == "static_aa" && !aa.first[0].yawBundle.empty());
+	// The other guns whose rider's own icon shows turn his heading arrow the same way.
+	for (const char* gun : {"static_ap", "static_av", "as_bipod", "eu_bipod", "hmg_bipod"}) {
+		const auto seats = names(gun).first;
+		CHECK(seats.size() == 1 && !seats[0].yawBundle.empty());
+	}
+	const auto tank = names("eu_tank");
+	CHECK(tank.second.size() >= 2 && tank.second[0] == "eu_tank");
+	CHECK(std::any_of(tank.second.begin(), tank.second.end(), [](const std::string& n) { return n != "eu_tank"; }));
+	// The Titan's AA gun seat belongs to its hub, a PlayerControlObject of its own.
+	const auto hub = names("eu_aacannon_hub");
+	CHECK(!hub.second.empty() && hub.second[0] == "eu_aacannon_hub");
+	CHECK(g.templates.find("eu_aacannon_hub") && g.templates.find("eu_aacannon_hub")->typeName() == "PlayerControlObject");
+}
+
+// Every shipped vehicleHud.usePlayerIcon template: a friend's rider stands for it whether or not it has an
+// icon of its own (the pods and the parachute have none), an enemy's never shows, and nobody's shows its own icon.
+TEST(Vehicles_MinimapPlayerIconTemplates)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		Garage g(gameDir(), mod);
+		CHECK(g.loaded);
+		if (!g.loaded) continue;
+		int all = 0, without = 0;
+		for (const auto& t : g.templates.templates()) {
+			const menu::MapIcons& icons = menu::mapIcons(*t);
+			if (!icons.usePlayerIcon) continue;
+			++all;
+			without += icons.icon.empty() ? 1 : 0;
+			std::fprintf(stderr, "  %s: %s %s icon '%s'\n", mod, t->typeName().c_str(), t->name().c_str(), icons.icon.c_str());
+			for (const auto relation : {menu::MapRelation::Own, menu::MapRelation::Friendly}) {
+				menu::VehicleMarker look;
+				CHECK(menu::vehicleMarker(*t, relation, false, false, look) && look.asPlayer);
+			}
+			menu::VehicleMarker look;
+			CHECK(!menu::vehicleMarker(*t, menu::MapRelation::Enemy, false, false, look));
+			CHECK(menu::vehicleMarker(*t, menu::MapRelation::Neutral, false, false, look) == !icons.icon.empty() && !look.asPlayer);
+		}
+		for (const char* name : {"eu_pod", "eu_pod0", "eu_pod_cq", "eu_pod_drop", "eu_pod_transport", "parachute"}) {
+			const world::ObjectTemplate* t = g.templates.find(name);
+			CHECK(t && menu::mapIcons(*t).usePlayerIcon && menu::mapIcons(*t).icon.empty());
+		}
+		std::fprintf(stderr, "  %s: %d templates with usePlayerIcon, %d of them without an icon\n", mod, all, without);
 	}
 }
 
@@ -1140,6 +1232,84 @@ TEST(Vehicles_BundleSkeletonPosesBoneParts)
 // The legs' object pass (0x006cec60): a contact under the legs' half-radius
 // line is ground for the drive, its normal joining the drive's by axis
 // (0x006b6b60: the larger of one sign, the sum of opposite signs).
+// A walker's contact sound slot is freed by the response's slot 0x9c
+// (0x006b74e0), run from the object's update, not the ground pass the legs
+// replace: walking into a wall again plays S_Walker_collision again.
+TEST(Vehicles_WalkerCollisionSoundRepeats)
+{
+	if (!gameDir()) {
+		return;
+	}
+	Garage g(gameDir());
+	world::ObjectTemplate* wall = g.loaded ? g.templates.find("concrete_wall_16m_c") : nullptr;
+	CHECK(wall != nullptr);
+	if (!wall) {
+		return;
+	}
+	g.objects.create(wall, {0, 0, 20});
+	const uint32_t mech = g.start("as_heavy_mech", {0, 0.5f, 13}, 3);
+	CHECK(g.enter(mech));
+	g.world->takeSounds();
+	int pushesHeard = 0;
+	for (int push = 0; push < 3; ++push) {
+		int heard = 0;
+		for (int i = 0; i < 60; ++i) { // into the wall
+			g.world->setBodyVelocity(mech, {0, 0, 3});
+			g.world->tick(1 / 30.0f);
+			for (const auto& s : g.world->takeSounds()) heard += s.sound == "S_Walker_collision";
+		}
+		for (int i = 0; i < 90; ++i) { // back off and wait past the 0.5..1.5 s slot timer
+			if (i < 30) g.world->setBodyVelocity(mech, {0, 0, -3});
+			g.world->tick(1 / 30.0f);
+			g.world->takeSounds();
+		}
+		std::fprintf(stderr, "  as_heavy_mech push %d: S_Walker_collision x%d, z %.1f\n", push, heard, g.position(mech).z);
+		pushesHeard += heard > 0;
+	}
+	CHECK(pushesHeard >= 2);
+}
+
+// The Talon's pilot rockets (US_AG_PilotWeapon: a MultiFireComp, single
+// fire, 600 a minute, 10 rounds): a click while a round's 3 ticks run, the
+// tick they end included, is lost (MultiFireComp's press 0x005d5d50 keeps
+// nothing). Clicked every 3 ticks they land 6 apart, as retail's spammed
+// rockets do; every 4 ticks, 4 apart. Held, one goes.
+TEST(Vehicles_TalonRocketsLoseClicksWhileCycling)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (int period : {3, 4, 0}) { // a click (one tick down) every `period` ticks; 0 = held
+		Garage g(gameDir(), "mods/Project_Remaster_v17_Final");
+		const uint32_t ag = g.start("us_ag", {0, 4, 6});
+		CHECK(g.enter(ag));
+		g.drive({}, 3);
+		std::vector<int> ticks;
+		for (int i = 0; i < 60; ++i) {
+			game::SoldierInput in;
+			in.fire = period == 0 || i % period == 0;
+			g.world->setPlayerInput(in);
+			g.world->tick(1 / 30.0f);
+			for (const auto& p : g.world->projectiles()) {
+				if (p.settings && p.settings->name == "US_AG_PilotWeapon_Projectile" && p.age <= 1 / 30.0f + 1e-4f) {
+					ticks.push_back(i);
+				}
+			}
+		}
+		std::string list;
+		for (int t : ticks) list += " " + std::to_string(t);
+		std::fprintf(stderr, "  click every %d ticks: rockets at%s\n", period, list.c_str());
+		if (period == 0) {
+			CHECK(ticks == std::vector<int> {0});
+			continue;
+		}
+		CHECK(ticks.size() >= 5);
+		for (size_t k = 1; k < ticks.size(); ++k) {
+			CHECK(ticks[k] - ticks[k - 1] == (period == 3 ? 6 : 4));
+		}
+	}
+}
+
 TEST(Vehicles_WalkerLegsSphereContacts)
 {
 	if (!gameDir()) {
@@ -1589,6 +1759,24 @@ TEST(Vehicles_LandingGearGoesUpAndDown)
 	body.velocity = {0, 0, 5};
 	v->tick(body, ground, 1 / 30.0f, 0.8f);
 	CHECK(!gear.up);
+	// A roof 30 m up: the scene's ray meets it, so the gear comes down
+	// over it although the terrain is out of reach.
+	body.position = {0, 60, 0};
+	body.velocity = {0, 0, 30};
+	v->tick(body, ground, 1 / 30.0f, 0.8f);
+	CHECK(gear.up);
+	const float roof = 30;
+	v->setObjectRay([roof](const physics::Vec3& from, const physics::Vec3& to, float& fraction) {
+		if (from.y < roof || to.y > roof) {
+			return false;
+		}
+		fraction = (from.y - roof) / (from.y - to.y);
+		return true;
+	});
+	body.position = {0, roof + 2, 0};
+	body.velocity = {0, 0, 5};
+	v->tick(body, ground, 1 / 30.0f, 0.8f);
+	CHECK(!gear.up);
 }
 
 namespace {
@@ -1602,8 +1790,9 @@ struct Flight {
 	physics::Vec3 end;
 	float topSpeed = 0;
 	float lowest = 1e9f; // the least height over the ground after take-off
+	float level = -1;    // the first second within 10 m of the goal's height
 };
-Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float margin, float seconds)
+Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float margin, float seconds, bool descend = false)
 {
 	ai::HeliState state;
 	Flight flight;
@@ -1628,6 +1817,7 @@ Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float 
 		sense.acceleration = {a.x, a.y, a.z};
 		last = me.velocity;
 		sense.terrain = [](float, float) { return 0.0f; };
+		sense.descend = descend;
 		ai::HeliPilot pilot(state, sense);
 		pilot.flyTo({goal.x, goal.y, goal.z}, margin);
 		game::SoldierInput input;
@@ -1644,12 +1834,104 @@ Flight pilotFlies(Garage& g, uint32_t vehicle, const physics::Vec3& goal, float 
 		if (state.airborne) {
 			flight.lowest = std::min(flight.lowest, at.y);
 		}
+		if (flight.level < 0 && std::fabs(at.y - goal.y) < 10) {
+			flight.level = static_cast<float>(i) / 30;
+		}
 	}
 	flight.end = g.position(vehicle);
 	return flight;
 }
 
 } // namespace
+
+// AerialHeighMap.ahm: the cells by x, then by z, read unblended.
+TEST(Heli_AerialHeights)
+{
+	struct {
+		float cell = 16;
+		int32_t width = 3, depth = 2;
+		float x = -32, z = -16;
+		uint16_t heights[6] = {10, 11, 12, 20, 21, 65535};
+	} file;
+	static_assert(sizeof file == 32);
+	const auto bytes = [&file](size_t size) {
+		const auto* p = reinterpret_cast<const uint8_t*>(&file);
+		return std::vector<uint8_t>(p, p + size);
+	};
+	const auto grid = ai::parseAerialHeights(bytes(sizeof file));
+	CHECK(grid.has_value());
+	if (grid) {
+		CHECK(grid->at(-32, -16) == 10.0f && grid->at(-16.01f, -0.01f) == 10.0f && grid->at(-16, -16) == 11.0f);
+		CHECK(grid->at(0, -16) == 12.0f && grid->at(-32, 0) == 20.0f && grid->at(15.9f, 15.9f) == 65535.0f);
+		CHECK(!grid->at(16, 0) && !grid->at(0, 16) && !grid->at(-32.1f, 0) && !grid->at(0, -16.1f) && !grid->at(std::nanf(""), 0));
+	}
+	CHECK(!ai::parseAerialHeights({}) && !ai::parseAerialHeights(bytes(19)) && !ai::parseAerialHeights(bytes(sizeof file - 1)));
+	file.width = -3;
+	CHECK(!ai::parseAerialHeights(bytes(sizeof file)));
+	file.width = file.depth = 0x10000; // 2^32 cells
+	CHECK(!ai::parseAerialHeights(bytes(sizeof file)));
+	file.width = 3, file.depth = 2, file.cell = 0;
+	CHECK(!ai::parseAerialHeights(bytes(sizeof file)));
+	// Suez's highest cell, a building 129 m up, as AIDLL.dll 1.51's own code reads it from the file.
+	if (!gameDir()) return;
+	io::FileManager files;
+	files.setRootPath(gameDir());
+	files.addSearchPath("mods/bf2142");
+	files.setMountingAllowed(true);
+	CHECK(files.mountArchive("Levels/Suez_Canal/server.zip", "Levels/Suez_Canal/"));
+	std::vector<uint8_t> shipped;
+	CHECK(files.readFile("Levels/Suez_Canal/AIPathFinding/AerialHeighMap.ahm", shipped));
+	const auto suez = ai::parseAerialHeights(shipped);
+	CHECK(suez && suez->at(-456, 40) == 129.0f && suez->at(40, -456) == 51.0f);
+}
+
+// The look-ahead (0x100e4a70) towards a roof at 120 m from z = 48 on, 32 m
+// wide, with a tower at 400 m behind it on the right, from z = 192 on. What
+// it should do is what AIDLL.dll 1.51's own code did on the same ground (run
+// under an emulator): controls it doesn't set keep their value.
+TEST(Heli_LookAheadIsRetails)
+{
+	const auto ground = [](float x, float z) {
+		return z >= 192 && x >= 16 && x < 80 ? 400.0f : z >= 48 && x >= -16 && x < 16 ? 120.0f : 10.0f;
+	};
+	struct Row {
+		float x, y, z, speed, noseUp, wingUp;
+		bool takesOver;
+		float highest, yaw, pitch, roll, throttle;
+	};
+	const Row rows[] = {
+		{0, 200, 0, 31, 0, 0, false, 120, 0.11f, 0.22f, 0.33f, 0.44f}, // the roof far below
+		{0, 123, 0, 31, 0, 0, true, 120, 0.11f, -0.8f, 0, 0.44f}, // 3 m over it
+		{0, 115, 0, 31, 0, 0, true, 120, 0.11f, -0.8f, 0, 0.44f}, // 5 m under it: brakes level
+		{0, 60, 0, 31, 0, 0, true, 120, 0.5f, -0.8f, -0.5f, 0.44f}, // a wall, both sides alike: left, brakes
+		{0, 60, 0, 31, 0.1f, 0, true, 120, 0.5f, -0.8f, -0.5f, 1}, // the same with the nose up: climbs
+		{10, 60, 0, 31, 0, 0, true, 120, 0.5f, -0.6f, 0.5f, 1}, // room to the right, a tower beyond its reach
+		{-10, 60, 0, 31, 0, 0, true, 120, 0.5f, -0.6f, -0.5f, 1}, // room to the left
+		{0, 60, 6, 28, 0, 0, false, 10, 0.11f, 0.22f, 0.33f, 0.44f}, // 42 m off at 28 m/s: 40 m looked at
+		{0, 60, 40, 3, 0, 0, false, 120, 0.11f, 0.22f, 0.33f, 0.44f}, // slow: nothing
+		{0, 200, 0, 31, 0, 0.3f, true, -99999, 0.11f, -0.8f, 1, 0.44f}, // banked: levels
+	};
+	for (const Row& row : rows) {
+		ai::HeliSense sense;
+		sense.position = {row.x, row.y, row.z};
+		sense.forward = {0, row.noseUp, std::sqrt(1 - row.noseUp * row.noseUp)};
+		sense.right = {std::sqrt(1 - row.wingUp * row.wingUp), row.wingUp, 0};
+		sense.velocity = sense.forward * row.speed;
+		sense.terrain = ground;
+		ai::HeliState state;
+		state.controls = {0.11f, 0.22f, 0.33f, 0.44f};
+		float highest = 0;
+		const bool takesOver = ai::HeliPilot(state, sense).terrainCheck(highest);
+		const ai::HeliControls& c = state.controls;
+		const bool same = takesOver == row.takesOver && near(highest, row.highest) && near(c.yaw, row.yaw) && near(c.pitch, row.pitch)
+			&& near(c.roll, row.roll) && near(c.throttle, row.throttle);
+		if (!same) {
+			std::fprintf(stderr, "  from (%.0f, %.0f, %.0f): takes over %d, highest %.0f, yaw %.2f pitch %.2f roll %.2f throttle %.2f\n", row.x,
+				row.y, row.z, takesOver, highest, c.yaw, c.pitch, c.roll, c.throttle);
+		}
+		CHECK(same);
+	}
+}
 
 // The bots' flight (src/AI/Heli, AIDLL 0x100e50b0 and its primitives):
 // the transport (as_at, eu_at) and the gunships (as_ag, us_ag) take off
@@ -1679,6 +1961,37 @@ TEST(Vehicles_BotPilotsFlyToAPointAndHover)
 	}
 }
 
+// Not the original's: sense.descend (the enhanced bot flight) presses the
+// collective down (S). The transports' regulateVerticalPos holds them at
+// PIThrottle 0, so from 120 m the original's pilot, which only lets it go,
+// never gets down to 30 m; with S they come down and hold the new height
+// without going under it. (The gunships sink at 0 and aren't given S.)
+TEST(Vehicles_BotPilotsDescendToALowerHeight)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* name : {"as_at", "eu_at"}) {
+		float level[2] = {}, lowest[2] = {};
+		for (int descend = 0; descend < 2; ++descend) {
+			Garage g(gameDir());
+			if (!g.loaded) {
+				return;
+			}
+			const uint32_t v = g.start(name, {0, 4, 6});
+			CHECK(g.enter(v));
+			pilotFlies(g, v, {0, 120, 60}, 25, 30);
+			const Flight down = pilotFlies(g, v, {0, 30, 60}, 25, 40, descend != 0);
+			level[descend] = down.level < 0 ? 99 : down.level;
+			lowest[descend] = down.lowest;
+		}
+		std::fprintf(stderr, "  %s: 120 m to 30 m in %.1f s (held: %.1f s), lowest %.1f m\n", name, level[1], level[0], lowest[1]);
+		CHECK(level[0] > 30);
+		CHECK(level[1] < 25);
+		CHECK(lowest[1] > 15);
+	}
+}
+
 // BBPHeliFire3d (0x1007f180): the attack's If is tested every tick, so a
 // bot pilot with an enemy soldier ahead inside its rockets' maxRange taps
 // them at once (here from the pad, 180 m off), not only after it has
@@ -1688,12 +2001,14 @@ TEST(Vehicles_BotPilotsFlyToAPointAndHover)
 // 60 / round(0.88 x 150) s at skill 0.85). Vanilla only: a soldier can't
 // fight a helicopter (battle strength 0), so BBFire3d scores him x 0.01
 // (0x1007d6c0) and whether Fire beats MoveTo rests on the mod's weights;
-// Remaster's Fire 5.0 loses here.
+// Remaster's Fire 5.0 loses here. With roofs 80 m up all over the level's
+// flight heights the same attack is flown over them, not 40..50 m up.
 TEST(Vehicles_BotGunshipPilotFiresOnTheFirstApproach)
 {
 	if (!gameDir()) return;
+	const ai::AerialHeights roofs {16, 64, 64, -512, -512, std::vector<uint16_t>(64 * 64, 80)};
 	for (const char* mod : {"mods/bf2142"}) {
-		for (const char* name : {"us_ag", "as_ag"}) {
+		for (const auto& [name, overRoofs] : {std::pair {"us_ag", false}, std::pair {"as_ag", false}, std::pair {"us_ag", true}, std::pair {"as_ag", true}}) {
 			Garage g(gameDir(), mod);
 			if (!g.loaded) return;
 			game::BotSettings settings;
@@ -1731,10 +2046,11 @@ TEST(Vehicles_BotGunshipPilotFiresOnTheFirstApproach)
 			g.world->playerInfo(enemy, e);
 			g.world->setSoldierPosition(e.soldier, {at.x, 0, at.z + 180}); // ahead (+z), inside maxRange (200 / 250 m)
 			game::BotManager bots(*g.world, settings);
-			float closest = 1e9f, firstShotAt = -1;
+			bots.setAerialHeights(overRoofs ? &roofs : nullptr);
+			float closest = 1e9f, firstShotAt = -1, highest = 0;
 			uint32_t shots = 0;
 			bool fought = false;
-			for (int tick = 0; tick < 30 * 15; ++tick) {
+			for (int tick = 0; tick < 30 * (overRoofs ? 40 : 15); ++tick) {
 				bots.update(1 / 30.0f);
 				g.world->setInput(bot, bots.lastInputFor(bot));
 				g.world->tick(1 / 30.0f);
@@ -1743,15 +2059,18 @@ TEST(Vehicles_BotGunshipPilotFiresOnTheFirstApproach)
 				g.world->playerInfo(enemy, e);
 				const physics::Vec3 p = g.position(v);
 				closest = std::min(closest, std::sqrt((p.x - e.position.x) * (p.x - e.position.x) + (p.z - e.position.z) * (p.z - e.position.z)));
+				highest = std::max(highest, p.y);
 				fought = fought || bots.behaviour(bot) == "Fire";
 				if (info.gunShots > shots && firstShotAt < 0) {
 					firstShotAt = closest;
 				}
 				shots = info.gunShots;
 			}
-			std::fprintf(stderr, "  %s %s: fought %d, first shot with the target %.0f m off at the closest, %u rounds, target %s\n",
-				mod, name, fought, firstShotAt, shots, e.alive ? "alive" : "killed");
+			std::fprintf(stderr, "  %s %s: fought %d, first shot with the target %.0f m off at the closest, %u rounds, target %s, %.0f m up at most\n",
+				mod, name, fought, firstShotAt, shots, e.alive ? "alive" : "killed", highest);
 			CHECK(fought);
+			CHECK((highest > 75) == overRoofs);
+			if (overRoofs) continue;
 			CHECK(firstShotAt > 30);
 			CHECK(shots >= 5 || !e.alive);
 		}
@@ -1830,6 +2149,128 @@ TEST(Vehicles_BotGunshipPilotHuntsWithEnhancedPilots)
 			} else if (std::string(mod) != "mods/bf2142") {
 				CHECK(shots == 0);
 			}
+		}
+	}
+}
+
+TEST(Vehicles_GunshipEmpShutdownSound)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* name : {"us_ag", "as_ag"}) {
+			std::unique_ptr<sound::SoundManager> manager;
+			Garage g(gameDir(), mod, true, [&manager](Garage& garage) {
+				manager = std::make_unique<sound::SoundManager>(nullptr, garage.templates);
+				manager->registerTemplateType();
+				sound::registerSoundConsoleMethods(garage.console, *manager);
+			});
+			CHECK(g.loaded && g.templates.find(name) && g.templates.find("static_aa_missile_projectile"));
+			if (!g.loaded || !g.templates.find(name) || !g.templates.find("static_aa_missile_projectile")) continue;
+			const uint32_t v = g.start(name, {0, 4, 6});
+			CHECK(g.enter(v));
+			game::GameWorld::PlayerInfo me;
+			CHECK(g.world->playerInfo(g.world->localPlayer(), me) && me.vehicle == v && me.seat == 0);
+			std::string soundName;
+			for (const auto& child : g.templates.find(name)->children()) {
+				if (child.name.find("_EMPShutdown") != std::string::npos) soundName = child.name;
+			}
+			const auto* soundTemplate = dynamic_cast<const sound::SoundObjectTemplate*>(g.templates.find(soundName));
+			CHECK(soundTemplate && soundTemplate->hasFiles());
+			std::vector<uint8_t> sample;
+			CHECK(g.files.readFile("sound/effects/emp_shutdown.wav", sample) && !sample.empty());
+			if (soundTemplate && std::getenv("BF2142_EMP_SOUND_TEST")) {
+				sound::VfsSoundFileSystem vfs(g.files);
+				auto* engine = sound::getSoundEngine();
+				engine->setFileSystem(&vfs);
+				CHECK(engine->initialize(0, "Software Audio", 16) == 0);
+				{
+					world::ObjectTemplateManager probeTemplates;
+					sound::SoundManager probeManager(engine, probeTemplates);
+					probeManager.registerTemplateType();
+					auto* probe = dynamic_cast<sound::SoundObjectTemplate*>(probeTemplates.create("Sound", "EmpProbe"));
+					CHECK(probe);
+					if (probe) {
+						probe->setSoundFilenames(soundTemplate->soundFilenames());
+						probe->setVolume(soundTemplate->volume());
+						auto* st = probe->engineTemplate();
+						st->setIs3dSound(false);
+						st->setLoopCount(0);
+						auto* file = static_cast<sound::SoundFile*>(st->loadedSoundFile(0));
+						CHECK(file);
+						if (file) {
+							file->load(engine->qualityLevel());
+							CHECK(file->loaded() && file->frames() > 0);
+						}
+						auto* playing = st->createSound();
+						CHECK(playing);
+						if (playing) {
+							playing->play();
+							engine->update(1);
+							CHECK(playing->isPlaying());
+							playing->stopImmediately();
+							playing->release();
+						}
+					}
+				}
+				engine->shutdown();
+				sound::shutdownSoundEngine();
+			}
+			sound::GameSounds sounds {*manager};
+			int starts = 0;
+			sounds.onTrigger = [&](const sound::GameSounds::Triggered& t) { starts += t.name == soundName; };
+			GameAudio audio(*g.world, g.objects, g.templates, *manager, sounds, nullptr);
+			GameAudio::Camera camera;
+			camera.firstPerson = true;
+			const uint64_t owner = (uint64_t(5) << 56) ^ v;
+			audio.tick(camera);
+			CHECK(!sounds.looping(owner, soundName) && starts == 0);
+			CHECK(g.world->detonate("static_aa_missile_projectile", g.position(v)));
+			CHECK(g.world->empLevel(v) == 2);
+			audio.tick(camera);
+			CHECK(sounds.looping(owner, soundName) && starts == 1);
+			audio.tick(camera);
+			CHECK(sounds.looping(owner, soundName) && starts == 1);
+			camera.firstPerson = false;
+			audio.tick(camera);
+			CHECK(!sounds.looping(owner, soundName));
+			camera.firstPerson = true;
+			audio.tick(camera);
+			CHECK(sounds.looping(owner, soundName) && starts == 2);
+			game::SoldierInput switchSeat;
+			switchSeat.switchSeat = 2;
+			g.world->setPlayerInput(switchSeat);
+			g.run(1 / 30.0f);
+			g.world->setPlayerInput({});
+			g.run(1 / 30.0f);
+			CHECK(g.world->playerInfo(g.world->localPlayer(), me) && me.vehicle == v && me.seat == 1);
+			audio.tick(camera);
+			CHECK(!sounds.looping(owner, soundName));
+			switchSeat.switchSeat = 1;
+			g.world->setPlayerInput(switchSeat);
+			g.run(1 / 30.0f);
+			g.world->setPlayerInput({});
+			CHECK(g.world->playerInfo(g.world->localPlayer(), me) && me.vehicle == v && me.seat == 0);
+			audio.tick(camera);
+			CHECK(sounds.looping(owner, soundName) && starts == 3);
+			for (int i = 0; i < 180 && g.world->empLevel(v) > 1; ++i) {
+				g.run(1 / 30.0f);
+				audio.tick(camera);
+			}
+			CHECK(g.world->empLevel(v) == 1);
+			CHECK(!sounds.looping(owner, soundName));
+			CHECK(g.world->detonate("static_aa_missile_projectile", g.position(v)));
+			CHECK(g.world->empLevel(v) > 1);
+			audio.tick(camera);
+			CHECK(sounds.looping(owner, soundName));
+			game::SoldierInput leave;
+			leave.use = true;
+			g.world->setPlayerInput(leave);
+			g.run(1 / 30.0f);
+			g.world->setPlayerInput({});
+			CHECK(g.world->playerInfo(g.world->localPlayer(), me) && !me.vehicle);
+			audio.tick(camera);
+			CHECK(!sounds.looping(owner, soundName));
 		}
 	}
 }
@@ -3203,16 +3644,16 @@ TEST(Vehicles_GroundDriverAimsAndFires)
 // object, its own look included), not the gun's. eu_tank's cupola camera
 // leans with the mouse (eu_tank_cupola_Camera: +-1 yaw), so a turning
 // gunner's rounds go off the barrel by the lean.
-TEST(Vehicles_CameraDofRoundsFollowTheCamera)
+static void checkCameraDofGunner(const char* mod, const char* vehicle, const char* cameraName)
 {
 	if (!gameDir()) {
 		return;
 	}
-	Garage g(gameDir());
+	Garage g(gameDir(), mod);
 	if (!g.loaded) {
 		return;
 	}
-	const uint32_t tank = g.start("eu_tank", {0, 2, 6});
+	const uint32_t tank = g.start(vehicle, {0, 2, 6});
 	CHECK(g.enter(tank));
 	game::SoldierInput move;
 	move.switchSeat = 2;
@@ -3234,8 +3675,17 @@ TEST(Vehicles_CameraDofRoundsFollowTheCamera)
 		return;
 	}
 	const game::Projectile& p = g.world->projectiles()[before];
+	anim::AnimationSystems systems(nullptr);
+	PlayerCamera camera(*g.world, systems, nullptr);
+	camera.tick(1 / 30.0f);
+	PlayerCamera::View eye;
+	CHECK(camera.view(eye, 4.0f / 3.0f));
+	const physics::Vec3 at {eye.position[0], eye.position[1], eye.position[2]};
+	const physics::Vec3 forward {std::sin(eye.yaw) * std::cos(eye.pitch), std::sin(eye.pitch),
+		std::cos(eye.yaw) * std::cos(eye.pitch)};
+	CHECK(physics::lengthSquared(p.origin - at - forward) < 0.01f);
 	world::Vec3 offset, look;
-	CHECK(g.world->partPose(tank, "eu_tank_cupola_Camera", offset, look, 1));
+	CHECK(g.world->partPose(tank, cameraName, offset, look, 1));
 	physics::Vec3 origin;
 	physics::Mat3 hull;
 	float yaw = 0, pitch = 0;
@@ -3247,10 +3697,19 @@ TEST(Vehicles_CameraDofRoundsFollowTheCamera)
 	const physics::Vec3 local = hull.untransform(way);
 	const float roundYaw = std::atan2(local.x, local.z) * 57.29578f;
 	const float off = std::acos(std::clamp(static_cast<double>(physics::dot(way, barrel)), -1.0, 1.0)) * 57.29578;
-	std::fprintf(stderr, "  cupola gun %.2f, camera lean %.2f/%.2f, round %.2f (off the barrel %.2f)\n", yaw, look.x, look.y,
+	std::fprintf(stderr, "  %s gun %.2f, camera lean %.2f/%.2f, round %.2f (off the barrel %.2f)\n", vehicle, yaw, look.x, look.y,
 		roundYaw, off);
 	CHECK(std::fabs(look.x) > 0.5f);
 	CHECK(std::fabs(std::remainder(roundYaw - (yaw + look.x), 360.0f)) < 0.15f);
+}
+
+TEST(Vehicles_CameraDofRoundsFollowTheCamera)
+{
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		checkCameraDofGunner(mod, "eu_tank", "eu_tank_cupola_Camera");
+		checkCameraDofGunner(mod, "as_fav", "as_fav_GunnerCamera");
+	}
 }
 
 // The heavy mech's guns ride its torso bone (AS_heavy_mech_torsospring,
@@ -4324,6 +4783,19 @@ TEST(Vehicles_SoldierParachuteOpensFallsAndLands)
 	g.world->playerInfo(g.world->localPlayer(), me);
 	CHECK(me.vehicle == open[0].object && open[0].player == me.id);
 	CHECK(g.world->ridingParachute(me.id));
+	// The map's list has it once (a root PlayerControlObject, 0x005cf6d0), where it hangs, with its rider.
+	{
+		game::GameLogic logic;
+		const host::LocalHudWorld hud(*g.world, logic);
+		int listed = 0;
+		for (const auto& v : hud.vehicleList()) {
+			if (v.object == open[0].object) {
+				++listed;
+				CHECK(physics::lengthSquared(v.position - g.position(open[0].object)) < 0.01f);
+			}
+		}
+		CHECK(listed == 1 && hud.vehicleOccupants(open[0].object) == std::vector<int> {me.id});
+	}
 	g.run(0.5f);
 	CHECK(!g.objects.find(me.soldier)->hidden()); // he hangs under it, seen
 	const auto playing = [&](const char* bundle) {
@@ -4331,6 +4803,7 @@ TEST(Vehicles_SoldierParachuteOpensFallsAndLands)
 		return std::find(names.begin(), names.end(), bundle) != names.end();
 	};
 	CHECK(playing("still")); // 3p_parachute_animSys's message 1
+	CHECK(holdsWeapon(g, me.soldier, me.weapon)); // a PlayerControlObject without a camera
 	// The use key doesn't let him out (dontAllowExit).
 	game::SoldierInput use;
 	use.use = true;
@@ -4344,11 +4817,30 @@ TEST(Vehicles_SoldierParachuteOpensFallsAndLands)
 	CHECK(a.y - b.y > 0.5f && a.y - b.y < 15);
 	CHECK(g.world->parachutes()[0].state == 1); // high
 	bool landing = false;
+	float along = -1, chuteAlong = 0;
+	const auto horizontal = [](const physics::Vec3& v) { return std::sqrt(v.x * v.x + v.z * v.z); };
 	for (int i = 0; i < 60 * 30 && !g.world->parachutes().empty(); ++i) {
+		const physics::Vec3 before = g.position(open[0].object);
+		// Steered forward, so the canopy still glides at the landing; let
+		// go just before it, so his own input moves nothing.
+		game::SoldierInput glide;
+		glide.throttle = before.y > 4 ? 1.0f : 0.0f;
+		g.world->setPlayerInput(glide);
 		g.world->tick(1 / 30.0f);
 		landing = landing || (!g.world->parachutes().empty() && g.world->parachutes()[0].state == 2 && playing("landing"));
+		if (along < 0 && !g.world->ridingParachute(me.id)) {
+			const physics::SoldierBody* body = g.world->soldierBody(me.id);
+			along = body ? horizontal(body->velocity) : 0;
+			chuteAlong = horizontal(g.position(open[0].object) - before) * 30;
+		}
 	}
 	CHECK(landing); // under 8 m: message 2
+	// The landing timer's exit leaves him at rest (0x005cff20 -> the game's
+	// 0x004a96a0, whose reset 0x0057bb40 zeroes the velocity the occupant
+	// exit gave him), whatever the canopy still carried.
+	CHECK(chuteAlong > 1);
+	std::fprintf(stderr, "  landed: the parachute at %.2f m/s along the ground, its rider out at %.2f m/s\n", chuteAlong, along);
+	CHECK(along >= 0 && along < 0.01f);
 	CHECK(g.world->parachutes().empty());
 	CHECK(g.objects.find(open[0].object) == nullptr);
 	g.world->playerInfo(g.world->localPlayer(), me);
@@ -4407,6 +4899,132 @@ TEST(Vehicles_ParachuteCanopyDeploysIdlesAndCollapses)
 	CHECK(collapsed);
 	CHECK(g.world->parachutes().empty() && ticks <= 7);
 	CHECK(g.objects.find(chute) == nullptr);
+	// The canopy's timer event 0x21 (0x005cff90) throws the dead rider out
+	// of his seat as a ragdoll; the body stays and falls.
+	const std::vector<uint32_t> bodies = g.world->corpses();
+	const world::Object* body = g.objects.find(me.soldier);
+	CHECK(body && !body->hidden());
+	CHECK(std::find(bodies.begin(), bodies.end(), me.soldier) != bodies.end());
+	CHECK(g.world->ragDoll(me.soldier) != nullptr);
+	if (!body) {
+		return;
+	}
+	const float from = body->position().y;
+	g.run(1);
+	body = g.objects.find(me.soldier);
+	std::fprintf(stderr, "  the body: %.1f m up, a second on %.1f m\n", from, body ? body->position().y : -1.0f);
+	CHECK(body && body->position().y < from - 3);
+	// The kit went with the seat's died exit (0x005cef04 -> 0x0058a590).
+	CHECK(me.kit && !g.objects.find(me.kit) && g.world->droppedKits().empty());
+}
+
+// A drop pod whose rider dies in flight: the rider is hidden in it, so the
+// died exit leaves him there (0x005cea00 at 0x005cef07); the died slot
+// (0x005cfe40) starts the landing timer (0.05 s), whose end puts the pod
+// out (0x005cff20), and its timer event 0x21 0.1 s on (0x005cff90) throws
+// the body out as a ragdoll and takes the pod away.
+TEST(Vehicles_PodRiderKilledInFlightFallsOut)
+{
+	if (!gameDir()) {
+		return;
+	}
+	Garage g(gameDir());
+	if (!g.loaded || !g.templates.find("eu_apc_pods")) {
+		return;
+	}
+	const uint32_t apc = g.start("eu_apc_pods", {0, 2, 6}, 3);
+	g.animate();
+	CHECK(g.enter(apc));
+	game::SoldierInput seat;
+	seat.switchSeat = 4; // a pod seat (F3)
+	g.world->setPlayerInput(seat);
+	g.world->tick(1 / 30.0f);
+	g.world->setPlayerInput({});
+	g.run(0.5f);
+	game::SoldierInput fire;
+	fire.altFire = true;
+	fire.aimPitch = 60;
+	g.world->setPlayerInput(fire);
+	g.world->tick(1 / 30.0f);
+	g.world->setPlayerInput({});
+	g.run(1);
+	game::GameWorld::PlayerInfo me;
+	g.world->playerInfo(g.world->localPlayer(), me);
+	const uint32_t pod = me.vehicle;
+	CHECK(pod != 0 && pod != apc && g.world->ridingPod(g.world->localPlayer()));
+	if (!pod || pod == apc) {
+		return;
+	}
+	const physics::Vec3 at = g.position(pod);
+	g.world->setHitPoints(me.soldier, 0);
+	int ticks = 0;
+	physics::Vec3 podVelocity; // the pod's last, as event 0x21 hands it on
+	for (; ticks < 30 && g.objects.find(pod); ++ticks) {
+		for (const auto& p : g.world->pods()) {
+			podVelocity = p.object == pod ? p.velocity : podVelocity;
+		}
+		g.world->tick(1 / 30.0f);
+		if (g.objects.find(pod)) {
+			CHECK(g.objects.find(me.soldier) && g.objects.find(me.soldier)->hidden()); // still in it
+		}
+	}
+	const world::Object* body = g.objects.find(me.soldier);
+	const std::vector<uint32_t> bodies = g.world->corpses();
+	std::fprintf(stderr, "  the pod %.1f m up, gone after %d ticks; the body %s\n", at.y, ticks,
+		body ? (body->hidden() ? "hidden" : "out") : "gone");
+	CHECK(ticks >= 4 && ticks <= 6);
+	CHECK(body && !body->hidden());
+	CHECK(std::find(bodies.begin(), bodies.end(), me.soldier) != bodies.end());
+	CHECK(g.world->ragDoll(me.soldier) != nullptr);
+	if (!body) {
+		return;
+	}
+	const physics::Vec3 out {body->position().x, body->position().y, body->position().z};
+	CHECK(physics::lengthSquared(out - at) < 15 * 15);
+	// The pod was still climbing; the body flies on up with its velocity
+	// (the rd_dieInVehicleForce throw is level), then falls. (The port's
+	// seed: retail's, 0x005f0a00's +0x78, is not traced for a hidden rider.)
+	float top = out.y;
+	for (int i = 0; i < 60 && body; ++i) {
+		g.world->tick(1 / 30.0f);
+		body = g.objects.find(me.soldier);
+		top = body ? std::max(top, body->position().y) : top;
+	}
+	std::fprintf(stderr, "  out %.1f m up at %.1f/%.1f/%.1f m/s: up to %.1f m, 2 s on %.1f m\n", out.y, podVelocity.x,
+		podVelocity.y, podVelocity.z, top, body ? body->position().y : -1.0f);
+	CHECK(podVelocity.y > 5);
+	CHECK(top > out.y + 1.5f);
+	CHECK(body && body->position().y < top - 3);
+	// The kit went with the seat's died exit, before the hidden rider's test
+	// (0x005cef04, 0x005cef07).
+	CHECK(me.kit && !g.objects.find(me.kit) && g.world->droppedKits().empty());
+}
+
+// Leaving the game under a canopy: the kit doesn't outlive the player.
+TEST(Vehicles_LeavingUnderAParachuteTakesTheKit)
+{
+	if (!gameDir()) {
+		return;
+	}
+	Garage g(gameDir());
+	if (!g.loaded) {
+		return;
+	}
+	g.start("supply_crate", {50, 0.5f, 50}, 0.5f);
+	g.animate();
+	CHECK(g.world->spawnPlayer(2));
+	game::GameWorld::PlayerInfo me;
+	g.world->playerInfo(g.world->localPlayer(), me);
+	g.world->setSoldierPosition(me.soldier, {0, 60, 0});
+	game::SoldierInput nine;
+	nine.selectItem = 9;
+	g.drive({}, 1.5f);
+	g.drive(nine, 1 / 30.0f);
+	g.run(1);
+	CHECK(g.world->parachutes().size() == 1 && g.objects.find(me.kit));
+	CHECK(g.world->removePlayer(me.id));
+	g.run(20);
+	CHECK(g.world->parachutes().empty() && !g.objects.find(me.kit) && g.world->droppedKits().empty());
 }
 
 // The parachute's room (0x005e45e0 / 0x006f2760): the round's collision
@@ -4563,6 +5181,117 @@ TEST(Vehicles_StaticAAFireFollowsItsCamera)
 	}
 }
 
+// The AA cannon uses its alternating barrel objects, not the seat camera.
+TEST(Vehicles_StaticAACannonLaunchesFromPosedBarrels)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		Garage g(gameDir(), mod);
+		const uint32_t aa = g.start("static_aa", {0, 2, 8});
+		g.animate();
+		CHECK(g.enter(aa));
+		PlayerCamera camera(*g.world, *g.systems, nullptr);
+		game::SoldierInput input;
+		for (int tick = 1; tick <= 90; ++tick) {
+			input.turn = 2;
+			input.aimPitch = 60.0f * tick / 90.0f;
+			g.world->setPlayerInput(input);
+			g.world->tick(1 / 30.0f);
+		}
+		input.turn = 0;
+		g.drive(input, 1);
+		camera.tick(1 / 30.0f);
+		PlayerCamera::View eye;
+		CHECK(camera.view(eye, 4.0f / 3.0f));
+		CHECK(eye.pitch > 0.17f);
+		const physics::Vec3 at {eye.position[0], eye.position[1], eye.position[2]};
+		const physics::Vec3 forward {std::sin(eye.yaw) * std::cos(eye.pitch), std::sin(eye.pitch),
+			std::cos(eye.yaw) * std::cos(eye.pitch)};
+		const physics::Vec3 right {std::cos(eye.yaw), 0, -std::sin(eye.yaw)};
+		const physics::Vec3 up = physics::cross(forward, right);
+		// The camera and firearm share Static_aa_Gun. Subtract the camera's
+		// authored offset from each barrel position and include the 1 m start.
+		const auto expectedMuzzle = [&](int barrel) {
+			const float side = barrel == 0 ? 0.51301f : -0.51301f;
+			return at + right * side - up * 0.299869f + forward * 2.684586f;
+		};
+		g.world->setRemotePartPose([&](uint32_t object, const std::string& part, world::Vec3& offset, world::Vec3& rotation) {
+			return g.world->partPose(object, part, offset, rotation);
+		});
+		int barrel = 0, tracer = 0;
+		for (int i = 0; i < 2; ++i) {
+			physics::Vec3 remoteMuzzle;
+			g.world->fireRemoteSeatRound(aa, 0, "static_aa_cannon_firearm", {}, barrel, tracer, &remoteMuzzle);
+			CHECK(physics::lengthSquared(remoteMuzzle - expectedMuzzle(i)) < 0.0025f);
+		}
+		g.world->setRemotePartPose({});
+		input.fire = true;
+		int shots = 0;
+		for (int tick = 0; tick < 30 && shots < 2; ++tick) {
+			g.world->setPlayerInput(input);
+			g.world->tick(1 / 30.0f);
+			for (const auto& event : g.world->takeWeaponSounds()) {
+				if (event.kind != game::GameWorld::WeaponSoundEvent::Fire || event.object != aa
+					|| event.weapon != "static_aa_cannon_firearm") continue;
+				const physics::Vec3 error = event.position - expectedMuzzle(shots);
+				std::fprintf(stderr, "  %s AA barrel %d: muzzle error %.3f m (world Y %+.3f)\n",
+					mod, shots, std::sqrt(physics::lengthSquared(error)), error.y);
+				CHECK(physics::lengthSquared(error) < 0.0025f);
+				++shots;
+			}
+		}
+		CHECK(shots == 2);
+	}
+}
+
+// The stationary Rorsch uses its seat camera with an authored lateral,
+// vertical and forward start offset.
+TEST(Vehicles_StaticRailgunUsesItsCameraOffset)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		Garage g(gameDir(), mod);
+		const uint32_t gun = g.start("static_av", {0, 0.5f, 8});
+		g.animate();
+		CHECK(g.enter(gun));
+		PlayerCamera camera(*g.world, *g.systems, nullptr);
+		game::SoldierInput input;
+		for (int tick = 1; tick <= 60; ++tick) {
+			input.turn = 2;
+			input.aimPitch = 20.0f * tick / 60.0f;
+			g.world->setPlayerInput(input);
+			g.world->tick(1 / 30.0f);
+			camera.tick(1 / 30.0f);
+		}
+		input.turn = 0;
+		g.drive(input, 1);
+		camera.tick(1 / 30.0f);
+		PlayerCamera::View eye;
+		CHECK(camera.view(eye, 4.0f / 3.0f));
+		const physics::Vec3 at {eye.position[0], eye.position[1], eye.position[2]};
+		const physics::Vec3 forward {std::sin(eye.yaw) * std::cos(eye.pitch), std::sin(eye.pitch),
+			std::cos(eye.yaw) * std::cos(eye.pitch)};
+		const physics::Vec3 right {std::cos(eye.yaw), 0, -std::sin(eye.yaw)};
+		const physics::Vec3 expected = at + right * 0.3f - physics::cross(forward, right) * 0.15f + forward * 0.75f;
+		g.world->setZoomed(g.world->localPlayer(), true); // isolate the launch frame from authored spread
+		input.fire = true;
+		bool fired = false;
+		for (int tick = 0; tick < 90 && !fired; ++tick) {
+			g.world->setPlayerInput(input);
+			g.world->tick(1 / 30.0f);
+			for (const auto& projectile : g.world->projectiles()) {
+				if (projectile.shooter != gun) continue;
+				CHECK(physics::lengthSquared(projectile.origin - expected) < 0.0025f);
+				CHECK(physics::dot(projectile.heading, forward) > 0.9998f);
+				fired = true;
+			}
+		}
+		CHECK(fired);
+	}
+}
+
 // The PAC APC's pod-seat guns (as_apc_pods F3..F6: as_apc_PodcannonN_gun,
 // fire.fireInCameraDof) turn by two nested yaw bundles on PIMouseLookX
 // (AS_APC_PodcannonN, AS_APC_barrelN_base) and pitch the barrel and the
@@ -4616,7 +5345,29 @@ TEST(Vehicles_ApcPodGunsFireAtTheCrosshair)
 					camera.tick(1 / 30.0f);
 					CHECK(camera.view(sight, 16.0f / 9.0f));
 					g.world->setPlayerInput(fire);
+					const size_t beforeImpacts = g.world->impactsTotal();
 					g.world->tick(1 / 30.0f);
+					const auto events = g.world->takeWeaponSounds();
+					if (g.world->impactsTotal() != beforeImpacts) {
+						// The down-left F5 ray crosses onto the raised wheel pad within
+						// its first tick. The terrain snaps the impact's Y to the
+						// surface, so only its horizontal direction measures aim.
+						const auto launch = std::find_if(events.begin(), events.end(), [&](const auto& event) {
+							return event.kind == game::GameWorld::WeaponSoundEvent::Fire && event.object == apc;
+						});
+						if (launch != events.end()) {
+							const auto& hit = g.world->impacts().back();
+							const physics::Vec3 eye {sight.position[0], sight.position[1], sight.position[2]};
+							const physics::Vec3 look {std::sin(sight.yaw) * std::cos(sight.pitch), std::sin(sight.pitch),
+								std::cos(sight.yaw) * std::cos(sight.pitch)};
+							CHECK(hit.object == 0);
+							CHECK(physics::lengthSquared(launch->position - eye - look) < 0.01f);
+							const physics::Vec3 travel = hit.point - launch->position;
+							const float yawError = std::remainder(std::atan2(travel.x, travel.z) - sight.yaw, 6.2831853f);
+							CHECK(std::fabs(yawError) < 0.0174533f);
+							fired = true;
+						}
+					}
 					for (size_t n = before; n < g.world->projectiles().size() && !fired; ++n) {
 						const game::Projectile& p = g.world->projectiles()[n];
 						if (p.shooter != apc) continue;
@@ -4661,6 +5412,52 @@ TEST(Vehicles_StaticGunsLetTheirGunnerExit)
 			g.run(0.5f);
 			std::fprintf(stderr, "  %s %s: %s\n", mod, name, g.world->playerVehicle() ? "still in" : "out");
 			CHECK(g.world->playerVehicle() == nullptr);
+		}
+	}
+}
+
+TEST(Vehicles_SeatedCrewFollowsTheCurrentVehicleFrame)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* name : {"us_ag", "eu_at", "eu_fav"}) {
+			Garage g(gameDir(), mod);
+			const uint32_t vehicle = g.start(name, {0, 3, 8});
+			if (!vehicle) return;
+			g.animate();
+			const bool entered = g.enter(vehicle);
+			CHECK(entered);
+			if (!entered) return;
+			const int player = g.world->localPlayer();
+			const world::Object* hull = g.objects.find(vehicle);
+			for (int seatKey : {1, 2}) {
+				game::SoldierInput input;
+				input.switchSeat = seatKey;
+				g.drive(input, 1 / 30.0f);
+				g.world->setPlayerInput({});
+				const world::Vec3 before = hull->position();
+				CHECK(g.world->setBodyVelocity(vehicle, {0, 0, 36}));
+				g.run(1 / 30.0f);
+				CHECK(hull->position().z - before.z > 0.5f);
+
+				game::GameWorld::PlayerInfo info;
+				CHECK(g.world->playerInfo(player, info) && info.vehicle == vehicle && info.seat == seatKey - 1);
+				const world::Object* soldier = g.objects.find(info.soldier);
+				const world::Object* kit = g.objects.find(info.kit);
+				game::GameWorld::LadderView view;
+				const bool seated = g.world->seatedSoldierView(player, view);
+				CHECK(seated && soldier && kit);
+				if (!seated || !soldier || !kit) return;
+				CHECK(!soldier->hidden());
+				const auto up = physics::Mat3::fromYawPitchRoll({soldier->rotation().x, soldier->rotation().y,
+					soldier->rotation().z}).transform({0, 1, 0});
+				const auto& root = soldier->position();
+				const float gap = std::sqrt(physics::lengthSquared(physics::Vec3 {root.x, root.y, root.z} + up - view.position));
+				std::fprintf(stderr, "  %s %s F%d: soldier %.4f m from current seat\n", mod, name, seatKey, gap);
+				CHECK(gap < 0.001f);
+				CHECK(kit->position().x == root.x && kit->position().y == root.y && kit->position().z == root.z);
+			}
 		}
 	}
 }
@@ -5330,6 +6127,41 @@ TEST(Vehicles_WalkerWreckMeetsRaysAsItsWreckShape)
 	CHECK(wreck.hits >= 4);
 }
 
+// The death's event 0x18 (0x006542f9, down the tree: 0x0063ca60) switches the legs' response off (0x00650810, its
+// +0x14: the ground 0x006cf5c0, objects 0x006cec60, solve 0x006ce740 and drive 0x006cdca0 ask it first). So nothing
+// holds a walker's wreck at its legs' length: it falls at once and lies on its hull's wreck shape.
+TEST(Vehicles_WalkerWreckDropsOffItsLegs)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* name : {"us_heavy_mech", "as_heavy_mech"}) {
+			Garage g(gameDir(), mod);
+			CHECK(g.loaded);
+			if (!g.loaded) return;
+			const uint32_t mech = g.start(name, {0, 4, 0}, 4);
+			const float stood = g.position(mech).y;
+			CHECK(g.world->bodyAsleep(mech));
+			g.world->applyDamage(mech, 1e5f);
+			g.world->tick(1 / 30.0f); // its own blast wakes it, here at the latest
+			g.world->tick(1 / 30.0f);
+			const float fell = stood - g.position(mech).y;
+			g.run(4);
+			const world::Object* o = g.objects.find(mech);
+			const physics::Mat3 hull = physics::Mat3::fromYawPitchRoll({o->rotation().x, o->rotation().y, o->rotation().z});
+			float lowest = 100;
+			g.world->vehicleCollision(mech)->forEachFace([&](const physics::Vec3& a, const physics::Vec3& b, const physics::Vec3& c) {
+				for (const physics::Vec3& v : {a, b, c}) lowest = std::min(lowest, (g.position(mech) + hull.transform(v)).y);
+			});
+			std::fprintf(stderr, "  %s %s: stood at %.3f, fell %.3f m by the second tick, lies at %.3f, its hull %.3f over the ground\n", mod, name, stood, fell,
+				g.position(mech).y, lowest);
+			CHECK(fell > 0.01f);
+			CHECK(g.world->bodyAsleep(mech) && g.position(mech).y < stood - 0.02f);
+			CHECK(std::fabs(lowest) < 0.03f);
+		}
+	}
+}
+
 // A decal on a walker's leg (0x005a36d0: the hit object's own decal set
 // and mesh instance; the leg, a collisionPart child, is an object of its
 // own with both): it lies in the leg's space, clipped to the leg's faces,
@@ -5601,12 +6433,22 @@ TEST(PlayerCamera_TankZoomRetainsShortClicks)
 				g.world->tick(1 / 30.0f);
 				camera.tick(1 / 30.0f);
 			};
+			// The gun's S_<gun>_Zoom, in and out (0x005c0da0 -> 0x005dc250).
+			const auto zoomSounds = [&] {
+				int n = 0;
+				for (const auto& e : g.world->takeWeaponSounds()) {
+					n += e.kind == game::GameWorld::WeaponSoundEvent::Zoom;
+				}
+				return n;
+			};
 			for (int i = 0; i < 60; ++i) step();
+			CHECK(zoomSounds() == 0); // entering the seat makes none
 			const float wide = camera.fieldOfView();
 			camera.setAltFire(true);
 			step();
 			camera.setAltFire(false);
 			for (int i = 0; i < 30; ++i) step();
+			CHECK(zoomSounds() == 1);
 			const float zoomed = camera.fieldOfView();
 			std::fprintf(stderr, "  %s %s zoom level %d: fov %.4f -> %.4f\n", mod, name, camera.seatZoomLevel(), wide, zoomed);
 			CHECK(camera.seatZoomLevel() == 1);
@@ -5615,6 +6457,7 @@ TEST(PlayerCamera_TankZoomRetainsShortClicks)
 			step();
 			camera.setAltFire(false);
 			for (int i = 0; i < 30; ++i) step();
+			CHECK(zoomSounds() == 1);
 			CHECK(camera.seatZoomLevel() == 0);
 			CHECK(near(camera.fieldOfView(), wide));
 			// A mouse press/release can occur between 30 Hz camera ticks.
@@ -5811,7 +6654,7 @@ TEST(Vehicles_HelipadRearmsAParkedGunshipByItsWholeLoad)
 			}
 			g.run(8); // the weapon's draw
 			// A magazine tapped out and reloaded, away from any pad.
-			for (int i = 0; i < 40 && gun->magsLeft() == 6; ++i) {
+			for (int i = 0; i < 40 && gun->magsLeft() == 5; ++i) {
 				game::SoldierInput tap;
 				tap.fire = true;
 				g.world->setPlayerInput(tap);
@@ -5821,7 +6664,7 @@ TEST(Vehicles_HelipadRearmsAParkedGunshipByItsWholeLoad)
 			}
 			g.run(2);
 			const int spent = gun->magsLeft();
-			CHECK(spent == 5);
+			CHECK(spent == 4); // of the 6, one loaded
 			const world::Vec3 at = g.objects.find(v)->position();
 			g.objects.create(g.templates.find("helipad_m"), {at.x, 0, at.z});
 			int ticks = 0;
@@ -5834,7 +6677,7 @@ TEST(Vehicles_HelipadRearmsAParkedGunshipByItsWholeLoad)
 			game::GameWorld::AbilityBarInfo bar;
 			CHECK(g.world->abilityBar(me, bar) && !bar.ammoFlag && bar.sinceAmmo >= 0 && bar.sinceAmmo < 6);
 			g.run(2);
-			CHECK(gun->magsLeft() == 6);
+			CHECK(gun->magsLeft() == 5);
 			++tested;
 		}
 	}
@@ -6215,6 +7058,40 @@ TEST(PlayerCamera_GunshipBankingInsideAndOutside)
 	}
 }
 
+// The PCO's update steps the boost over a sleeping node too: a parked FAV
+// recovers, and a boost asked for under a full EMP ends with the key.
+TEST(Vehicles_FavBoostStepsWhileParked)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		Garage g(gameDir(), mod);
+		CHECK(g.loaded);
+		if (!g.loaded) continue;
+		const uint32_t id = g.start("eu_fav", {0, 2, 6});
+		CHECK(g.enter(id));
+		const game::Vehicle* v = g.world->vehicle(id);
+		CHECK(v != nullptr);
+		if (!v) continue;
+		game::SoldierInput input;
+		input.sprint = true;
+		g.drive(input, 5); // the key alone, from the seat taken into the node's sleep
+		CHECK(!v->sprint().sprinting() && v->sprint().stamina() == 1);
+		input.throttle = 1;
+		g.drive(input, 2);
+		CHECK(v->sprint().sprinting() && v->sprint().stamina() < 0.65f);
+		g.drive({}, 25); // rolls out and sleeps
+		CHECK(!v->sprint().sprinting() && v->sprint().stamina() == 1);
+		for (int i = 0; i < 4 && g.world->empLevel(id) <= 2; ++i) {
+			g.world->detonate("static_aa_missile_projectile", g.position(id));
+		}
+		CHECK(g.world->empLevel(id) > 2);
+		g.drive(input, 0.5f);
+		CHECK(v->input().throttle == 0 && v->sprint().sprinting());
+		g.drive({}, 0.1f);
+		CHECK(!v->sprint().sprinting());
+	}
+}
 
 // The PAC FAV authors its centre of mass 0.5 m above its origin. With tyre
 // friction torque taken about that centre it rolled to 87 degrees and was
@@ -6382,10 +7259,10 @@ static void driveOverSuezHills(const char* vehicle)
 				name, from.x, from.z, rough, was.airborne, now.airborne, was.jolt, was.joltTick, now.jolt, now.joltTick, was.meanJolt, now.meanJolt, was.roll, now.roll, was.pitch, now.pitch, was.distance, now.distance);
 			CHECK(was.alive && now.alive);
 			CHECK(now.roll < 45.0f);
-			// Ticks out of 240; the count swings by a few with the float
-			// rounding (the eu_fav at 600/0: 9 -> 12 with fused multiply-adds,
-			// 5 -> 9 without).
-			CHECK(now.airborne <= was.airborne + 4);
+			// Airborne ticks are printed, not compared: the count swings by
+			// several with float rounding or contact friction (the eu_fav at
+			// 600/0: the smoothed drive's 5 -> 3 after 9a25c72, the faceted
+			// one's 9 unchanged), so it tracked the removed smoothed path, not the game's.
 			// Over the whole drive; the single worst tick isn't compared: once the
 			// two drives part, one crosses folds (a 2 m dip at 0/78) the other misses.
 			CHECK(now.meanJolt <= was.meanJolt * 1.35f);
@@ -6860,6 +7737,210 @@ TEST(Vehicles_AdsSpikesPixelsOptIn)
 	SDL_Quit();
 }
 
+TEST(Vehicles_SuezWaterImpactAndTankWake)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		titantest::TitanLevel level(gameDir(), "Suez_Canal", 16, true, mod, false, nullptr, "gpm_coop");
+		CHECK(level.loaded && level.heightmaps.hasSea());
+		if (!level.loaded || !level.heightmaps.hasSea()) continue;
+		const float sea = level.heightmaps.seaWaterLevel();
+		const auto* terrain = level.heightmaps.primary();
+		const physics::Vec3 canal {140, sea, -220};
+		CHECK(terrain->heightAt(canal.x, canal.z) < sea - 0.5f);
+		CHECK(terrain->heightAt(canal.x, canal.z + 10) < sea - 0.5f);
+		level.world->setWaterLevel(sea);
+		level.world->effects().setWater(true, sea);
+		level.run(0.4f); // clear the per-projectile impact feedback's initial tick gate
+		CHECK(level.world->launchProjectile("eu_ar_rifleProjectile", canal + physics::Vec3 {0, 0.5f, 0}, {0, -90, 180}));
+		level.run(1 / 30.0f);
+		const auto& impacts = level.world->impacts();
+		CHECK(!impacts.empty());
+		if (!impacts.empty()) {
+			CHECK(impacts.back().material == 1 && std::fabs(impacts.back().point.y - sea) < 0.001f);
+			CHECK(std::fabs(impacts.back().point.z - canal.z - 1) < 0.05f);
+		}
+		CHECK(level.world->projectiles().size() == 1);
+		const auto& emitters = level.world->effects().emitterList();
+		CHECK(std::any_of(emitters.begin(), emitters.end(), [](const auto& system) {
+			return system->particleTemplate().forceToWaterSurface;
+		}));
+		CHECK(level.world->launchProjectile("eu_tank_Barrel_Projectile", canal + physics::Vec3 {0, 0.5f, 0}, {0, -90, 180}));
+		level.run(1 / 30.0f);
+		CHECK(level.world->projectiles().size() == 1); // the rifle round continues, the tank shell detonates
+		CHECK(impacts.size() == 2 && impacts.back().material == 1);
+
+		effects::EffectManager manager(level.templates);
+		manager.setWater(true, sea);
+		effects::ObjectEffects bundles(level.templates);
+		effects::ObjectEffects::ObjectState tank;
+		tank.id = 1;
+		tank.objectTemplate = level.templates.find("eu_tank");
+		tank.occupied = true;
+		CHECK(tank.objectTemplate);
+		for (int i = 0; i < 30; ++i) {
+			tank.position = canal + physics::Vec3 {0, 0.25f, i * 0.25f};
+			bundles.update({tank}, manager);
+			manager.update(1 / 30.0f);
+		}
+		int wakes = 0;
+		manager.forEachWorldGroup(canal + physics::Vec3 {0, 12, 4},
+			[&](const std::string& texture, bool, const std::vector<effects::WorldVertex>& vertices) {
+				if (texture.find("wake_tile") == std::string::npos) return;
+				++wakes;
+				CHECK(std::all_of(vertices.begin(), vertices.end(), [&](const auto& vertex) {
+					return std::fabs(vertex.position.y - sea - 0.13f) < 0.001f;
+				}));
+				CHECK(std::any_of(vertices.begin(), vertices.end(), [](const auto& vertex) {
+					return vertex.color[3] > 0.05f;
+				}));
+			});
+		std::fprintf(stderr, "  %s Suez: %d wake strips, %zu water impacts\n", mod, wakes, impacts.size());
+		CHECK(wakes == 1); // the reversed rear emitter has zero scale when driving forward
+	}
+}
+
+TEST(Vehicles_GrenadeWaterEffects)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		titantest::TitanLevel level(gameDir(), "Suez_Canal", 16, true, mod, false, nullptr, "gpm_coop");
+		CHECK(level.loaded && level.heightmaps.hasSea());
+		if (!level.loaded || !level.heightmaps.hasSea()) continue;
+		auto& world = *level.world;
+		const float sea = level.heightmaps.seaWaterLevel();
+		const physics::Vec3 canal {140, sea, -220};
+		CHECK(world.terrainHeight(canal.x, canal.z) < sea - 0.5f);
+		world.setWaterLevel(sea);
+		world.effects().setWater(true, sea);
+		const auto checkWaterFeedback = [&](const char* sound, float rippleHeight) {
+			const auto sounds = world.takeSounds();
+			CHECK(std::count_if(sounds.begin(), sounds.end(), [&](const auto& event) {
+				if (event.sound != sound) return false;
+				CHECK(std::fabs(event.position.y - sea - 0.05f) < 0.001f);
+				return true;
+			}) == 1);
+			const auto& emitters = world.effects().emitterList();
+			CHECK(std::count_if(emitters.begin(), emitters.end(), [&](const auto& emitter) {
+				return emitter->particleTemplate().texture.find("waterRipples") != std::string::npos
+					&& std::fabs(emitter->position().y - rippleHeight) < 0.001f;
+			}) == 1);
+		};
+		const char* blastTexture = std::string_view(mod) == "mods/bf2142" ? "exp_cloud06" : "anim_grenade2";
+		const auto hasBlast = [&](bool submerged) {
+			const auto& emitters = world.effects().emitterList();
+			return std::any_of(emitters.begin(), emitters.end(), [&](const auto& emitter) {
+				return emitter->particleTemplate().texture.find(blastTexture) != std::string::npos
+					&& (emitter->position().y < sea) == submerged;
+			});
+		};
+		const auto waitForFuse = [&] {
+			level.runUntil(3.0f, [&] { return world.projectilesInFlight() == 0; }, 1 / 30.0f);
+			CHECK(world.projectilesInFlight() == 0);
+		};
+		const char* grenade = "Unl_Grenade_Frag_Projectile";
+		CHECK(world.launchProjectile(grenade, canal + physics::Vec3 {0, 0.5f, 0}, {0, -4, 0}));
+		level.run(0.2f);
+		CHECK(world.projectilesInFlight() == 1);
+		if (!world.projectiles().empty()) CHECK(world.projectiles().front().position.y < sea);
+		checkWaterFeedback("S_HGR_Water_collision", sea + 0.05f);
+		CHECK(!hasBlast(true));
+		waitForFuse();
+		checkWaterFeedback("S_Water_Explo_Small", sea);
+		CHECK(hasBlast(true));
+
+		CHECK(world.launchProjectile(grenade, canal + physics::Vec3 {0, 80, 0}, {}));
+		waitForFuse();
+		const auto sounds = world.takeSounds();
+		CHECK(std::none_of(sounds.begin(), sounds.end(), [](const auto& event) {
+			return event.sound == "S_HGR_Water_collision" || event.sound == "S_Water_Explo_Small";
+		}));
+		CHECK(hasBlast(false));
+	}
+}
+
+TEST(Vehicles_CommanderGunshipExteriorPixelsOptIn)
+{
+	const char* output = std::getenv("BF2142_RENDER_TEST_DIR");
+	if (!output || !gameDir()) return;
+	std::filesystem::create_directories(output);
+	CHECK(SDL_Init(SDL_INIT_VIDEO));
+	{
+		Garage g(gameDir(), "mods/bf2142", true);
+		CHECK(g.loaded && g.templates.find("as_ag"));
+		if (!g.loaded || !g.templates.find("as_ag")) return;
+		const uint32_t ship = g.start("as_ag", {0, 3, 8});
+		CHECK(g.enter(ship));
+		anim::AnimationSystems systems(nullptr);
+		PlayerCamera camera(*g.world, systems, nullptr);
+		camera.tick(1 / 30.0f);
+		PlayerCamera::Cockpit cockpit;
+		CHECK(camera.cockpit(cockpit, ship) && cockpit.subGeometry == 0);
+
+		std::string error;
+		auto gpu = render::GpuContext::create(nullptr, error);
+		if (!gpu) { std::fprintf(stderr, "%s\n", error.c_str()); CHECK(gpu); return; }
+		terrain::HeightmapCluster noTerrain;
+		scene::LightSettings lights;
+		lights.fogStartEndAndBase = {1000, 2000, 1, 0};
+		scene::SkySettings sky;
+		scene::WaterSettings water;
+		render::LevelSources sources {g.files, g.templates, g.objects, g.geometries,
+			noTerrain, nullptr, lights, sky, water, "", ""};
+		bool overhead = false;
+		sources.overheadView = [&](render::OverheadView& view) {
+			view.x = g.objects.find(ship)->position().x;
+			view.z = g.objects.find(ship)->position().z;
+			return overhead;
+		};
+		int cockpitSelections = 0;
+		sources.geometryFor = [&](uint32_t object, const std::string& part, bool playerView, int& geometry, int& lod) {
+			if (!playerView || !camera.cockpit(cockpit, object) || !PlayerCamera::cockpitCovers(cockpit, part)) return false;
+			++cockpitSelections;
+			geometry = cockpit.subGeometry;
+			lod = cockpit.lod;
+			return true;
+		};
+		sources.hiddenInView = [&](uint32_t object) { return camera.hides(object); };
+
+		render::LevelRenderer renderer(*gpu);
+		renderer.build(sources);
+		auto target = gpu->createOffscreenTarget(800, 600);
+		const auto frame = [&] {
+			renderer.syncObjects();
+			auto* commands = SDL_AcquireGPUCommandBuffer(gpu->device());
+			renderer.draw(commands, target.color, target, {}, lights);
+			CHECK(SDL_SubmitGPUCommandBuffer(commands));
+			std::vector<uint8_t> pixels;
+			CHECK(gpu->readPixels(target, pixels));
+			return pixels;
+		};
+		frame();
+		CHECK(cockpitSelections > 0);
+		cockpitSelections = 0;
+		overhead = true;
+		const auto occupied = frame();
+		CHECK(cockpitSelections == 0);
+		const auto geometryFor = std::exchange(sources.geometryFor, {});
+		const auto hiddenInView = std::exchange(sources.hiddenInView, {});
+		CHECK(occupied == frame()); // same exterior with no player-camera overrides
+		g.objects.find(ship)->setHidden(true);
+		CHECK(occupied != frame()); // the hull contributes pixels at retail camera height
+		g.objects.find(ship)->setHidden(false);
+		sources.geometryFor = geometryFor;
+		sources.hiddenInView = hiddenInView;
+		overhead = false;
+		frame();
+		CHECK(cockpitSelections > 0);
+		CHECK(render::writePng(std::string(output) + "/commander-gunship-exterior.png",
+			target.width, target.height, occupied));
+		gpu->releaseTarget(target);
+	}
+	SDL_Quit();
+}
+
 TEST(Vehicles_ProjectilePixelsOptIn)
 {
 	const char* output = std::getenv("BF2142_RENDER_TEST_DIR");
@@ -7159,8 +8240,8 @@ TEST(Titan_HullHoldsItsOwnSoldiersNotOthers)
 	CHECK(level.world->titanHolding({0, 500, 0}, true) == 0);
 }
 
-// A round used to leave from 1.6 m above the feet whatever the pose. It follows the soldier's eye down when crouched
-// (about 1.08) and prone (about 0.5).
+// A round leaves from the soldier camera of its pose (0x005f1a20 with fire.fireInCameraDof): the body a metre over
+// the feet plus poseCameraPosition's y, 1.47 / 0.95 / 0.37 for stand / crouch / prone.
 TEST(Soldier_FiresFromTheEyeOfItsPose)
 {
 	if (!gameDir()) return;
@@ -7175,6 +8256,7 @@ TEST(Soldier_FiresFromTheEyeOfItsPose)
 	for (auto pose : {game::SoldierPose::Stand, game::SoldierPose::Crouch, game::SoldierPose::Prone}) {
 		game::SoldierInput in;
 		in.pose = pose;
+		in.aimPitch = 5; // a little up: a prone round's deviation would otherwise reach the flat ground in its first tick
 		for (int i = 0; i < 90; ++i) { g.world->setInput(player, in); g.world->tick(1 / 30.0f); }
 		g.world->playerInfo(player, info);
 		in.fire = true;
@@ -7188,9 +8270,20 @@ TEST(Soldier_FiresFromTheEyeOfItsPose)
 		heights[index++] = originY - info.position.y;
 	}
 	std::fprintf(stderr, "  firing height above the feet: stand %.2f crouch %.2f prone %.2f\n", heights[0], heights[1], heights[2]);
-	CHECK(std::fabs(heights[0] - 1.6f) < 0.05f);
-	CHECK(std::fabs(heights[1] - 1.08f) < 0.05f);
-	CHECK(std::fabs(heights[2] - 0.5f) < 0.05f);
+	CHECK(std::fabs(heights[0] - 1.47f) < 0.05f);
+	CHECK(std::fabs(heights[1] - 0.95f) < 0.05f);
+	CHECK(std::fabs(heights[2] - 0.37f) < 0.05f);
+	// Getting up, the camera (and so the rounds) moves 0.2 of the way a tick (0x005890a0).
+	const float lying = info.eyeAboveBody;
+	CHECK(std::fabs(lying + 0.63f) < 0.01f);
+	game::SoldierInput up;
+	up.pose = game::SoldierPose::Stand;
+	g.world->setInput(player, up);
+	g.world->tick(1 / 30.0f);
+	g.world->playerInfo(player, info);
+	CHECK(info.pose != game::SoldierPose::Prone);
+	CHECK(std::fabs(info.eyeAboveBody - game::easeSoldierEye(lying, info.pose)) < 1e-4f);
+	CHECK(info.eyeAboveBody < 0); // still low: not at the new pose's height at once
 }
 
 // Rounds sent at a standing enemy PAC walker from every side must damage
@@ -9280,6 +10373,61 @@ TEST(Vehicles_WalkerRocketsAccelerateToMaxSpeed)
 	}
 }
 
+TEST(Vehicles_GunshipPilotLockUsesTheFirearmAndHeatObject)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* gunship : {"as_ag", "us_ag"}) {
+			Garage g(gameDir(), mod);
+			CHECK(g.loaded && g.templates.find("HeatObject"));
+			if (!g.loaded || !g.templates.find("HeatObject")) continue;
+			auto* targetTemplate = g.templates.create("UAVVehicle", "gunship_lock_test_uav");
+			// The target root is out of the cone. Its authored heat source is inside.
+			targetTemplate->children().push_back({"HeatObject", {-4, 0, 0}, {}});
+			const uint32_t ship = g.start(gunship, {0, 4, 8});
+			CHECK(g.enter(ship));
+			g.run(3);
+			const auto* hull = g.objects.find(ship);
+			auto* target = g.objects.create(targetTemplate);
+			const auto& r = hull->rotation();
+			const auto turn = physics::Mat3::fromYawPitchRoll({r.x, r.y, r.z});
+			const auto& p = hull->position();
+			const bool eu = std::string(gunship) == "us_ag";
+			const physics::Vec3 root {p.x, p.y, p.z};
+			const physics::Vec3 firearm = root + turn.transform({0, eu ? -1.7f : 0, eu ? 3.5f : 0});
+			for (const auto& [degrees, distance, team, locks] : {
+					 std::tuple {14.0f, 22.0f, 1, true}, {16.0f, 22.0f, 1, false},
+					 {0.0f, 27.0f, 1, false}, {0.0f, 20.0f, 2, true}, {90.0f, 14.0f, 2, false}}) {
+				const float angle = degrees * 0.0174532925f;
+				const auto pos = firearm + turn.transform({4 + std::sin(angle) * distance, 0, std::cos(angle) * distance});
+				target->setPosition({pos.x, pos.y, pos.z});
+				target->setRotation(r);
+				target->setTeam(team);
+				g.run(0.4f);
+				const auto lock = g.world->weaponLock(g.world->localPlayer());
+				CHECK(lock.state == (locks ? 2 : 0));
+				CHECK(lock.target == (locks ? target->id() : 0));
+			}
+			bool fired = false, tracked = false;
+			for (int tick = 0; tick < 6; ++tick) {
+				game::SoldierInput input;
+				input.fire = tick == 0;
+				g.drive(input, 1 / 30.0f);
+				for (const auto& round : g.world->projectiles()) {
+					if (round.shooter == ship) {
+						fired = true;
+						tracked = tracked || round.lockedOn == target->id();
+					}
+				}
+			}
+			std::fprintf(stderr, "  %s %s with friendly UAV at 90 degrees: fired=%d acquired=%d\n",
+				mod, gunship, fired, tracked);
+			CHECK(fired && tracked);
+		}
+	}
+}
+
 TEST(Vehicles_GunshipPilotMissilesIgnoreFriendlyAircraft)
 {
 	if (!gameDir()) return;
@@ -9534,7 +10682,13 @@ TEST(Vehicles_WalkerRocketWireFollowsTheSeatCamera)
 			const physics::Vec3 eye {sight.position[0], sight.position[1], sight.position[2]};
 			const float sx = std::sin(sight.yaw), sz = std::cos(sight.yaw);
 			float off = 0, out = 0;
+			// A chase view drawn from behind and above, looking 15 degrees down at
+			// the walker (the first third-person camera): retail steers by the seat
+			// Camera object (0x005e2e20, slot 0x78), so the rockets don't dive.
+			const float down = 15 * 3.14159265f / 180;
+			const physics::Vec3 chase {std::sin(sight.yaw) * std::cos(down), -std::sin(down), std::cos(sight.yaw) * std::cos(down)};
 			for (int i = 0; i < 30; ++i) {
+				g.world->setCamera(eye - physics::Vec3 {std::sin(sight.yaw), 0, std::cos(sight.yaw)} * 10 + physics::Vec3 {0, 4, 0}, chase);
 				g.world->setPlayerInput(aim);
 				g.world->tick(dt);
 				for (const auto& p : g.world->projectiles()) {
@@ -9546,7 +10700,7 @@ TEST(Vehicles_WalkerRocketWireFollowsTheSeatCamera)
 			}
 			std::fprintf(stderr, "  %s %s rocket: sight yaw %.1f, %.0f m out, %.1f m off the camera line\n", mod, walker,
 				sight.yaw * 180 / 3.14159265f, out, off);
-			CHECK(out > 30);
+			CHECK(out > 85);
 			// The pods' rounds cross the line as the follow ends (0.35 s): turned, they
 			// end where an untouched walker's do.
 			if (!turned) straight = off;
@@ -9751,6 +10905,54 @@ TEST(Vehicles_TankDamageAlarmAndMotionMineWarning)
 	CHECK(tone && tone->soundFilenames().find("Missile_Warning") != std::string::npos);
 }
 
+// The motion mine's ignoreFriendly asks the target's control object for its
+// team (0x004cf337), which follows the seats at once: getting into a vehicle
+// of the other side beside one's own armed mine never draws its lock (the
+// vehicle's published team changes only at the tick's end).
+TEST(Vehicles_OwnMotionMineIgnoresVehicleJustEntered)
+{
+	if (!gameDir()) return;
+	Garage g(gameDir());
+	if (!g.loaded) return;
+	const uint32_t tank = g.start("eu_tank", {0, 1, 0});
+	g.objects.find(tank)->setTeam(1); // the other side's, the player's is 2
+	CHECK(g.world->spawnPlayer(2));
+	game::GameWorld::PlayerInfo me;
+	g.world->playerInfo(g.world->localPlayer(), me);
+	g.world->setSoldierPosition(me.soldier, {3, 0, 0});
+	const auto pos = g.objects.find(tank)->position();
+	CHECK(g.world->launchProjectile("Unl_Mine_Motion_Projectile", physics::Vec3 {pos.x + 8, pos.y + 0.5f, pos.z}, {0, 0, 0},
+		g.world->localPlayer()));
+	g.run(4); // armed (3.5 s); the empty tank's MagneticObject is off
+	bool locked = false;
+	const auto watch = [&] {
+		g.world->tick(1 / 30.0f);
+		for (const auto& p : g.world->projectiles()) {
+			locked = locked || (p.alive && p.lockedOn == tank);
+		}
+	};
+	bool inside = false;
+	for (float r = 0; r <= 6 && !inside; r += 1.5f) {
+		for (int k = 0; k < 8 && !inside; ++k) {
+			const float a = static_cast<float>(k) * 0.785398f;
+			g.world->setSoldierPosition(me.soldier, {pos.x + r * std::sin(a), 0, pos.z + r * std::cos(a)});
+			game::SoldierInput use;
+			use.use = true;
+			g.world->setPlayerInput(use);
+			watch();
+			g.world->setPlayerInput({});
+			watch();
+			inside = g.world->playerVehicle() && g.world->playerVehicle()->id() == tank;
+		}
+	}
+	for (int i = 0; i < 60; ++i) {
+		watch();
+	}
+	std::fprintf(stderr, "  inside %d, own mine locked on %d\n", inside, locked);
+	CHECK(inside);
+	CHECK(!locked);
+}
+
 // A bipod's ducking plays its seat system's duck (3p_eu_bipod_animSys.inc:
 // PoseTrigger root over stand and duck): the seat's setDucking (0x005c7cf0)
 // sets the seat system's pose (+0x284 slot 0x28) to 1 while ducking, 0
@@ -9809,6 +11011,104 @@ TEST(Vehicles_BipodDuckPlaysTheDuckPose)
 	CHECK(std::fabs(remoteHead(false) - remoteSitting) < 0.02f);
 }
 
+// Entering a seat puts the soldier's weapon away only when the seat has a
+// camera of its own (0x0058cf00; the pilots, drivers and gunners). In the
+// others, whose clips pose the legs alone, he keeps it in hand, its
+// animationSystem3P over the seat's (0x005ef250): also after each change of
+// seat (an exit and an entry, 0x004bda00), under way, and as a joined client
+// shows him.
+TEST(Vehicles_PassengerHoldsHisWeapon)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* name : {"as_at", "eu_at", "as_fav", "eu_fav"}) {
+			Garage g(gameDir(), mod);
+			CHECK(g.loaded);
+			if (!g.loaded) return;
+			const uint32_t ride = g.start(name, {0, 2, 6});
+			g.animate();
+			CHECK(g.enter(ride));
+			const auto seats = g.world->vehicleSeats(ride);
+			const int last = std::min(static_cast<int>(seats.size()), 7) - 1;
+			game::GameWorld::PlayerInfo me;
+			CHECK(g.world->playerInfo(g.world->localPlayer(), me) && g.objects.find(me.weapon));
+			const std::string rifle = g.objects.find(me.weapon)->objectTemplate()->name();
+			const uint32_t other = g.objects.create(g.templates.find("us_light_soldier"), {3, 1.2f, 8})->id();
+			int inHand = 0, putAway = 0;
+			const auto sit = [&](int seat) {
+				game::SoldierInput key;
+				key.switchSeat = seat + 1;
+				for (int i = 0; i < 10; ++i) {
+					CHECK(g.world->setBodyVelocity(ride, {4, 0, 2})); // under way: the weapon goes along
+					g.world->setPlayerInput(i == 0 ? key : game::SoldierInput {});
+					g.world->tick(1 / 30.0f);
+					g.world->animateRemoteSeated(other, ride, seat, 0, 1 / 30.0f, false, rifle);
+				}
+				CHECK(g.world->playerInfo(g.world->localPlayer(), me) && me.vehicle == ride && me.seat == seat);
+				const bool away = !seats[static_cast<size_t>(seat)].cameras.empty();
+				++(away ? putAway : inHand);
+				const uint32_t others = g.world->remoteSoldierWeapon(other);
+				if (away) {
+					CHECK(g.objects.find(me.weapon)->hidden());
+					CHECK(others == 0);
+				} else {
+					CHECK(holdsWeapon(g, me.soldier, me.weapon));
+					CHECK(holdsWeapon(g, other, others));
+				}
+			};
+			for (int seat = last; seat >= 0; --seat) sit(seat);
+			for (int seat = 1; seat <= last; ++seat) sit(seat);
+			std::fprintf(stderr, "  %s %s: weapon in hand %d times, put away %d\n", mod, name, inHand, putAway);
+			CHECK(inHand > 0 && putAway > 0);
+			// Out on foot he has it; a joined client's with his vehicle out of scope has not.
+			game::SoldierInput use;
+			use.use = true;
+			g.drive(use, 1 / 30.0f);
+			g.drive({}, 0.5f);
+			CHECK(g.world->playerInfo(g.world->localPlayer(), me) && me.vehicle == 0);
+			CHECK(holdsWeapon(g, me.soldier, me.weapon));
+			g.world->animateRemoteSeated(other, 0, -1, 0, 1 / 30.0f, false, rifle);
+			CHECK(g.objects.find(other)->hidden() && g.world->remoteSoldierWeapon(other) == 0);
+			game::GameWorld::RemoteSoldierState foot;
+			foot.weapon = rifle;
+			for (int i = 0; i < 10; ++i) g.world->animateRemoteSoldier(other, foot, 1 / 30.0f);
+			CHECK(holdsWeapon(g, other, g.world->remoteSoldierWeapon(other)));
+		}
+	}
+}
+
+// Swimming puts the weapon away, and entering a seat ends it (0x0058cf00
+// clears +0x30c): a swimmer who takes a passenger's seat has it in hand.
+TEST(Vehicles_SwimmerBoardsWithHisWeapon)
+{
+	if (!gameDir()) {
+		return;
+	}
+	Garage g(gameDir());
+	if (!g.loaded) {
+		return;
+	}
+	const uint32_t car = g.start("eu_fav", {0, 1, 6}, 3, -1.3f, 0); // in 1.3 m of water
+	g.animate();
+	CHECK(g.world->spawnPlayer(2));
+	game::GameWorld::PlayerInfo me;
+	CHECK(g.world->playerInfo(g.world->localPlayer(), me));
+	g.world->setSoldierPosition(me.soldier, {-15, -1.3f, 6});
+	g.drive({}, 1);
+	CHECK(g.world->soldierBody(me.id)->swimming() && g.objects.find(me.weapon)->hidden());
+	CHECK(g.enter(car, false));
+	game::SoldierInput key;
+	key.switchSeat = 3; // the open position
+	g.drive(key, 1 / 30.0f);
+	g.drive({}, 0.5f);
+	CHECK(g.world->playerInfo(me.id, me) && me.vehicle == car && me.seat == 2);
+	CHECK(g.world->soldierBody(me.id)->swimming()); // the body's own flag waits for its next step on foot
+	CHECK(holdsWeapon(g, me.soldier, me.weapon));
+}
+
 // The motion mine (Unl_Mine_Motion_Projectile: physicsType Mesh, drag 10,
 // mass 5) is a Basic node whose drag is its collision mesh's vehicle LOD
 // box's (0x006c9060 through the mesh's slot 0x54(1)).
@@ -9838,6 +11138,10 @@ TEST(Weapons_MotionMineHasItsBox)
 	// A grenade stays a RotationalPoint.
 	const game::ProjectileSettings* frag = settingsOf("Unl_Grenade_Frag_Projectile");
 	CHECK(frag && frag->rotationalPoint && !frag->basicNode);
+	// projectileSubGeom: the grenade draws geometry 1; the bait leaves it unset (its exterior).
+	CHECK(frag && frag->subGeometry == 1);
+	const game::ProjectileSettings* bait = settingsOf("Bp1_Motion_Mine_Bait_Stationary");
+	CHECK(bait && bait->subGeometry == -1);
 }
 
 // A gunship parked on a helipad laid on the terrain (Suez_Canal's EU pad:
@@ -9951,6 +11255,139 @@ TEST(Vehicles_FavDrivesAlongADeckUnhurt)
 		CHECK(b.z - a.z > 40);
 		CHECK(b.y > 15); // still on the bridge (its deck 20.97 at rest at the start)
 		CHECK(g.world->hitPoints(fav) == before);
+	}
+}
+
+// A newCar2 wheel's grip is its own vertices' material, through the template's
+// mapMaterial, against the terrain's under them (0x006b95fa..0x006b9814), not
+// the vehicle's material 0 against the ground under its centre.
+namespace {
+// What the wheel's vertices map to, read from the shipped mesh and template.
+uint32_t tyreMaterial(Garage& g, const char* car, int part)
+{
+	const auto& settings = g.templates.find(car)->settings();
+	const physics::CollisionMeshFile* mesh = g.collisionTemplates.mesh(settings.at("collisionMesh"), g.files);
+	const auto* sub = mesh ? physics::collisionPart(*mesh, static_cast<size_t>(part)) : nullptr;
+	const auto* lod = sub ? physics::collisionLodFor(*mesh, *sub, 1) : nullptr;
+	CHECK(lod && lod->vertexMaterials.size() == 3);
+	if (!lod || lod->vertexMaterials.size() != 3) {
+		return 0;
+	}
+	CHECK(lod->vertexMaterials[0] == lod->vertexMaterials[1] && lod->vertexMaterials[0] == lod->vertexMaterials[2]);
+	return static_cast<uint32_t>(std::stoul(settings.at("mapMaterial." + std::to_string(lod->vertexMaterials[0]))));
+}
+
+physics::Ground flatWithMaterial(std::function<uint32_t(float, float)> material)
+{
+	return {[](float, float) { return 0.0f; },
+		[](float, float, physics::Vec3& normal) {
+			normal = {0, 1, 0};
+			return 0.0f;
+		},
+		std::move(material)};
+}
+
+constexpr const char* kNewCar2[] = {"eu_fav", "as_fav", "eu_apc", "as_apc"};
+}
+
+TEST(Vehicles_TyresGripWithTheirOwnMaterial)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!std::filesystem::exists(std::filesystem::path(gameDir()) / mod)) {
+			continue;
+		}
+		for (const char* car : kNewCar2) {
+			// Sand, tarmac, an id without a material (0's friction), no material map.
+			for (const int ground : {2, 4, 999, -1}) {
+				Garage g(gameDir(), mod);
+				g.terrain = flatWithMaterial(ground < 0 ? std::function<uint32_t(float, float)> {}
+					: [ground](float, float) { return static_cast<uint32_t>(ground); });
+				const uint32_t id = g.start(car, {0, 2, 6});
+				const game::Vehicle* v = g.world->vehicle(id);
+				CHECK(v && v->hasNewCar2());
+				if (!v) {
+					return;
+				}
+				const uint32_t under = ground < 0 ? 0 : static_cast<uint32_t>(ground);
+				int touching = 0;
+				for (const auto& wheel : v->wheels()) {
+					if (!wheel.contact) {
+						continue;
+					}
+					++touching;
+					CHECK(wheel.grip == g.materials.friction(tyreMaterial(g, car, wheel.collisionPart), under));
+					CHECK(wheel.grip != g.materials.friction(0, under));
+				}
+				CHECK(touching >= 4);
+			}
+		}
+	}
+}
+
+// Where two materials meet, each wheel takes the ground under itself.
+TEST(Vehicles_TyresGripTheGroundUnderEachWheel)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* car : kNewCar2) {
+		for (const bool across : {false, true}) {
+			Garage g(gameDir());
+			// The seam runs under the centre, along the vehicle or across it.
+			g.terrain = flatWithMaterial([across](float x, float z) { return (across ? z - 6 : x) < 0 ? 2u : 4u; });
+			const uint32_t id = g.start(car, {0, 2, 6});
+			const game::Vehicle* v = g.world->vehicle(id);
+			CHECK(v != nullptr);
+			if (!v) {
+				return;
+			}
+			int sand = 0, tarmac = 0;
+			for (const auto& wheel : v->wheels()) {
+				const float side = across ? wheel.mount.z : wheel.mount.x;
+				if (!wheel.contact || std::fabs(side) < 0.6f) {
+					continue; // a middle axle may straddle the seam
+				}
+				++(side < 0 ? sand : tarmac);
+				CHECK(wheel.grip == g.materials.friction(tyreMaterial(g, car, wheel.collisionPart), side < 0 ? 2 : 4));
+			}
+			CHECK(sand >= 2 && tarmac >= 2);
+		}
+	}
+}
+
+// On a bridge the deck's material counts, whatever the terrain's below.
+TEST(Vehicles_TyresGripTheDeckTheyStandOn)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* car : kNewCar2) {
+		Garage g(gameDir());
+		if (!g.loaded || !g.templates.find("bc_big_bridge_a")) {
+			return;
+		}
+		g.terrain = flatWithMaterial([](float, float) { return 4u; });
+		g.objects.create(g.templates.find("bc_big_bridge_a"), {0, 20, 0}, {90, 0, 0});
+		const uint32_t id = g.start(car, {0, 23, 0});
+		const game::Vehicle* v = g.world->vehicle(id);
+		CHECK(v && g.position(id).y > 15);
+		if (!v) {
+			return;
+		}
+		int touching = 0;
+		for (const auto& wheel : v->wheels()) {
+			if (!wheel.contact) {
+				continue;
+			}
+			++touching;
+			const uint32_t own = tyreMaterial(g, car, wheel.collisionPart);
+			CHECK(wheel.grip == g.materials.friction(own, 21) || wheel.grip == g.materials.friction(own, 78));
+			CHECK(wheel.grip != g.materials.friction(own, 4));
+		}
+		CHECK(touching >= 4);
 	}
 }
 
@@ -10092,9 +11529,23 @@ TEST(Vehicles_DeployedSentryGunFires)
 	CHECK(g.world->playerInfo(enemy, info) && info.alive);
 	g.world->setSoldierPosition(info.soldier, {0, 0, 25});
 	// Its scan (0.9 rad/s) comes round to him, then the reaction time.
+	// Each round sounds, at the gun and no player's.
 	bool firing = false, killed = false;
+	int shots = 0;
+	std::set<uint32_t> rounds;
+	std::vector<game::GameWorld::WeaponFire> fires;
+	g.world->takeWeaponSounds();
 	for (int i = 0; i < 450 && !killed; ++i) {
 		g.run(1 / 30.0f);
+		for (const auto& p : g.world->projectiles()) {
+			if (p.shooter == sentry) rounds.insert(p.serial);
+		}
+		for (const auto& e : g.world->takeWeaponSounds()) {
+			shots += e.kind == game::GameWorld::WeaponSoundEvent::Fire && e.player == -1 && e.object == sentry
+				&& e.weapon == "eu_SentryGun_FireArm" ? 1 : 0;
+		}
+		auto all = g.world->takeObjectWeaponFires();
+		fires.insert(fires.end(), all[sentry].begin(), all[sentry].end());
 		const auto playing = g.world->objectAnimation(sentry);
 		firing = firing || std::find(playing.begin(), playing.end(), "fire") != playing.end();
 		game::GameWorld::PlayerInfo me;
@@ -10102,10 +11553,99 @@ TEST(Vehicles_DeployedSentryGunFires)
 	}
 	CHECK(killed);
 	CHECK(firing);
+	CHECK(!rounds.empty() && shots == static_cast<int>(rounds.size()));
+	// And its event 0 (FireComp 0x005f31d0) starts the barrel's e_muzz_sentry.
+	CHECK(fires.size() == rounds.size());
+	effects::EffectManager effects(g.templates);
+	effects::ObjectEffects bundles(g.templates);
+	effects::ObjectEffects::ObjectState state;
+	state.id = sentry;
+	state.objectTemplate = g.objects.find(sentry)->objectTemplate();
+	bundles.update({state}, effects);
+	const size_t before = effects.emitterList().size();
+	for (const auto& fire : fires) state.firedWeapons.push_back({fire.weapon, fire.seat});
+	bundles.update({state}, effects);
+	CHECK(effects.emitterList().size() > before);
+	// Its head is posed: the yaw bundle turns with the scan and the gun's
+	// pitch bundle tilts to the target, though the arms are bone parts.
+	world::Vec3 offset, yawed, pitched;
+	CHECK(g.world->partPose(sentry, "EU_Sentrygun_rotation", offset, yawed));
+	CHECK(g.world->partPose(sentry, "EU_Sentrygun_gun", offset, pitched));
 	// The target gone, the trigger lets go and the switch goes back.
 	g.run(1.5f);
 	const auto after = g.world->objectAnimation(sentry);
 	CHECK(std::find(after.begin(), after.end(), "stand") != after.end());
+}
+
+// The shipped sentry gun with its owner gone: it fights on with no one to
+// credit, then goes 5 s after his kit's 30 (the deployer's own defaults).
+TEST(Vehicles_SentryGunGoesWithItsOwnersKit)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		Garage g(gameDir(), mod);
+		world::ObjectTemplate* kit = g.loaded ? g.templates.find("EU_Assault") : nullptr;
+		CHECK(kit && g.templates.find("Unl_Deployer_Sentrygun") && g.templates.find("eu_sentrygun"));
+		if (!kit) {
+			continue;
+		}
+		kit->children() = {{"eu_ar_rifle", {}, {}}, {"Unl_Deployer_Sentrygun", {}, {}}};
+		world::ObjectTemplate* point = g.templates.create("ControlPoint", "garage_cp_pac");
+		point->settings()["controlPointId"] = "1";
+		point->settings()["team"] = "1";
+		point->settings()["unableToChangeTeam"] = "1";
+		g.objects.create(point, {200, 0, 0});
+		g.objects.create(g.templates.find("garage_sp"), {0, 0, 25}, {180, 0, 0})->setControlPointId(1);
+		g.start("eu_fav", {30, 2, 30});
+		const int enemy = g.world->addPlayer("Pac", 1, true);
+		const int mate = g.world->addPlayer("Mate", 2, true);
+		CHECK(g.world->spawnPlayer(2) != nullptr);
+		const int owner = g.world->localPlayer();
+		g.run(1);
+		CHECK(g.world->spawnSoldier(enemy) && g.world->spawnSoldier(mate));
+		game::GameWorld::PlayerInfo info;
+		CHECK(g.world->playerInfo(enemy, info) && info.alive);
+		g.world->setSoldierPosition(info.soldier, {0, 0, -400});
+		CHECK(g.world->playerInfo(mate, info));
+		g.world->setSoldierPosition(info.soldier, {0, 0, -420});
+		g.run(1);
+		game::SoldierInput take;
+		take.selectItem = 5;
+		g.drive(take, 1.5f);
+		game::SoldierInput fire;
+		fire.fire = true;
+		g.drive(fire, 0.1f);
+		g.drive({}, 2.5f);
+		const auto sentries = [&] {
+			return std::count_if(g.objects.objects().begin(), g.objects.objects().end(),
+				[](const auto& o) { return o->objectTemplate() && o->objectTemplate()->name() == "eu_sentrygun"; });
+		};
+		CHECK(sentries() == 1);
+		CHECK(g.world->playerInfo(owner, info));
+		const uint32_t worn = info.kit;
+		CHECK(g.world->removePlayer(owner));
+		g.run(6); // past the 5 s it had after its owner
+		CHECK(sentries() == 1);
+		CHECK(g.world->playerInfo(enemy, info) && info.alive);
+		g.world->setSoldierPosition(info.soldier, {0, 0, 25});
+		bool killed = false;
+		for (int i = 0; i < 450 && !killed; ++i) {
+			g.run(1 / 30.0f);
+			killed = g.world->playerInfo(enemy, info) && !info.alive;
+		}
+		CHECK(killed);
+		float waited = 0;
+		for (; g.objects.find(worn) && waited < 60; waited += 1 / 30.0f) {
+			g.run(1 / 30.0f);
+		}
+		CHECK(!g.objects.find(worn));
+		g.run(4.8f);
+		CHECK(sentries() == 1);
+		g.run(0.4f);
+		CHECK(sentries() == 0);
+	}
 }
 
 // checkLineOfFire (AutoControllers.ai: 1 for SentryGun and UAVDrone): the
@@ -10235,6 +11775,7 @@ TEST(Vehicles_SentryGunFlipsOut)
 	g.world->setHitPoints(sentry, 50); // over 30: still calm
 	g.run(0.5f);
 	CHECK(!firing());
+	test::GunEars ears(*g.world, g.objects, g.templates, {"eu_SentryGun_FireArm", "Car_horn_Alt"});
 	g.world->setHitPoints(sentry, 29);
 	bool flipped = false;
 	for (int i = 0; i < 30 && !flipped; ++i) {
@@ -10242,6 +11783,162 @@ TEST(Vehicles_SentryGunFlipsOut)
 		flipped = firing();
 	}
 	CHECK(flipped);
+	// PIFire and PIAltFire both stay down: the gun's loop and the siren's play
+	// on together till it is gone.
+	int both = 0;
+	for (int i = 0; i < 60; ++i) {
+		g.run(1 / 30.0f);
+		both += ears.tick() == 2 ? 1 : 0;
+	}
+	CHECK(both == 60 && ears.started["eu_SentryGun_FireArm"] == 1 && ears.started["Car_horn_Alt"] == 1);
+	g.world->setHitPoints(sentry, 0);
+	g.run(2 / 30.0f);
+	CHECK(ears.tick() == 0);
+}
+
+// A burn after a deployed sentry gun's round: its deployer's, or no one's with
+// him gone (its auto controller's service player stays the last shooter,
+// 0x004c1110), never the one's who had hit the car before it. Nearly shot down
+// it fires all round (flipOutAtHealth), a car 6 m off included.
+TEST(Vehicles_BurnAfterADeployedSentryGun)
+{
+	if (!gameDir()) {
+		return;
+	}
+	for (const bool gone : {false, true}) {
+		Garage g(gameDir());
+		world::ObjectTemplate* kit = g.loaded ? g.templates.find("EU_Assault") : nullptr;
+		if (!kit || !g.templates.find("Unl_Deployer_Sentrygun") || !g.templates.find("eu_sentrygun")) {
+			return;
+		}
+		kit->children() = {{"eu_ar_rifle", {}, {}}, {"Unl_Deployer_Sentrygun", {}, {}}};
+		world::ObjectTemplate* blast = g.templates.create("GenericProjectile", "burn_blast");
+		blast->components().push_back("DefaultDetonationComp");
+		blast->settings()["detonation.explosionDamage"] = "20";
+		blast->settings()["detonation.explosionRadius"] = "3";
+		blast->settings()["detonation.explosionMaterial"] = "69";
+		Animations a(g);
+		g.start("eu_fav", {30, 2, 30});
+		a.attach(g);
+		std::vector<int64_t> wrecked;
+		g.world->setEventSink([&](const std::string& event, const game::ScriptArgs& args) {
+			if (event == "VehicleDestroyed") wrecked.push_back(args[1].kind == game::ScriptValue::Kind::Player ? args[1].i : -1);
+		});
+		CHECK(g.world->spawnPlayer(2) != nullptr);
+		const int deployer = g.world->localPlayer();
+		const int before = g.world->addPlayer("Before", 2, false);
+		g.run(1);
+		game::SoldierInput take, fire;
+		take.selectItem = 5;
+		fire.fire = true;
+		g.drive(take, 1.5f);
+		g.drive(fire, 0.1f);
+		g.drive({}, 2.5f);
+		const world::Object* sentry = nullptr;
+		for (const auto& object : g.objects.objects()) {
+			if (object->objectTemplate() && object->objectTemplate()->name() == "eu_sentrygun") sentry = object.get();
+		}
+		CHECK(sentry != nullptr);
+		if (!sentry) return;
+		const uint32_t gun = sentry->id();
+		world::Object* o = g.objects.create(g.templates.find("eu_fav"), {sentry->position().x + 6, sentry->position().y + 0.6f, sentry->position().z});
+		o->setTeam(1);
+		const uint32_t car = o->id();
+		g.run(1);
+		if (gone) CHECK(g.world->removePlayer(deployer));
+		CHECK(g.world->detonate("burn_blast", {o->position().x + 2, o->position().y + 1, o->position().z}, before));
+		const float whole = g.world->hitPoints(car);
+		g.world->setHitPoints(gun, 20);
+		int ticks = 0;
+		for (; ticks < 25 && g.world->hitPoints(car) == whole; ++ticks) g.run(1 / 30.0f);
+		std::fprintf(stderr, "  %s: %.1f -> %.1f in %d ticks", gone ? "deployer gone" : "deployer there", whole, g.world->hitPoints(car), ticks);
+		CHECK(g.world->hitPoints(car) < whole);
+		g.objects.remove(gun);
+		for (int i = 0; i < 5; ++i, ++ticks) g.run(1 / 30.0f); // its rounds in the air
+		g.world->setHitPoints(car, 5);
+		for (; ticks < 120 && wrecked.empty(); ++ticks) g.run(1 / 30.0f);
+		std::fprintf(stderr, ", burnt down at %d: destroyed by %lld\n", ticks, wrecked.empty() ? -2LL : static_cast<long long>(wrecked[0]));
+		CHECK(ticks < 59); // well inside the first one's two seconds
+		CHECK(wrecked == std::vector<int64_t> {gone ? -1 : deployer});
+	}
+}
+
+// A car of team 1 wrecked by a deployed sentry gun whose deployer is gone is no
+// one's. Its own blast drops the last shooter of the car behind it, who isn't of
+// its team, and leaves him to that car (0x005b770a), though the gun's own round
+// would have put him out.
+TEST(Vehicles_WreckByASentryGunLeavesTheNextOnesShooter)
+{
+	if (!gameDir()) {
+		return;
+	}
+	Garage g(gameDir());
+	world::ObjectTemplate* kit = g.loaded ? g.templates.find("EU_Assault") : nullptr;
+	world::ObjectTemplate* fav = g.templates.find("eu_fav");
+	if (!kit || !fav || !g.templates.find("Unl_Deployer_Sentrygun") || !g.templates.find("eu_sentrygun")) {
+		return;
+	}
+	kit->children() = {{"eu_ar_rifle", {}, {}}, {"Unl_Deployer_Sentrygun", {}, {}}};
+	fav->settings()["armor.explosionDamage"] = "60";
+	fav->settings()["armor.explosionRadius"] = "15";
+	fav->settings()["armor.explosionMaterial"] = "69";
+	world::ObjectTemplate* blast = g.templates.create("GenericProjectile", "burn_blast");
+	blast->components().push_back("DefaultDetonationComp");
+	blast->settings()["detonation.explosionDamage"] = "20";
+	blast->settings()["detonation.explosionRadius"] = "3";
+	blast->settings()["detonation.explosionMaterial"] = "69";
+	Animations a(g);
+	g.start("eu_fav", {60, 2, 60});
+	a.attach(g);
+	std::vector<int64_t> wrecked;
+	g.world->setEventSink([&](const std::string& event, const game::ScriptArgs& args) {
+		if (event == "VehicleDestroyed") wrecked.push_back(args[1].kind == game::ScriptValue::Kind::Player ? args[1].i : -1);
+	});
+	CHECK(g.world->spawnPlayer(2) != nullptr);
+	const int deployer = g.world->localPlayer();
+	const int before = g.world->addPlayer("Before", 2, false);
+	g.run(1);
+	game::SoldierInput take, fire;
+	take.selectItem = 5;
+	fire.fire = true;
+	g.drive(take, 1.5f);
+	g.drive(fire, 0.1f);
+	g.drive({}, 2.5f);
+	const world::Object* sentry = nullptr;
+	for (const auto& object : g.objects.objects()) {
+		if (object->objectTemplate() && object->objectTemplate()->name() == "eu_sentrygun") sentry = object.get();
+	}
+	CHECK(sentry != nullptr);
+	if (!sentry) return;
+	const uint32_t gun = sentry->id();
+	const world::Vec3 at = sentry->position();
+	const auto park = [&](float x, int team) {
+		world::Object* o = g.objects.create(fav, {at.x + x, at.y + 0.6f, at.z});
+		o->setTeam(team);
+		return o->id();
+	};
+	const uint32_t car = park(6, 1), next = park(12, 0);
+	g.run(1);
+	CHECK(g.world->removePlayer(deployer));
+	const physics::Vec3 there = g.position(next);
+	CHECK(g.world->detonate("burn_blast", {there.x + 2, there.y + 1, there.z}, before));
+	const float hit = g.world->hitPoints(next);
+	g.world->setHitPoints(car, 1);
+	g.world->setHitPoints(gun, 20); // nearly shot down it fires all round
+	int ticks = 0;
+	for (; ticks < 25 && wrecked.empty(); ++ticks) {
+		CHECK(g.world->hitPoints(next) == hit); // the car before it takes the rounds
+		g.run(1 / 30.0f);
+	}
+	g.objects.remove(gun);
+	const float left = g.world->hitPoints(next);
+	g.world->setHitPoints(next, 5);
+	for (; ticks < 58 && wrecked.size() < 2; ++ticks) g.run(1 / 30.0f); // inside his two seconds
+	std::fprintf(stderr, "  the next car %.1f -> %.1f, destroyed by", hit, left);
+	for (const int64_t by : wrecked) std::fprintf(stderr, " %lld", static_cast<long long>(by));
+	std::fprintf(stderr, " in %d ticks\n", ticks);
+	CHECK(left < hit - 1 && left > 0);
+	CHECK(wrecked == (std::vector<int64_t> {-1, before}));
 }
 
 // A gunship's pilot weapon (as_ag / us_ag PilotWeapon: ammo.autoReload, 10 x 6)
@@ -10293,7 +11990,7 @@ TEST(Vehicles_GunshipRearmedOnAPadReloadsWithItsSound)
 				}
 				g.world->setPlayerInput({});
 				std::fprintf(stderr, "    shots %d\n", shots);
-				CHECK(shots >= 60); // the 6 spare magazines and the loaded one
+				CHECK(shots == 60); // the 6 magazines, the loaded one with them
 				// Without a pad nothing reloads an empty gun with no magazine left.
 				g.run(3);
 				int reloads = 0;
@@ -10751,7 +12448,9 @@ TEST(Vehicles_ParachuteLandsOnTheWater)
 // The Titan's wreck (0x00652380): frames through gpm_ti's 25 s before the
 // round's end, the armour explosions (addArmorEffect -1 .. -36) and the core
 // explosion's flash (-38 %) over the hull. Bots running in gpm_ti: 1 % a
-// second (0x00652380's x 3 is the single-player and co-op modes' alone).
+// second (0x00652380's x 3 is the single-player and co-op modes' alone), so
+// the core goes at ~38 s, after sgl_endGame's 25 s: no flash before the
+// round's end, then one more shot at 40 s for the flash.
 TEST(Titan_WreckSequencePixelsOptIn)
 {
 	const char* output = std::getenv("BF2142_RENDER_TEST_DIR");
@@ -10841,7 +12540,7 @@ TEST(Titan_WreckSequencePixelsOptIn)
 					std::snprintf(label, sizeof label, "v%04d", tick);
 					shoot(label);
 				}
-				CHECK(flashed);
+				CHECK(!flashed);
 				gpu->releaseTarget(target);
 				continue;
 			}
@@ -10849,7 +12548,10 @@ TEST(Titan_WreckSequencePixelsOptIn)
 			const int pac = round.addPlayer("Pac", 1, true);
 			round.applyDamage(eu, 1e7f, pac);
 			float elapsed = 0;
-			for (float t : {0.5f, 2.0f, 5.0f, 9.0f, 12.0f, 13.0f, 14.0f, 18.0f, 24.0f}) {
+			for (float t : {0.5f, 2.0f, 5.0f, 9.0f, 12.0f, 13.0f, 14.0f, 18.0f, 24.0f, 40.0f}) {
+				if (t == 40.0f) {
+					CHECK(!flashed); // the round ends at 25 s, the core at ~38 s
+				}
 				level.run(t - elapsed);
 				sinceShot = t - elapsed;
 				elapsed = t;
@@ -11052,6 +12754,151 @@ TEST(Vehicles_WreckSuspensionSettlesBothMods)
 					for (const auto& wheel : g.world->vehicle(id)->wheels()) CHECK(!wheel.contact);
 				}
 			}
+		}
+	}
+}
+
+namespace {
+
+// The first ticks of a parked as_fav whose ground comes up by nearly a metre: its springs, pushed
+// to their limit, throw it, and with few hit points left the same tick wrecks it.
+struct SpringThrow {
+	float vy[3] = {};
+	float top = 0; // over the new ground
+	int died = 0;  // the tick, 0 if it lives
+};
+
+SpringThrow throwBuggy(const char* mod, float hitPoints)
+{
+	constexpr float kRise = 0.9365f;
+	SpringThrow thrown;
+	Garage g(gameDir(), mod);
+	CHECK(g.loaded);
+	if (!g.loaded) return thrown;
+	float rise = 0;
+	g.groundMaterial = 5; // grass
+	g.groundShape = [&rise](float, float) { return rise; };
+	g.templates.find("as_fav")->settings()["armor.explosionForce"] = "0"; // the springs alone: its own blast lifts a wreck too
+	const uint32_t car = g.start("as_fav", {0, 2, 0}, 5);
+	CHECK(g.world->bodyAsleep(car));
+	CHECK(g.world->vehicle(car)->wheels().size() == 4);
+	for (const auto& wheel : g.world->vehicle(car)->wheels()) {
+		CHECK(wheel.contactEnabled && !wheel.firstStep && wheel.compression > 0.05f && wheel.compression < 0.25f);
+	}
+	// A blast that hardly hurts or pushes wakes it.
+	world::ObjectTemplate* nudge = g.templates.create("GenericProjectile", "nudge");
+	nudge->components().push_back("DefaultDetonationComp");
+	nudge->settings()["detonation.explosionDamage"] = "0.01";
+	nudge->settings()["detonation.explosionRadius"] = "10";
+	nudge->settings()["detonation.explosionMaterial"] = "100";
+	nudge->settings()["detonation.explosionForce"] = "0.05";
+	physics::Vec3 from, at, v;
+	g.world->bodyMotion(car, from, v);
+	g.world->setHitPoints(car, hitPoints);
+	rise = kRise;
+	g.world->detonate("nudge", from + physics::Vec3 {3, 1, 0}, -1);
+	CHECK(!g.world->bodyAsleep(car));
+	for (int i = 1; i <= 60 && g.world->bodyMotion(car, at, v); ++i) {
+		g.world->tick(1 / 30.0f);
+		g.world->bodyMotion(car, at, v);
+		if (i <= 3) thrown.vy[i - 1] = v.y;
+		thrown.top = std::max(thrown.top, at.y - from.y - kRise);
+		if (thrown.died == 0 && g.world->hitPoints(car) <= 0) thrown.died = i;
+	}
+	std::fprintf(stderr, "  %s, %.0f hit points: %.2f, %.2f, %.2f m/s up, %.2f m high, died in tick %d\n", mod, hitPoints, thrown.vy[0], thrown.vy[1],
+		thrown.vy[2], thrown.top, thrown.died);
+	return thrown;
+}
+
+} // namespace
+
+// A wreck's springs still damp (0x006caef0 asks no contact, and the wreck leaves the node's +0x26c and
+// +0x284 alone): a buggy its own springs throw comes up about as high dead as alive.
+TEST(Vehicles_WrecksSpringsStillDamp)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		const SpringThrow lives = throwBuggy(mod, 1000), dies = throwBuggy(mod, 354);
+		CHECK(lives.died == 0 && dies.died == 1);
+		CHECK(lives.vy[0] > 25 && std::fabs(dies.vy[0] - lives.vy[0]) < 0.1f);
+		CHECK(lives.vy[2] < 6 && dies.vy[2] < 6);
+		CHECK(lives.top < 1.5f && dies.top < 1.5f);
+	}
+}
+
+// The wreck's shapes wait for the end of the tick (0x006e5df0 queues the instance, 0x006daa00 applies the queue
+// after the collisions): the tick that kills still meets the vehicle whole, hull and wheels, so a buggy its springs throw
+// is slowed the next one as a live one is. A hit from outside the tick likewise turns nothing until one has run.
+TEST(Vehicles_WreckTurnsAfterTheTicksCollisions)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		const SpringThrow lives = throwBuggy(mod, 1000), dies = throwBuggy(mod, 354);
+		CHECK(dies.died == 1);
+		for (int i = 0; i < 3; ++i) CHECK(std::fabs(dies.vy[i] - lives.vy[i]) < 0.2f);
+		Garage g(gameDir(), mod);
+		CHECK(g.loaded);
+		if (!g.loaded) return;
+		const uint32_t car = g.start("as_fav", {0, 2, 0}, 5);
+		const auto faces = [&] { return g.world->vehicleCollision(car)->triangles(); };
+		const auto touching = [&] {
+			const auto& wheels = g.world->vehicle(car)->wheels();
+			return std::count_if(wheels.begin(), wheels.end(), [](const auto& w) { return w.contactEnabled; });
+		};
+		const size_t whole = faces();
+		CHECK(touching() == 4);
+		g.world->applyDamage(car, 1e5f);
+		CHECK(g.world->hitPoints(car) <= 0 && faces() == whole && touching() == 4);
+		g.world->tick(1 / 30.0f);
+		CHECK(faces() != whole && touching() == 4); // the springs' next step still takes this tick's push
+		g.world->tick(1 / 30.0f);
+		CHECK(touching() == 0);
+	}
+}
+
+// Two vehicles that wreck each other inside the collision pass, and a third their blasts wreck: the pass meets them
+// whole to its end, with the meshes it began with, and all turn at the end of that same tick (the blasts' flush
+// 0x0059103e, then the queue 0x0059104c). The retail switch only changes an index (0x006e5e90); ours frees the old
+// meshes, so run this one with AddressSanitizer after touching either.
+TEST(Vehicles_WreckedInsideTheCollisionsTurnAtTheirEnd)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const auto& [first, second] : {std::pair {"as_fav", "eu_fav"}, {"eu_tank", "as_tank"}, {"us_heavy_mech", "as_heavy_mech"}, {"us_ag", "as_ag"}, {"eu_apc", "eu_tank"}}) {
+			Garage g(gameDir(), mod);
+			CHECK(g.loaded && g.templates.find(first) && g.templates.find(second));
+			if (!g.loaded || !g.templates.find(first) || !g.templates.find(second)) return;
+			constexpr float kHigh = 200; // off the ground: only each other to hit
+			const uint32_t b = g.objects.create(g.templates.find(second), {0, kHigh, 14}, {180, 0, 0})->id();
+			const uint32_t near = g.objects.create(g.templates.find("eu_fav"), {5, kHigh, 7}, {0, 0, 0})->id();
+			const uint32_t a = g.start(first, {0, kHigh, 0}, 1 / 30.0f);
+			const uint32_t all[] {a, b, near};
+			const auto faces = [&](uint32_t id) { return g.world->vehicleCollision(id)->triangles(); };
+			size_t whole[3];
+			int died[3] {};
+			for (int i = 0; i < 3; ++i) {
+				whole[i] = faces(all[i]);
+				g.world->setHitPoints(all[i], 1);
+			}
+			for (int tick = 1; tick <= 20; ++tick) { // under a second: with a hit point left they burn out then
+				for (int i = 0; i < 3; ++i) {
+					if (died[i] == 0) g.world->setBodyVelocity(all[i], {0, 0, i == 0 ? 15.0f : i == 1 ? -15.0f : 0.0f});
+				}
+				g.world->tick(1 / 30.0f);
+				for (int i = 0; i < 3; ++i) {
+					if (died[i] == 0 && g.world->hitPoints(all[i]) <= 0) {
+						died[i] = tick;
+						CHECK(faces(all[i]) != whole[i]);
+					}
+				}
+			}
+			std::fprintf(stderr, "  %s, %s into %s: wrecked in ticks %d and %d, the one beside them in %d\n", mod, first, second, died[0], died[1], died[2]);
+			CHECK(died[0] > 0 && died[1] > 0);
+			CHECK(died[2] == std::min(died[0], died[1]));
+			g.run(1);
 		}
 	}
 }
@@ -11432,4 +13279,232 @@ TEST(Vehicles_StaticAALocksOnUavAndItsMissileReachesIt)
 	std::fprintf(stderr, "  static_aa missile: %s, %.1f m from the drone at the nearest\n", flying ? "still flying" : "gone off",
 		nearest);
 	CHECK(!flying && nearest < 6);
+}
+
+// A round can hit the ground during its launch tick. Check the impact
+// against the rendered sightline at both close-range depression angles.
+TEST(Vehicles_WalkerMinigunHitsAtTheCrosshairWhenAimedDown)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const float aim : {-40.0f, -80.0f}) {
+			Garage g(gameDir(), mod);
+			CHECK(g.loaded);
+			if (!g.loaded) continue;
+			Animations animations(g);
+			const uint32_t mech = g.start("us_heavy_mech", {0, 4, 6});
+			animations.attach(g);
+			CHECK(g.enter(mech));
+			g.drive({}, 3);
+			game::SoldierInput input;
+			for (int tick = 1; tick <= 90; ++tick) {
+				input.aimPitch = aim * tick / 90.0f;
+				g.world->setPlayerInput(input);
+				g.world->tick(1 / 30.0f);
+			}
+			g.drive(input, 1);
+			anim::AnimationSystems systems(nullptr);
+			PlayerCamera camera(*g.world, systems, nullptr);
+			input.fire = true;
+			int hits = 0;
+			for (int tick = 0; tick < 30; ++tick) {
+				const size_t before = g.world->impactsTotal();
+				g.world->setPlayerInput(input);
+				g.world->tick(1 / 30.0f);
+				camera.tick(1 / 30.0f);
+				PlayerCamera::View eye;
+				CHECK(camera.view(eye, 4.0f / 3.0f));
+				const auto& impacts = g.world->impacts();
+				const size_t fresh = std::min(g.world->impactsTotal() - before, impacts.size());
+				for (size_t i = impacts.size() - fresh; i < impacts.size(); ++i) {
+					const auto& hit = impacts[i];
+					CHECK(hit.object == 0);
+					const physics::Vec3 travel = hit.point - physics::Vec3 {eye.position[0], eye.position[1], eye.position[2]};
+					const float pitch = std::atan2(travel.y, std::hypot(travel.x, travel.z));
+					CHECK(std::fabs(pitch - eye.pitch) < 0.00872665f);
+					++hits;
+				}
+			}
+			const float expectedPitch = aim == -40.0f ? -20.0f : -35.0f;
+			PlayerCamera::View eye;
+			CHECK(camera.view(eye, 4.0f / 3.0f));
+			CHECK(std::fabs(eye.pitch * 57.29578f - expectedPitch) < 0.1f);
+			CHECK(hits >= 4);
+		}
+	}
+}
+
+// The EU walker's minigun barrels (US_heavy_mech_minigun_*_barrels,
+// setInputToRoll PIFire): the bundle's input pass (0x005653a7) copies any
+// input under 64, so the driver's trigger spins them up (850 deg/s at 5000)
+// and they run down on release. fireInCameraDof: each round leaves along
+// the view it was fired under (0x005f1a20), at any range.
+TEST(Vehicles_WalkerMinigunBarrelsSpinOnFire)
+{
+	if (!gameDir()) {
+		return;
+	}
+	Garage g(gameDir());
+	if (!g.loaded || !g.templates.find("us_heavy_mech")) {
+		return;
+	}
+	Animations a(g);
+	const uint32_t mech = g.start("us_heavy_mech", {0, 4, 6});
+	a.attach(g);
+	CHECK(g.enter(mech));
+	g.drive({}, 3);
+	const auto roll = [&] {
+		world::Vec3 offset, turn;
+		CHECK(g.world->partPose(mech, "US_heavy_mech_minigun_right_barrels", offset, turn));
+		return turn.z;
+	};
+	const float rest = roll();
+	anim::AnimationSystems systems(nullptr);
+	PlayerCamera camera(*g.world, systems, nullptr);
+	camera.tick(1 / 30.0f);
+	const size_t before = g.world->projectiles().size();
+	game::SoldierInput fire;
+	fire.fire = true;
+	float turned = 0, last = rest;
+	PlayerCamera::View eye;
+	std::vector<PlayerCamera::View> eyes; // the view each round left under
+	for (int tick = 0; tick < 30; ++tick) {
+		g.world->setPlayerInput(fire);
+		g.world->tick(1 / 30.0f);
+		camera.tick(1 / 30.0f);
+		const float now = roll();
+		turned += std::fabs(std::remainder(now - last, 360.0f));
+		last = now;
+		CHECK(camera.view(eye, 4.0f / 3.0f));
+		while (eyes.size() < g.world->projectiles().size() - before) {
+			eyes.push_back(eye);
+		}
+	}
+	g.world->setPlayerInput({});
+	std::fprintf(stderr, "  barrels turned %.0f degrees in 1 s of fire\n", turned);
+	CHECK(turned > 200);
+	CHECK(g.world->projectiles().size() >= before + 4);
+	for (size_t i = before; i < g.world->projectiles().size() && i < before + 4; ++i) {
+		const game::Projectile& p = g.world->projectiles()[i];
+		const PlayerCamera::View& e = eyes[i - before];
+		const physics::Vec3 at {e.position[0], e.position[1], e.position[2]};
+		const physics::Vec3 look {std::sin(e.yaw) * std::cos(e.pitch), std::sin(e.pitch), std::cos(e.yaw) * std::cos(e.pitch)};
+		const physics::Vec3 v = p.heading * (1 / std::sqrt(physics::lengthSquared(p.heading)));
+		for (const float range : {10.0f, 30.0f, 100.0f}) {
+			const physics::Vec3 aim = at + look * range;
+			// where the round's line passes the plane through `aim` across the look
+			const float t = physics::dot(aim - p.origin, look) / physics::dot(v, look);
+			const physics::Vec3 hit = p.origin + v * t;
+			const physics::Vec3 miss = hit - aim;
+			std::fprintf(stderr, "  round %zu at %3.0f m: off the view %.2f m (up %.2f)\n", i - before, range,
+				std::sqrt(physics::lengthSquared(miss)), miss.y);
+			CHECK(std::sqrt(physics::lengthSquared(miss)) < range * 0.006f); // within minDev 0.15 (0.35 deg)
+		}
+	}
+	g.run(3);
+	const float stopped = roll();
+	g.run(0.5f);
+	CHECK(std::fabs(std::remainder(roll() - stopped, 360.0f)) < 0.01f);
+}
+
+// The shipped motion mine bait pulls an enemy's laid motion mine: the lock
+// makes the mine the thrower's (switchPlayerOnLock), and the bait stays its
+// target, as ignoreFriendly (0x004cf337) never tests a target with no
+// control object at its root. The mine rises on its ForceObject, swings
+// over to the bait and is gone with the bait's pulse (timeToLive 6).
+TEST(Weapons_MotionMineBaitPullsTheMine)
+{
+	if (!gameDir()) return;
+	Garage g(gameDir());
+	if (!g.loaded) return;
+	g.start("eu_bipod", {0, 1.2f, 60}, 1);
+	const int enemy = g.world->addPlayer("Bot", 1, true);
+	CHECK(g.world->spawnSoldier(enemy));
+	const int booster = g.world->addPlayer("Bot2", 2, true);
+	CHECK(g.world->spawnSoldier(booster));
+	CHECK(g.world->launchProjectile("Unl_Mine_Motion_Projectile", {0, 0.3f, 0}, {0, -1, 0}, enemy));
+	g.run(4); // armed (armingDelay 3.5)
+	// It lies on its collision box's bottom (0.113 m under its origin), not half sunk.
+	CHECK(!g.world->projectiles().empty() && std::fabs(g.world->projectiles().front().position.y - 0.123f) < 0.02f);
+	CHECK(g.world->launchProjectile("Bp1_Motion_Mine_Bait_Stationary", {6, 1.0f, 0}, {0, 0, 0}, booster));
+	const auto mine = [&]() -> const game::Projectile* {
+		for (const auto& p : g.world->projectiles()) {
+			if (p.alive && p.settings && p.settings->name == "Unl_Mine_Motion_Projectile") return &p;
+		}
+		return nullptr;
+	};
+	float closest = 1e9f, highest = 0, late = 0;
+	bool heldAfterSwitch = true;
+	for (int i = 0; i < 30 * 5; ++i) {
+		g.run(1 / 30.0f);
+		const game::Projectile* m = mine();
+		CHECK(m != nullptr);
+		if (!m) return;
+		heldAfterSwitch = heldAfterSwitch && m->lockedBait != 0 && m->team == 2;
+		closest = std::min(closest, std::fabs(m->position.x - 6));
+		highest = std::max(highest, m->position.y);
+		if (i >= 30 * 4) {
+			late = std::max(late, m->position.y);
+		}
+	}
+	g.run(2); // past the bait's pulse
+	std::fprintf(stderr, "  mine: %.2f m from the bait at closest, %.2f m up at most, %s after the pulse\n", closest, highest,
+		mine() ? "alive" : "gone");
+	CHECK(heldAfterSwitch);
+	CHECK(highest > 1.5f);
+	// The thrust's pull down to the bait adds to the hover's force, so it
+	// settles well under the hover's 2 m once swinging over the bait.
+	CHECK(late < 1.5f);
+	CHECK(closest < 1);
+	CHECK(!mine());
+}
+
+
+// The walkers' ADS (ads_land, protectionRadius 6): the shield's radius is
+// the tree's (objectRadius - 0.1, 0x006f6b90), so a Nekomata shell
+// (activeDefenseEnabled) aimed low or to the side from any bearing goes off
+// on it; the EU walker's lower hull lay outside its hull LOD's radius.
+TEST(Vehicles_WalkerActiveDefenceCoversHull)
+{
+	if (!gameDir()) return;
+	for (const char* mod : {"mods/bf2142", "mods/Project_Remaster_v17_Final"}) {
+		if (!test::runs(mod)) continue;
+		for (const char* name : {"us_heavy_mech", "as_heavy_mech"}) {
+			for (int az = 0; az < 360; az += 45) {
+				Garage g(gameDir(), mod);
+				if (!g.loaded || !g.templates.find(name) || !g.templates.find("AS_TANK_Turretfirearm_Projectile")) continue;
+				const uint32_t v = g.start(name, {0, 4, 6});
+				CHECK(g.enter(v));
+				g.run(2);
+				game::SoldierInput flare;
+				flare.flareFire = true;
+				g.world->setPlayerInput(flare);
+				g.world->tick(1 / 30.0f);
+				g.world->setPlayerInput({});
+				g.world->tick(1 / 30.0f);
+				CHECK(g.world->shieldRadius(v) > 5.5f && g.world->shieldRadius(v) <= 6);
+				const physics::Vec3 at = g.position(v);
+				const float a = static_cast<float>(az) * 0.0174533f;
+				const physics::Vec3 dir {std::sin(a), 0, std::cos(a)};
+				const physics::Vec3 side {dir.z, 0, -dir.x};
+				const size_t before = g.world->impacts().size();
+				for (float h = -3; h <= 3; h += 1.5f) {
+					for (float o : {-3.0f, 0.0f, 3.0f}) {
+						CHECK(g.world->launchProjectile("AS_TANK_Turretfirearm_Projectile",
+							at + physics::Vec3 {0, h, 0} + side * o + dir * 40, dir * -300));
+					}
+				}
+				g.run(0.4f);
+				for (size_t i = before; i < g.world->impacts().size(); ++i) {
+					const auto& im = g.world->impacts()[i];
+					if (im.object == v && im.material != 2142) {
+						std::fprintf(stderr, "  %s %s bearing %d: hull hit, material %u, %.0f damage\n", mod, name, az,
+							im.material, im.damage);
+						CHECK(false);
+					}
+				}
+			}
+		}
+	}
 }

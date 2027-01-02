@@ -1,0 +1,18 @@
+Enhanced variant of particle.frag (enhanced.particleVertexShadows): as
+enh_particle.frag, the directional light change as a particle moves into
+shadow, with the shadow from the vertices (enh_particle_vs.vert) instead
+of the cascades sampled here. material.rgb is shaded minus sunlit light
+(LevelRenderer::drawParticles).
+<<<<
+#include "fog.glsl"
+====
+#include "fog.glsl"
+layout(location = 3) in float inShade;
+layout(location = 4) in vec3 inParticleTint;
+>>>>
+<<<<
+	outColor = particleColor(texel, inColor, material.w > 1.5, fog, fogColor.rgb);
+====
+	vec3 color = inColor.rgb + inParticleTint * material.rgb * inShade;
+	outColor = particleColor(texel, vec4(color, inColor.a), material.w > 1.5, fog, fogColor.rgb);
+>>>>

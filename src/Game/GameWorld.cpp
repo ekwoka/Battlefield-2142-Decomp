@@ -33,7 +33,7 @@ constexpr const char* kRagDollScript = "Objects/Soldiers/Common/Animations/ragDo
 // The radius trigger's interval (weapon-detonationTriggerFreq, 0x008e7260:
 // 0.25 s; read by 0x005e9f60).
 constexpr float kDetonationTriggerFrequency = 0.25f;
-// A soldier's box for the trigger's pyramid (0x005e8aa0: the collision
+// A soldier's box for the trigger's and the blast's pyramids (0x005e8aa0, 0x005a6370: the collision
 // mesh's slot 0x54(1), its width +0x24 0x00561d30 and height +0x28
 // 0x005a6350). Every soldier template names the built-in
 // Soldier_CollisionMesh, which 0x006e4880 builds without a file: LOD 1 a
@@ -53,6 +53,16 @@ int integer(const world::ObjectTemplate& t, const char* name, int fallback)
 {
 	const auto it = t.settings().find(name);
 	return it == t.settings().end() ? fallback : std::atoi(it->second.c_str());
+}
+
+uint32_t unsignedInteger(const world::ObjectTemplate& t, const char* name, uint32_t fallback)
+{
+	const auto it = t.settings().find(name);
+	if (it == t.settings().end()) return fallback;
+	char* end = nullptr;
+	const unsigned long long value = std::strtoull(it->second.c_str(), &end, 10);
+	return end == it->second.c_str() || *end != '\0' || value > std::numeric_limits<uint32_t>::max()
+		? fallback : static_cast<uint32_t>(value);
 }
 
 bool flag(const world::ObjectTemplate& t, const char* name, bool fallback)
@@ -157,6 +167,27 @@ const world::ObjectTemplate* spawnPointChild(const world::ObjectTemplateManager&
 		}
 	}
 	return nullptr;
+}
+
+void spawnPointChildren(const world::ObjectTemplateManager& templates, const world::ObjectTemplate& root,
+	std::vector<const world::ObjectTemplate*>& points, std::vector<physics::Vec3>& offsets,
+	const physics::Vec3& parentOffset = {}, const physics::Mat3& parentRotation = {}, int depth = 0)
+{
+	if (depth > 8) return;
+	for (const world::ChildTemplate& child : root.children()) {
+		const world::ObjectTemplate* c = templates.find(child.name);
+		if (!c) continue;
+		const physics::Mat3 childRotation = physics::Mat3::fromYawPitchRoll(
+			{child.rotation.x, child.rotation.y, child.rotation.z});
+		const physics::Vec3 offset = parentOffset + parentRotation.transform(
+			{child.position.x, child.position.y, child.position.z});
+		if (sameName(c->typeName(), "SpawnPoint")) {
+			points.push_back(c);
+			offsets.push_back(offset);
+		} else {
+			spawnPointChildren(templates, *c, points, offsets, offset, parentRotation * childRotation, depth + 1);
+		}
+	}
 }
 
 } // namespace
@@ -426,6 +457,15 @@ void GameWorld::startRound()
 	m_spawners.clear();
 	m_titans.clear();
 	m_silos.clear();
+	m_spawnGroups.clear();
+	m_spawnGroupIds.clear();
+	m_mobileSpawnGroupIds.clear();
+	m_nextSpawnGroupId = 1;
+	m_spawnGroupLimitLogged = false;
+	for (const auto& player : m_players) {
+		if (player && player->present) player->spawnGroupChoice = -1;
+	}
+	m_seatControllers.clear();
 	m_pods.clear();
 	m_parachutes.clear();
 	m_titanObstacles.clear();
@@ -477,6 +517,19 @@ void GameWorld::startRound()
 			}
 		}
 	}
+	// Retail registers SpawnPoints in level object creation order. The key
+	// includes ObjectTemplate.setGroup (U32, default 0), not just the CP id.
+	for (const auto& owned : m_objects.objects()) {
+		if (owned->objectTemplate() && sameName(owned->objectTemplate()->typeName(), "SpawnPoint")) {
+			registerControlSpawnPoint(*owned);
+		}
+	}
+	for (const auto& owned : m_objects.objects()) {
+		if (owned->objectTemplate() && sameName(owned->objectTemplate()->typeName(), "PlayerControlObject")) {
+			registerMobileSpawnGroupsForObject(owned->id());
+		}
+	}
+	updateSpawnGroups();
 	m_state = RoundState::Playing;
 	buildStaticCollision();
 	linkAmbience();
@@ -511,15 +564,17 @@ void GameWorld::buildStaticCollision()
 	debris.collisionMesh = [this](const std::string& name) {
 		return m_collisionTemplates && m_files ? m_collisionTemplates->mesh(name, *m_files) : nullptr;
 	};
-	debris.material = [this](uint32_t piece, uint32_t surface) {
-		physics::ContactMaterial material;
-		if (m_materials) {
-			material.friction = m_materials->friction(piece, surface);
-			material.elasticity = (m_materials->elasticity(piece) + m_materials->elasticity(surface)) * 0.5f;
-		}
-		return material;
-	};
+	debris.material = [this](uint32_t piece, uint32_t surface) { return contactMaterial(piece, surface); };
 	m_effects.setDebrisWorld(std::move(debris));
+}
+
+bool GameWorld::heldWeapon(uint32_t object) const
+{
+	return object != 0
+		&& (std::any_of(m_players.begin(), m_players.end(),
+				[object](const auto& p) { return p && p->weaponObject == object; })
+			|| std::any_of(m_remoteSoldiers.begin(), m_remoteSoldiers.end(),
+				[object](const auto& entry) { return entry.second.weaponObject == object; }));
 }
 
 // Supply crates fall under their own script; their mesh must not sit in the
@@ -527,7 +582,7 @@ void GameWorld::buildStaticCollision()
 bool GameWorld::movesByScript(uint32_t id)
 {
 	return findBody(id) || std::any_of(m_crates.begin(), m_crates.end(), [id](const Crate& c) { return c.object == id; })
-		|| wornKit(id);
+		|| wornKit(id) || heldWeapon(id);
 }
 
 // A static object's collision (its tree's meshes in the soldier and
@@ -932,7 +987,9 @@ void GameWorld::tick(float seconds)
 				// silos (Titans.cpp). Only the Titans' movement tick is gpm_ti's (0x00561e20
 				// returns at once in other modes), so Wake's static Titans keep their parts.
 				registerTitan(id, spawner->settings().controlPointId);
+				if (!titanByObject(id)) registerMobileSpawnGroupsForObject(id);
 				registerSilo(*m_objects.find(id));
+				registerSeatControllers(*m_objects.find(id));
 			}
 		}
 		holdSpawned(*spawner);
@@ -970,6 +1027,8 @@ void GameWorld::tick(float seconds)
 	{ TP("w.stepSilos"); stepSilos(seconds); }
 	{ TP("w.stepDrones"); stepDrones(seconds); }
 	{ TP("w.stepSentryGuns"); stepSentryGuns(seconds); }
+	stepRemoteAutoGuns(seconds);
+	{ TP("w.stepSeatControllers"); stepSeatControllers(seconds); }
 	{ TP("w.stepCommander"); stepCommander(seconds); }
 	{ TP("w.stepTitans"); stepTitans(seconds); }
 	if (m_files) {
@@ -1018,6 +1077,7 @@ void GameWorld::tick(float seconds)
 		b.reportedFrom = b.body.position;
 		b.reported = true;
 	}
+	updateSpawnGroups();
 }
 
 void GameWorld::weaponEffectEvent(int id, int effect)
@@ -1062,17 +1122,23 @@ bool GameWorld::segmentHit(const physics::Vec3& from, const physics::Vec3& to, u
 	if (m_ground.height) {
 		const float length = std::sqrt(physics::lengthSquared(to - from));
 		const int samples = std::max(2, static_cast<int>(length / 2));
-		for (int i = 1; i < samples; ++i) {
+		// shortcut: 2 m steps, the crossing interpolated; an exact heightmap ray if thin ridges matter.
+		// The end is tested too: a footstep's sound sits 0.9 m under the feet (0/-0.9/0.4).
+		float lastF = 0, lastAbove = from.y - m_ground.height(from.x, from.z);
+		for (int i = 1; i <= samples; ++i) {
 			const float f = static_cast<float>(i) / samples;
 			if (f >= nearest) {
 				break;
 			}
 			const physics::Vec3 at = from + (to - from) * f;
-			if (at.y < m_ground.height(at.x, at.z)) {
-				nearest = f;
+			const float above = at.y - m_ground.height(at.x, at.z);
+			if (above < 0) {
+				nearest = lastAbove > 0 ? lastF + (f - lastF) * lastAbove / (lastAbove - above) : f;
 				object = 0;
 				break;
 			}
+			lastF = f;
+			lastAbove = above;
 		}
 	}
 	fraction = std::min(nearest, 1.0f);
@@ -1158,8 +1224,10 @@ void GameWorld::setHitPoints(uint32_t object, float value)
 // and nrOfMags (+0x34), each unless -1, plus the most any entry of the
 // holder's player's ability block (slot 0x2a0, the list +0x18) naming the
 // weapon's template (0x0065b980, without case) gives: +8 to the magazine,
-// +4 to the magazines. The comp's constructor (0x005f4c70) makes that
-// many magazines of that size, and every reader of the two counts (the
+// +4 to the magazines. The comp's constructor (0x005f4c70) makes the
+// template's number (it has no holder yet) and its attachment to the player
+// (0x005c3170 -> 0x005f4e00) fills up to these counts, before a round can be
+// fired; here the settings carry them from the start. Every reader of the two counts (the
 // reloads, the refills, the ammunition's level) goes through the slots.
 // So "as_handgun 3 0 0" is a larger sidearm magazine, "unl_grenade_frag
 // 0 1 1" one grenade more, "as_smg 10 0 0" and "as_smg 0 1 0" the larger
@@ -1196,6 +1264,22 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 	int attacker, bool splash, const physics::Vec3* source)
 {
 	float mod = m_materials ? m_materials->damageMod(projectileMaterial, surfaceMaterial) : 1.0f;
+	float sent = mod; // what 0x004c0e40 is handed: a blast's has its splash percentage off already
+	// A wreck's own blast: sent without a giver, it takes the last shooter of
+	// what it hits (0x004c106f). The wreck's team, put in as it is dealt
+	// (0x004c0fc1), then drops a giver of another (0x005b76e4); friendly fire
+	// goes by it too, not by his, at a direct hit's percentages (0x004c1217).
+	// shortcut: a soldier's own last shooter isn't kept, so he has none here.
+	const bool ofWreck = m_wreckTeam >= 0;
+	if (ofWreck) {
+		splash = false;
+		if (const Body* body = attacker < 0 ? findBody(object) : nullptr) {
+			attacker = body->lastShooter.player;
+		}
+		if (const Player* giver = findPlayer(attacker); giver && m_wreckTeam > 0 && giver->team != m_wreckTeam) {
+			attacker = -1;
+		}
+	}
 	// Friendly fire (0x005b7290): an attacker on a team hitting what its
 	// team controls (the victim's control object's team, slot 0x9c; the
 	// attacker's own things too) does the server's percentage of it. The
@@ -1203,7 +1287,8 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 	// crew whose kit template lists the vehicle (+0x308), a list nothing in
 	// BF2142.exe fills (constructor 0x00570080, getter 0x0056cd80's two
 	// readers 0x0058cf00 / 0x00588ed0): always 1, so left out.
-	if (const Player* from = attacker >= 0 ? findPlayer(attacker) : nullptr; from && from->team > 0) {
+	const Player* from = attacker >= 0 ? findPlayer(attacker) : nullptr;
+	if (const int fromTeam = ofWreck ? m_wreckTeam : from ? from->team : 0; fromTeam > 0) {
 		const Player* victim = soldierPlayer(object);
 		const Body* cellBody = nullptr;
 		const Body::Cell* cell = nullptr;
@@ -1224,13 +1309,26 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 		const auto is = [&](const char* name) { return sameName(type, name); };
 		const bool hasControl = victim || is("PlayerControlObject") || is("Parachute") || is("Soldier")
 			|| is("LadderContainer") || is("FreeCamera");
-		if (team == from->team && hasControl) {
+		if (team == fromTeam && hasControl) {
 			const bool soldier = victim || is("Soldier") || is("LadderContainer");
-			const float percent = soldier ? (splash ? m_friendlyFire.soldierSplash : m_friendlyFire.soldier)
-										  : (splash ? m_friendlyFire.vehicleSplash : m_friendlyFire.vehicle);
 			// The setters keep 0..100, under 1 as 0.
-			mod *= (percent < 1 ? 0.0f : std::min(percent, 100.0f)) * 0.01f;
+			const auto share = [](float percent) { return (percent < 1 ? 0.0f : std::min(percent, 100.0f)) * 0.01f; };
+			// A blast takes both: the splash one as it is queued (0x005a8a48),
+			// a direct hit's as it is dealt (0x004c1217).
+			if (splash) {
+				sent *= share(soldier ? m_friendlyFire.soldierSplash : m_friendlyFire.vehicleSplash);
+			}
+			mod = sent * share(soldier ? m_friendlyFire.soldier : m_friendlyFire.vehicle);
 		}
+	}
+	// 0x004c0e40's least, between the two: under it a blast does nothing. A
+	// wreck's blast with no one left to it leaves the last shooter (0x005b770a).
+	if (amount * sent >= 0.1f) {
+		if (attacker >= 0 || !ofWreck) {
+			keepShooter(object, attacker);
+		}
+	} else if (splash) {
+		mod = 0;
 	}
 	// The victim's unlocks (ability.setMaterialDamageMod, slot 0x94 of the
 	// Ability: the damage a projectile of that material does to it).
@@ -1245,8 +1343,9 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 	// player slot 0x20c(1)) when the damage (slot 0xe4, 0x004c0e40) says
 	// it was dealt: 0.1 or more of it (the materials' cell applied, before
 	// the friendly fire) to an armoured object whose control object has a
-	// team, a soldier or a vehicle.
-	if (attacker >= 0 && amount * (m_materials ? m_materials->damageMod(projectileMaterial, surfaceMaterial) : 1.0f) >= 0.1f) {
+	// team, a soldier or a vehicle. A wreck's own blast never says so
+	// (0x005a9676: its last argument 1).
+	if (attacker >= 0 && !ofWreck && amount * (m_materials ? m_materials->damageMod(projectileMaterial, surfaceMaterial) : 1.0f) >= 0.1f) {
 		const Body* cellBody = nullptr;
 		const Body::Cell* cell = nullptr;
 		const uint32_t root = shieldCell(object, cellBody, cell) ? cellBody->object : object;
@@ -1258,7 +1357,9 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 		int titanIndex = 0;
 		const bool titanHit = titanPart(root, titan, titanIndex);
 		const bool armoured = hitPoints(object) >= 0 || cell || isTitan(root);
-		if (armoured && (soldierPlayer(object) || (body && body->vehicle && o && o->team() != 0) || titanHit)) {
+		if (armoured
+			&& (soldierPlayer(object) || (body && body->vehicle && o && o->team() != 0)
+				|| (isCommanderAsset(root) && o && o->team() != 0) || titanHit)) {
 			showHitIndicator(attacker);
 		}
 	}
@@ -1281,6 +1382,14 @@ void GameWorld::damage(uint32_t object, float amount, uint32_t projectileMateria
 		}
 	}
 	loseHitPoints(object, amount * mod, attacker);
+}
+
+void GameWorld::keepShooter(uint32_t object, int attacker)
+{
+	const bool known = findPlayer(attacker) != nullptr;
+	if (Body* body = known || m_damageAuto ? findBody(object) : nullptr) {
+		body->lastShooter = {known ? attacker : -1, 2.0f, m_damageWeapon};
+	}
 }
 
 void GameWorld::showHitIndicator(int id)
@@ -1312,6 +1421,7 @@ bool GameWorld::takeHitIndicator(int id)
 
 void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 {
+	const bool burning = std::exchange(m_burning, false); // this loss alone, not what its wreck's blast takes
 	if (m_noteDamage && amount > 0 && m_damageNotes.size() < 1024) {
 		m_damageNotes.push_back({object, attacker, amount});
 	}
@@ -1327,17 +1437,22 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 	}
 	const float now = left - amount;
 	m_hitPoints[object] = now;
+	// A burn or a wreck's blast has no giver from here on for the vehicle he sits in, on foot for himself
+	// (0x005b8473: what he controls, his slot 0x4c).
+	// shortcut: 1.51 has none for any hit there; only these two are done.
+	const Player* last = burning || m_wreckTeam >= 0 ? findPlayer(attacker) : nullptr;
+	const int giver = last && (last->vehicle ? last->vehicle : last->object) == object ? -1 : attacker;
 	// The armour's damage lists and the team damage test (TeamDamage.cpp:
 	// 0x006557a0, then 0x004c0e40's tail).
-	if (attacker >= 0 && amount > 0) {
+	if (giver >= 0 && amount > 0) {
 		const world::Object* hit = m_objects.find(object);
 		const world::ObjectTemplate* t = hit ? hit->objectTemplate() : nullptr;
 		const float most = t ? number(*t, "armor.maxHitPoints", 0) : 0.0f;
 		const bool onDestroy = t && number(*t, "armor.damagePointOnDestroy", 0) != 0;
-		recordArmourDamage(object, object, amount, attacker, most);
-		checkTeamDamage(object, object, attacker, now <= 0, left <= 0, onDestroy, most);
+		recordArmourDamage(object, object, amount, giver, most);
+		checkTeamDamage(object, object, giver, now <= 0, left <= 0, onDestroy, most);
 	}
-	if (attacker >= 0 && amount > 0) {
+	if (attacker >= 0 && amount > 0 && !burning && m_wreckTeam < 0) { // 0x0089f8d0 hears a round's hits (0x005a523c)
 		const auto hit = [this, attacker](int victim) {
 			if (victim >= 0 && victim != attacker && m_aiHits.size() < 256) {
 				m_aiHits.push_back({victim, attacker});
@@ -1352,12 +1467,16 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 		}
 	}
 	// The hit's spectacular flag (0x00656320 -> 0x006525f0, armour +0x250):
-	// for a hit with a giver (the rewrite: an attacker), else off.
+	// for a hit with a giver (the rewrite: an attacker), else off. One that
+	// takes nothing leaves it (0x00656339).
 	Body* hitBody = findBody(object);
-	if (hitBody && armoured(*hitBody)) {
+	if (amount != 0 && hitBody && armoured(*hitBody)) {
 		const world::Object* o = m_objects.find(object);
-		hitBody->spectacular = attacker >= 0 && o && o->objectTemplate()
+		hitBody->spectacular = giver >= 0 && o && o->objectTemplate()
 			&& spectacularHit(object, left, now, armorEffectList(*o->objectTemplate()).hitPoints);
+		if (now > 0) { // set once the loss is done (0x006564ef): a death in it (0x006564c8) goes by the hit before
+			hitBody->struckSpectacular = hitBody->spectacular;
+		}
 	}
 	if (now > 0) {
 		return;
@@ -1367,6 +1486,26 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 	}
 	if (isCommanderAsset(object)) {
 		m_hitPoints[object] = 0; // a wreck until repaired (armor.canBeDestroyed 0)
+		if (left > 0) {
+			staticArmorEffectsAfterDamage(object, 0.0f);
+			raise("VehicleDestroyed", {ScriptValue::object(object), ScriptValue::player(attacker)});
+			if (const world::Object* target = m_objects.find(object); target && target->objectTemplate()) {
+				const world::ObjectTemplate& t = *target->objectTemplate();
+				destroyedGameEvent(t);
+				ProjectileSettings blast;
+				blast.explosionDamage = number(t, "armor.explosionDamage", 0);
+				blast.explosionRadius = number(t, "armor.explosionRadius", 0);
+				blast.explosionMaterial = integer(t, "armor.explosionMaterial", 0);
+				if (const auto effect = t.settings().find("armor.explosionEffect"); effect != t.settings().end()) {
+					blast.endEffect = effect->second;
+				}
+				if (blast.explosionRadius > 0) {
+					// Any armour's blast goes by its own team (destroyVehicle): the assets are control objects.
+					explode({target->position().x, target->position().y, target->position().z}, blast, attacker, 0, object, 0,
+						nullptr, std::max(0, target->team()));
+				}
+			}
+		}
 		return;
 	}
 	if (Player* victim = soldierPlayer(object)) {
@@ -1390,9 +1529,16 @@ void GameWorld::loseHitPoints(uint32_t object, float amount, int attacker)
 
 bool GameWorld::vehicleWreckLook(uint32_t object) const
 {
-	const Body* body = findBody(object);
 	const world::Object* o = m_objects.find(object);
-	if (!body || !body->vehicle || body->wreckTime < 0 || isTitan(object) || !o || !o->objectTemplate()) {
+	if (!o || !o->objectTemplate()) {
+		return false;
+	}
+	if (isCommanderAsset(object)) {
+		const float hp = hitPoints(object);
+		return hp >= 0 && hp <= 0 && number(*o->objectTemplate(), "armor.dontUseWreck", 0) == 0;
+	}
+	const Body* body = findBody(object);
+	if (!body || !body->vehicle || body->wreckTime < 0 || isTitan(object)) {
 		return false;
 	}
 	const auto& t = *o->objectTemplate();
@@ -1506,12 +1652,12 @@ void GameWorld::holdSpawned(ObjectSpawner& spawner)
 		spawner.stopHolding();
 		if (body) {
 			body->held = false;
-			// Held, nothing probed what is under its wheels: they find the deck at once, and
-			// their damping would take that for a 13 m/s compression and throw it up.
 			if (body->vehicle) {
-				body->vehicle->restartWheels();
+				body->vehicle->keepWheels(); // the last collision pass still left it out
 			}
 			sleep(*body);
+			// Each held tick's slot 0x148(0) left gravity waiting (0x006c614b); slot 0x154 doesn't clear it.
+			body->body.acceleration.y = physics::tuning::kGravity * body->body.gravityModifier;
 			if (body->collisionWrecked) {
 				wake(*body); // release must not pin the replacement wreck above its supports
 			}
@@ -1543,6 +1689,9 @@ void GameWorld::holdSpawned(ObjectSpawner& spawner)
 		// Its node's motion stopped (slot 0x148): no step and no mover until
 		// it is let go; its engines still run (stepPhysics).
 		body->held = true;
+		if (body->vehicle) {
+			body->vehicle->keepWheels(); // no collision pass while held
+		}
 		body->response = physics::ContactResponse {}; // no contact outlives the hold
 		body->lastPosition = body->body.position; // the step it is let go in sweeps from here
 	}
@@ -1561,25 +1710,59 @@ void GameWorld::keepProjectilesOf(int id)
 		if (p.player == id && p.alive && p.keepLeft < 0) {
 			p.keepLeft = std::max(p.keepProjectiles, 0.0f);
 		}
+		if (p.player == id) {
+			p.player = -1; // its handle on him is empty (0x005b4810, 0x006fa49d): the id goes to the next player
+		}
 	}
-	const auto keepOf = [this](const std::string& gadget) {
-		const world::ObjectTemplate* t = m_templates.find(gadget);
-		return t ? std::max(FireArmSettings::fromTemplate(*t).keepProjectiles, 0.0f) : 5.0f;
-	};
 	for (const Supply& supply : m_supplies) {
 		if (supply.owner == id) {
 			m_keptObjects.push_back({m_time + keepOf(supply.gadget), supply.object});
 		}
 	}
-	for (const auto& [key, object] : m_deployed) {
-		if (key.first == id) {
-			m_keptObjects.push_back({m_time + keepOf(key.second), object});
+	for (auto it = m_deployed.begin(); it != m_deployed.end();) {
+		const auto deployed = it++;
+		if (deployed->first.first != id) {
+			continue;
 		}
+		// A kit's sentry gun waits for its kit.
+		if (!m_sentryKits.count(deployed->second)) {
+			m_keptObjects.push_back({m_time + keepOf(deployed->first.second), deployed->second});
+		}
+		// No one's from now on: the id goes to the next player.
+		for (Drone& sentry : m_sentryGuns) {
+			if (sentry.object == deployed->second) {
+				sentry.owner = -1;
+			}
+		}
+		auto node = m_deployed.extract(deployed);
+		node.key().first = -1;
+		m_deployed.insert(std::move(node));
 	}
+}
+
+float GameWorld::keepOf(const std::string& gadget) const
+{
+	const world::ObjectTemplate* t = m_templates.find(gadget);
+	return t ? std::max(FireArmSettings::fromTemplate(*t).keepProjectiles, 0.0f) : 5.0f;
 }
 
 void GameWorld::stepKeptObjects()
 {
+	// A kit gone (its time on the ground up, or lost with its wearer)
+	// releases its firearms: the deployer's sentry gun gets event 0x21
+	// keepProjectiles later (0x005f1cc0), which deletes it (0x0063c6a0).
+	for (auto it = m_sentryKits.begin(); it != m_sentryKits.end();) {
+		if (m_objects.find(it->second)) {
+			++it;
+			continue;
+		}
+		for (const auto& [key, object] : m_deployed) {
+			if (object == it->first) {
+				m_keptObjects.push_back({m_time + keepOf(key.second), object});
+			}
+		}
+		it = m_sentryKits.erase(it);
+	}
 	for (auto it = m_keptObjects.begin(); it != m_keptObjects.end();) {
 		if (it->first > m_time) {
 			++it;
@@ -1646,25 +1829,23 @@ void GameWorld::destroyVehicle(Body& body, int attacker)
 	body.wreckAge = 0;
 	body.wreckDrain = drains ? stay / (wreckDrainsFast() ? 3.0f : 1.0f) : 0;
 	body.wreckTime = drains ? body.wreckDrain + after : 1e30f;
-	// A spectacular death (the killing hit's +0x250): with
+	// A spectacular death (+0x250 as the death finds it: a hit before the
+	// killing one, since the armour's last update): with
 	// destroyOnSpectacularDeath (+0x165) the armour's next update starts
-	// the level's effects and removes the object, no wreck (0x00654120 sets
-	// +0x251, 0x00654d80 -> 0x006549a0, 0x00651db0); with
+	// the level's effects and removes the object, no wreck and no blast
+	// (0x006541b2 sets +0x251 and returns, 0x00654d80 -> 0x006549a0,
+	// 0x00651db0); with
 	// hideChildrenOnSpectacularDeath (+0x164) the wreck's mesh shows its
 	// first part alone (0x00651c60: the other parts' matrices zero).
-	if (body.spectacular && number(t, "armor.destroyOnSpectacularDeath", 0) != 0) {
+	// shortcut: that one still goes by the killing hit; 0x00651d00 reads
+	// the same +0x250, to do with the effects' list (0x00655621).
+	if (body.struckSpectacular && number(t, "armor.destroyOnSpectacularDeath", 0) != 0) {
 		body.wreckTime = 0;
 		body.wreckDrain = 0;
 		body.destroyNow = true;
 	} else if (body.spectacular && number(t, "armor.hideChildrenOnSpectacularDeath", 0) != 0) {
 		body.hideChildren = true;
 		m_hiddenChildren.insert(body.object);
-	}
-	// The wreck's mesh instances (0x00654120: with wreckDelay, +0x160, at
-	// most 0.01 and no dontUseWreck, +0x169, 0x006539f0(object, 1) at once;
-	// a later delay posts event 0x27 for it, 0x00655320: stepVehicleDamage).
-	if (number(t, "armor.dontUseWreck", 0) == 0 && number(t, "armor.wreckDelay", 0) <= 0.01f) {
-		wreckCollision(body);
 	}
 	raise("VehicleDestroyed", {ScriptValue::object(body.object), ScriptValue::player(attacker)});
 	destroyedGameEvent(t);
@@ -1680,11 +1861,28 @@ void GameWorld::destroyVehicle(Body& body, int attacker)
 	blast.explosionDamage = number(t, "armor.explosionDamage", 0);
 	blast.explosionRadius = number(t, "armor.explosionRadius", 0);
 	blast.explosionMaterial = integer(t, "armor.explosionMaterial", 0);
+	blast.explosionForce = number(t, "armor.explosionForce", 0); // +0x108 (0x0065432c)
 	if (const auto effect = t.settings().find("armor.explosionEffect"); effect != t.settings().end()) {
 		blast.endEffect = effect->second;
 	}
-	if (blast.explosionRadius > 0) {
-		explode(body.body.position, blast, attacker, 0, body.object);
+	if (blast.explosionDamage > 0 && !body.destroyNow) { // 0x00654304
+		// It leaves its own object out, which goes straight up by the force as it is, at most
+		// explosionForceMax (+0x110): 0x00654476..0x006544dc, after the blast there; not a major actor.
+		if (!body.majorActor) {
+			wake(body);
+			body.body.addForce({}, {0, std::min(blast.explosionForce, number(t, "armor.explosionForceMax", 10)), 0});
+		}
+		// Its giver is the armour's last shooter (0x0065431b), who may have been dropped as the killing hit's
+		// (damage); its team the wreck's, the crew being out by now (0x004cd390): a body that is no control
+		// object has none (0x004c0fd7). One wrecked by a blast waits for the rest of it: 1.51 deals a blast's
+		// hits together, the next one's in the next flush (0x005a8d00).
+		const int giver = attacker >= 0 ? attacker : body.lastShooter.player;
+		const int team = body.controlObject ? std::max(0, lockTargetTeam(*object)) : 0;
+		if (m_dealingBlast) {
+			m_wreckBlasts.push_back({body.body.position, blast, giver, body.object, team});
+		} else {
+			explode(body.body.position, blast, giver, 0, body.object, 0, nullptr, team);
+		}
 	}
 	// The UAV's wreck: 0x00654120 sends the object message 0x18 (slot
 	// 0x100), and UAVVehicle's handler (slot 64, 0x005a2130) has the UAV
@@ -1721,15 +1919,16 @@ static int32_t engineHash(int32_t x)
 
 bool GameWorld::spectacularHit(uint32_t id, float before, float after, float hitPoints)
 {
+	const float amount = before - after;
 	const int32_t h = engineHash(static_cast<int32_t>(id & 0x7fffffffu));
 	const int32_t k = ((h | 0x80) >> 7) + 1;
 	if (static_cast<int>(std::ceil(static_cast<double>(k) * static_cast<double>(1.7881393e-07f))) != 3) {
 		return false;
 	}
-	if (std::fabs(before - after) > hitPoints * 0.2f) {
+	if (std::fabs(after - amount) > hitPoints * 0.2f) {
 		return true;
 	}
-	return hitPoints * 0.25f < after;
+	return hitPoints * 0.25f < amount;
 }
 
 int GameWorld::armorPercent(float hitPoints, float maxHitPoints, float wreckHitPoints)
@@ -1750,7 +1949,7 @@ GameWorld::ArmorEffectStep GameWorld::armorEffectStep(const std::vector<int>& le
 		return ArmorEffectStep::Keep;
 	}
 	if (levels.front() < now) {
-		return current != 0 ? ArmorEffectStep::Stop : ArmorEffectStep::Keep;
+		return current != kNoArmorEffect ? ArmorEffectStep::Stop : ArmorEffectStep::Keep;
 	}
 	int lowest = levels.front();
 	bool passed = false;
@@ -1845,7 +2044,7 @@ void GameWorld::armorEffectsAfter(const ArmorEffectList& list, ArmorEffectState 
 	if (state.attached) {
 		stopArmorEffects(anchor);
 	}
-	state.level = 0;
+	state.level = kNoArmorEffect;
 	if (step == ArmorEffectStep::Stop) {
 		return;
 	}
@@ -1904,6 +2103,19 @@ void GameWorld::armorEffectMeshes(std::vector<PlacedMesh>& out) const
 	}
 }
 
+void GameWorld::staticArmorEffectsAfterDamage(uint32_t object, float hitPoints)
+{
+	const world::Object* o = m_objects.find(object);
+	if (!o || !o->objectTemplate()) {
+		return;
+	}
+	StaticArmorState& tracked = m_staticArmorEffects[object];
+	ArmorEffectState state {tracked.hitPoints, tracked.level, tracked.attached, tracked.seen};
+	const physics::Vec3 at {o->position().x, o->position().y, o->position().z};
+	const physics::Mat3 turn = physics::Mat3::fromYawPitchRoll({o->rotation().x, o->rotation().y, o->rotation().z});
+	armorEffectsAfter(armorEffectList(*o->objectTemplate()), state, object, at, turn, false, hitPoints);
+}
+
 // Each tick: the vehicles' hit points against what their effects last
 // saw (any change: hits, burning, repairs, the scripts), a wreck's as they
 // drain from 0 to -wreckHitPoints over its timeToStayAsWreck (the
@@ -1927,6 +2139,27 @@ void GameWorld::followArmorEffects()
 		}
 		if (!body.effectsSeen || now != body.effectHitPoints) {
 			armorEffectsAfterDamage(body, now);
+		}
+	}
+	for (const CommanderAsset& asset : m_assets) {
+		if (findBody(asset.object)) {
+			continue;
+		}
+		const auto known = m_hitPoints.find(asset.object);
+		const auto tracked = m_staticArmorEffects.find(asset.object);
+		if (known == m_hitPoints.end() && (tracked == m_staticArmorEffects.end() || !tracked->second.seen)) {
+			continue;
+		}
+		const float now = known != m_hitPoints.end() ? known->second : tracked->second.hitPoints;
+		if (tracked == m_staticArmorEffects.end() || !tracked->second.seen || now != tracked->second.hitPoints) {
+			staticArmorEffectsAfterDamage(asset.object, now);
+		}
+	}
+	for (auto it = m_staticArmorEffects.begin(); it != m_staticArmorEffects.end();) {
+		if (!m_objects.find(it->first)) {
+			it = m_staticArmorEffects.erase(it);
+		} else {
+			++it;
 		}
 	}
 	for (size_t i = 0; i < m_armorAnchors.size();) {
@@ -1958,13 +2191,21 @@ bool GameWorld::armorAnchorFrame(uint32_t anchor, physics::Vec3& at, physics::Ma
 		turn = cell->rotation * body->body.rotation;
 		return true;
 	}
-	body = findBody(anchor);
-	if (!body || !m_objects.find(anchor)) {
+	const world::Object* o = m_objects.find(anchor);
+	if (!o) {
 		return false;
 	}
-	at = body->body.position;
-	turn = body->body.rotation;
-	return true;
+	if (body = findBody(anchor); body) {
+		at = body->body.position;
+		turn = body->body.rotation;
+		return true;
+	}
+	if (isCommanderAsset(anchor)) {
+		at = {o->position().x, o->position().y, o->position().z};
+		turn = physics::Mat3::fromYawPitchRoll({o->rotation().x, o->rotation().y, o->rotation().z});
+		return true;
+	}
+	return false;
 }
 
 // The tracer rounds' tracers (TracerLook), in groups by mesh, for the
@@ -2137,7 +2378,10 @@ void GameWorld::stepVehicleDamage(float seconds)
 			body.wreckAge += seconds;
 			if (!body.collisionWrecked && number(t, "armor.dontUseWreck", 0) == 0
 				&& body.wreckAge >= number(t, "armor.wreckDelay", 0)) {
-				wreckCollision(body); // event 0x27 after wreckDelay (0x00655320 -> 0x006539f0)
+				// 0x006539f0, from the death itself (0x00654120, wreckDelay +0x160 at most 0.01) or event 0x27 after
+				// the delay (0x00655320). Either way the instances only queue (0x006e5df0) for the end of the tick
+				// (0x006daa00), after its collisions: here.
+				wreckCollision(body);
 			}
 			if (body.wreckTime < 0) {
 				// The wreck's armour has drained to -wreckHitPoints: its last
@@ -2151,7 +2395,7 @@ void GameWorld::stepVehicleDamage(float seconds)
 				// (+0x11c), wreckExplosionForce (+0x120), explosionYMod 1, its
 				// own armour left out, no instigator (the camera shake's x
 				// 0.1) and no hit object. (The giver, the armour's +0x24
-				// handle, the rewrite doesn't keep: no attacker.)
+				// handle, held 10 s for it by 0x00654266, isn't: no attacker.)
 				if (const float wreckDamage = number(t, "armor.wreckExplosionDamage", 0); wreckDamage > 0) {
 					ProjectileSettings blast;
 					blast.explosionDamage = wreckDamage;
@@ -2181,9 +2425,17 @@ void GameWorld::stepVehicleDamage(float seconds)
 		if (body.criticalTime >= 1) {
 			const float rate = number(t, "armor.hpLostWhileCriticalDamage", 0);
 			if (left <= number(t, "armor.criticalDamage", 0) && rate != 0) {
-				loseHitPoints(body.object, rate * body.criticalTime, -1);
+				// No shooter of its own: the armour's last one takes it (0x004c106f), his two seconds start again.
+				m_burning = true;
+				m_damageWeapon = body.lastShooter.weapon;
+				keepShooter(body.object, body.lastShooter.player);
+				loseHitPoints(body.object, rate * body.criticalTime, body.lastShooter.player);
+				m_damageWeapon.clear();
 			}
 			body.criticalTime = 0;
+		}
+		if ((body.lastShooter.left -= seconds) < 0) {
+			body.lastShooter = {}; // 0x006551fe, after the burn
 		}
 		// Upside down (0x00652b10): tested once a second; with
 		// hpLostWhileUpSideDown (+0x130) over 0.01, the body's up axis under
@@ -2243,6 +2495,7 @@ void GameWorld::stepVehicleDamage(float seconds)
 		waterTick(inWater, body.waterTimer, "armor.waterDamageDelay", 3, "armor.hpLostWhileInWater");
 		waterTick(inWater && depth > number(t, "armor.deepWaterLevel", 1e9f), body.deepWaterTimer,
 			"armor.deepWaterDamageDelay", 1, "armor.hpLostWhileInDeepWater");
+		body.struckSpectacular = false; // 0x0065523d, the update's end
 	}
 }
 
@@ -2339,6 +2592,12 @@ std::vector<GameWorld::VehicleInfo> GameWorld::mapObjects() const
 		const world::Object* object = m_objects.find(pod.object);
 		add(pod.object, pod.position, object ? object->rotation().x : 0.0f, pod.velocity);
 	}
+	// The soldiers' parachutes: of the same class as the pods, in the list as a PlayerControlObject is (0x005cf6d0).
+	for (const Body& body : m_bodies) {
+		if (findParachute(body.object)) {
+			add(body.object, body.body.position, body.body.rotation.yawPitchRoll().x, body.body.velocity);
+		}
+	}
 	return list;
 }
 
@@ -2359,14 +2618,14 @@ std::vector<GameWorld::WeaponAmmo> GameWorld::weaponAmmo(int id) const
 			const world::ObjectTemplate* t = m_templates.find(c.name);
 			if (t) {
 				const FireArmSettings settings = withExtraAmmo(*player, *t);
-				list.push_back({c.name, settings.magSize * (settings.nrOfMags + 1), settings.magSize, settings.nrOfMags,
-					settings.magSize, settings.nrOfMags, static_cast<int>(i) == player->inHand});
+				list.push_back({c.name, settings.roundsInAll(), settings.magSize, settings.nrOfMags, settings.magSize,
+					settings.spareMagazines(), static_cast<int>(i) == player->inHand});
 			}
 			continue;
 		}
 		const FireArmSettings& settings = weapon->settings();
-		list.push_back({c.name, weapon->roundsInMag() + weapon->magsLeft() * std::max(settings.magSize, 0), settings.magSize,
-			settings.nrOfMags, weapon->roundsInMag(), weapon->magsLeft(), static_cast<int>(i) == player->inHand});
+		list.push_back({c.name, weapon->roundsInAll(), settings.magSize, settings.nrOfMags, weapon->roundsInMag(),
+			weapon->magsLeft(), static_cast<int>(i) == player->inHand});
 	}
 	return list;
 }
@@ -2414,6 +2673,7 @@ VehicleInput GameWorld::driverInput(const SoldierInput& input, float scale, floa
 		* scale;
 	driven.crouch = input.pose == SoldierPose::Crouch ? 1.0f : 0.0f;
 	driven.sprint = input.sprint;
+	driven.boost = input.wantsSprint(); // the player's own throttle: the scale is the PCO's (0x005ca2e0)
 	return driven;
 }
 
@@ -2485,7 +2745,7 @@ void GameWorld::stepLoneVehicle(LoneVehicle& lone, const VehicleInput& driver, f
 			b.legsResponse.solveLegs(b.body);
 		}
 		solveParts(b);
-		if (b.vehicle->legs()) {
+		if (walker(b)) {
 			b.vehicle->legsDrive(b.body);
 		}
 	}
@@ -2614,12 +2874,27 @@ void GameWorld::fire(const Player& player, float aimPitch)
 	const Body* ride = player.vehicle ? findBody(player.vehicle) : nullptr;
 	const bool seated = ride && seatedSoldierView(player.id, seatView);
 	if (seated) {
-		seatedEye = seatView.position + physics::Vec3 {0, 0.6f - 0.52f, 0};
+		seatedEye = seatView.position + physics::Vec3 {0, player.eyeAboveBody, 0};
 		carried = ride->reportedVelocity;
 	}
+	// A weapon without fire.fireInCameraDof (the launchers) fires from its
+	// own matrix instead (0x005f1a20): the soldier's times its mesh1 bone,
+	// which the animation sets as the weapon's local matrix each update
+	// (0x005f06b0 -> slot 0xe8 with bone 54 of 1p_setup / 64 of 3p_setup,
+	// both mesh1). Here for soldiers posed in third person (weaponPlace);
+	// the one seen in first person keeps the camera (its 1P rig is the
+	// view's). The direction stays the aim: retail's is the bone's forward
+	// (0x005f31d0 takes the frame's +0x20 row), which native's 3P pose
+	// does not follow closely enough at steep pitches.
+	physics::Vec3 bonePlace;
+	physics::Mat3 boneAxes;
+	const bool fromBone = !seated && gun && !player.weapon->settings().thrown && number(*gun, "fire.fireInCameraDof", 0) == 0
+		&& &player != m_player && player.id != firstPersonPlayer && player.weaponObject
+		&& weaponPlace(player, bonePlace, boneAxes);
 	// fire.batchSize projectiles (FireComp 0x005f31d0), the first the main
 	// round, the rest sub-projectiles.
 	const int batch = player.weapon->settings().batchSize;
+	uint32_t wireLead = 0;
 	for (int index = 0; index < batch; ++index) {
 		physics::Vec3 direction = straight;
 		// Each strays by the weapon's soldier deviation (0x005f5540): two
@@ -2635,19 +2910,15 @@ void GameWorld::fire(const Player& player, float aimPitch)
 			}
 		}
 		Projectile p;
-		// The eye's height over the body's centre by pose: the standing 0.6 lowered by the soldiers' authored camera steps
-		// (poseCameraPosition y 0.47 / -0.05 / -0.63 for stand / crouch / prone, the same in every shipped kit), so a
-		// crouched or prone soldier no longer shoots from a standing height.
-		const SoldierPose firingPose = player.input.pose;
-		const float eyeAboveBody = firingPose == SoldierPose::Prone ? 0.6f - 1.10f : firingPose == SoldierPose::Crouch ? 0.6f - 0.52f : 0.6f;
-		const physics::Vec3 eye = seated ? seatedEye : body.position + physics::Vec3 {0, eyeAboveBody, 0};
+		// A crouched or prone soldier shoots from its camera, easing to the pose's eye.
+		const physics::Vec3 eye = seated ? seatedEye : body.position + physics::Vec3 {0, player.eyeAboveBody, 0};
 		// The round's frame is the soldier's control object's (camera) place and axes, plus fire.projectileStartPosition
 		// along its right, up and forward (slot 53 0x005f1a20 -> 0x005f1bcd; the rifles author none): no forward offset.
-		p.origin = eye;
+		p.origin = fromBone ? bonePlace : eye;
 		if (gun) {
 			if (const auto start = gun->settings().find("fire.projectileStartPosition"); start != gun->settings().end()) {
 				const physics::Vec3 at = parseVec3(start->second);
-				p.origin = eye + right * at.x + up * at.y + straight * at.z;
+				p.origin = fromBone ? bonePlace + boneAxes.transform(at) : eye + right * at.x + up * at.y + straight * at.z;
 			}
 		}
 		p.position = p.origin;
@@ -2686,6 +2957,11 @@ void GameWorld::fire(const Player& player, float aimPitch)
 			p.wireWeapon = player.weaponObject;
 			p.wireVehicle = player.vehicle;
 			limitInWorld(firer, *gun, p);
+			if (p.wireEndsWithWeapon && batch > 1) {
+				p.serial = p.serial ? p.serial : ++m_projectileSerial;
+				p.wireLead = wireLead;
+				wireLead = wireLead ? wireLead : p.serial;
+			}
 		}
 		launchLocked(p, firer);
 		// A tracer round (0x005f2bb0): its tracer starts at the muzzle as
@@ -2807,8 +3083,9 @@ physics::Vec3 transformPoint(const anim::Matrix& m, const physics::Vec3& v)
 //   or one from a point min(0.02 radius, 0.5) m beside the blast (below,
 //   left, right, above; itself in sight of the blast). The sum is the
 //   soldier's share. A directional charge reaches only soldiers in its
-//   cone (0x005a6370).
-// - Other armoured objects take a share of 1, measured to their centre.
+//   cone (0x005a6370: blastConeReaches).
+// - Other armoured objects take a share of 1, measured to their centre,
+//   all round a directional charge too (only the soldiers' loop asks).
 // Damage (0x005a8900) = explosionDamage x falloff x share, x the cell of
 // the explosion's material against the target's material in damage();
 // 0.1 or less is dropped. The distance is the shorter of the two to the
@@ -2848,17 +3125,22 @@ void GameWorld::cameraShake(const ShakeSource& source)
 		}
 	}
 	const Player* local = m_player;
-	if (!local || !local->alive) {
+	// A joined client's own player is the server's (setJoinedLocal).
+	const PlayerInfo* joined = !local && m_joinedLocal ? &*m_joinedLocal : nullptr;
+	if (joined ? !joined->alive : !local || !local->alive) {
 		return;
 	}
 	// The local player's control object: its soldier, or the vehicle it is in.
-	const Body* vehicle = local->vehicle ? findBody(local->vehicle) : nullptr;
-	const bool onFoot = vehicle == nullptr;
-	const physics::Vec3 from = onFoot ? local->body.position : vehicle->body.position;
-	bool own = !onFoot && source.hitObject != 0 && source.hitObject == local->vehicle;
+	const uint32_t self = joined ? joined->soldier : local->object;
+	const uint32_t seatedIn = joined ? joined->vehicle : local->vehicle;
+	const Body* vehicle = seatedIn ? findBody(seatedIn) : nullptr;
+	// shortcut: a joined client has no vehicle bodies, so a blast inside its vehicle's box isn't its own unless it hit the vehicle; give the client the box if that matters.
+	const bool onFoot = joined ? seatedIn == 0 : vehicle == nullptr;
+	const physics::Vec3 from = joined ? joined->position : onFoot ? local->body.position : vehicle->body.position;
+	bool own = !onFoot && source.hitObject != 0 && source.hitObject == seatedIn;
 	if (onFoot) {
-		own = source.hitObject != 0 && source.hitObject == local->object;
-	} else {
+		own = source.hitObject != 0 && source.hitObject == self;
+	} else if (vehicle) {
 		// 0x005a60a0: the blast inside the vehicle's box (its frame).
 		const physics::Vec3 p = vehicle->body.rotation.untransform(source.at - vehicle->body.position);
 		if (p.x >= vehicle->boxMin.x && p.y >= vehicle->boxMin.y && p.z >= vehicle->boxMin.z && p.x <= vehicle->boxMax.x
@@ -2879,6 +3161,7 @@ void GameWorld::cameraShake(const ShakeSource& source)
 	}
 	if (source.material != -1 && onFoot && distance < source.radius * 0.6f) {
 		m_tinnitus = 1 + 2 + 4; // event 0xd
+		m_tinnitusSound = true; // 0x005a718c: SoundManager slot 0x7c first
 	}
 }
 
@@ -3005,19 +3288,22 @@ static const std::string* materialImpactTemplate(const physics::MaterialManager*
 // - the heading turns by penetrationDeviation x (0.5 - U) along the
 //   round's right and up, U from a generator started at the tick count
 //   mod 0x3ff (*0x00a02e80); the speed is kept.
-// Water never stops the rewrite's rounds (they don't meet it), so the
-// liquid rule has no use here yet.
 bool GameWorld::penetrate(Projectile& p, const physics::CollisionWorld::Hit& hit, uint32_t hitObject, const Body* hitBody,
 	bool soldier)
 {
-	if (!m_materials || hitObject == 0) {
+	if (!m_materials) {
 		return false;
 	}
 	const physics::Material* surface = m_materials->find(hit.material);
 	if (!surface) {
 		return false;
 	}
-	const Penetration kind = game::penetration(*p.settings, *surface, true);
+	const Penetration kind = game::penetration(*p.settings, *surface, hitObject != 0);
+	if (kind == Penetration::Free && hitObject == 0) {
+		// Resume just under the surface (0x006c0713), so the rest of the
+		// tick's segment cannot skip a submerged obstacle.
+		p.position = hit.point - p.settings->collisionOffset - physics::Vec3 {0, 0.001f, 0};
+	}
 	if (kind != Penetration::Loss) {
 		return kind == Penetration::Free;
 	}
@@ -3179,7 +3465,7 @@ void GameWorld::queueMaterialImpact(uint32_t first, uint32_t second, uint32_t in
 		return;
 	}
 	if (const auto* effect = materialImpactTemplate(m_materials, first, second, index, &physics::MaterialCell::effectTemplates)) {
-		m_effects.spawn(*effect, point, standingOn(normal));
+		m_effects.spawn(*effect, point, standingOn(normal), effects::EffectManager::View::Any, &normal);
 	}
 	if (const auto* sound = materialImpactTemplate(m_materials, first, second, index, &physics::MaterialCell::soundTemplates)) {
 		m_sounds.push_back({*sound, point + normal * 0.05f});
@@ -3199,22 +3485,22 @@ bool GameWorld::detonateHit(Projectile& p, const physics::Vec3& point, const phy
 	const physics::Vec3 at = detonationPoint(point, normal, p.velocity);
 	const physics::Vec3 up = p.settings->useCollisionNormal ? normal : p.velocity;
 	if (p.visual) {
-		explodeEffects(at, *p.settings, &up);
+		explodeEffects(at, *p.settings, &up, hitObject);
 	} else {
-		explode(at, *p.settings, p.player, p.yaw, 0, hitObject, &up);
+		explode(at, *p.settings, p.player, &p, 0, hitObject, &up);
 	}
 	// DefaultDetonationComp 0x005e9300 always runs the normal blast path (which
 	// starts detonation.endEffectTemplate), then, when +0x5e is set, calls
 	// gameLogic slot 0x114 (0x004cd100 -> 0x005a36d0) with the projectile's
 	// explosion material and the struck surface. This callback follows the
 	// normal end-effect path, so it adds the MaterialManager cell's effect and
-	// Sound template. A material is required; timed detonation has no hit cell.
+	// Sound template for the struck material.
 	if (p.settings->useMMOnEndEffect && m_materials && hitMaterial) {
 		const physics::MaterialCell* cell = m_materials->cell(
 			static_cast<uint32_t>(std::max(p.settings->explosionMaterial, 0)), *hitMaterial);
 		if (cell) {
 			if (!cell->effectTemplates.empty() && !cell->effectTemplates[0].empty()) {
-				m_effects.spawn(cell->effectTemplates[0], at, standingOn(normal));
+				m_effects.spawn(cell->effectTemplates[0], at, standingOn(normal), effects::EffectManager::View::Any, &normal);
 			}
 			if (!cell->soundTemplates.empty() && !cell->soundTemplates[0].empty()) {
 				m_sounds.push_back({cell->soundTemplates[0], at});
@@ -3227,22 +3513,38 @@ bool GameWorld::detonateHit(Projectile& p, const physics::Vec3& point, const phy
 	return true;
 }
 
-void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& settings, int attacker, float facing,
-	uint32_t exclude, uint32_t hitObject, const physics::Vec3* up)
+// A round's frame (its matrix, slot 0x7c): stuck, up along the face's normal
+// with its x axis kept (stuckFrame, 0x005e83d0); lying, its facing; in
+// flight, its heading.
+static physics::Mat3 roundFrame(const Projectile& p)
+{
+	const physics::Mat3 facing = physics::Mat3::fromYawPitchRoll({p.yaw, 0, 0});
+	if (p.stuck) {
+		return stuckFrame(facing, p.stuckNormal);
+	}
+	if (!p.resting && physics::lengthSquared(p.velocity) > 1e-6f) {
+		const physics::Vec3& v = p.velocity;
+		return physics::Mat3::fromYawPitchRoll({std::atan2(v.x, v.z) * 57.29578f,
+			-std::atan2(v.y, std::sqrt(v.x * v.x + v.z * v.z)) * 57.29578f, 0});
+	}
+	return facing;
+}
+
+void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& settings, int attacker, const Projectile* charge,
+	uint32_t exclude, uint32_t hitObject, const physics::Vec3* up, int wreckTeam)
 {
 	struct BlastSelf {
 		uint32_t& kept;
 		uint32_t was;
-		~BlastSelf() { kept = was; }
-	} self {m_blastSelf, std::exchange(m_blastSelf, exclude)};
-	// A directional charge (claymore-like mines) reaches only its cone.
-	const auto inCone = [&](const physics::Vec3& target) {
-		if (settings.coneAngle <= 0) {
-			return true;
+		int& keptTeam;
+		int wasTeam;
+		~BlastSelf()
+		{
+			kept = was;
+			keptTeam = wasTeam;
 		}
-		const float heading = std::atan2(target.x - at.x, target.z - at.z) * 57.29578f;
-		return std::fabs(std::remainder(heading - facing, 360.0f)) <= settings.coneAngle;
-	};
+	} self {m_blastSelf, std::exchange(m_blastSelf, exclude), m_wreckTeam, std::exchange(m_wreckTeam, wreckTeam)};
+	const physics::Mat3 frame = charge ? roundFrame(*charge) : physics::Mat3 {}; // a directional charge's
 	if (!settings.endEffect.empty()) {
 		m_effects.spawn(settings.endEffect, at, up ? standingOn(*up) : physics::Mat3 {});
 		bundleCameraShake(settings.endEffect, at);
@@ -3266,7 +3568,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		shake.radius = radius;
 		shake.damage = settings.explosionDamage;
 		shake.force = settings.explosionForce;
-		shake.instigated = attacker >= 0;
+		shake.instigated = attacker >= 0 && wreckTeam < 0; // a wreck's own has none (0x005a70eb)
 		shake.hitObject = hitObject;
 		cameraShake(shake);
 	}
@@ -3314,7 +3616,9 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		// is under a fifth of the blast's (*0x00a6ab24 = 5).
 		float share = 1;
 		uint32_t first = 0;
-		if (firstHit(at, position, first, exclude) && (first != body.object || hitPoints(body.object) < 0)) {
+		// A wreck's hit points are below 0 and it keeps its armour (+0x15 set).
+		const bool armoured = hitPoints(body.object) >= 0 || body.wreckTime >= 0;
+		if (firstHit(at, position, first, exclude) && (first != body.object || !armoured)) {
 			if (body.objectRadius < radius / 5) {
 				continue;
 			}
@@ -3323,7 +3627,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		// Retail 0x005a94b1 adds a processed vehicle's occupants to the
 		// soldier pass, even if the vehicle centre takes no blast damage.
 		if (body.vehicle) blastVehicles.push_back(body.object);
-		if (distance >= radius || !inCone(position)) continue;
+		if (distance >= radius) continue;
 		if (hitPoints(body.object) >= 0) {
 			hits.push_back({body.object, falloff(distance) * settings.explosionDamage * share});
 		}
@@ -3338,7 +3642,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		blast.line.y *= yMod;
 		blast.axes = body.body.rotation;
 		blast.falloff = falloff(distance);
-		if (hitPoints(body.object) < 0) {
+		if (!armoured) {
 			blast.forceMod = 10000.0f / std::max(body.mass, 100.0f);
 			blast.forceMax = 500;
 		} else if (body.wreckTime >= 0) {
@@ -3373,7 +3677,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 			continue; // counted with the bodies
 		}
 		const float distance = distanceTo(drone.position);
-		if (distance < radius && inCone(drone.position)) {
+		if (distance < radius) {
 			hits.push_back({drone.object, falloff(distance) * settings.explosionDamage});
 		}
 	}
@@ -3386,7 +3690,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		}
 		const physics::Vec3 p {object->position().x, object->position().y, object->position().z};
 		const float distance = distanceTo(p);
-		if (distance < radius && hitPoints(asset.object) > 0 && inCone(p)) {
+		if (distance < radius && hitPoints(asset.object) > 0) {
 			const float share = staticShare(asset.object, p);
 			if (share > 0) hits.push_back({asset.object, falloff(distance) * settings.explosionDamage * share});
 		}
@@ -3401,7 +3705,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		}
 		const physics::Vec3 p {object->position().x, object->position().y, object->position().z};
 		const float distance = distanceTo(p);
-		if (distance < radius && hitPoints(prop) > 0 && inCone(p)) {
+		if (distance < radius && hitPoints(prop) > 0) {
 			const float share = staticShare(prop, p);
 			if (share > 0) hits.push_back({prop, falloff(distance) * settings.explosionDamage * share});
 		}
@@ -3415,7 +3719,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 			continue;
 		}
 		const float distance = distanceTo(round.position);
-		if (distance >= radius || !inCone(round.position)) {
+		if (distance >= radius) {
 			continue;
 		}
 		const physics::Vec3 line = round.position - at;
@@ -3450,7 +3754,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 			? physics::Mat3::fromYawPitchRoll({soldier->rotation().x, soldier->rotation().y, soldier->rotation().z}).transform({0, 1, 0})
 			: physics::Vec3 {0, 1, 0};
 		const physics::Vec3 origin = feet + up;
-		if (!inCone(origin)) continue;
+		if (!blastConeReaches(settings.coneAngle, frame.untransform(origin - at), kSoldierBoxWidth, kSoldierBoxHeight)) continue;
 		const float distance = distanceTo(origin);
 		if (distance >= radius) {
 			continue;
@@ -3461,6 +3765,9 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		}
 		const float amount = falloff(distance) * share * settings.explosionDamage;
 		hits.push_back({target.object, amount});
+		if (target.vehicle) {
+			continue; // no push on what has a parent (0x005a66f7), or it would throw him once he is out
+		}
 		// The push (0x005a66e0): kept for the ragdoll (0x005ee4d0) and given
 		// to the soldier's node (slot 0xa4 -> 0x7c: its acceleration).
 		const world::ObjectTemplate* t = soldier->objectTemplate();
@@ -3493,6 +3800,7 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 			}
 		}
 	}
+	const bool outermost = !std::exchange(m_dealingBlast, true);
 	for (const Hit& hit : hits) {
 		const uint32_t material = materialOf(hit.object);
 		const float mod = m_materials ? m_materials->damageMod(static_cast<uint32_t>(settings.explosionMaterial), material) : 1.0f;
@@ -3503,6 +3811,15 @@ void GameWorld::explode(const physics::Vec3& at, const ProjectileSettings& setti
 		}
 		// shortcut: the blast's centre stands for retail's queued point (0x005a9090), close enough for the arrow.
 		damage(hit.object, hit.amount, static_cast<uint32_t>(settings.explosionMaterial), material, attacker, true, &at);
+	}
+	if (!outermost) {
+		return;
+	}
+	m_dealingBlast = false;
+	while (!m_wreckBlasts.empty()) { // and those they wreck in turn, in that order
+		const WreckBlast next = std::move(m_wreckBlasts.front());
+		m_wreckBlasts.erase(m_wreckBlasts.begin());
+		explode(next.at, next.settings, next.giver, 0, next.object, 0, nullptr, next.team);
 	}
 }
 
@@ -3527,6 +3844,21 @@ static bool roundOnSegment(const Projectile& q, const physics::Vec3& from, const
 	}
 	t = (-b - std::sqrt(disc)) / a;
 	return t >= 0 && t <= 1;
+}
+
+const Projectile* GameWorld::firstRoundHit(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore) const
+{
+	const Projectile* nearest = nullptr;
+	float best = 2;
+	for (const Projectile& round : m_projectiles) {
+		float t = 0;
+		if ((!round.visual || round.ghostObject) && roundOnSegment(round, from, to, t) && t < best) {
+			best = t;
+			nearest = &round;
+		}
+	}
+	uint32_t blocking = 0;
+	return nearest && !firstHit(from, from + (to - from) * best, blocking, ignore) ? nearest : nullptr;
 }
 
 void GameWorld::damageRound(Projectile& round, float amount, uint32_t material)
@@ -3684,7 +4016,8 @@ float GameWorld::blastShare(const physics::Vec3& at, const Player& target, float
 // ceil(level + amount / empDamageStepSize)), the level falling by one
 // every empLevelTime seconds (0x00652910; the defaults at the armor
 // template's 0x180-0x188: 5 s, 120, 3 steps); its level is that, rounded
-// up (0x00652a00). Only objects with armor.takesEmpDamage feel it.
+// up (0x00652a00). armor.takesEmpDamage gates input filtering, not the
+// armour's accumulation of EMP.
 void GameWorld::empBlast(const physics::Vec3& at, const ProjectileSettings& settings,
 	const std::function<float(const physics::Vec3&)>& distanceTo)
 {
@@ -3731,12 +4064,12 @@ void GameWorld::empBlast(const physics::Vec3& at, const ProjectileSettings& sett
 			}
 		}
 	}
-	// Soldiers on foot: their own armour (0x005a6500 takes any armoured
-	// object; the same takesEmpDamage gate, which no shipped soldier sets).
+	// Soldiers on foot: 0x005a6500 applies EMP to armour regardless of the
+	// takesEmpDamage input-filter flag.
 	for (const auto& player : m_players) {
 		const world::Object* object = player && player->alive && !player->vehicle ? m_objects.find(player->object) : nullptr;
 		const world::ObjectTemplate* t = object ? object->objectTemplate() : nullptr;
-		if (!t || integer(*t, "armor.takesEmpDamage", 0) == 0) {
+		if (!t || std::find(t->components().begin(), t->components().end(), "Armor") == t->components().end()) {
 			continue;
 		}
 		if (const float amount = amountFor(*t, player->body.position, 0); amount > 0) {
@@ -3836,7 +4169,7 @@ void GameWorld::steerClosest(Projectile& p, float seconds)
 				|| friendly(*o)) {
 				continue;
 			}
-			const physics::Vec3 at {o->position().x, o->position().y, o->position().z};
+			const physics::Vec3 at = targetPosition(*o, s.seekTargetType);
 			const physics::Vec3 d = at - p.position;
 			const float distance = std::sqrt(physics::lengthSquared(d));
 			if (distance < 1e-3f || distance > range) {
@@ -3847,7 +4180,7 @@ void GameWorld::steerClosest(Projectile& p, float seconds)
 				continue;
 			}
 			const float cost = seekCost(angle, distance, s.directionBonus);
-			if (cost >= cheapest || !lineOfSight(p.position, at, o->id())) {
+			if (cost >= cheapest || !lineOfSight(p.position, at, p.shooter, o->id())) {
 				continue;
 			}
 			cheapest = cost;
@@ -3994,7 +4327,7 @@ bool GameWorld::seekTargetPoint(const Projectile& p, physics::Vec3& at) const
 // (0x005b3990) or, with follow.targetActivation, when the seek takes a
 // target (0x005b2c10, after armingDelay), and the stop when it loses it
 // (0x005b2ca0). A resting round so lifted is moving again.
-void GameWorld::hoverProjectile(Projectile& p, float seconds)
+void GameWorld::hoverProjectile(Projectile& p, float seconds, float startVelocityY)
 {
 	if (!p.settings || !p.settings->hover.present || p.stuck || !p.alive) {
 		return;
@@ -4034,7 +4367,11 @@ void GameWorld::hoverProjectile(Projectile& p, float seconds)
 		}
 		goal = under + h.height;
 	}
-	p.velocity.y = hoverVelocity(h, p.position.y, p.velocity.y, goal, seconds);
+	// Its force joins the round's other forces of the tick (the node's
+	// accumulator, slot 0x7c -> 0x006c5bb0, as the follow's thrust through
+	// slot 0xa4 in 0x005b3e60): the damping reads the tick's starting
+	// velocity, so it doesn't cancel the thrust's pull down to the bait.
+	p.velocity.y += hoverVelocity(h, p.position.y, startVelocityY, goal, seconds) - startVelocityY;
 	if (p.resting && !p.stuck && p.velocity.y > 0) {
 		p.resting = false;
 		p.lyingOn = 0;
@@ -4070,7 +4407,8 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 		// The target's MagneticObject: where it is, and whether it counts.
 		const auto magnet = [this, &p, &s](const Body& body, physics::Vec3& at) {
 			const world::Object* object = m_objects.find(body.object);
-			if (!body.vehicle || !object || (s.ignoreFriendly && object->team() == p.team) || !targetEnabled(*object, 3)) {
+			// ignoreFriendly asks the control object's team (0x004cf337): the riders', not the team published at the tick's end.
+			if (!body.vehicle || !object || (s.ignoreFriendly && lockTargetTeam(*object) == p.team) || !targetEnabled(*object, 3)) {
 				return false;
 			}
 			physics::Vec3 offset;
@@ -4106,9 +4444,12 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 		// mine bait, Bp1_Motion_Mine_Bait_Stationary's MagneticBait:
 		// disableWhenEmptyVehicle 0, so always on) is a magnet target as a
 		// vehicle's MagneticObject is (the same query, 0x004cf290: the
-		// registered target objects of the type), at the round.
+		// registered target objects of the type), at the round. Never a
+		// friendly one: ignoreFriendly (0x004cf337) tests only a target
+		// whose root has a control object (a vehicle, a soldier), and the
+		// bait's root is the bait round.
 		const auto baitAt = [&](const Projectile& q, physics::Vec3& at) -> const world::ObjectTemplate* {
-			if (&q == &p || !q.alive || !q.settings || (s.ignoreFriendly && q.team == p.team)) {
+			if (&q == &p || !q.alive || !q.settings) {
 				return nullptr;
 			}
 			const world::ObjectTemplate* round = m_templates.find(q.settings->name);
@@ -4197,21 +4538,18 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 			// the round's update 0x005b3e60 when the seek's target changes):
 			// the round becomes the bait owner's, of his side (its
 			// networkable's slots 0x4c / 0x5c from the target's 0x50 / 0x60).
-			// Of his side, the bait no longer counts for it (ignoreFriendly):
-			// the next tick it looks for that side's enemies.
+			// It keeps chasing the bait (never friendly, above).
 			if (bait && integer(*baitTarget, "switchPlayerOnLock", 0) != 0) {
 				p.player = bait->player;
 				p.team = bait->team;
 			}
 		}
 		if (bait) {
-			// Its collision with the bait's own mesh sets it off (gameLogic
-			// slot 0xf8); here within half a metre of the round.
-			if (physics::lengthSquared(aim - p.position) < 0.25f) {
-				detonateHit(p, p.position, {0, 1, 0}, 0);
-				p.alive = false;
-				return;
-			}
+			// Reaching the bait doesn't set it off: the mine (groups 0x38,
+			// 0x00621b30) and the bait (8) share a bit, which the Mesh and
+			// RotationalPoint passes skip (0x006dc90f, 0x006dc640), so the
+			// two never collide. It swings over the bait until the bait's
+			// pulse.
 			if (followActive(p)) {
 				// overrideArmingSpeed: the row 0x005009ed, executor 0x00500aab.
 				followMagnet(p, aim, bait->velocity, seconds, integer(*baitTarget, "overrideArmingSpeed", 0) != 0);
@@ -4246,9 +4584,15 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 		p.wireLost = true;
 		return;
 	}
+	// The volley's main round gone: LPTargetComp (0x005e32e0) deactivates the target the others sought themselves.
+	if (p.wireLead && std::none_of(m_projectiles.begin(), m_projectiles.end(),
+			[&](const Projectile& lead) { return lead.serial == p.wireLead && lead.alive; })) {
+		p.wireLost = true;
+		return;
+	}
 	float yaw = lookYaw(*shooter) * 3.14159265f / 180.0f;
 	float pitch = soldierLookPitch(shooter->input.aimPitch) * 3.14159265f / 180.0f;
-	physics::Vec3 eye = shooter->body.position + physics::Vec3 {0, 0.6f, 0};
+	physics::Vec3 eye = shooter->body.position + physics::Vec3 {0, shooter->eyeAboveBody, 0};
 	// The player's active camera (0x005e2e20: slot 0x1b4(1)): the round's
 	// own while it is the view (the projectile camera).
 	ProjectileCamera camera;
@@ -4263,16 +4607,19 @@ void GameWorld::steerSeeker(Projectile& p, float seconds)
 	// look (which doesn't turn with the seat).
 	physics::Vec3 cameraAt;
 	physics::Mat3 cameraTurn;
+	bool seatFrame = false;
 	if (Body* seated = !fromRound && shooter->vehicle ? findBody(shooter->vehicle) : nullptr;
 		seated && seatCameraFrame(*seated, shooter->seat, p.wireCamera, cameraAt, cameraTurn)) {
 		aim = cameraTurn.rows[2] * (1 / std::sqrt(physics::lengthSquared(cameraTurn.rows[2])));
 		eye = cameraAt;
+		seatFrame = true;
 	}
-	// The local player's active camera is the view being drawn (a walker's
-	// chase or cockpit camera, not the soldier's eye); remote and bot
-	// shooters keep the estimate. The obstruction test below stays on `eye`.
+	// On foot, the local player's active camera is the view being drawn;
+	// remote and bot shooters keep the estimate. Seated, retail reads the
+	// seat Camera object's own matrix (slot 0x78), not the chase/fly-by view,
+	// so the drawn view must not replace it. The obstruction test stays on `eye`.
 	physics::Vec3 origin = eye;
-	if (!fromRound && m_hasCamera && shooter->id == localPlayer()
+	if (!fromRound && !seatFrame && m_hasCamera && shooter->id == localPlayer()
 		&& physics::lengthSquared(m_cameraForward) > 1e-6f) {
 		origin = m_cameraPosition;
 		aim = m_cameraForward * (1 / std::sqrt(physics::lengthSquared(m_cameraForward)));
@@ -4568,8 +4915,17 @@ void GameWorld::stepProjectiles(float seconds)
 	for (Projectile& p : m_projectiles) {
 		// A RotationalPoint round's contacts test the point its
 		// centerOfCollisionOffset away (0x006c0f90, 0x006c1220).
-		const physics::Vec3 offset = p.settings ? p.settings->collisionOffset : physics::Vec3 {};
+		physics::Vec3 offset = p.settings ? p.settings->collisionOffset : physics::Vec3 {};
+		// A bouncing Basic (Mesh) round's contacts are its collision mesh's
+		// (a ResponsePhysics body in the engine), so it lies on its box's
+		// bottom, not its origin: the motion mine sank to its middle. It
+		// doesn't turn (drawn upright about its yaw), so the bottom is the
+		// box's low y.
+		if (p.settings && p.settings->basicNode && p.settings->bounces && p.settings->boxSize.y > 0) {
+			offset = {0, p.settings->boxLow.y, 0};
+		}
 		const physics::Vec3 from = p.position + offset;
+		m_damageAuto = p.autoController;
 		m_damageWeapon = p.weaponName; // the kills it deals name its weapon, not what is in hand by then (a thrown motion mine)
 		if (!p.alive) {
 			continue; // set off already (remote charges)
@@ -4584,16 +4940,17 @@ void GameWorld::stepProjectiles(float seconds)
 		if (p.settings && p.settings->hitPoints >= 0 && p.damageTaken >= p.settings->hitPoints) {
 			p.alive = false;
 			if (!p.visual && p.settings->explosionRadius > 0 && p.settings->onTimeEffect) {
-				explode(p.position, *p.settings, p.player, p.yaw);
+				explode(p.position, *p.settings, p.player, &p);
 			}
 			continue;
 		}
 		p.followTurned = false;
+		const float startVelocityY = p.velocity.y;
 		steerSeeker(p, seconds);
 		if (p.settings) {
 			thrustProjectile(p, seconds, overridesArming(p));
 		}
-		hoverProjectile(p, seconds);
+		hoverProjectile(p, seconds, startVelocityY);
 		if (p.resting) {
 			p.timeLeft -= seconds;
 			p.alive = p.timeLeft > 0;
@@ -4610,7 +4967,7 @@ void GameWorld::stepProjectiles(float seconds)
 			if (p.visual) {
 				explodeEffects(p.position, *p.settings);
 			} else {
-				explode(p.position, *p.settings, p.player, p.yaw);
+				explode(p.position, *p.settings, p.player, &p);
 			}
 			continue;
 		}
@@ -4621,7 +4978,17 @@ void GameWorld::stepProjectiles(float seconds)
 				if (p.visual) {
 					explodeEffects(p.position, *p.settings);
 				} else {
-					explode(p.position, *p.settings, p.player, p.yaw);
+					explode(p.position, *p.settings, p.player, &p);
+				}
+				if (p.settings->useMMOnEndEffect && p.settings->explosionMaterial >= 0 && m_ground.waterLevel) {
+					const float surface = m_ground.waterLevel(p.position.x, p.position.z);
+					const auto material = static_cast<uint32_t>(p.settings->explosionMaterial);
+					// Place the water feedback at the surface above the blast.
+					if (p.position.y < surface && terrainHeight(p.position.x, p.position.z) < surface
+						&& m_materials && m_materials->cell(material, kWaterDeepMaterial)) {
+						queueMaterialImpact(material, kWaterDeepMaterial, 0,
+							{p.position.x, surface, p.position.z}, {0, 1, 0});
+					}
 				}
 			}
 			continue;
@@ -4678,8 +5045,10 @@ void GameWorld::stepProjectiles(float seconds)
 		//    radiusDetonateWithAirVehicles (+0x5c).
 		//  - triggerAngle above 0: in the mine's frame the object's origin
 		//    must be ahead (z >= 0) and within tan(angle) x z of the axis
-		//    across and up, less half its box's width and height (a
-		//    pyramid, not a cone; 360 leaves a line ahead as wide as the box).
+		//    across and up, less half its box's width and height, the edge
+		//    included (a pyramid, not a cone; 360 leaves a line ahead as
+		//    wide as the box). A soldier's is a metre over his feet, in any
+		//    pose (slot 0x60).
 		//  - nothing in the way from the mine to its origin (0x006f2530);
 		//    for a soldier something in the way is tried again to his body
 		//    (0x00586e50 bone 2).
@@ -4702,7 +5071,7 @@ void GameWorld::stepProjectiles(float seconds)
 			if (fused && seekTargetPoint(p, quarry)
 				&& physics::lengthSquared(quarry - p.position)
 					< p.settings->detonateDistanceToTarget * p.settings->detonateDistanceToTarget) {
-				explode(p.position, *p.settings, p.player, p.yaw);
+				explode(p.position, *p.settings, p.player, &p);
 				p.alive = false;
 				continue;
 			}
@@ -4714,17 +5083,7 @@ void GameWorld::stepProjectiles(float seconds)
 				return owner && who && who->team == owner->team
 					&& (who->ai || (!m_friendlyFireWithMines && mine.allowFriendlyFireDetonation));
 			};
-			// The mine's frame (its matrix, slot 0x7c): stuck, up along the
-			// face's normal with its x axis kept (stuckFrame, 0x005e83d0);
-			// lying, its facing; in flight, its heading.
-			physics::Mat3 frame = physics::Mat3::fromYawPitchRoll({p.yaw, 0, 0});
-			if (p.stuck) {
-				frame = stuckFrame(frame, p.stuckNormal);
-			} else if (!p.resting && physics::lengthSquared(p.velocity) > 1e-6f) {
-				const physics::Vec3& v = p.velocity;
-				frame = physics::Mat3::fromYawPitchRoll({std::atan2(v.x, v.z) * 57.29578f,
-					-std::atan2(v.y, std::sqrt(v.x * v.x + v.z * v.z)) * 57.29578f, 0});
-			}
+			const physics::Mat3 frame = roundFrame(p);
 			const auto clear = [&](const physics::Vec3& to) {
 				physics::CollisionWorld::Hit blocked {};
 				return !m_projectileCollision.raycast(p.position, to, blocked);
@@ -4738,15 +5097,16 @@ void GameWorld::stepProjectiles(float seconds)
 					if (!victim.present || !victim.alive || victim.vehicle || spared(&victim)) {
 						continue;
 					}
-					// The soldier's origin (his feet) and Soldier_CollisionMesh's box.
+					// The soldier's origin and Soldier_CollisionMesh's box.
 					TriggerCandidate c;
 					c.soldier = true;
-					c.origin = victim.body.position - physics::Vec3 {0, 1.0f, 0};
-					c.boxMin = {-kSoldierBoxWidth / 2, 0, -kSoldierBoxWidth / 2};
-					c.boxMax = {kSoldierBoxWidth / 2, kSoldierBoxHeight, kSoldierBoxWidth / 2};
+					c.origin = victim.body.position;
+					c.boxMin = {-kSoldierBoxWidth / 2, -1.0f, -kSoldierBoxWidth / 2};
+					c.boxMax = {kSoldierBoxWidth / 2, kSoldierBoxHeight - 1.0f, kSoldierBoxWidth / 2};
 					c.velocity = victim.body.velocity;
-					const physics::Vec3 chest = c.origin + physics::Vec3 {0, 1.2f, 0};
-					if (physics::lengthSquared(c.origin - p.position) > reach2 && physics::lengthSquared(chest - p.position) > reach2) {
+					const physics::Vec3 feet = c.origin - physics::Vec3 {0, 1.0f, 0};
+					const physics::Vec3 chest = feet + physics::Vec3 {0, 1.2f, 0};
+					if (physics::lengthSquared(feet - p.position) > reach2 && physics::lengthSquared(chest - p.position) > reach2) {
 						continue;
 					}
 					if (radiusTriggerShape(mine, p.position, frame, c) && (clear(c.origin) || clear(chest))) {
@@ -4778,6 +5138,10 @@ void GameWorld::stepProjectiles(float seconds)
 					if (physics::lengthSquared(body.body.position - p.position) > bound * bound) {
 						continue;
 					}
+					// Its flag 8 (0x005ea14e): mobile objects only, no static gun or bipod.
+					if (!flag(*vehicle->objectTemplate(), "hasMobilePhysics", false)) {
+						continue;
+					}
 					TriggerCandidate c;
 					c.origin = body.body.position;
 					c.rotation = body.body.rotation;
@@ -4792,7 +5156,7 @@ void GameWorld::stepProjectiles(float seconds)
 				}
 			}
 			if (tripped) {
-				explode(p.position, *p.settings, p.player, p.yaw);
+				explode(p.position, *p.settings, p.player, &p);
 				p.alive = false;
 				continue;
 			}
@@ -4859,6 +5223,9 @@ void GameWorld::stepProjectiles(float seconds)
 				shieldHit = true;
 			}
 		}
+		// Retail Point projectiles pass a one-sided query to the mesh
+		// instance (0x006c0b7b). Closed shells can have inward-facing faces.
+		const bool frontOnly = !p.settings->rotationalPoint && !p.settings->basicNode;
 		for (const Body& body : m_bodies) {
 			if (!body.projectileMesh || body.object == p.shooter) {
 				continue;
@@ -4866,7 +5233,7 @@ void GameWorld::stepProjectiles(float seconds)
 			const physics::Vec3 localFrom = body.body.rotation.untransform(from - body.body.position);
 			const physics::Vec3 localTo = body.body.rotation.untransform(to - body.body.position);
 			int part = -1;
-			if (raycastBody(body, localFrom, localTo, candidate, &part) && candidate.fraction < best) {
+			if (raycastBody(body, localFrom, localTo, candidate, &part, frontOnly) && candidate.fraction < best) {
 				best = candidate.fraction;
 				hitBody = &body;
 				hitPart = part;
@@ -5069,6 +5436,32 @@ void GameWorld::stepProjectiles(float seconds)
 			hitBody = nullptr;
 			hitRound = &q;
 		}
+		// Both Point and RotationalPoint detect the exposed water surface
+		// (0x006c0560 and 0x006c0f90). Only Point uses it as a solid hit here.
+		const bool pointWaterHit = frontOnly && !p.settings->bounces;
+		const bool thrownWaterEntry = p.settings->rotationalPoint && p.settings->bounces;
+		if ((pointWaterHit || thrownWaterEntry) && m_ground.waterLevel) {
+			const float sea = m_ground.waterLevel(from.x, from.z);
+			if (from.y >= sea && to.y < sea) {
+				const float fraction = (from.y - sea) / (from.y - to.y);
+				const physics::Vec3 at = from + (to - from) * fraction;
+				if (fraction < best && terrainHeight(at.x, at.z) < sea) {
+					const physics::Vec3 surface {at.x, sea, at.z};
+					if (thrownWaterEntry) {
+						const uint32_t own = static_cast<uint32_t>(std::max(p.settings->material, 0));
+						if (m_materials && m_materials->cell(own, kWaterDeepMaterial)) {
+							queueMaterialImpact(own, kWaterDeepMaterial, 0, surface, {0, 1, 0});
+						}
+					} else {
+						best = fraction;
+						hit = {best, surface, {0, 1, 0}, kWaterDeepMaterial, 0};
+						hitObject = hitSoldier = 0;
+						hitBody = nullptr;
+						hitRound = nullptr;
+					}
+				}
+			}
+		}
 		// onlyDetonateOnMaterial within its time (0x005b4ff0): an object of
 		// another material that is no Titan's is destroyed on the server
 		// (3e10 through the game logic's damage) and the projectile flies
@@ -5240,6 +5633,7 @@ void GameWorld::stepProjectiles(float seconds)
 			p.alive = through;
 		}
 	}
+	m_damageAuto = false;
 	m_damageWeapon.clear();
 	m_projectiles.erase(std::remove_if(m_projectiles.begin(), m_projectiles.end(),
 							[](const Projectile& p) { return !p.alive; }),
@@ -5375,6 +5769,20 @@ int GameWorld::playerOf(uint32_t object) const
 	return -1;
 }
 
+bool GameWorld::isCloakedObject(uint32_t object) const
+{
+	if (object == 0) {
+		return false;
+	}
+	for (const auto& player : m_players) {
+		if (player->alive && player->cloaked
+			&& (player->object == object || player->weaponObject == object || player->kitObject == object)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void GameWorld::restartPlayers(float spawnIn)
 {
 	for (const auto& owned : m_players) {
@@ -5394,6 +5802,13 @@ void GameWorld::restartPlayers(float spawnIn)
 		player.kills = player.deaths = player.teamKills = 0;
 		player.killer = -1;
 		player.respawnIn = playing ? spawnIn : 0;
+	}
+}
+
+void GameWorld::holdSpawn(int id, float spawnIn)
+{
+	if (Player* player = findPlayer(id); player && !player->alive) {
+		player->respawnIn = spawnIn;
 	}
 }
 
@@ -5452,11 +5867,20 @@ void GameWorld::resetRound()
 		gone.push_back(supply.object);
 	}
 	m_supplies.clear();
+	for (const auto& [key, object] : m_deployed) {
+		gone.push_back(object);
+	}
+	m_deployed.clear();
+	m_sentryKits.clear();
+	m_keptObjects.clear();
 	for (const Drone& drone : m_drones) {
 		gone.push_back(drone.object);
 	}
 	m_drones.clear();
 	m_sentryGuns.clear();
+	m_remoteAutoGuns.clear();
+	m_remoteAutoSeats.clear();
+	m_seatControllers.clear();
 	for (const Pod& pod : m_pods) {
 		gone.push_back(pod.object);
 	}
@@ -5467,9 +5891,6 @@ void GameWorld::resetRound()
 	m_parachutes.clear();
 	for (const Corpse& corpse : m_corpses) {
 		gone.push_back(corpse.object);
-		if (corpse.kit.object) {
-			gone.push_back(corpse.kit.object);
-		}
 	}
 	m_corpses.clear();
 	for (const SeatCorpse& corpse : m_seatCorpses) {
@@ -5499,6 +5920,24 @@ void GameWorld::resetRound()
 			m_objects.remove(object);
 		}
 	}
+	m_spawnGroups.clear();
+	m_spawnGroupIds.clear();
+	m_mobileSpawnGroupIds.clear();
+	m_nextSpawnGroupId = 1;
+	m_spawnGroupLimitLogged = false;
+	for (const auto& player : m_players) {
+		if (player && player->present) player->spawnGroupChoice = -1;
+	}
+	for (const auto& owned : m_objects.objects()) {
+		if (owned->objectTemplate() && sameName(owned->objectTemplate()->typeName(), "SpawnPoint")) {
+			registerControlSpawnPoint(*owned);
+		}
+	}
+	for (const auto& owned : m_objects.objects()) {
+		if (owned->objectTemplate() && sameName(owned->objectTemplate()->typeName(), "PlayerControlObject")) {
+			registerMobileSpawnGroupsForObject(owned->id());
+		}
+	}
 	// The control points to the level's owners, the spawners to their start
 	// (0x005ae580) with their points' teams, as startRound sets them.
 	for (ControlPoint& point : m_controlPoints) {
@@ -5523,6 +5962,7 @@ void GameWorld::resetRound()
 		}
 	}
 	m_state = RoundState::Playing;
+	updateSpawnGroups();
 }
 
 void GameWorld::setPlayerName(int id, const std::string& name)
@@ -5592,6 +6032,11 @@ bool GameWorld::removePlayer(int id)
 	raise("PlayerDisconnect", {ScriptValue::player(id)});
 	m_fieldUnlocks.erase(id);
 	keepProjectilesOf(id);
+	for (Body& body : m_bodies) {
+		if (body.lastShooter.player == id) {
+			body.lastShooter = {};
+		}
+	}
 	// What lingers of it is left to the round (the corpse has its own
 	// countdown); the player itself goes.
 	player->present = false;
@@ -5701,12 +6146,28 @@ std::vector<GameWorld::PlayerInfo> GameWorld::playerList() const
 	return list;
 }
 
+bool GameWorld::playerHandles(int id, PlayerHandles& handles) const
+{
+	const Player* player = findPlayer(id);
+	if (!player) {
+		return false;
+	}
+	handles.alive = player->alive;
+	handles.soldier = player->alive ? player->object : 0;
+	handles.vehicle = player->alive ? player->vehicle : 0;
+	handles.weapon = player->alive ? player->weaponObject : 0;
+	handles.kit = player->alive ? player->kitObject : 0;
+	return true;
+}
+
 bool GameWorld::playerInfo(int id, PlayerInfo& info) const
 {
 	const Player* player = findPlayer(id);
 	if (!player) {
 		return false;
 	}
+	PlayerHandles handles;
+	playerHandles(id, handles);
 	info.id = player->id;
 	info.name = player->name;
 	info.team = player->team;
@@ -5715,25 +6176,18 @@ bool GameWorld::playerInfo(int id, PlayerInfo& info) const
 	info.connectedAt = player->connectedAt;
 	info.spectator = player->spectator;
 	info.gunShots = player->gunShots;
-	info.alive = player->alive;
+	info.alive = handles.alive;
 	info.killer = player->killer;
-	info.soldier = player->alive ? player->object : 0;
-	info.vehicle = player->alive ? player->vehicle : 0;
+	info.soldier = handles.soldier;
+	info.vehicle = handles.vehicle;
 	info.seat = player->alive && player->vehicle ? player->seat : -1;
 	info.driving = info.seat == 0 && !isTitan(player->vehicle);
-	info.kit = player->alive ? player->kitObject : 0;
+	info.kit = handles.kit;
 	if (player->kitObject) {
 		info.bodyKit = player->kitObject;
 		info.bodyKitWearer = player->object;
-	} else {
-		for (const Corpse& corpse : m_corpses) {
-			if (corpse.player == id && corpse.kit.object) {
-				info.bodyKit = corpse.kit.object;
-				info.bodyKitWearer = corpse.object;
-			}
-		}
 	}
-	info.weapon = player->alive ? player->weaponObject : 0;
+	info.weapon = handles.weapon;
 	// The host's handles: the soldier (or the corpse) while its object is
 	// kept; aboard, the vehicle (its seat's remote-controlled object reads
 	// as the soldier: slot 0x148).
@@ -5755,6 +6209,7 @@ bool GameWorld::playerInfo(int id, PlayerInfo& info) const
 	info.empLevel = player->alive ? static_cast<int>(std::ceil(player->empLevel)) : 0;
 	info.spawnedProne = player->alive && player->spawnedProne;
 	info.pose = player->input.pose;
+	info.eyeAboveBody = player->eyeAboveBody;
 	if (player->alive && player->vehicle) {
 		info.seatBodyYaw = player->seatBodyYaw;
 		info.seatTwist = player->seatTwist;
@@ -5797,6 +6252,7 @@ bool GameWorld::playerInfo(int id, PlayerInfo& info) const
 	info.sprinting = player->control.stamina().sprinting();
 	info.jumpHold = player->control.jumpHold();
 	info.zoomLevel = player->alive ? player->zoomLevel : 0;
+	info.lookScale = player->alive ? player->lookScale : 1.0f;
 	if (player->alive && player->vehicle) {
 		const FireArm* seatGun = gun(player->vehicle, player->seat);
 		info.heat = seatGun ? seatGun->heat() : 0.0f;
@@ -5806,6 +6262,7 @@ bool GameWorld::playerInfo(int id, PlayerInfo& info) const
 		info.fireMode = player->weapon->fireMode();
 		info.reloading = player->weapon->reloading();
 	}
+	info.detonatorDrawn = player->alive && player->detonatorDrawn;
 	info.firing = player->alive && player->input.fire;
 	info.altFiring = player->alive && player->input.altFire;
 	info.flareFiring = player->alive && player->input.flareFire;
@@ -5835,6 +6292,13 @@ world::ObjectTemplate* GameWorld::deployableTemplate(const world::ObjectTemplate
 	const bool explodes = number(*t, "detonation.explosionDamage", 0) > 0 || number(*t, "detonation.isEMPWeapon", 0) != 0
 		|| number(*t, "detonation.triggerRadius", 0) > 0;
 	return mesh && armoured && !explodes && integer(*t, "armor.holdsSlBeacon", 0) == 0 ? t : nullptr;
+}
+
+// Run by the SentryGun auto controller (eu_sentrygun).
+static bool isSentryGun(const world::ObjectTemplate& t)
+{
+	const auto controller = t.settings().find("autoControllerTemplateName");
+	return controller != t.settings().end() && sameName(controller->second, "SentryGun");
 }
 
 world::ObjectTemplate* GameWorld::beaconTemplate(const world::ObjectTemplate* weapon) const
@@ -5878,6 +6342,7 @@ const ProjectileSettings* GameWorld::projectileFor(const std::string& projectile
 				}
 				if (high.x >= low.x) {
 					projectile->boxSize = high - low;
+					projectile->boxLow = low;
 				}
 			}
 			// A ForceObject child holding the round over the ground (the
@@ -5923,28 +6388,34 @@ void GameWorld::setAiDeviation(int id, float deviation)
 // Switching weapons: the one in hand goes back to the kit (keeping its
 // rounds), the slot's comes out, and the held object, the muzzle effect
 // and the weapon's animation system change with it.
+// A weapon's recoil (SoldierBasedRecoilComp, template 0x005dd730's defaults).
+static void loadRecoil(const world::ObjectTemplate& weapon, anim::RecoilSettings& recoil, std::vector<float>& graph,
+	RandomDistribution& up, RandomDistribution& side)
+{
+	const world::ObjectTemplate* t = &weapon;
+	recoil = {};
+	graph.clear();
+	if (std::find(t->components().begin(), t->components().end(), "SoldierBasedRecoilComp") != t->components().end()) {
+		recoil.hasRecoilForce = number(*t, "recoil.hasRecoilForce", 0) != 0;
+		recoil.goBackOnRecoil = number(*t, "recoil.goBackOnRecoil", 1) != 0;
+		recoil.zoomModifier = number(*t, "recoil.zoomModifier", 1);
+		recoil.graphFrameCount = static_cast<int>(number(*t, "recoil.recoilGraphFrameCount", 8));
+		recoil.graphExponent = number(*t, "recoil.recoilGraphExponent", 2);
+		recoil.graphTotalMovement = number(*t, "recoil.recoilGraphTotalMovement", 2);
+		graph = recoil.graph();
+		const auto u = t->settings().find("recoil.recoilForceUp");
+		const auto s = t->settings().find("recoil.recoilForceLeftRight");
+		up = u != t->settings().end() ? RandomDistribution::parse(u->second) : RandomDistribution::parse("1");
+		side = s != t->settings().end() ? RandomDistribution::parse(s->second) : RandomDistribution::parse("0");
+	}
+}
+
 // The held weapon's muzzle flash (its e_muzz child) and recoil.
 void GameWorld::weaponTraits(Player& player, const world::ObjectTemplate& weapon)
 {
 	const world::ObjectTemplate* t = &weapon;
-	// Its recoil (SoldierBasedRecoilComp, template 0x005dd730's defaults).
-	player.recoil = {};
-	player.recoilGraph.clear();
+	loadRecoil(weapon, player.recoil, player.recoilGraph, player.recoilUp, player.recoilLeftRight);
 	player.lastShotTick = -1000;
-	if (std::find(t->components().begin(), t->components().end(), "SoldierBasedRecoilComp") != t->components().end()) {
-		player.recoil.hasRecoilForce = number(*t, "recoil.hasRecoilForce", 0) != 0;
-		player.recoil.goBackOnRecoil = number(*t, "recoil.goBackOnRecoil", 1) != 0;
-		player.recoil.zoomModifier = number(*t, "recoil.zoomModifier", 1);
-		player.recoil.graphFrameCount = static_cast<int>(number(*t, "recoil.recoilGraphFrameCount", 8));
-		player.recoil.graphExponent = number(*t, "recoil.recoilGraphExponent", 2);
-		player.recoil.graphTotalMovement = number(*t, "recoil.recoilGraphTotalMovement", 2);
-		player.recoilGraph = player.recoil.graph();
-		const auto up = t->settings().find("recoil.recoilForceUp");
-		const auto side = t->settings().find("recoil.recoilForceLeftRight");
-		player.recoilUp = up != t->settings().end() ? RandomDistribution::parse(up->second) : RandomDistribution::parse("1");
-		player.recoilLeftRight =
-			side != t->settings().end() ? RandomDistribution::parse(side->second) : RandomDistribution::parse("0");
-	}
 	player.muzzles = fireBundles(m_templates, *t);
 	player.muzzleOffset = player.muzzles.empty() ? physics::Vec3 {} : player.muzzles.front().position;
 }
@@ -6015,6 +6486,10 @@ void GameWorld::equip(Player& player, int slot)
 	}
 	if (world::Object* held = soldier ? m_objects.create(t, soldier->position(), soldier->rotation()) : nullptr) {
 		player.weaponObject = held->id();
+		if (const auto det = t->settings().find("fire.detonatorObject");
+			det != t->settings().end() && !player.detonatorDrawn) {
+			held->disableChild(det->second);
+		}
 	}
 	player.weaponAnimation.reset();
 	if (m_loadAnimationSystem) {
@@ -6081,7 +6556,7 @@ int GameWorld::joinAiSquad(int id)
 	return requestJoinSquad(id, chosen) == SquadJoin::Joined ? chosen : 0;
 }
 
-bool GameWorld::joinSquad(int id, int squad)
+bool GameWorld::joinSquad(int id, int squad, bool kicked)
 {
 	Player* player = findPlayer(id);
 	if (!player || squad < 0 || squad > 9 || squad == player->squad) {
@@ -6098,11 +6573,27 @@ bool GameWorld::joinSquad(int id, int squad)
 	player->squad = squad;
 	player->squadJoinedAt = ++m_squadJoins;
 	player->squadLeader = squad != 0 && squadMembers(player->team, squad).size() == 1;
-	// A leader leaving hands the squad to the next member; its beacon goes.
+	// 0x004c7bb0 sends 2/0x15 (2/0x14 for a kick, the leader's removal) with
+	// the leaver to every member of the squad's set before erasing him: the
+	// squad's players and the leaver.
+	if (old != 0) {
+		const auto tell = [this](int to, int message, int value) {
+			if (const Player* p = findPlayer(to); p && !p->ai) {
+				m_squadMessages[to].push_back({message, value});
+			}
+		};
+		tell(id, kicked ? 0x14 : 0x15, id);
+		for (int member : squadMembers(player->team, old)) {
+			tell(member, kicked ? 0x14 : 0x15, id);
+		}
+	}
+	// A leader leaving hands the squad on at once, no question, to a bot or
+	// a player: the lowest id left (the squad's member set's first,
+	// 0x004c7bb0 -> slot 0x3c); its beacon goes.
 	if (old != 0 && wasLeader) {
 		const std::vector<int> rest = squadMembers(player->team, old);
 		if (!rest.empty()) {
-			findPlayer(rest.front())->squadLeader = true;
+			setSquadLeader(player->team, old, *std::min_element(rest.begin(), rest.end()));
 		}
 		if (const auto beacon = m_beacons.find({player->team, old}); beacon != m_beacons.end()) {
 			m_objects.remove(beacon->second);
@@ -6115,7 +6606,62 @@ bool GameWorld::joinSquad(int id, int squad)
 		m_privateSquads.erase({player->team, old});
 		m_squadOrderScores.erase({player->team, old});
 	}
+	// The join (0x004c6c80) sends 2/0x16 with the joiner to every member of
+	// the set once he is in it, himself too: the squad's players.
+	if (squad != 0) {
+		for (int member : squadMembers(player->team, squad)) {
+			if (const Player* p = findPlayer(member); p && !p->ai) {
+				m_squadMessages[member].push_back({0x16, id});
+			}
+		}
+	}
+	// The join's last step (0x004c6c80, only where AIDLL's +6 is false: sp1,
+	// gpm_sp, gpm_coop): a player that is no bot joining a squad of two or
+	// more that a bot leads hears 2/0x24, the HUD's question kind 4.
+	if (squad != 0 && !player->ai && aiAnswersOrderRequests()) {
+		const std::vector<int> members = squadMembers(player->team, squad);
+		const bool botLeads = std::any_of(members.begin(), members.end(), [this](int m) {
+			const Player* p = findPlayer(m);
+			return p->squadLeader && p->ai;
+		});
+		if (members.size() > 1 && botLeads) {
+			m_squadMessages[id].push_back({0x24, id});
+		}
+	}
 	raise("PlayerChangedSquad", {ScriptValue::player(id), ScriptValue::integer(old), ScriptValue::integer(squad)});
+	return true;
+}
+
+int GameWorld::squadLeader(int team, int squad) const
+{
+	for (int member : squadMembers(team, squad)) {
+		if (findPlayer(member)->squadLeader) {
+			return member;
+		}
+	}
+	return -1; // slot 0x40's 0xffffffff
+}
+
+bool GameWorld::setSquadLeader(int team, int squad, int id)
+{
+	const Player* player = findPlayer(id);
+	if (!player || squad == 0 || player->team != team || player->squad != squad) {
+		return false;
+	}
+	const std::vector<int> members = squadMembers(team, squad);
+	for (int member : members) {
+		findPlayer(member)->squadLeader = member == id; // slot 0x3c (0x004c7510 -> 0x004c2fd0)
+	}
+	// 0x004c7510 sends 2/0x18 (the new leader) to the squad's member set:
+	// a new squad's first member joins after it (its set is empty then).
+	// 0x004c2fd0's other work, the leaders' SquadLeaderSpawnPoint children
+	// (slots 0x20 / 0x24) and the SetBeacon broadcasts (slot 0x30), is
+	// spawnAtSquad's reading of the leader flag.
+	for (int member : members) {
+		if (!findPlayer(member)->ai) {
+			m_squadMessages[member].push_back({0x18, id});
+		}
+	}
 	return true;
 }
 
@@ -6200,6 +6746,43 @@ uint32_t GameWorld::squadBeacon(int team, int squad) const
 	return it != m_beacons.end() && m_objects.find(it->second) ? it->second : 0;
 }
 
+bool GameWorld::squadLeaderSpawnActive(int playerId) const
+{
+	const Player* player = findPlayer(playerId);
+	if (!player || player->squad == 0) {
+		return false;
+	}
+	for (const int member : squadMembers(player->team, player->squad)) {
+		const Player* leader = findPlayer(member);
+		const Body* enterBody = nullptr;
+		int seat = -1;
+		if (leader && squadLeaderSpawnAvailable(*player, *leader, enterBody, seat)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool GameWorld::squadLeaderSpawnAvailable(const Player& player, const Player& leader, const Body*& enterBody,
+	int& enterSeat) const
+{
+	enterBody = nullptr;
+	enterSeat = -1;
+	if (player.squad == 0 || player.squad != leader.squad || player.team != leader.team || &player == &leader
+		|| !leader.squadLeader || !leader.alive || !m_objects.find(leader.object)) {
+		return false;
+	}
+	if (!leader.vehicle) {
+		// The on-foot scatter is attempted when selected; availability here
+		// follows the living-leader gate without consuming scatter RNG.
+		return true;
+	}
+	const world::Object* soldier = m_objects.find(leader.object);
+	const physics::Vec3 at {soldier->position().x, soldier->position().y, soldier->position().z};
+	enterBody = spawnSeat(player.team, at, player.ai ? 15.0f : 5.0f, leader.vehicle, enterSeat);
+	return enterBody != nullptr;
+}
+
 // Spawning with the squad: at the beacon, or a metre behind a living
 // leader on foot. In the engine the leader's soldier carries a
 // SquadLeaderSpawnPoint child (0x004c7f10 creates it, Common.con: a
@@ -6219,9 +6802,12 @@ uint32_t GameWorld::squadBeacon(int team, int squad) const
 // (game server slot 0xa8): the member drops onto the beacon in a pod.
 // Without spawnInPod (no shipped beacon) the tries scatter round the
 // beacon as round a leader.
-bool GameWorld::spawnAtSquad(Player& player, world::Object*& at, physics::Vec3& position, float& yaw, std::string& pod)
+bool GameWorld::spawnAtSquad(Player& player, world::Object*& at, physics::Vec3& position, float& yaw, std::string& pod,
+	uint32_t& enterVehicle, int& enterSeat)
 {
 	pod.clear();
+	enterVehicle = 0;
+	enterSeat = -1;
 	if (player.squad == 0 || (player.spawnChoice != kSpawnOnLeader && player.spawnChoice != kSpawnOnBeacon)) {
 		return false;
 	}
@@ -6250,10 +6836,29 @@ bool GameWorld::spawnAtSquad(Player& player, world::Object*& at, physics::Vec3& 
 	}
 	for (const int member : squadMembers(player.team, player.squad)) {
 		const Player* leader = findPlayer(member);
-		if (leader && leader->squadLeader && leader->alive && !leader->vehicle && leader != &player) {
+		if (leader && leader->squadLeader && leader->alive && leader != &player) {
+			const Body* enterBody = nullptr;
+			int selectedSeat = -1;
+			const bool available = squadLeaderSpawnAvailable(player, *leader, enterBody, selectedSeat);
 			at = m_objects.find(leader->object);
 			if (!at) {
 				return false;
+			}
+			if (leader->vehicle) {
+				// Retail's SquadLeaderSpawnPoint is carried by the soldier and
+				// becomes enter-on-spawn while the leader's control object is a
+				// vehicle (0x004c7f10, 0x005b19a0). Its seat search is centred
+				// on that soldier and uses the human 5 m / bot 15 m radius.
+				if (!available || !enterBody) {
+					at = nullptr; // no free seat: refuse, with no ground fallback
+					return true;
+				}
+				const physics::Vec3 base {at->position().x, at->position().y, at->position().z};
+				enterVehicle = enterBody->object;
+				position = base;
+				yaw = leader->body.yawDegrees;
+				enterSeat = selectedSeat;
+				return true;
 			}
 			bool prone = false;
 			if (scatterOnLeader(*leader, position, yaw, &prone, player.ai)) {
@@ -6479,6 +7084,24 @@ void GameWorld::setZoomed(int id, bool zoomed, float lookScale, int level)
 	}
 }
 
+void GameWorld::setFirstPersonWalkCycle(int id, float length, float time)
+{
+	if (Player* player = findPlayer(id)) {
+		player->firstPersonCycleSet = true;
+		player->firstPersonCycle[0] = length;
+		player->firstPersonCycle[1] = time;
+	}
+}
+
+void GameWorld::zoomSound(int id, const std::string& weapon)
+{
+	if (const Player* player = findPlayer(id)) {
+		// The object the gun's fire sounds use: the vehicle for a seat's gun.
+		weaponSound(WeaponSoundEvent::Zoom, *player, player->vehicle ? player->vehicle : player->object, weapon,
+			player->body.position);
+	}
+}
+
 float GameWorld::weaponDeviation(int id) const
 {
 	const Player* player = findPlayer(id);
@@ -6512,7 +7135,10 @@ void GameWorld::stepWeaponFeel(Player& player, SoldierInput& turned, float secon
 	player.lastSwayPitch = turned.aimPitch;
 	float lookX = turned.turn / kDegreesPerUnit;
 	float lookY = -pitchChange / kDegreesPerUnit;
-	if (player.sway.present && !seated) { // a seated look has no sway to take
+	// A joined client's sway is in the look it sends (its tick 0x00590c00 sways the input,
+	// 0x005945b0, before packing the move); the server's step 0x004ac660 sways only its own player.
+	const bool joinedClient = !player.ai && &player != m_player;
+	if (player.sway.present && !seated && !joinedClient) { // a seated look has no sway to take
 		// The nudge goes on the raw look input, which the soldier then scales by the zoom's
 		// look scale (0x0058ac51 calls 0x00586420); the port's turn is already scaled.
 		const float scale = player.lookScale > 0 ? player.lookScale : 1.0f;
@@ -6540,7 +7166,7 @@ GameWorld::WeaponLockInfo GameWorld::weaponLock(int id) const
 	if (!player || !player->alive) {
 		return {};
 	}
-	return {player->lock.target, player->lock.state, player->lock.maxDistance};
+	return {player->lock.target, player->lock.state, player->lock.maxDistance, player->lock.targetType};
 }
 
 // The target objects a template's tree carries (its own targetType or a
@@ -6549,32 +7175,52 @@ GameWorld::WeaponLockInfo GameWorld::weaponLock(int id) const
 // the game logic on its own (0x004cf290 looks up the registered target
 // objects of one type), so a vehicle with several, as us_ag's
 // MagneticObject ahead of its HeatObject, is a target of each type.
-const world::ObjectTemplate* GameWorld::targetObjectOf(const world::ObjectTemplate& t, int type, int depth) const
+const world::ObjectTemplate* GameWorld::targetObjectOf(const world::ObjectTemplate& t, int type) const
+{
+	return targetAttachment(t, type).object;
+}
+
+const GameWorld::TargetAttachment& GameWorld::targetAttachment(const world::ObjectTemplate& t, int type) const
+{
+	const auto key = std::make_pair(&t, type);
+	const auto known = m_targetObjects.find(key);
+	if (known != m_targetObjects.end()) {
+		return known->second;
+	}
+	return m_targetObjects.emplace(key, findTargetAttachment(t, type, 0)).first->second;
+}
+
+GameWorld::TargetAttachment GameWorld::findTargetAttachment(const world::ObjectTemplate& t, int type, int depth) const
 {
 	if (depth > 6) {
-		return nullptr;
-	}
-	if (depth == 0) {
-		if (const auto known = m_targetObjects.find({&t, type}); known != m_targetObjects.end()) {
-			return known->second;
-		}
+		return {};
 	}
 	static const char* const kTypes[] = {"TTNone", "TTLaser", "TTHeat", "TTMagnet", "TTUnique", "TTBeacon", "TTDecoy", "TTPod"};
-	const world::ObjectTemplate* found = nullptr;
-	if (const auto own = t.settings().find("targetType"); own != t.settings().end()) {
-		if (type < 0 || (type < 8 && sameName(own->second, kTypes[type]))) {
-			found = &t;
+	const auto own = t.settings().find("targetType");
+	if (own != t.settings().end() && (type < 0 || (type < 8 && sameName(own->second, kTypes[type])))) {
+		return {&t, {}};
+	}
+	for (const auto& child : t.children()) {
+		if (const auto* part = m_templates.find(child.name)) {
+			TargetAttachment attachment = findTargetAttachment(*part, type, depth + 1);
+			if (attachment.object) {
+				const auto& r = child.rotation;
+				const auto& p = child.position;
+				attachment.offset = physics::Mat3::fromYawPitchRoll({r.x, r.y, r.z}).transform(attachment.offset)
+					+ physics::Vec3 {p.x, p.y, p.z};
+				return attachment;
+			}
 		}
 	}
-	for (size_t i = 0; !found && i < t.children().size(); ++i) {
-		if (const world::ObjectTemplate* c = m_templates.find(t.children()[i].name)) {
-			found = targetObjectOf(*c, type, depth + 1);
-		}
-	}
-	if (depth == 0) {
-		m_targetObjects[{&t, type}] = found;
-	}
-	return found;
+	return {};
+}
+
+physics::Vec3 GameWorld::targetPosition(const world::Object& root, int type) const
+{
+	const auto& r = root.rotation();
+	const auto& p = root.position();
+	return physics::Vec3 {p.x, p.y, p.z}
+		+ physics::Mat3::fromYawPitchRoll({r.x, r.y, r.z}).transform(targetAttachment(*root.objectTemplate(), type).offset);
 }
 
 // A TargetObject's switch (0x0058eba0, the target's update; template
@@ -6653,6 +7299,7 @@ void GameWorld::stepWeaponLock(Player& player, float seconds)
 	physics::Vec3 from = player.body.position + physics::Vec3 {0, 0.6f, 0};
 	float yaw = lookYaw(player), pitch = std::clamp(player.input.aimPitch + player.aimKickPitch, -89.0f, 89.0f);
 	physics::Mat3 frame;
+	std::optional<SeatMount> firearmFrame;
 	uint32_t ignore = player.object;
 	float gunYaw = yaw, gunPitch = pitch;
 	if (player.vehicle) {
@@ -6664,9 +7311,10 @@ void GameWorld::stepWeaponLock(Player& player, float seconds)
 			if (player.seat >= 0 && static_cast<size_t>(player.seat) < layout.seats.size()) {
 				const SeatLayout& seat = layout.seats[static_cast<size_t>(player.seat)];
 				const int active = seatWeaponIndex(player.vehicle, player.seat);
-				weaponName = active >= 0 && static_cast<size_t>(active) < seat.weapons.size()
-					? seat.weapons[static_cast<size_t>(active)].weapon
-					: seat.weapon;
+				const SeatWeapon* selected = active >= 0 && static_cast<size_t>(active) < seat.weapons.size()
+					? &seat.weapons[static_cast<size_t>(active)]
+					: &seat;
+				weaponName = selected->weapon;
 				// In use is the seat's weapon in any of its three fire slots
 				// (0x005e1630 from 0x005e1ccf): an alt-fire launcher locks too.
 				// shortcut: one lock a player, so the first slot's lock-on weapon
@@ -6680,12 +7328,16 @@ void GameWorld::stepWeaponLock(Player& player, float seconds)
 				for (int group = 1; group < 3 && !locks(weaponName); ++group) {
 					const int other = seatWeaponIndex(player.vehicle, player.seat, group);
 					if (other >= 0 && static_cast<size_t>(other) < seat.weapons.size() && locks(seat.weapons[static_cast<size_t>(other)].weapon)) {
-						weaponName = seat.weapons[static_cast<size_t>(other)].weapon;
+						selected = &seat.weapons[static_cast<size_t>(other)];
+						weaponName = selected->weapon;
 					}
+				}
+				if (locks(weaponName)) {
+					firearmFrame = seatFirearmFrame(*vehicle, player.seat, {body->body.rotation, body->body.position}, *selected, false);
 				}
 			}
 			gunAim(player.vehicle, player.seat, gunYaw, gunPitch);
-			from = body->body.position;
+			from = firearmFrame ? firearmFrame->at : body->body.position;
 			frame = body->body.rotation;
 			ignore = player.vehicle;
 		}
@@ -6718,6 +7370,7 @@ void GameWorld::stepWeaponLock(Player& player, float seconds)
 			seekRange = number(*r, "seek.maxDistLock", seekRange);
 		}
 	}
+	lock.targetType = wanted;
 	const float maxDistance = number(*weapon, "target.maxDistance", 0);
 	lock.maxDistance = maxDistance;
 	const float range = maxDistance > 0 ? std::min(maxDistance, seekRange) : seekRange;
@@ -6735,16 +7388,13 @@ void GameWorld::stepWeaponLock(Player& player, float seconds)
 		physics::Vec3 cameraAt;
 		physics::Mat3 cameraTurn;
 		if (!camera) {
-			aim = frame.transform(aim);
+			aim = firearmFrame ? firearmFrame->turn.rows[2] : frame.transform(aim);
 		} else if (Body* body = findBody(player.vehicle); body
 				   && seatCameraFrame(*body, player.seat, std::max(integer(*weapon, "zoom.startCameraId", 0), 0), cameraAt, cameraTurn)) {
 			// In a seat the camera is the seat's Camera object (riding the
 			// static AA's turret; the gunship TV missile's camera 11), not
 			// the seated soldier's own look.
 			aim = cameraTurn.rows[2] * (1 / std::sqrt(physics::lengthSquared(cameraTurn.rows[2])));
-		}
-		if (const Body* body = findBody(player.vehicle)) {
-			from = from + aim * (body->objectRadius + 0.5f); // out of its own hull
 		}
 	}
 	const auto friendlyTarget = [this, &player](const world::Object& target) {
@@ -6766,14 +7416,14 @@ void GameWorld::stepWeaponLock(Player& player, float seconds)
 			|| !targetEnabled(*object, wanted)) {
 			continue;
 		}
-		const physics::Vec3 at {object->position().x, object->position().y, object->position().z};
+		const physics::Vec3 at = targetPosition(*object, wanted);
 		const physics::Vec3 d = at - from;
 		const float distance = std::sqrt(physics::lengthSquared(d));
 		if (distance < 1e-3f || distance > range || distance >= best) {
 			continue;
 		}
 		if (std::acos(std::clamp(physics::dot(d, aim) / distance, -1.0f, 1.0f)) > lockAngle
-			|| !lineOfSight(from, at, object->id())) {
+			|| !lineOfSight(from, at, ignore, object->id())) {
 			continue;
 		}
 		best = distance;
@@ -6974,6 +7624,14 @@ void GameWorld::setUnlocks(int id, std::vector<std::string> containers, bool all
 	}
 }
 
+void GameWorld::setChosenUnlocks(int id, std::vector<std::string> containers)
+{
+	if (Player* player = findPlayer(id)) {
+		player->unlocked = std::move(containers);
+		player->unlockChosen = true;
+	}
+}
+
 // The bot's unlocks (GameWorld.h). The adaptor's slot 40 (0x008a5b90,
 // kit k, levels l0..l3) on the bot's player:
 //   - the kit's chosen unlocks cleared (player slot 0x2c4, 0x005995f0);
@@ -7034,12 +7692,11 @@ std::array<int, 4> GameWorld::chooseBotUnlocks(int id, const std::function<bool(
 		}
 		return list;
 	};
-	// 0x100efce0: the humans' owned masks for kits of this unlockIndex. Every
-	// human owns every unlock here (allUnlocked), so the masks are those of
-	// the humans' recorded unlocks (the owned and chosen lists: a profile's
-	// stats record, a client's masks), not that flag: the bots keep what
-	// they took before every unlock was owned, rather than all taking
-	// level 4.
+	// 0x100efce0: the humans' owned masks for kits of this unlockIndex. A
+	// human owning every unlock (allUnlocked: every human here) owns every
+	// level, as with the BF2142Unlocker server Project Remaster ships for
+	// offline play, so the bots take level 4; otherwise the recorded
+	// unlocks (the owned and chosen lists) make the mask.
 	const int unlockIndex = integer(*kit, "unlockIndex", 0);
 	std::array<unsigned, 4> best {0, 0, 0, 0};
 	for (const auto& owned : m_players) {
@@ -7052,7 +7709,8 @@ std::array<int, 4> GameWorld::chooseBotUnlocks(int id, const std::function<bool(
 				continue;
 			}
 			for (const world::ObjectTemplate* c : containersOf(*t)) {
-				const bool has = std::find(owned->owned.begin(), owned->owned.end(), c->name()) != owned->owned.end()
+				const bool has = owned->allUnlocked
+					|| std::find(owned->owned.begin(), owned->owned.end(), c->name()) != owned->owned.end()
 					|| std::find(owned->unlocked.begin(), owned->unlocked.end(), c->name()) != owned->unlocked.end();
 				const int level = integer(*c, "unlockLevel", -1);
 				const int b = branchOf(*c);
@@ -7169,10 +7827,171 @@ void GameWorld::setKit(int id, const std::string& kit, const std::string& soldie
 	}
 }
 
+int GameWorld::registerControlSpawnPoint(world::Object& object)
+{
+	const world::ObjectTemplate* t = object.objectTemplate();
+	if (!t || !sameName(t->typeName(), "SpawnPoint")) {
+		return -1;
+	}
+	const int controlPoint = object.controlPointId() != -1 ? object.controlPointId() : integer(*t, "controlPointId", -1);
+	if (controlPoint < 0) {
+		return -1;
+	}
+	const uint32_t group = unsignedInteger(*t, "setGroup", unsignedInteger(*t, "group", 0));
+	const auto key = std::make_pair(controlPoint, group);
+	int id = 0;
+	const auto existing = m_spawnGroupIds.find(key);
+	if (existing != m_spawnGroupIds.end()) {
+		id = existing->second;
+	} else {
+		// shortcut: retail behaviour past 63 CP groups not traced; no shipped map exceeds 20
+		if (m_nextSpawnGroupId > 0x3f) {
+			if (!m_spawnGroupLimitLogged) {
+				std::fprintf(stderr, "spawn: ignoring CP spawn groups after compact id 63\n");
+				m_spawnGroupLimitLogged = true;
+			}
+			return -1;
+		}
+		id = m_nextSpawnGroupId++;
+		m_spawnGroupIds.emplace(key, id);
+		SpawnGroupInfo info;
+		info.id = id;
+		info.controlPoint = controlPoint;
+		info.templateGroup = group;
+		m_spawnGroups.emplace(id, std::move(info));
+	}
+	auto& points = m_spawnGroups.at(id).points;
+	if (std::find(points.begin(), points.end(), object.id()) == points.end()) {
+		points.push_back(object.id());
+	}
+	return id;
+}
+
+int GameWorld::registerMobileSpawnGroup(uint32_t owner, const std::vector<const world::ObjectTemplate*>& mobilePoints,
+	const std::vector<physics::Vec3>& offsets, const std::vector<uint32_t>& points)
+{
+	retireMissingMobileSpawnGroups();
+	const auto found = m_mobileSpawnGroupIds.find(owner);
+	if (found != m_mobileSpawnGroupIds.end()) {
+		SpawnGroupInfo& group = m_spawnGroups.at(found->second);
+		for (size_t i = 0; i < mobilePoints.size(); ++i) {
+			group.mobilePoints.push_back(mobilePoints[i]);
+			group.mobilePointOffsets.push_back(i < offsets.size() ? offsets[i] : physics::Vec3 {});
+		}
+		for (uint32_t point : points) {
+			if (std::find(group.points.begin(), group.points.end(), point) == group.points.end()) {
+				group.points.push_back(point);
+			}
+		}
+		return found->second;
+	}
+	for (int id = 0xc0; id <= 0xff; ++id) {
+		if (m_spawnGroups.count(id)) {
+			continue;
+		}
+		SpawnGroupInfo group;
+		group.id = id;
+		group.mobileObject = owner;
+		group.mobilePoints = mobilePoints;
+		group.mobilePointOffsets = offsets;
+		group.points = points;
+		m_spawnGroups.emplace(id, std::move(group));
+		m_mobileSpawnGroupIds.emplace(owner, id);
+		return id;
+	}
+	return -1;
+}
+
+void GameWorld::retireMissingMobileSpawnGroups()
+{
+	for (auto it = m_mobileSpawnGroupIds.begin(); it != m_mobileSpawnGroupIds.end();) {
+		if (m_objects.find(it->first)) {
+			++it;
+			continue;
+		}
+		const int id = it->second;
+		for (const auto& player : m_players) {
+			if (player && player->present && player->spawnGroupChoice == id) {
+				player->spawnGroupChoice = -1;
+				player->spawnRequested = false;
+			}
+		}
+		m_spawnGroups.erase(id);
+		it = m_mobileSpawnGroupIds.erase(it);
+	}
+}
+
+void GameWorld::registerMobileSpawnGroupsForObject(uint32_t owner)
+{
+	const world::Object* object = m_objects.find(owner);
+	if (!object || !object->objectTemplate()) return;
+	std::vector<const world::ObjectTemplate*> points;
+	std::vector<physics::Vec3> offsets;
+	spawnPointChildren(m_templates, *object->objectTemplate(), points, offsets);
+	if (!points.empty()) registerMobileSpawnGroup(owner, points, offsets);
+}
+
+void GameWorld::updateSpawnGroups()
+{
+	// Vehicle creation registers groups. Retire removed owners and invalidate
+	// pending choices before their first-free ids can be reused.
+	retireMissingMobileSpawnGroups();
+	for (auto& [id, group] : m_spawnGroups) {
+		(void)id;
+		physics::Vec3 sum;
+		size_t count = 0;
+		for (uint32_t objectId : group.points) {
+			const world::Object* point = m_objects.find(objectId);
+			if (!point) {
+				continue;
+			}
+			sum += {point->position().x, point->position().y, point->position().z};
+			++count;
+		}
+		if (count) {
+			const float divisor = static_cast<float>(count);
+			group.position = {sum.x / divisor, sum.y / divisor, sum.z / divisor};
+		} else if (group.mobileObject && !group.mobilePoints.empty()) {
+			const world::Object* root = m_objects.find(group.mobileObject);
+			if (root && root->objectTemplate()) {
+				const physics::Mat3 rotation = physics::Mat3::fromYawPitchRoll(
+					{root->rotation().x, root->rotation().y, root->rotation().z});
+				for (const physics::Vec3& offset : group.mobilePointOffsets) {
+					sum += physics::Vec3 {root->position().x, root->position().y, root->position().z} + rotation.transform(offset);
+					++count;
+				}
+				if (count) {
+					const float divisor = static_cast<float>(count);
+					group.position = {sum.x / divisor, sum.y / divisor, sum.z / divisor};
+				}
+			}
+		}
+	}
+}
+
 void GameWorld::setSpawnChoice(int id, int controlPoint)
 {
 	if (Player* player = findPlayer(id)) {
 		player->spawnChoice = controlPoint;
+		player->spawnGroupChoice = -1;
+	}
+}
+
+void GameWorld::setSpawnGroupChoice(int id, int group)
+{
+	if (Player* player = findPlayer(id)) {
+		player->spawnGroupChoice = group;
+		player->spawnChoice = -1;
+		player->spawnVehicle = 0;
+		player->spawnTitan = 0;
+	}
+}
+
+void GameWorld::awaitSpawnChoice(int id)
+{
+	if (Player* player = findPlayer(id)) {
+		setSpawnGroupChoice(id, -1);
+		player->awaitsSpawnChoice = true;
 	}
 }
 
@@ -7187,7 +8006,7 @@ void GameWorld::requireSpawnConfirmation(int id)
 bool GameWorld::requestSpawn(int id)
 {
 	Player* player = findPlayer(id);
-	if (!player || player->alive || player->spawnChoice == -1) return false;
+	if (!player || player->alive || (player->spawnChoice == -1 && player->spawnGroupChoice < 0)) return false;
 	player->spawnRequested = true;
 	return true;
 }
@@ -7207,6 +8026,12 @@ int GameWorld::spawnChoice(int id) const
 {
 	const Player* player = findPlayer(id);
 	return player ? player->spawnChoice : -1;
+}
+
+int GameWorld::spawnGroupChoice(int id) const
+{
+	const Player* player = findPlayer(id);
+	return player ? player->spawnGroupChoice : -1;
 }
 
 uint32_t GameWorld::spawnTitan(int id) const
@@ -7235,6 +8060,136 @@ std::vector<int> GameWorld::spawnablePoints(int team) const
 	return ids;
 }
 
+// `spotClear`: with nobody on one of the points, as well.
+bool GameWorld::spawnGroupAvailable(const SpawnGroupInfo& group, int team, const Player* player, bool spotClear) const
+{
+	const auto holdsCp = [this, team](int id) {
+		return std::any_of(m_controlPoints.begin(), m_controlPoints.end(), [id, team](const ControlPoint& cp) {
+			return cp.id == id && cp.team == team;
+		});
+	};
+	if (!group.mobileObject) {
+		if (!holdsCp(group.controlPoint)) return false;
+		for (uint32_t pointId : group.points) {
+			const world::Object* point = m_objects.find(pointId);
+			if (!point || !point->objectTemplate()) continue;
+			const world::ObjectTemplate& t = *point->objectTemplate();
+			const int cp = point->controlPointId() != -1 ? point->controlPointId() : integer(t, "controlPointId", -1);
+			if (cp == group.controlPoint && (!player || spawnPointUsable(*point, *player, spotClear))) return true;
+		}
+		return false;
+	}
+
+	const world::Object* root = m_objects.find(group.mobileObject);
+	const Titan* titan = titanByObject(group.mobileObject);
+	if (!root || root->destroyed() || root->team() != team || !teamHoldsControlPoint(team) || !spawnParentArmourHolds(*root)) {
+		return false;
+	}
+	if (titan && ((m_gameMode != "gpm_ti" && player && player->ai) || titan->wrecked || titan->spawnPoints.empty()
+			|| !holdsCp(titan->controlPoint))) {
+		return false;
+	}
+	if (!player) {
+		if (!group.mobilePoints.empty()) return true;
+		return titan && std::any_of(titan->spawnPoints.begin(), titan->spawnPoints.end(), [this](const Titan::Spawn& spawn) {
+			return m_objects.find(spawn.object) != nullptr;
+		});
+	}
+	if (!group.mobilePoints.empty()) {
+		const Body* body = findBody(root->id());
+		if (!body || !body->vehicle) return false;
+		for (size_t i = 0; i < group.mobilePoints.size(); ++i) {
+			const SpawnPointFlags flags = SpawnPointFlags::of(*group.mobilePoints[i]);
+			if (player->ai ? flags.onlyForHuman : flags.onlyForAI) continue;
+			if (flags.enterOnSpawn || (player->ai && flags.aiEnterOnSpawn)) {
+				const physics::Vec3 at = body->body.position + body->body.rotation.transform(
+					i < group.mobilePointOffsets.size() ? group.mobilePointOffsets[i] : physics::Vec3 {});
+				int seat = -1;
+				if (!spawnSeat(team, at, player->ai ? 15.0f : 5.0f, root->id(), seat)) continue;
+			}
+			return true;
+		}
+		return false;
+	}
+	if (!titan) return false;
+	for (const Titan::Spawn& spawn : titan->spawnPoints) {
+		const world::Object* point = m_objects.find(spawn.object);
+		if (point && spawnPointUsable(*point, *player, spotClear)) return true;
+	}
+	return false;
+}
+
+bool GameWorld::spawnGroupAvailable(int groupId, int playerId) const
+{
+	const auto group = m_spawnGroups.find(groupId);
+	const Player* player = findPlayer(playerId);
+	return group != m_spawnGroups.end() && player && spawnGroupAvailable(group->second, player->team, player);
+}
+
+std::vector<GameWorld::SpawnGroupInfo> GameWorld::spawnGroups(int team, int playerId) const
+{
+	std::vector<SpawnGroupInfo> result;
+	const Player* player = playerId >= 0 ? findPlayer(playerId) : nullptr;
+	const auto holdsCp = [this, team](int cpId) {
+		return std::any_of(m_controlPoints.begin(), m_controlPoints.end(), [team, cpId](const ControlPoint& cp) {
+			return cp.id == cpId && cp.team == team;
+		});
+	};
+	for (const auto& [id, registered] : m_spawnGroups) {
+		(void)id;
+		SpawnGroupInfo group = registered;
+		if (group.mobileObject) {
+			const world::Object* root = m_objects.find(group.mobileObject);
+			const Titan* titan = titanByObject(group.mobileObject);
+			if (!root || root->team() != team || !teamHoldsControlPoint(team)) continue;
+			if (titan && (titan->wrecked || titan->spawnPoints.empty() || !holdsCp(titan->controlPoint))) continue;
+			if (!titan && (root->destroyed() || !spawnParentArmourHolds(*root))) continue;
+		} else if (!holdsCp(group.controlPoint)) {
+			continue;
+		}
+		group.available = spawnGroupAvailable(group, team, player);
+		result.push_back(std::move(group));
+	}
+	return result;
+}
+
+std::vector<GameWorld::SpawnGroupInfo> GameWorld::humanSpawnGroups(int team, int playerId) const
+{
+	std::vector<SpawnGroupInfo> groups = spawnGroups(team, playerId);
+	const auto allResolvedPointsAreAiOnly = [this](const SpawnGroupInfo& group) {
+		const auto isAiOnly = [](const world::ObjectTemplate* t) {
+			return t && SpawnPointFlags::of(*t).onlyForAI;
+		};
+		if (!group.mobilePoints.empty()) {
+			return std::all_of(group.mobilePoints.begin(), group.mobilePoints.end(), isAiOnly);
+		}
+		return !group.points.empty() && std::all_of(group.points.begin(), group.points.end(), [this, &isAiOnly](uint32_t id) {
+			const world::Object* point = m_objects.find(id);
+			return point && isAiOnly(point->objectTemplate());
+		});
+	};
+	const Player* player = findPlayer(playerId);
+	if (!player || player->ai) return groups;
+	groups.erase(std::remove_if(groups.begin(), groups.end(), [&allResolvedPointsAreAiOnly](const SpawnGroupInfo& group) {
+		return allResolvedPointsAreAiOnly(group);
+	}), groups.end());
+	return groups;
+}
+
+std::vector<GameWorld::SpawnGroupInfo> GameWorld::spawnableGroups(int team, int playerId) const
+{
+	std::vector<SpawnGroupInfo> result;
+	// A bot's AI waits for a free point, or takes another group (0x00633060
+	// runs the points' whole test 0x005b24f0).
+	const Player* player = findPlayer(playerId);
+	for (SpawnGroupInfo& group : spawnGroups(team, playerId)) {
+		if (group.available && (!player || spawnGroupAvailable(group, team, player, waitsForFreePoint(player->ai)))) {
+			result.push_back(std::move(group));
+		}
+	}
+	return result;
+}
+
 bool GameWorld::spawnGroupActive(int controlPoint, int playerId) const
 {
 	// 0x00633060 with a human: the group enabled (+0x78, never cleared by
@@ -7254,16 +8209,16 @@ bool GameWorld::spawnGroupActive(int controlPoint, int playerId) const
 	return false;
 }
 
-bool GameWorld::lineOfSight(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore) const
+bool GameWorld::lineOfSight(const physics::Vec3& from, const physics::Vec3& to, uint32_t ignore, uint32_t alsoIgnore) const
 {
 	TP("lineOfSight");
 	physics::CollisionWorld::Hit hit {};
 	// A stationary gun (Body::fixed) is also in the static world: `ignore` leaves its faces out there too.
-	if (m_projectileCollision.raycastFront(from, to, hit, ignore)) {
+	if (m_projectileCollision.raycastFront(from, to, hit, ignore, alsoIgnore)) {
 		return false;
 	}
 	for (const Body& body : m_bodies) {
-		if (!body.projectileMesh || body.object == ignore) {
+		if (!body.projectileMesh || body.object == ignore || (alsoIgnore && body.object == alsoIgnore)) {
 			continue;
 		}
 		const physics::Vec3 localFrom = body.body.rotation.untransform(from - body.body.position);
@@ -7490,6 +8445,34 @@ ObjectSpawner::SpotTest GameWorld::testSpawnSpot(const world::ObjectTemplate& ob
 			test.inUse = true;
 		}
 	}
+	// A soldier is a PlayerControlObject with a mesh response (0xc42d) and a
+	// soldier LOD too, so standing on the spot holds the spawn back as an
+	// object in use does (0x005c87b0's +0x14; held either way: a soldier
+	// there is also within 7 m of the spawner).
+	// shortcut: a standing capsule stands in for the soldier mesh's LOD; use the mesh if crouched/prone soldiers matter.
+	for (const auto& owned : m_players) {
+		const world::Object* soldier = m_objects.find(owned->object);
+		if (test.inUse || !soldier || owned->vehicle || soldierPlayer(owned->object) != owned.get()) {
+			continue;
+		}
+		const physics::Vec3 feet {soldier->position().x, soldier->position().y, soldier->position().z};
+		if (std::sqrt(physics::lengthSquared(feet - from)) > 11.0f) {
+			continue;
+		}
+		const physics::Vec3 low = feet + physics::Vec3 {0, 0.35f, 0}, high = feet + physics::Vec3 {0, 1.45f, 0};
+		float roots[2];
+		for (const physics::Vec3& v : vertices) {
+			if (physics::segmentCapsuleCrossings(from, from + turn.transform(v), low, high, 0.35f, roots) > 0) {
+				test.inUse = true;
+				break;
+			}
+		}
+		for (int side = -1; side <= 1 && !test.inUse && std::fabs(legsBottom) >= 1.1920929e-07f; ++side) {
+			const physics::Vec3 start = from + turn.rows[0] * (1.7f * static_cast<float>(side));
+			test.inUse = physics::segmentCapsuleCrossings(start, start + physics::Vec3 {0, legsBottom, 0}, low, high,
+				0.35f, roots) > 0;
+		}
+	}
 	if (!test.blockers.empty()) {
 		const physics::Vec3 at {spawner.x, spawner.y, spawner.z};
 		for (const auto& owned : m_players) {
@@ -7647,6 +8630,10 @@ std::vector<GameWorld::ControlPointInfo> GameWorld::controlPointList() const
 		list.push_back({point.id, point.team, {p.x, p.y, p.z}, t ? number(*t, "radius", 10) : 10,
 			!(t && number(*t, "unableToChangeTeam", 0) != 0), !(t && number(*t, "isVisible", 1) == 0),
 			!(t && number(*t, "showOnMinimap", 1) == 0), std::move(name), point.flagHeight, point.takeOverChangePerSecond});
+		for (int team = 1; team <= 2; ++team) {
+			list.back().allowCapture[team] = point.allowCapture[team];
+			list.back().needsSupply[team] = !point.supplyGroupsNeeded[team].empty();
+		}
 	}
 	return list;
 }
@@ -7684,6 +8671,14 @@ void GameWorld::setAiAbilityTarget(int player, uint32_t object)
 	}
 }
 
+void GameWorld::setAiEntryTarget(int player, uint32_t vehicle, int seat)
+{
+	if (Player* p = findPlayer(player)) {
+		p->aiEntryVehicle = vehicle;
+		p->aiEntrySeat = seat;
+	}
+}
+
 void GameWorld::setInput(int id, const SoldierInput& input)
 {
 	if (Player* player = findPlayer(id)) {
@@ -7706,12 +8701,22 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	const int team = player.team;
 	player.spawnedProne = false;
 	const Titan* selectedTitan = nullptr;
+	const SpawnGroupInfo* selectedGroup = nullptr;
+	if (player.spawnGroupChoice >= 0) {
+		const auto found = m_spawnGroups.find(player.spawnGroupChoice);
+		if (found == m_spawnGroups.end() || !spawnGroupAvailable(found->second, team, &player, waitsForFreePoint(player.ai))) {
+			player.spawnRequested = false;
+			return nullptr;
+		}
+		selectedGroup = &found->second;
+		if (selectedGroup->mobileObject) selectedTitan = titanByObject(selectedGroup->mobileObject);
+	}
 	if (player.spawnChoice == kSpawnOnTitan) {
 		const auto it = std::find_if(m_titans.begin(), m_titans.end(), [&player, team](const Titan& titan) {
 			return titan.object == player.spawnTitan && titan.team == team && !titan.wrecked && !titan.parts.empty()
 				&& !titan.spawnPoints.empty();
 		});
-		if (m_gameMode != "gpm_ti" || player.spawnTitan == 0 || it == m_titans.end()) {
+		if ((m_gameMode != "gpm_ti" && player.ai) || player.spawnTitan == 0 || it == m_titans.end()) {
 			player.spawnRequested = false;
 			return nullptr; // never turn a failed Titan choice into an ordinary spawn
 		}
@@ -7734,6 +8739,13 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	}
 	// The spawn menu's choice narrows them to one control point's.
 	std::vector<world::Object*> chosen;
+	const auto isTitanSpawn = [this](uint32_t id) {
+		return std::any_of(m_titans.begin(), m_titans.end(), [id](const Titan& titan) {
+			return std::any_of(titan.spawnPoints.begin(), titan.spawnPoints.end(), [id](const Titan::Spawn& spawn) {
+				return spawn.object == id;
+			});
+		});
+	};
 	if (selectedTitan) {
 		for (world::Object* point : points) {
 			if (std::any_of(selectedTitan->spawnPoints.begin(), selectedTitan->spawnPoints.end(),
@@ -7744,17 +8756,35 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 		if (chosen.empty()) {
 			return nullptr; // the Titan died, lost its points, or its CP is no longer owned
 		}
-	} else if (player.spawnChoice >= 0) {
+	} else if (selectedGroup && !selectedGroup->mobileObject) {
+		for (world::Object* point : points) {
+			if (!isTitanSpawn(point->id())
+				&& std::find(selectedGroup->points.begin(), selectedGroup->points.end(), point->id()) != selectedGroup->points.end()) {
+				chosen.push_back(point);
+			}
+		}
+	} else if (selectedTitan && selectedGroup) {
+		for (world::Object* point : points) {
+			if (std::find(selectedGroup->points.begin(), selectedGroup->points.end(), point->id()) != selectedGroup->points.end()) {
+				chosen.push_back(point);
+			}
+		}
+	} else if (player.spawnChoice >= 0 && player.spawnGroupChoice < 0) {
 		for (world::Object* point : points) {
 			const world::ObjectTemplate* t = point->objectTemplate();
 			const int controlPoint = point->controlPointId() != -1 ? point->controlPointId() : integer(*t, "controlPointId", -1);
-			if (controlPoint == player.spawnChoice) {
+			if (controlPoint == player.spawnChoice && (player.ai || !isTitanSpawn(point->id()))) {
 				chosen.push_back(point);
 			}
 		}
 	}
-	if (player.spawnConfirmationRequired && player.spawnChoice >= 0 && chosen.empty()) {
+	if (player.spawnConfirmationRequired && (player.spawnChoice >= 0 || player.spawnGroupChoice >= 0) && chosen.empty()
+		&& !(selectedGroup && !selectedGroup->mobilePoints.empty())) {
 		player.spawnRequested = false; // retail 0x004bff13 clears an unavailable group
+		return nullptr;
+	}
+	if (selectedGroup && selectedGroup->mobilePoints.empty() && chosen.empty()) {
+		player.spawnRequested = false;
 		return nullptr;
 	}
 	std::vector<world::Object*> choices = selectedTitan ? chosen : !chosen.empty() ? chosen : points.empty() ? fallback : points;
@@ -7768,6 +8798,8 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	}
 	if (!clear.empty()) {
 		choices = std::move(clear);
+	} else if (waitsForFreePoint(player.ai) && selectedGroup && selectedGroup->mobilePoints.empty()) {
+		return nullptr;
 	}
 	// The kit (the spawn menu's choice, else the team's assault kit), its
 	// soldier, and its primary weapon: the GenericFireArm child with
@@ -7793,7 +8825,9 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	physics::Vec3 squadPosition;
 	float squadYaw = 0;
 	std::string squadPod;
-	const bool withSquad = spawnAtSquad(player, squadAt, squadPosition, squadYaw, squadPod);
+	uint32_t squadEnterVehicle = 0;
+	int squadEnterSeat = -1;
+	const bool withSquad = spawnAtSquad(player, squadAt, squadPosition, squadYaw, squadPod, squadEnterVehicle, squadEnterSeat);
 	if (withSquad && !squadAt) {
 		return nullptr; // the leader's spawn point found no room
 	}
@@ -7801,13 +8835,39 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	// on the vehicle now.
 	const world::ObjectTemplate* mobile = nullptr;
 	physics::Vec3 mobileAt;
-	if (!withSquad && player.spawnChoice == kSpawnInVehicle) {
-		const world::Object* vehicle = m_objects.find(player.spawnVehicle);
-		const Body* body = findBody(player.spawnVehicle);
+	if (!withSquad && ((selectedGroup && !selectedGroup->mobilePoints.empty()) || player.spawnChoice == kSpawnInVehicle)) {
+		uint32_t vehicleId = player.spawnVehicle;
+		if (selectedGroup && !selectedGroup->mobilePoints.empty()) {
+			vehicleId = selectedGroup->mobileObject;
+		}
+		const world::Object* vehicle = m_objects.find(vehicleId);
+		const Body* body = findBody(vehicleId);
 		physics::Vec3 offset;
+		const world::ObjectTemplate* selectedMobilePoint = nullptr;
+		std::vector<size_t> viable;
+		if (selectedGroup && !selectedGroup->mobilePoints.empty() && vehicle && body) {
+			for (size_t i = 0; i < selectedGroup->mobilePoints.size(); ++i) {
+				const SpawnPointFlags flags = SpawnPointFlags::of(*selectedGroup->mobilePoints[i]);
+				if (player.ai ? flags.onlyForHuman : flags.onlyForAI) continue;
+				const physics::Vec3 pointOffset = i < selectedGroup->mobilePointOffsets.size()
+					? selectedGroup->mobilePointOffsets[i] : physics::Vec3 {};
+				const physics::Vec3 at = body->body.position + body->body.rotation.transform(pointOffset);
+				if (flags.enterOnSpawn || (player.ai && flags.aiEnterOnSpawn)) {
+					int seat = -1;
+					if (!spawnSeat(team, at, player.ai ? 15.0f : 5.0f, vehicleId, seat)) continue;
+				}
+				viable.push_back(i);
+			}
+		}
+		if (selectedGroup && !selectedGroup->mobilePoints.empty() && !viable.empty()) {
+			const size_t index = viable[m_spawnRandom.next() % viable.size()];
+			selectedMobilePoint = selectedGroup->mobilePoints[index];
+			if (index < selectedGroup->mobilePointOffsets.size()) offset = selectedGroup->mobilePointOffsets[index];
+		}
 		if (vehicle && body && body->vehicle && !vehicle->destroyed() && vehicle->team() == team && teamHoldsControlPoint(team)
 			&& spawnParentArmourHolds(*vehicle)
-			&& (mobile = spawnPointChild(m_templates, *vehicle->objectTemplate(), offset)) != nullptr) {
+			&& (mobile = selectedGroup && !selectedGroup->mobilePoints.empty()
+				? selectedMobilePoint : spawnPointChild(m_templates, *vehicle->objectTemplate(), offset)) != nullptr) {
 			mobileAt = body->body.position + body->body.rotation.transform(offset);
 			squadAt = const_cast<world::Object*>(vehicle);
 			// A full vehicle's enterOnSpawn point fails its test (0x005b24f0
@@ -7820,6 +8880,10 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 			}
 		}
 	}
+	if (selectedGroup && !selectedGroup->mobilePoints.empty() && !mobile) {
+		player.spawnRequested = false;
+		return nullptr; // an unavailable mobile group never falls through to ground
+	}
 	if (player.spawnConfirmationRequired && !withSquad && !mobile
 		&& (player.spawnChoice == kSpawnOnLeader || player.spawnChoice == kSpawnOnBeacon || player.spawnChoice == kSpawnInVehicle)) {
 		player.spawnRequested = false;
@@ -7828,7 +8892,7 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	if ((!withSquad && !mobile && choices.empty()) || !soldier) {
 		return nullptr;
 	}
-	const world::Object* at = withSquad || mobile ? squadAt : choices[m_random.next() % choices.size()];
+	const world::Object* at = withSquad || mobile ? squadAt : choices[m_spawnRandom.next() % choices.size()];
 	// Where on the point (0x005b2200): scattered round it with
 	// setScatterSpawnPositions, else at its position plus its offset (the
 	// soldier's origin). The squad's spot is its own (spawnAtSquad).
@@ -7863,6 +8927,7 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	const int fired = player.roundsFired, hits = player.roundsHit;
 	const bool confirmationRequired = player.spawnConfirmationRequired;
 	const int spawnChoice = player.spawnChoice;
+	const int spawnGroupChoice = player.spawnGroupChoice;
 	const uint32_t spawnVehicle = player.spawnVehicle;
 	const uint32_t spawnTitan = player.spawnTitan;
 	const bool spawnedProne = player.spawnedProne;
@@ -7887,6 +8952,7 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	player.roundsHit = hits;
 	player.spawnConfirmationRequired = confirmationRequired;
 	player.spawnChoice = spawnChoice;
+	player.spawnGroupChoice = spawnGroupChoice;
 	player.spawnVehicle = spawnVehicle;
 	player.spawnTitan = spawnTitan;
 	player.spawnedProne = spawnedProne;
@@ -7907,6 +8973,7 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	// mesh's lowest point is at -1); the mesh's origin is at the feet.
 	player.body.position = {where.x, where.y + 1.0f, where.z};
 	player.body.yawDegrees = facing;
+	player.body.collisionGroups = static_cast<uint32_t>(integer(*soldier, "collisionGroups", 0));
 	player.control.reset();
 	if (player.spawnedProne && !player.ai) { // bots ask their pose held, not by a toggle
 		player.control.holdProne();
@@ -7977,6 +9044,15 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	if (player.kitObject) {
 		player.battery = 0;
 	}
+	if (squadEnterVehicle) {
+		// The free seat was selected before creating the soldier. Seat it before
+		// any PickupKit / PlayerSpawn callback can occupy the vehicle or force a
+		// ground fallback after the squad spawn point accepted the spawn.
+		if (Body* body = findBody(squadEnterVehicle)) {
+			seatPlayer(player, *body, squadEnterSeat);
+			created->setHidden(true);
+		}
+	}
 	if (player.kitObject) {
 		raise("PickupKit", {ScriptValue::player(player.id), ScriptValue::object(player.kitObject)});
 	}
@@ -7987,6 +9063,9 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 			player.weaponObject = held->id();
 		}
 	}
+	if (squadEnterVehicle) {
+		raise("EnterVehicle", {ScriptValue::player(player.id), ScriptValue::object(squadEnterVehicle)});
+	}
 	// setEnterOnSpawn (a human, 5 m) / setAIEnterOnSpawn (15 m): straight
 	// into the nearest free seat of a vehicle of the team near the point
 	// (0x005a98e0, which the point's test 0x005b24f0 also asks: no such
@@ -7995,7 +9074,7 @@ world::Object* GameWorld::spawnSoldier(Player& player)
 	// aiEnterOnSpawn, for an AI only) searches 5 m for a human at an
 	// enterOnSpawn point and 15 m for a bot at either kind; a human at an
 	// aiEnterOnSpawn-only point stands.
-	if (!withSquad && (pointFlags.enterOnSpawn || (player.ai && pointFlags.aiEnterOnSpawn))) {
+	if (!squadEnterVehicle && !withSquad && (pointFlags.enterOnSpawn || (player.ai && pointFlags.aiEnterOnSpawn))) {
 		enterOnSpawn(player, *created, pointAt, player.ai ? 15.0f : 5.0f, mobile ? at->id() : 0);
 	}
 	// A beacon's pod (0x004bef90: the spawn point's slot 0x58, its vehicle
@@ -8136,6 +9215,7 @@ void GameWorld::setSpawnVehicle(int id, uint32_t vehicle)
 {
 	if (Player* player = findPlayer(id)) {
 		player->spawnChoice = kSpawnInVehicle;
+		player->spawnGroupChoice = -1;
 		player->spawnVehicle = vehicle;
 	}
 }
@@ -8144,6 +9224,7 @@ void GameWorld::setSpawnTitan(int id, uint32_t titan)
 {
 	if (Player* player = findPlayer(id)) {
 		player->spawnChoice = kSpawnOnTitan;
+		player->spawnGroupChoice = -1;
 		player->spawnTitan = titan;
 	}
 }
@@ -8327,18 +9408,23 @@ void GameWorld::fillKit(Player& player, world::ObjectTemplate* kitTemplate, worl
 					if (other && other->typeName() == "ItemContainer") {
 						for (const world::ChildTemplate& inner : other->children()) {
 							if (sameName(inner.name, item)) {
-								return (player.allUnlocked && !player.unlockChosen) || chosen(other->name());
+								return chosen(other->name());
 							}
 						}
 					}
 				}
 				return false;
 			};
-			bool applies = (player.allUnlocked && !player.unlockChosen) || dogtags || chosen(container->name());
+			// --unlock-all with nothing chosen applies every container, but not
+			// a firearm replacement: that one keeps the retail rule below (its
+			// rifle and the item it replaces are the player's, base or chosen),
+			// else every swap applied at once and the last one won.
+			const bool firearmReplacement = integer(*container, "isFirearmReplacement", 0) != 0;
+			bool applies = (player.allUnlocked && !player.unlockChosen && !firearmReplacement) || dogtags || chosen(container->name());
 			if (!applies && integer(*container, "replaceWithoutEquip", 0) != 0) {
 				applies = owned(container->name());
 			}
-			if (!applies && integer(*container, "isFirearmReplacement", 0) != 0) {
+			if (!applies && firearmReplacement) {
 				const auto replacement = container->settings().find("firearmReplacement");
 				const auto list = container->settings().find("replaceItem.list");
 				if (replacement != container->settings().end() && list != container->settings().end()) {
@@ -8569,12 +9655,39 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 				body->vehicle->setInput({});
 			}
 			if (body->wreckTime >= 0) {
-				// deleted with the vehicle
+				// Deleted with the vehicle; an exit like any other for its team (0x005c97af).
+				const world::Object* wreck = m_objects.find(body->object);
+				if (wreck && wreck->objectTemplate()) {
+					const VehicleLayout& layout = vehicleLayout(*wreck->objectTemplate());
+					body->dontClearTeam = static_cast<size_t>(seat) < layout.seats.size()
+						&& layout.seats[static_cast<size_t>(seat)].dontClearTeamOnExit;
+				}
+			} else if (ridingPod(victim.id)) {
+				// A pod's rider is hidden (flag 1, set on entering a seat with
+				// no seat parent, 0x005ce178), so the died exit does nothing
+				// (0x005cef07): he stays in the pod, its occupant, until the
+				// pod's timer event 0x21 throws him out (throwSeatCorpse).
+				SeatCorpse corpse;
+				corpse.object = soldier;
+				corpse.vehicle = victim.vehicle;
+				corpse.seat = victim.seat;
+				corpse.player = victim.id;
+				corpse.skeleton = victim.skeleton;
+				if (victim.skeleton) {
+					// Not posed while hidden (poseSeated): the skeleton's setup pose.
+					corpse.pose = anim::setupPose(*victim.skeleton);
+					corpse.worldPose = anim::worldMatrices(*victim.skeleton, corpse.pose);
+				}
+				corpse.diedAt = victim.diedAt;
+				m_seatCorpses.push_back(std::move(corpse));
+				slumped = true;
+				deleted = false;
 			} else if (victim.seatAnimation && victim.skeleton && victim.seatAnimation->play("die")) {
 				SeatCorpse corpse;
 				corpse.object = soldier;
 				corpse.vehicle = victim.vehicle;
 				corpse.seat = victim.seat;
+				corpse.player = victim.id;
 				corpse.animation = std::move(victim.seatAnimation);
 				corpse.skeleton = victim.skeleton;
 				corpse.pose = victim.pose;
@@ -8601,8 +9714,8 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 						exit = parseVec3(it->second);
 					}
 				}
-				physics::Vec3 at = body->body.position + body->body.rotation.transform(exit);
-				at.y = std::max(at.y, m_ground.height ? m_ground.height(at.x, at.z) : at.y) + 1.0f;
+				physics::Vec3 at = body->body.position + body->body.rotation.transform(exit) + physics::Vec3 {0, 0.5f, 0};
+				at.y = std::max(at.y, m_ground.height ? m_ground.height(at.x, at.z) + 1.0f : at.y);
 				victim.body.position = at;
 				victim.body.velocity = {};
 				victim.body.yawDegrees = body->body.rotation.yawPitchRoll().x;
@@ -8617,10 +9730,11 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 		}
 	}
 	const bool onFoot = !victim.vehicle;
-	// The body keeps wearing the kit until it has landed, then the kit falls
-	// where it lies (0x0058da3f, Kits.cpp); killed in a seat it goes with the body.
-	const bool keepKit = onFoot || thrown;
-	if (!keepKit && victim.kitObject) {
+	// Killed in a seat, whatever becomes of the body, the kit goes at once:
+	// the died exit drops it (0x005cef04 -> 0x0058a590) before it lets the
+	// soldier go, and with a parent still, event 0x1d takes it with no delay.
+	// On foot it falls to the ground (finishDeath, Kits.cpp).
+	if (!onFoot && victim.kitObject) {
 		raise("DropKit", {ScriptValue::player(victim.id), ScriptValue::object(victim.kitObject)});
 	}
 	victim.alive = false;
@@ -8641,7 +9755,7 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 		}
 	}
 	victim.respawnIn = m_spawnTime * spawnMod;
-	for (const uint32_t object : {victim.weaponObject, keepKit ? 0u : victim.kitObject}) {
+	for (const uint32_t object : {victim.weaponObject, onFoot ? 0u : victim.kitObject}) {
 		if (object) {
 			m_hitPoints.erase(object);
 			m_effects.releaseAnchor(object);
@@ -8649,7 +9763,7 @@ void GameWorld::kill(Player& victim, Player* attacker, uint32_t weapon)
 		}
 	}
 	victim.weaponObject = 0;
-	if (!keepKit) {
+	if (!onFoot) {
 		victim.kitObject = 0;
 	}
 	// Man down (sv.manDownTime): the body lies where it fell and a medic
@@ -8718,11 +9832,23 @@ void GameWorld::stepSeatCorpses(float seconds)
 			soldier->setFade(std::clamp(static_cast<float>(left / it->afterDestroyed), 0.0f, 1.0f));
 		}
 		const bool gone = it->fadeFrom >= 0 && it->afterDestroyed + it->fadeFrom - m_time <= 0;
+		// A parachute or pod put out of the collision (its landing timer's
+		// end, 0x005cff20) still has its occupant until its event 0x21.
+		if (!body && soldier && !gone && m_objects.find(it->vehicle)) {
+			++it;
+			continue;
+		}
 		if (!body || !soldier || !vehicleObject || body->wreckTime >= 0 || taken || gone) {
 			if (soldier) {
 				m_objects.remove(it->object);
 			}
 			it = m_seatCorpses.erase(it);
+			continue;
+		}
+		if (!it->animation) {
+			// The pod's hidden rider goes with it.
+			soldier->setPosition({body->body.position.x, body->body.position.y, body->body.position.z});
+			++it;
 			continue;
 		}
 		const VehicleLayout& layout = vehicleLayout(*vehicleObject->objectTemplate());
@@ -8742,6 +9868,46 @@ void GameWorld::stepSeatCorpses(float seconds)
 	}
 }
 
+// The timer event 0x21 (0x005cff90) with the occupant (+0x1a4) still set,
+// which only the died exit leaves so: the seat lets the body go (+0x280
+// slot 0xf4), and it falls as a ragdoll, thrown (+0x2eb = 1, then
+// 0x005f0a00: rd_dieInVehicleForce along its forward). 0x005f0a00 seeds
+// it with the soldier node's velocity measured from its moves (+0x78, node
+// slot 0x19c), or its own (+0x20) if far larger; the node is then given
+// the vehicle's (0x005d003f). The port seeds it with the vehicle's
+// velocity: the measured one of a body that moved with it, if slot 0x19c
+// runs for an attached soldier (not traced; less likely for a pod's hidden
+// rider, whose node is out of the manager). A player who is gone, or has a
+// body again, leaves it to go with the vehicle.
+void GameWorld::throwSeatCorpse(uint32_t vehicle, const physics::Vec3& velocity)
+{
+	const auto it = std::find_if(m_seatCorpses.begin(), m_seatCorpses.end(),
+		[vehicle](const SeatCorpse& c) { return c.vehicle == vehicle; });
+	if (it == m_seatCorpses.end()) {
+		return;
+	}
+	Player* victim = findPlayer(it->player);
+	world::Object* soldier = m_objects.find(it->object);
+	if (!victim || victim->alive || victim->object || !soldier) {
+		return;
+	}
+	victim->object = it->object;
+	victim->skeleton = it->skeleton;
+	victim->pose = std::move(it->pose);
+	victim->worldPose = std::move(it->worldPose);
+	m_seatCorpses.erase(it);
+	victim->body.velocity = velocity;
+	soldier->setHidden(false);
+	if (startRagDoll(*victim, true)) {
+		keepCorpse(*victim);
+	} else {
+		m_hitPoints.erase(victim->object);
+		m_objects.remove(victim->object);
+	}
+	victim->ragDoll.reset();
+	victim->object = 0;
+}
+
 // The end of man down (its time is up, the body is finished off, or the
 // player spawns again): the scripts hear PlayerDeath (a ticket lost in
 // conquest). The body stays as a corpse with its ragdoll until its
@@ -8753,37 +9919,16 @@ void GameWorld::finishDeath(Player& victim, BodyFate fate)
 	victim.manDown = false;
 	victim.manDownLeft = 0;
 	raise("PlayerDeath", {ScriptValue::player(victim.id), ScriptValue::object(soldier)});
-	// A body that goes, or has already landed, lets its kit go now; a falling
-	// corpse keeps wearing it (stepCorpses).
-	if (victim.kitObject && !(fate == BodyFate::Corpse && soldier && m_objects.find(soldier) && !bodyLanded(victim.id))) {
+	// The final death (0x004cd390: man down over, a suicide, leaving the game)
+	// takes the player out of his soldier, which drops the kit there and then
+	// (0x004a96a0 -> 0x0058a590), landed or not; only man down waits for the
+	// landing (0x0058da3f, stepPlayersAfter). A seat's is gone already (kill).
+	if (victim.kitObject) {
 		dropKit(victim);
 	}
 	if (soldier) {
 		if (fate == BodyFate::Corpse && m_objects.find(soldier)) {
-			// A wreck: its armour stays at 0 or below.
-			m_hitPoints[soldier] = std::min(0.0f, m_hitPoints.count(soldier) ? m_hitPoints[soldier] : 0.0f);
-			Corpse corpse;
-			corpse.object = soldier;
-			corpse.ragDoll = std::move(victim.ragDoll);
-			corpse.skeleton = victim.skeleton;
-			corpse.pose = victim.pose;
-			corpse.worldPose = victim.worldPose;
-			corpse.diedAt = victim.diedAt;
-			corpse.player = victim.id;
-			if (victim.kitObject) {
-				corpse.kit = packKit(victim);
-			}
-			// The soldier object's own template (its armour's).
-			const world::ObjectTemplate* t = m_objects.find(soldier)->objectTemplate();
-			if (!t && !victim.soldierTemplate.empty()) {
-				t = m_templates.find(victim.soldierTemplate);
-			}
-			if (t) {
-				corpse.landedDelay = number(*t, "ragdollLandedDelay", 4);
-				corpse.stayAsWreck = number(*t, "armor.timeToStayAsWreck", 20);       // 0x00630040: 20
-				corpse.afterDestroyed = number(*t, "armor.timeToStayAfterDestroyed", 0); // and 0
-			}
-			m_corpses.push_back(std::move(corpse));
+			keepCorpse(victim);
 		} else {
 			m_hitPoints.erase(soldier);
 			if (fate == BodyFate::Remove) {
@@ -8793,6 +9938,31 @@ void GameWorld::finishDeath(Player& victim, BodyFate fate)
 	}
 	victim.ragDoll.reset();
 	victim.object = 0;
+}
+
+void GameWorld::keepCorpse(Player& victim)
+{
+	const uint32_t soldier = victim.object;
+	// A wreck: its armour stays at 0 or below.
+	m_hitPoints[soldier] = std::min(0.0f, m_hitPoints.count(soldier) ? m_hitPoints[soldier] : 0.0f);
+	Corpse corpse;
+	corpse.object = soldier;
+	corpse.ragDoll = std::move(victim.ragDoll);
+	corpse.skeleton = victim.skeleton;
+	corpse.pose = victim.pose;
+	corpse.worldPose = victim.worldPose;
+	corpse.diedAt = victim.diedAt;
+	// The soldier object's own template (its armour's).
+	const world::ObjectTemplate* t = m_objects.find(soldier)->objectTemplate();
+	if (!t && !victim.soldierTemplate.empty()) {
+		t = m_templates.find(victim.soldierTemplate);
+	}
+	if (t) {
+		corpse.landedDelay = number(*t, "ragdollLandedDelay", 4);
+		corpse.stayAsWreck = number(*t, "armor.timeToStayAsWreck", 20);       // 0x00630040: 20
+		corpse.afterDestroyed = number(*t, "armor.timeToStayAfterDestroyed", 0); // and 0
+	}
+	m_corpses.push_back(std::move(corpse));
 }
 
 // The soldier's armour once it is a wreck (0x00654d80 -> 0x00652380 while
@@ -8817,9 +9987,6 @@ void GameWorld::stepCorpses(float seconds)
 		world::Object* body = m_objects.find(corpse.object);
 		if (!body) {
 			m_hitPoints.erase(corpse.object);
-			if (corpse.kit.object) {
-				layKit(std::move(corpse.kit), corpse.player, 0);
-			}
 			it = m_corpses.erase(it);
 			continue;
 		}
@@ -8831,15 +9998,6 @@ void GameWorld::stepCorpses(float seconds)
 			body->setRotation({0, 0, 0});
 		}
 		const bool landed = !corpse.ragDoll || (corpse.ragDoll->touched() && m_time > corpse.diedAt + corpse.landedDelay);
-		if (world::Object* kit = corpse.kit.object ? m_objects.find(corpse.kit.object) : nullptr) {
-			kit->setPosition(body->position());
-			kit->setRotation(body->rotation());
-			kit->setFade(body->fade());
-			// 0x0058da3f: worn until the body has landed (0x005eda20).
-			if (landed) {
-				layKit(std::exchange(corpse.kit, {}), corpse.player, corpse.object);
-			}
-		}
 		const bool begin = (m_time > corpse.diedAt + corpse.stayAsWreck && landed) || m_time > corpse.diedAt + 60;
 		if (begin && corpse.fadeFrom < 0) {
 			corpse.fadeFrom = m_time;
@@ -8851,9 +10009,6 @@ void GameWorld::stepCorpses(float seconds)
 			body->setFade(std::clamp(static_cast<float>(left / corpse.afterDestroyed), 0.0f, 1.0f));
 		}
 		if (corpse.fadeFrom >= 0 && corpse.afterDestroyed + corpse.fadeFrom - m_time <= 0) {
-			if (corpse.kit.object) {
-				layKit(std::move(corpse.kit), corpse.player, corpse.object); // removed before landing: 0x0058a3b0
-			}
 			m_hitPoints.erase(corpse.object);
 			m_objects.remove(corpse.object);
 			it = m_corpses.erase(it);
@@ -9483,7 +10638,7 @@ void GameWorld::playAnimationSound(const Player& player, int)
 					std::printf("jump/land sound: tick=%u surface=%u slot=%zu sound=%s onGround=%d vy=%.2f\n", m_ticks, surface,
 						index, cell->soundTemplates[index].c_str(), player.body.onGround() ? 1 : 0, player.body.velocity.y);
 				}
-				m_sounds.push_back({cell->soundTemplates[index], {at.x, at.y - 1, at.z}});
+				m_sounds.push_back({cell->soundTemplates[index], {at.x, at.y - 1, at.z}, player.object});
 				return;
 			}
 		}
@@ -9497,7 +10652,7 @@ void GameWorld::playMovementSound(const Player& player)
 {
 	if (!m_materials) return;
 	const bool sprinting = player.control.stamina().configured() ? player.control.stamina().sprinting()
-		: player.input.sprint && !player.zoomed;
+		: player.input.wantsSprint() && !player.zoomed;
 	const size_t index = player.input.pose == SoldierPose::Prone ? 2
 		: player.input.pose == SoldierPose::Crouch ? 1 : sprinting ? 3 : 0;
 	const bool logStep = footstepTrace() && player.id == localPlayer();
@@ -9509,7 +10664,7 @@ void GameWorld::playMovementSound(const Player& player)
 				std::printf("footstep: tick=%u surface=%u selected=%u slot=%zu sound=%s at %.1f %.1f %.1f\n",
 					m_ticks, player.footstepMaterial, material, index, cell->soundTemplates[index].c_str(), at.x, at.y - 1, at.z);
 			}
-			m_sounds.push_back({cell->soundTemplates[index], {at.x, at.y - 1, at.z}});
+			m_sounds.push_back({cell->soundTemplates[index], {at.x, at.y - 1, at.z}, player.object});
 			return;
 		}
 	}
@@ -9623,7 +10778,7 @@ void GameWorld::pendingLook(float& turn, float& pitch)
 		std::max(seat.leftLimit, seat.rightLimit));
 }
 
-void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat, float seconds)
+physics::Mat3 GameWorld::placeSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat)
 {
 	// The seat rides what carries it (seatMount: another seat's turret, a
 	// bone part).
@@ -9638,10 +10793,20 @@ void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& b
 	// The seat is where the soldier's object would be: the physics origin a
 	// metre over the skeleton's (0x005f0a00 poses the skeleton at 0/-1/0
 	// from it), so the model goes a metre below, in the seat's frame.
-	const physics::Vec3 at
-		= body.body.position + body.body.rotation.transform(mount.place(seat.position)) + rotation.transform({0, -1, 0});
+	const physics::Vec3 seatAt = body.body.position + body.body.rotation.transform(mount.place(seat.position));
+	player.body.position = seatAt + physics::Vec3 {0, 1, 0};
+	player.body.velocity = body.body.velocity;
+	const physics::Vec3 at = seatAt + rotation.transform({0, -1, 0});
+	const physics::Vec3 angles = rotation.yawPitchRoll();
 	soldier.setPosition({at.x, at.y, at.z});
-	soldier.setRotation({rotation.yawPitchRoll().x, rotation.yawPitchRoll().y, rotation.yawPitchRoll().z});
+	soldier.setRotation({angles.x, angles.y, angles.z});
+	return rotation;
+}
+
+void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& body, const SeatLayout& seat, float seconds)
+{
+	const physics::Mat3 rotation = placeSeated(player, soldier, body, seat);
+	const world::Object* vehicleObject = m_objects.find(body.object);
 	if (player.seatAnimationPath != seat.animationSystem) {
 		player.seatAnimationPath = seat.animationSystem;
 		player.seatAnimation.reset();
@@ -9687,7 +10852,24 @@ void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& b
 	player.seatAnimation->update(look, seconds);
 	std::vector<bool> touched;
 	player.seatAnimation->apply(*player.skeleton, player.pose, touched);
-	// The hands on the seat's grips (the IK object 0x005ee910 found at
+	// The weapon in hand over the seat (0x005ef250): its system takes the
+	// seat's pose and turn (0x008b99a0), no movement; the seat's clip leaves
+	// the spine and the arms to it.
+	const bool inHand = seat.weaponInHand() && player.weaponObject != 0;
+	if (inHand) {
+		anim::AnimationInput held;
+		held.pose = look.pose;
+		held.turn = held.lookAroundY = look.lookAroundY;
+		if (player.weapon && passengerWeapon(seat)) { // elsewhere his firearm isn't stepped: its last pulses are old
+			weaponAnimationInput(player, held);
+			held.pulses = (held.pulses & ~1u) | player.weapon->animationPulses();
+		}
+		stepWeaponAnimation(player, held, seconds);
+		if (player.weaponAnimation) {
+			player.weaponAnimation->apply(*player.skeleton, player.pose, touched);
+		}
+	}
+	// With no weapon in hand, the hands on the seat's grips (the IK object 0x005ee910 found at
 	// entering, its targets set each frame by 0x005efc00), unless the
 	// soldier's IK is off (+0x2ea, 0x005ed890; read by the soldier's pose
 	// 0x005ef250 before it solves): the seat's setDucking (PCO slot 0x12c,
@@ -9696,11 +10878,15 @@ void GameWorld::poseSeated(Player& player, world::Object& soldier, const Body& b
 	// lets go of the grips until it rises; dying in the seat sets it too
 	// (0x005cee90's die bundle; the seated corpses here have no IK).
 	std::vector<anim::IkTarget> targets;
+	const auto& at = soldier.position();
 	const physics::Vec3 place {at.x, at.y, at.z};
-	if (!ducking && seatIkTargets(player.vehicle, player.skeleton, seat, rotation, place, targets)) {
+	if (!inHand && !ducking && seatIkTargets(player.vehicle, player.skeleton, seat, rotation, place, targets)) {
 		player.worldPose = anim::worldMatricesWithIk(*player.skeleton, player.pose, targets);
 	} else {
 		player.worldPose = anim::worldMatrices(*player.skeleton, player.pose);
+	}
+	if (inHand) {
+		followSoldier(player, soldier);
 	}
 }
 
@@ -9980,6 +11166,53 @@ void GameWorld::setAnimationSystems(anim::AnimationSystems* systems, AnimationLo
 	m_loadAnimationSystem = std::move(load);
 }
 
+// What the weapon in hand sends its systems: the zoom, the reload's start and
+// the shots since the last step (taken here).
+void GameWorld::weaponAnimationInput(Player& player, anim::AnimationInput& input)
+{
+	if (player.zoomed) {
+		input.messages |= 4; // the shipped body graph's zoom message
+	}
+	// The reload message once, as the reload starts (0x005e0fd0's kind 3;
+	// see PlayerCamera::tick).
+	const bool reloading = player.weapon && player.weapon->reloading();
+	if (reloading && !player.reloadingWas && player.weapon->settings().reloadAmount == 0) {
+		input.pulses |= 2;
+		// ThrownAnimationComp's reload (0x005e1410): the system reset first.
+		if (player.weapon->settings().thrown && player.weaponAnimation) {
+			player.weaponAnimation->reset();
+		}
+	}
+	player.reloadingWas = reloading;
+	if (player.fired) {
+		if (!player.weapon || !player.weapon->settings().loopingFire) {
+			input.pulses |= 1; // fire
+		}
+		player.fired = false;
+	}
+	if (player.weapon) {
+		input.pulses |= player.weapon->animationPulses() & ~1u;
+		input.messages |= player.weapon->animationMessages();
+	}
+}
+
+// The held weapon's own system (animationSystem3P) a step on.
+void GameWorld::stepWeaponAnimation(Player& player, const anim::AnimationInput& input, float seconds)
+{
+	if (player.weaponAnimation) {
+		player.weaponAnimation->update(input, seconds);
+		// The weapon's effect events (0x2c + N) go down its tree (the base
+		// handler 0x0063ca60 passes each event to the children's slot
+		// 0x100); an EffectBundle (vtable 0x0097b658's 0x0061a4e0) starts
+		// when its startOnEffects has bit 9 + N (1 << (event - 0x23)).
+		for (const anim::AnimationState::FiredEvent& event : player.weaponAnimation->takeEvents()) {
+			if (event.type == anim::Bundle::EffectEvent && event.id >= 0 && event.id < 10) {
+				startEffectsOn(player, event.id);
+			}
+		}
+	}
+}
+
 // What the soldier's animation systems see (the soldier's state the
 // triggers read, 0x008b9...): pose, messages, the movement's direction in
 // the soldier's frame, speed and turn rate.
@@ -10006,8 +11239,10 @@ void GameWorld::stepAnimation(Player& player, float seconds)
 	// Titan stands instead of walking on the spot.
 	const physics::Vec3 m = player.body.animationVelocity();
 	const float speed = std::sqrt(m.x * m.x + m.z * m.z);
-	// Crouched and lying the systems see it scaled (0x005ef250).
-	input.speed = soldierAnimationSpeed(speed, player.input.pose, player.lookScale);
+	// Third person (+0x2f0 == 1) takes the unscaled horizontal speed
+	// (0x005ef56a skips crouch/prone scaling outside first person; 3p has
+	// its own 3p_crouch_move and 3p_prone_move value holders).
+	input.speed = speed;
 	const SoldierAnimationDirection direction = soldierAnimationDirection(m, lookYaw(player));
 	input.forward = direction.forward;
 	input.side = direction.side;
@@ -10050,48 +11285,12 @@ void GameWorld::stepAnimation(Player& player, float seconds)
 	input.turn = std::clamp(turn / seconds, -1499.0f, 1499.0f) * 0.01f;
 	player.lastYaw = player.body.yawDegrees;
 	input.pose = static_cast<int>(player.input.pose);
-	if (player.zoomed) {
-		input.messages |= 4; // the shipped body graph's zoom message
-	}
-	// The reload message once, as the reload starts (0x005e0fd0's kind 3;
-	// see PlayerCamera::tick).
-	const bool reloading = player.weapon && player.weapon->reloading();
-	if (reloading && !player.reloadingWas && player.weapon->settings().reloadAmount == 0) {
-		input.pulses |= 2;
-		// ThrownAnimationComp's reload (0x005e1410): the system reset first.
-		if (player.weapon->settings().thrown && player.weaponAnimation) {
-			player.weaponAnimation->reset();
-		}
-	}
-	player.reloadingWas = reloading;
-	if (player.fired) {
-		if (!player.weapon || !player.weapon->settings().loopingFire) {
-			input.pulses |= 1; // fire
-		}
-		player.fired = false;
-	}
-	if (player.weapon) {
-		input.pulses |= player.weapon->animationPulses() & ~1u;
-		input.messages |= player.weapon->animationMessages();
-	}
+	weaponAnimationInput(player, input);
 	player.bodyAnimation->update(input, seconds);
-	if (player.weaponAnimation) {
-		auto weaponInput = input;
-		if (player.weapon) {
-			weaponInput.pulses = (weaponInput.pulses & ~1u) | player.weapon->animationPulses();
-			weaponInput.messages |= player.weapon->animationMessages();
-		}
-		player.weaponAnimation->update(weaponInput, seconds);
-		// The weapon's effect events (0x2c + N) go down its tree (the base
-		// handler 0x0063ca60 passes each event to the children's slot
-		// 0x100); an EffectBundle (vtable 0x0097b658's 0x0061a4e0) starts
-		// when its startOnEffects has bit 9 + N (1 << (event - 0x23)).
-		for (const anim::AnimationState::FiredEvent& event : player.weaponAnimation->takeEvents()) {
-			if (event.type == anim::Bundle::EffectEvent && event.id >= 0 && event.id < 10) {
-				startEffectsOn(player, event.id);
-			}
-		}
+	if (player.weapon) { // its own shots in place of the body's
+		input.pulses = (input.pulses & ~1u) | player.weapon->animationPulses();
 	}
+	stepWeaponAnimation(player, input, seconds);
 	// The body's events go to the soldier's handler (0x00587b90): sound 0
 	// (event 0x36) plays the footstep set's sound through 0x007fd970 (its
 	// slot 3, else 0; see playAnimationSound). The shipped soldier and
@@ -10104,15 +11303,23 @@ void GameWorld::stepAnimation(Player& player, float seconds)
 	// The movement sound (0x007fda00, from the soldier's update 0x0058d350;
 	// apart from the animation's sound events above): on a ladder, on the
 	// ground (the response's +0xf9) or swimming; elsewhere it returns before
-	// the cycle's half is kept. The walk cycle (0x005ef7f0): the held
-	// weapon's 3p system's when it has one (+0x188 slot 0x14(+0x218), its
-	// flags' bit 0 clear -> its animation component, slot 0x1c; asked even
-	// when it has no cycle: the check before it reads the length still 0),
+	// the cycle's half is kept. The walk cycle (0x005ef7f0) by the
+	// soldier's view (+0x2f0: 0 first person, 1 third, as the template's
+	// 1P then 3P systems at +0x2c4 / +0x2cc): in first person the held
+	// weapon's first-person system (+0x188 slot 0x14(+0x218) -> component
+	// slot 0x18(0) -> 0x1c), else the soldier's own, which the view hands
+	// over (setFirstPersonWalkCycle); otherwise the weapon's 3p system,
 	// else the body's; see soldierStepCycle for the fallbacks.
 	const bool onLadder = player.ladder >= 0;
+	const bool firstPersonCycle = std::exchange(player.firstPersonCycleSet, false);
 	if (onLadder || player.body.onGround() || player.body.stance == 3) {
 		float length = -1, time = -1;
-		if (const anim::AnimationState* cycle = player.weaponAnimation ? player.weaponAnimation.get()
+		if (firstPersonCycle) {
+			// Seen in first person: the first-person systems' cycle (their
+			// forward run plays slower than the third-person one's).
+			length = player.firstPersonCycle[0];
+			time = player.firstPersonCycle[1];
+		} else if (const anim::AnimationState* cycle = player.weaponAnimation ? player.weaponAnimation.get()
 				: player.bodyAnimation.get()) {
 			cycle->walkCycle(length, time);
 		}
@@ -10123,8 +11330,8 @@ void GameWorld::stepAnimation(Player& player, float seconds)
 		// 0x1c); the rewrite has no swim steps.
 		if (player.footsteps.step(length, time, movedSpeed) && player.body.stance != 3) {
 			if (footstepTrace() && player.id == localPlayer()) {
-				std::printf("footstep cycle: tick=%u length=%.3f time=%.3f speed=%.2f weaponCycle=%d\n", m_ticks, length, time,
-					movedSpeed, player.weaponAnimation ? 1 : 0);
+				std::printf("footstep cycle: tick=%u length=%.3f time=%.3f speed=%.2f firstPerson=%d\n", m_ticks, length, time,
+					movedSpeed, firstPersonCycle ? 1 : 0);
 			}
 			playMovementSound(player);
 		}
@@ -10140,7 +11347,8 @@ void GameWorld::stepAnimation(Player& player, float seconds)
 		if (player.weaponAnimation) {
 			player.weaponAnimation->apply(*skeleton, pose, touched);
 		}
-		player.worldPose = anim::worldMatrices(*skeleton, pose);
+		player.worldPose = anim::worldMatrices(*skeleton, pose,
+			soldierAimBend(skeleton->nodes.size(), aimPitchOf(player.id), player.control.twist(), player.body.stance));
 	}
 }
 
@@ -10226,8 +11434,49 @@ void GameWorld::leaveRemoteSeat(RemoteSoldier& remote, world::Object& soldier)
 	}
 }
 
+// The weapon in a remote soldier's hands ("" none).
+void GameWorld::holdRemoteWeapon(RemoteSoldier& remote, const world::Object& soldier, const std::string& name)
+{
+	if (name == remote.weaponName) {
+		return;
+	}
+	// The weapon in hand changed (selectItem's object, 0x00582xxx): its
+	// object and its animationSystem3P.
+	remote.weaponName = name;
+	remote.rounds = -1; // its magazine starts full
+	remote.reloadLeft = 0;
+	remote.burstLeft = 0;
+	if (remote.weaponObject) {
+		m_objects.remove(remote.weaponObject);
+		remote.weaponObject = 0;
+	}
+	remote.weapon.reset();
+	if (world::ObjectTemplate* held = name.empty() ? nullptr : m_templates.find(name)) {
+		if (world::Object* made = m_objects.create(held, soldier.position(), soldier.rotation())) {
+			remote.weaponObject = made->id();
+		}
+		const auto path = held->settings().find("animationSystem3P");
+		if (const anim::AnimationSystemTemplate* weapon = path != held->settings().end() ? m_loadAnimationSystem(path->second) : nullptr) {
+			remote.weapon = std::make_unique<anim::AnimationState>(*m_animationSystems, *weapon);
+		}
+		loadRecoil(*held, remote.recoil, remote.recoilGraph, remote.recoilUp, remote.recoilLeftRight);
+		remote.deviation = SoldierDeviation::fromTemplate(*held);
+	} else {
+		remote.deviation = {};
+	}
+}
+
+void GameWorld::placeRemoteWeapon(const RemoteSoldier& remote, const world::Object& soldier)
+{
+	if (world::Object* held = remote.weaponObject ? m_objects.find(remote.weaponObject) : nullptr) {
+		held->setPosition(soldier.position());
+		held->setRotation(soldier.rotation());
+		held->setHidden(soldier.hidden());
+	}
+}
+
 void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatIndex, float bodyYaw, float seconds,
-	bool ducking)
+	bool ducking, const std::string& weapon)
 {
 	RemoteSoldier* started = startRemoteSoldier(object);
 	world::Object* soldier = m_objects.find(object);
@@ -10239,18 +11488,12 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	if (!carrier || !carrier->objectTemplate()) {
 		// The vehicle isn't here (out of our scope: 0x0057bb10 hides its
 		// tree, the seat's soldier with it): neither is he.
+		holdRemoteWeapon(remote, *soldier, {});
 		remote.hiddenBySeat = true;
 		soldier->setHidden(true);
 		remote.worldPose.clear();
 		return;
 	}
-	// The weapon is put away in a seat (0x005878b0).
-	if (remote.weaponObject) {
-		m_objects.remove(remote.weaponObject);
-		remote.weaponObject = 0;
-	}
-	remote.weapon.reset();
-	remote.weaponName.clear();
 	remote.onLadder = false;
 	const VehicleLayout& layout = vehicleLayout(*carrier->objectTemplate());
 	const SeatLayout* seat = seatIndex >= 0 && static_cast<size_t>(seatIndex) < layout.seats.size()
@@ -10300,6 +11543,12 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	const physics::Vec3 ypr = rotation.yawPitchRoll();
 	soldier->setRotation({ypr.x, ypr.y, ypr.z});
 	remote.lastYaw = ypr.x;
+	// His weapon: in hand or put away by the seat (poseSeated). Its rounds and
+	// presses start over when he is back on foot.
+	holdRemoteWeapon(remote, *soldier, seat && seat->seatShown && seat->weaponInHand() ? weapon : std::string());
+	remote.rounds = -1;
+	remote.reloadLeft = 0;
+	remote.burstLeft = 0;
 	const std::string path = seat ? seat->animationSystem : std::string();
 	// A seat that doesn't show its sitter (no seatInformation object: the
 	// enter disables him, updateFlags (1, 0)) or has no seatAnimationSystem:
@@ -10307,6 +11556,7 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	if (!seat || !seat->seatShown || !remoteSeatSystem(remote, path)) {
 		remote.hiddenBySeat = true;
 		soldier->setHidden(true);
+		placeRemoteWeapon(remote, *soldier);
 		remote.worldPose.clear();
 		return;
 	}
@@ -10325,6 +11575,15 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	remote.seat->takeEvents();
 	std::vector<bool> touched;
 	remote.seat->apply(*remote.skeleton, remote.pose, touched);
+	if (remote.weapon) { // in hand over the seat (poseSeated)
+		anim::AnimationInput held;
+		held.pose = look.pose;
+		held.turn = held.lookAroundY = look.lookAroundY;
+		remote.weapon->update(held, seconds);
+		remote.weapon->takeEvents();
+		remote.weapon->apply(*remote.skeleton, remote.pose, touched);
+	}
+	placeRemoteWeapon(remote, *soldier);
 	// The hands on the grips (0x005efc00 each frame, on the client as on the
 	// server: the IK object's world matrix, its parts turned as their ghosts
 	// turn them). The soldier object stands where the ghost put it. A
@@ -10333,7 +11592,7 @@ void GameWorld::animateRemoteSeated(uint32_t object, uint32_t vehicle, int seatI
 	// as on the server; 0x005ef250 skips the solve).
 	std::vector<anim::IkTarget> targets;
 	const physics::Vec3 place {soldier->position().x, soldier->position().y, soldier->position().z};
-	if (!ducking && seatIkTargets(vehicle, remote.skeleton, *seat, rotation, place, targets, true)) {
+	if (!remote.weaponObject && !ducking && seatIkTargets(vehicle, remote.skeleton, *seat, rotation, place, targets, true)) {
 		remote.worldPose = anim::worldMatricesWithIk(*remote.skeleton, remote.pose, targets);
 	} else {
 		remote.worldPose = anim::worldMatrices(*remote.skeleton, remote.pose);
@@ -10348,13 +11607,6 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 		return;
 	}
 	RemoteSoldier& remote = *started;
-	const auto system = [this](const world::ObjectTemplate* of) -> const anim::AnimationSystemTemplate* {
-		if (!of) {
-			return nullptr;
-		}
-		const auto it = of->settings().find("animationSystem3P");
-		return it != of->settings().end() ? m_loadAnimationSystem(it->second) : nullptr;
-	};
 	// On a ladder (0x20000): the container's climb at the networked height.
 	if (state.ladder > 0 && static_cast<size_t>(state.ladder) <= m_ladders.size()) {
 		Ladder& ladder = m_ladders[static_cast<size_t>(state.ladder - 1)];
@@ -10384,33 +11636,31 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 	}
 	leaveRemoteSeat(remote, *soldier);
 	remote.posture = state.pose;
-	if (state.weapon != remote.weaponName) {
-		// The weapon in hand changed (selectItem's object, 0x00582xxx): its
-		// object and its animationSystem3P.
-		remote.weaponName = state.weapon;
-		remote.rounds = -1; // its magazine starts full
-		remote.reloadLeft = 0;
-		remote.burstLeft = 0;
-		if (remote.weaponObject) {
-			m_objects.remove(remote.weaponObject);
-			remote.weaponObject = 0;
-		}
-		remote.weapon.reset();
-		if (world::ObjectTemplate* held = state.weapon.empty() ? nullptr : m_templates.find(state.weapon)) {
-			if (world::Object* made = m_objects.create(held, soldier->position(), soldier->rotation())) {
-				remote.weaponObject = made->id();
-			}
-			if (const anim::AnimationSystemTemplate* weapon = system(held)) {
-				remote.weapon = std::make_unique<anim::AnimationState>(*m_animationSystems, *weapon);
-			}
-		}
+	holdRemoteWeapon(remote, *soldier, state.weapon);
+	// Another's deviation, a tick (0x005c3ecf..0x005c3f43: the firearm's
+	// update when no input stepped it, an all-zero input, the firing flag,
+	// the stance and the zoom); our own is the moves' (main.cpp's).
+	if (!state.hasEye && remote.deviation.present) {
+		const int stance = state.pose == SoldierPose::Crouch ? 1 : state.pose == SoldierPose::Prone ? 2 : 0;
+		remote.deviation.update(0, 0, 0, 0, false, state.firing, SoldierDeviation::stanceIndex(stance, state.onGround, false),
+			state.zoomed);
+	}
+	// Our own soldier's recoil kick (as stepWeaponRecoil): 0x0058a6d0 adds
+	// 0x00586140's (the firearm's vt+0x120, the left-right force) to the turn
+	// and 0x005861a0's (vt+0x11c, the up force) to +0x270 on whichever machine
+	// steps the soldier, the server and our prediction alike: k ticks after
+	// the last shot the graph times the forces drawn.
+	if (state.own && remote.recoil.hasRecoilForce && !remote.recoilGraph.empty()) {
+		remote.ticksSinceShot = std::min(remote.ticksSinceShot + 1, 1000);
+		m_ownKickTurn += anim::recoilAt(remote.recoilGraph, remote.ticksSinceShot, remote.recoilForceLeftRight);
+		m_ownKickPitch -= anim::recoilAt(remote.recoilGraph, remote.ticksSinceShot, remote.recoilForceUp);
 	}
 	// stepAnimation's input from the networked state.
 	anim::AnimationInput input;
 	const physics::Vec3& v = state.velocity;
 	const float speed = std::sqrt(v.x * v.x + v.z * v.z);
 	const float yaw = state.yaw * 3.14159265f / 180.0f;
-	input.speed = soldierAnimationSpeed(speed, state.pose); // 0x005ef250's crouched and lying scale
+	input.speed = speed; // 0x005ef56a scales crouch/prone in first person only
 	if (speed > 0.01f) {
 		input.forward = (v.x * std::sin(yaw) + v.z * std::cos(yaw)) / speed;
 		input.side = (v.x * std::cos(yaw) - v.z * std::sin(yaw)) / speed;
@@ -10424,7 +11674,8 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 	if (state.fired) {
 		input.pulses |= 1;
 	}
-	bool reloadingNow = state.reloading;
+	// One begun since the last step may be through within this one.
+	bool reloadingNow = state.reloading || (remote.reloadLeft > 0 && !remote.reloadingWas);
 	// The look: the muzzle's point and turn (as startEffectsOn's), lower
 	// crouched and prone.
 	const float eye = state.pose == SoldierPose::Prone ? 0.35f : state.pose == SoldierPose::Crouch ? 1.1f : 1.6f;
@@ -10501,7 +11752,14 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			input.pulses |= 1;
 			round(WeaponSoundEvent::Fire);
 			++remote.shots;
-			fireRemoteRound(remote, object, muzzle, turnTo, state.velocity, state.hasEye ? state.deviation : 0.0f);
+			fireRemoteRound(remote, object, muzzle, turnTo, state.velocity,
+				state.hasEye ? state.deviation : remote.deviation.present ? remote.deviation.deviation() : 0.0f);
+			if (state.own && remote.recoil.hasRecoilForce) { // the shot's forces (0x005dd3f0)
+				const float zoomScale = state.zoomed ? remote.recoil.zoomModifier : 1.0f;
+				remote.recoilForceUp = remote.recoilUp.sample(m_random) * zoomScale;
+				remote.recoilForceLeftRight = remote.recoilLeftRight.sample(m_random) * zoomScale;
+				remote.ticksSinceShot = 0;
+			}
 			remote.nextRound = arm.roundsPerMinute > 0 ? 60.0f / static_cast<float>(arm.roundsPerMinute) : 0.1f;
 			remote.burstLeft = std::max(0, remote.burstLeft - 1);
 			if (arm.magSize > 0 && remote.rounds > 0) {
@@ -10510,7 +11768,7 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 			// Only ammo.autoReload reloads by itself (0x005f45e0 / 0x005f4a40);
 			// the others wait for the server's reload (reloadRemoteSoldier).
 			if (remote.rounds == 0 && arm.magSize > 0 && arm.autoReload) {
-				remote.reloadLeft = arm.reloadTime;
+				remote.reloadLeft = arm.reloadSeconds();
 				round(WeaponSoundEvent::Reload);
 			}
 		}
@@ -10546,13 +11804,13 @@ void GameWorld::animateRemoteSoldier(uint32_t object, const RemoteSoldierState& 
 		if (remote.weapon) {
 			remote.weapon->apply(*remote.skeleton, remote.pose, touched);
 		}
-		remote.worldPose = anim::worldMatrices(*remote.skeleton, remote.pose);
+		// The model turns by the body's yaw; the look's twist past it and
+		// the aim bend the spine.
+		const float twist = std::remainder(state.yaw - soldier->rotation().x, 360.0f);
+		remote.worldPose = anim::worldMatrices(*remote.skeleton, remote.pose,
+			soldierAimBend(remote.skeleton->nodes.size(), state.aimPitch, twist, static_cast<int>(state.pose)));
 	}
-	if (world::Object* held = remote.weaponObject ? m_objects.find(remote.weaponObject) : nullptr) {
-		held->setPosition(soldier->position());
-		held->setRotation(soldier->rotation());
-		held->setHidden(soldier->hidden());
-	}
+	placeRemoteWeapon(remote, *soldier);
 }
 
 bool GameWorld::remoteWeapon(uint32_t object, RemoteWeapon& out) const
@@ -10585,6 +11843,34 @@ void GameWorld::removeRemoteSoldier(uint32_t object)
 	m_remoteSoldiers.erase(it);
 }
 
+namespace {
+
+// Whether a projectile template has a networkable info (its vt+0x88 -> +0x14).
+bool networkedRound(const world::ObjectTemplate& t)
+{
+	const auto info = t.settings().find("networkableInfo");
+	return info != t.settings().end() && !info->second.empty();
+}
+
+} // namespace
+
+void GameWorld::buildUpOwnShots(uint32_t object, uint32_t& seen, DeviationBuildUp& build) const
+{
+	const auto it = m_remoteSoldiers.find(object);
+	if (it == m_remoteSoldiers.end() || it->second.weaponName.empty()) {
+		return;
+	}
+	const RemoteSoldier& remote = it->second;
+	const world::ObjectTemplate* round = m_templates.find(remote.fireArm.projectileTemplate);
+	const bool made = round && (!networkedRound(*round) || flag(*round, "localPredictOnClient", false));
+	for (; made && seen < remote.shots; ++seen) {
+		for (int i = 0; i < remote.fireArm.batchSize; ++i) {
+			build.fired();
+		}
+	}
+	seen = remote.shots;
+}
+
 // A remote soldier's round on a joined client: FireComp's fire (0x005f31d0)
 // makes each projectile through 0x005f2bb0 when the template has no
 // networkable info (its vt+0x88 -> +0x14 empty), on the server, or for a
@@ -10592,9 +11878,10 @@ void GameWorld::removeRemoteSoldier(uint32_t object)
 // networked ones come as ghosts (launchRemoteProjectile). So a client
 // makes the bullets and shells of everyone's firing itself, with their
 // tracers (the fire comp's +0x78 count, the first round with one), from
-// the muzzle along the networked aim. The firearm's own deviation isn't
-// networked, and the client's copy has no soldier deviation state here:
-// the rounds fly straight along the aim.
+// the muzzle along the networked aim, fire.batchSize of them a round, each
+// straying (0x005f5540) and building the client's own deviation up as
+// GameWorld::fire's do. A networked one leaves an empty place in the batch
+// (0x005f3659), which 0x005f5540 skips: no build-up either.
 void GameWorld::fireRemoteRound(RemoteSoldier& remote, uint32_t object, const physics::Vec3& muzzle,
 	const physics::Mat3& turn, const physics::Vec3& velocity, float deviation)
 {
@@ -10606,44 +11893,45 @@ void GameWorld::fireRemoteRound(RemoteSoldier& remote, uint32_t object, const ph
 	if (!t) {
 		return;
 	}
-	const auto info = t->settings().find("networkableInfo");
-	if (info != t->settings().end() && !info->second.empty()) {
+	if (networkedRound(*t)) {
 		return; // the server's ghost brings it
 	}
 	const ProjectileSettings* settings = projectileFor(arm.projectileTemplate);
 	if (!settings) {
 		return;
 	}
-	physics::Vec3 direction = turn.transform({0, 0, 1});
-	if (deviation > 0.01f) {
-		// The main round's stray (0x005f5540, as GameWorld::fire's).
-		const physics::Vec3 right = turn.transform({1, 0, 0}), up = turn.transform({0, 1, 0});
-		const float alongUp = m_gaussian.next(m_random) * deviation;
-		const float alongRight = m_gaussian.next(m_random) * deviation;
-		direction = deviateVelocity(direction, right, up, 1, 1, alongUp, alongRight);
-		direction = direction * (1 / std::sqrt(physics::lengthSquared(direction)));
+	const physics::Vec3 right = turn.transform({1, 0, 0}), up = turn.transform({0, 1, 0});
+	for (int index = 0; index < arm.batchSize; ++index) {
+		physics::Vec3 direction = turn.transform({0, 0, 1});
+		float alongUp = 0, alongRight = 0;
+		const bool strays = batchDeviation(remote.deviation.fire, index > 0, deviation, alongUp, alongRight);
+		remote.deviation.fire.fired();
+		if (strays) {
+			direction = deviateVelocity(direction, right, up, 1, 1, alongUp, alongRight);
+			direction = direction * (1 / std::sqrt(physics::lengthSquared(direction)));
+		}
+		Projectile p;
+		p.visual = true;
+		p.origin = muzzle;
+		p.position = muzzle;
+		p.velocity = velocity + direction * arm.velocity;
+		p.settings = settings;
+		p.timeLeft = settings->timeToLive.sample(m_random);
+		p.shooter = object;
+		p.yaw = std::atan2(direction.x, direction.z) * 57.29578f;
+		p.keepProjectiles = arm.keepProjectiles;
+		if (!settings->tracerGeometry.empty() && --remote.tracerCount < 1) {
+			remote.tracerCount = settings->tracerInterval;
+			p.tracer = true;
+			p.tracerStart = p.origin;
+		}
+		p.serial = ++m_projectileSerial;
+		m_projectiles.push_back(p);
 	}
-	Projectile p;
-	p.visual = true;
-	p.origin = muzzle;
-	p.position = muzzle;
-	p.velocity = velocity + direction * arm.velocity;
-	p.settings = settings;
-	p.timeLeft = settings->timeToLive.sample(m_random);
-	p.shooter = object;
-	p.yaw = std::atan2(direction.x, direction.z) * 57.29578f;
-	p.keepProjectiles = arm.keepProjectiles;
-	if (!settings->tracerGeometry.empty() && --remote.tracerCount < 1) {
-		remote.tracerCount = settings->tracerInterval;
-		p.tracer = true;
-		p.tracerStart = p.origin;
-	}
-	p.serial = ++m_projectileSerial;
-	m_projectiles.push_back(p);
 }
 
 bool GameWorld::fireRemoteSeatRound(uint32_t vehicle, int seat, const std::string& weapon, const physics::Vec3& velocity,
-	int& barrel, int& tracerCount, physics::Vec3* muzzle, float deviation)
+	int& barrel, int& tracerCount, physics::Vec3* muzzle, DeviationBuildUp* deviation, bool zoomed)
 {
 	const world::Object* object = m_objects.find(vehicle);
 	if (!object || !object->objectTemplate() || seat < 0) {
@@ -10685,7 +11973,16 @@ bool GameWorld::fireRemoteSeatRound(uint32_t vehicle, int seat, const std::strin
 		position = body->body.position;
 		hull = body->body.rotation;
 	}
-	const physics::Vec3 origin = position + hull.transform(mount.place(seatGunOrigin(layout, *found, gunYaw, gunPitch, barrel)));
+	const SeatMount worldFrame {hull, position};
+	std::optional<SeatMount> launchFrame;
+	if (!found->fireInCameraDof) {
+		launchFrame = seatWeaponFrame(*object, seat, worldFrame, *found, barrel, true);
+	} else if (!found->fireInCameraDofLocked) {
+		launchFrame = seatCameraFrame(*object, tree, seat, std::max(found->startCameraId, 0), worldFrame, true);
+	}
+	const physics::Vec3 origin = launchFrame
+		? launchFrame->place(found->hasStartPosition ? found->startPosition : physics::Vec3 {0, 0, 1})
+		: worldFrame.place(mount.place(seatGunOrigin(layout, *found, gunYaw, gunPitch, barrel)));
 	if (muzzle) {
 		*muzzle = origin;
 	}
@@ -10698,8 +11995,7 @@ bool GameWorld::fireRemoteSeatRound(uint32_t vehicle, int seat, const std::strin
 	if (!round) {
 		return false;
 	}
-	const auto info = round->settings().find("networkableInfo");
-	if (info != round->settings().end() && !info->second.empty()) {
+	if (networkedRound(*round)) {
 		return false; // the server's ghost brings it (launchRemoteProjectile)
 	}
 	const ProjectileSettings* settings = projectileFor(arm.projectileTemplate);
@@ -10709,44 +12005,72 @@ bool GameWorld::fireRemoteSeatRound(uint32_t vehicle, int seat, const std::strin
 	const float yaw = (layout.frameYaw + gunYaw) * 3.14159265f / 180.0f;
 	const float pitch = (gunPitch + layout.restPitch) * 3.14159265f / 180.0f;
 	const physics::Vec3 local {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
-	physics::Vec3 direction = (mount.turn * hull).transform(local);
-	// The client's own deviation (0x005f5540, as fireSeatWeapon): two normal
-	// numbers x the deviation x 0.01 along the round's up and right.
-	if (deviation > 0.01f) {
-		const float across = std::sqrt(direction.x * direction.x + direction.z * direction.z);
-		const physics::Vec3 right =
-			across > 1e-4f ? physics::Vec3 {direction.z / across, 0, -direction.x / across} : physics::Vec3 {1, 0, 0};
-		const physics::Vec3 up = physics::cross(direction, right);
-		const float alongUp = m_gaussian.next(m_random), alongRight = m_gaussian.next(m_random);
-		direction = deviateVelocity(direction, right, up, 1, deviation, alongUp, alongRight);
-		direction = direction * (1 / std::sqrt(physics::lengthSquared(direction)));
+	physics::Vec3 straight = (mount.turn * hull).transform(local);
+	if (launchFrame) {
+		const auto& forward = launchFrame->turn.rows[2];
+		straight = forward * (1 / std::sqrt(physics::lengthSquared(forward)));
 	}
-	Projectile p;
-	p.visual = true;
-	p.origin = origin;
-	p.position = origin;
-	p.velocity = velocity + direction * arm.velocity;
-	p.settings = settings;
-	p.timeLeft = settings->timeToLive.sample(m_random);
-	p.shooter = vehicle;
-	p.yaw = std::atan2(direction.x, direction.z) * 57.29578f;
-	p.keepProjectiles = arm.keepProjectiles;
-	if (!settings->tracerGeometry.empty() && --tracerCount < 1) {
-		tracerCount = settings->tracerInterval;
-		p.tracer = true;
-		p.tracerStart = p.origin;
+	const float across = std::sqrt(straight.x * straight.x + straight.z * straight.z);
+	const physics::Vec3 right =
+		across > 1e-4f ? physics::Vec3 {straight.z / across, 0, -straight.x / across} : physics::Vec3 {1, 0, 0};
+	const physics::Vec3 up = physics::cross(straight, right);
+	// The batch leaves one frame (0x005f31d0 takes it before its loop) and
+	// strays by the client's own deviation (0x005f5540, as fireSeatWeapon):
+	// the main round by what it was before the batch, 0 zoomed (0x005dedb0).
+	const float mainDeviation = deviation && !zoomed ? deviation->deviation() : 0.0f;
+	for (int index = 0; index < arm.batchSize; ++index) {
+		physics::Vec3 direction = straight;
+		if (deviation) {
+			float alongUp = 0, alongRight = 0;
+			const bool strays = batchDeviation(*deviation, index > 0, mainDeviation, alongUp, alongRight);
+			deviation->fired();
+			if (strays) {
+				direction = deviateVelocity(direction, right, up, 1, 1, alongUp, alongRight);
+				direction = direction * (1 / std::sqrt(physics::lengthSquared(direction)));
+			}
+		}
+		Projectile p;
+		p.visual = true;
+		p.origin = origin;
+		p.position = origin;
+		p.velocity = velocity + direction * arm.velocity;
+		p.settings = settings;
+		p.timeLeft = settings->timeToLive.sample(m_random);
+		p.shooter = vehicle;
+		p.yaw = std::atan2(direction.x, direction.z) * 57.29578f;
+		p.keepProjectiles = arm.keepProjectiles;
+		if (!settings->tracerGeometry.empty() && --tracerCount < 1) {
+			tracerCount = settings->tracerInterval;
+			p.tracer = true;
+			p.tracerStart = p.origin;
+		}
+		p.serial = ++m_projectileSerial;
+		m_projectiles.push_back(p);
 	}
-	p.serial = ++m_projectileSerial;
-	m_projectiles.push_back(p);
 	return true;
 }
 
-void GameWorld::explodeEffects(const physics::Vec3& at, const ProjectileSettings& settings, const physics::Vec3* up)
+void GameWorld::explodeEffects(const physics::Vec3& at, const ProjectileSettings& settings, const physics::Vec3* up,
+	uint32_t hitObject)
 {
 	if (!settings.endEffect.empty()) {
 		m_effects.spawn(settings.endEffect, at, up ? standingOn(*up) : physics::Mat3 {});
 	}
 	ambientExplosion(at); // the triggers' event 8 (0x005a6e70)
+	// The client's game logic slot 0xe8 (0x004cc4c0) hands the detonation
+	// to the blast shake as the server's does (explode); an EMP doesn't.
+	if (!settings.emp) {
+		ShakeSource shake;
+		shake.at = at;
+		shake.material = settings.explosionMaterial;
+		shake.radius = settings.explosionRadius;
+		shake.damage = settings.explosionDamage;
+		shake.force = settings.explosionForce;
+		// shortcut: a remote round doesn't carry its shooter here, so it counts as instigated (x 1, not x 0.1); send the owner if unowned rounds matter.
+		shake.instigated = true;
+		shake.hitObject = hitObject;
+		cameraShake(shake);
+	}
 }
 
 void GameWorld::reloadRemoteSoldier(uint32_t object, int serverRounds, int player)
@@ -10763,10 +12087,10 @@ void GameWorld::reloadRemoteSoldier(uint32_t object, int serverRounds, int playe
 	if (serverRounds >= 0 && remote.reloadLeft <= 0) {
 		remote.rounds = serverRounds;
 	}
-	if (remote.reloadLeft > 0 || arm.magSize <= 0 || arm.reloadTime <= 0 || (remote.rounds >= arm.magSize && remote.rounds >= 0)) {
+	if (remote.reloadLeft > 0 || arm.magSize <= 0 || (remote.rounds >= arm.magSize && remote.rounds >= 0)) {
 		return;
 	}
-	remote.reloadLeft = arm.reloadTime;
+	remote.reloadLeft = arm.reloadSeconds();
 	remote.burstLeft = 0;
 	const world::Object* soldier = m_objects.find(object);
 	const physics::Vec3 at = soldier ? physics::Vec3 {soldier->position().x, soldier->position().y, soldier->position().z}
@@ -10897,12 +12221,6 @@ bool GameWorld::skeletonPose(uint32_t object, const anim::Skeleton& skeleton, st
 	for (const auto& wearer : m_players) {
 		if (wearer && object != 0 && wearer->kitObject == object) {
 			object = wearer->object;
-			break;
-		}
-	}
-	for (const Corpse& corpse : m_corpses) {
-		if (object != 0 && corpse.kit.object == object) {
-			object = corpse.object; // a corpse still wearing it (0x0058da3f)
 			break;
 		}
 	}
@@ -11315,7 +12633,7 @@ void GameWorld::stepPlayersAfter(float seconds)
 					if (const world::Object* body = m_objects.find(player.object)) {
 						followKit(player, *body);
 					}
-					// 0x0058da3f: the dead soldier's kit goes once his body has landed (0x005eda20).
+					// 0x0058da3f: the downed soldier's kit goes once his body has landed (0x005eda20).
 					if (bodyLanded(player.id)) {
 						dropKit(player);
 					}
@@ -11331,10 +12649,15 @@ void GameWorld::stepPlayersAfter(float seconds)
 			}
 			// Retail 0x004bfff8 requires a confirmed group even after the
 			// countdown ends. Bots and diagnostic callers retain autoRespawn.
-			if (autoRespawn && player.respawnIn <= 0
-				&& (player.spawnConfirmationRequired ? player.spawnRequested : hadRespawnTimer)) {
+			// One revived this tick has his group chosen already; a player who is
+			// up is passed by first (0x004bff9e, slots 0x74 and 0x114).
+			const bool hasChoice = player.spawnChoice != -1 || player.spawnGroupChoice != -1;
+			if (autoRespawn && !player.alive && player.respawnIn <= 0
+				&& (player.spawnConfirmationRequired ? player.spawnRequested
+						: player.awaitsSpawnChoice	 ? hasChoice
+													 : hadRespawnTimer)) {
 				if (player.manDown) finishDeath(player);
-				spawnSoldier(player);
+				if (!spawnSoldier(player) && player.awaitsSpawnChoice) awaitSpawnChoice(player.id);
 			}
 		}
 	}
@@ -11360,6 +12683,8 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 	}
 	player.useHeld = input.use;
 	if (player.vehicle) {
+		// Any parent makes the camera's pose crouching (0x005890a0: +0x34).
+		player.eyeAboveBody = easeSoldierEye(player.eyeAboveBody, SoldierPose::Crouch);
 		// Preserve the one-shot mouse delta until the later pod update.
 		for (Pod& pod : m_pods) {
 			if (pod.player == player.id && pod.object == player.vehicle) pod.mouseInput = input.turn;
@@ -11410,8 +12735,10 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 						occupant->seat = -1; // out of the wanted seat without clearing it (seatPlayer)
 					}
 					seatPlayer(player, *body, key.wanted);
+					player.seatedAt = 0; // 0x004be36e, 0x004be420: a seat change waits no second
 					if (outcome == SeatKey::Swap) {
 						seatPlayer(*occupant, *body, old); // the bot gets the old seat (0x004be451)
+						occupant->seatedAt = 0; // 0x004be457
 					}
 				}
 			}
@@ -11456,18 +12783,18 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 				// ammo, 0x005d9560, and the camouflage's drain, 0x005d9030).
 				// An auto-controlled one loses every input above level 1 (see
 				// the sentry drone's gun).
+				const uint32_t aboard = player.vehicle;
 				stepGunner(player, *body, seconds);
+				if (player.vehicle != aboard) return; // off in a pod, whose body may have moved this one in m_bodies
 				if (isTitan(body->object) && (input.fire || input.altFire) && launchPod(player.id)) return;
 			}
 			stepSeatCamera(player, *body, seconds);
 			// The soldier rides in the seat.
-			physics::Vec3 seatAt = body->body.position;
 			const SeatLayout* seat = nullptr;
 			if (const world::Object* vehicleObject = m_objects.find(body->object)) {
 				const VehicleLayout& layout = vehicleLayout(*vehicleObject->objectTemplate());
 				if (player.seat >= 0 && static_cast<size_t>(player.seat) < layout.seats.size()) {
 					seat = &layout.seats[static_cast<size_t>(player.seat)];
-					seatAt = seatAt + body->body.rotation.transform(seatMount(*body, layout, seat->seatAnchor).place(seat->position));
 				}
 			}
 			SoldierInput turned = input;
@@ -11477,12 +12804,13 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 			if (seat) {
 				stepSeatedLook(player, *seat, turned);
 			}
-			player.body.position = {seatAt.x, seatAt.y + 1.0f, seatAt.z};
-			player.body.velocity = body->body.velocity;
 			followSoldier(player, *object);
 			if (seat) {
 				poseSeated(player, *object, *body, *seat, seconds);
 			} else {
+				const physics::Vec3& seatAt = body->body.position;
+				player.body.position = seatAt + physics::Vec3 {0, 1, 0};
+				player.body.velocity = body->body.velocity;
 				object->setPosition({seatAt.x, seatAt.y, seatAt.z});
 				object->setRotation({body->body.rotation.yawPitchRoll().x, 0, 0});
 				object->setHidden(true);
@@ -11563,8 +12891,18 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 			input.pose = SoldierPose::Stand;
 		}
 		input.pose = player.control.stancePose(input.pose, stance::waterTooDeep(player.body.position, m_ground), input.jump);
+		const SoldierPose previous = player.control.pose();
+		if ((previous == SoldierPose::Prone && input.pose != previous)
+			|| (previous == SoldierPose::Crouch && input.pose == SoldierPose::Stand)) {
+			soldierMovers(player.body.position, player.team, player.vehicle, player.object, player.body.movers);
+			if (!player.body.hasStanceClearance(static_cast<int>(input.pose))) {
+				input.pose = previous;
+				input.jump = false;
+			}
+		}
 	}
 	player.body.stance = static_cast<int>(input.pose);
+	player.eyeAboveBody = easeSoldierEye(player.eyeAboveBody, input.pose);
 	// A ladder: the soldier sits in its container and climbs (0x0059f6b0)
 	// instead of moving; getting on is the ladder's collision with it
 	// (0x0059fd40).
@@ -11627,12 +12965,7 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 		if (!b || asleep(*b)) {
 			return;
 		}
-		physics::ContactMaterial material;
-		if (m_materials) {
-			material.friction = m_materials->friction(ownMaterial, otherMaterial);
-			material.elasticity = (m_materials->elasticity(ownMaterial) + m_materials->elasticity(otherMaterial)) * 0.5f;
-		}
-		b->response.addContact(point - b->body.position, velocity, normal, depth, material);
+		b->response.addContact(point - b->body.position, velocity, normal, depth, contactMaterial(ownMaterial, otherMaterial));
 	};
 	// The collision events: the ground's and each object's on the soldier
 	// (0x00586a90 -> the base), and the object's own (0x006c3890).
@@ -11669,6 +13002,7 @@ void GameWorld::stepSoldier(Player& player, float seconds)
 	stepWeaponRecoil(player, turned);
 	stepWeaponFeel(player, turned, seconds);
 	player.control.setZoomed(player.zoomed, player.lookScale);
+	player.control.sprintStrafe = sprintStrafe();
 	player.control.update(turned, player.body, seconds);
 	player.physicsPending = true; // moved and passed after the nodes' move, solved after the turns
 	stepSoldierWeapon(player, seconds);
@@ -11702,6 +13036,26 @@ void GameWorld::gatherSoldierContacts(Player& player)
 
 void GameWorld::stepSoldierAfter(Player& player, float seconds)
 {
+	if (player.alive && player.vehicle && player.seat >= 0 && !findParachute(player.vehicle)) {
+		const Body* body = findBody(player.vehicle);
+		const world::Object* vehicle = body ? m_objects.find(body->object) : nullptr;
+		world::Object* soldier = m_objects.find(player.object);
+		if (soldier && vehicle && vehicle->objectTemplate()) {
+			const VehicleLayout& layout = vehicleLayout(*vehicle->objectTemplate());
+			if (static_cast<size_t>(player.seat) < layout.seats.size()) {
+				// The pose used during the tick was placed before the carrier moved.
+				// Publish it, the weapon in hand and the worn kit in the solved
+				// vehicle frame for drawing.
+				const SeatLayout& seat = layout.seats[static_cast<size_t>(player.seat)];
+				placeSeated(player, *soldier, *body, seat);
+				if (seat.weaponInHand()) {
+					followSoldier(player, *soldier);
+				} else {
+					followKit(player, *soldier);
+				}
+			}
+		}
+	}
 	if (!player.physicsPending) {
 		return;
 	}
@@ -11731,13 +13085,29 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 		return;
 	}
 	SoldierInput& input = player.input;
-	// Alternate fire sets off the soldier's remote charges (C4).
-	if (input.altFire) {
+	// Alternate fire sets off the soldier's remote charges (C4) when holding
+	// an explosives / remote-charge weapon (or unarmed in tests); primary fire
+	// also triggers when the detonator itself is drawn.
+	const bool canDetonate = !player.weapon || player.weapon->settings().explosives
+		|| (player.projectile && player.projectile->remote) || player.detonatorDrawn;
+	const bool detonatePressed = (input.altFire && canDetonate) || (input.fire && player.detonatorDrawn);
+	if (detonatePressed) {
+		bool detonated = false;
 		for (Projectile& charge : m_projectiles) {
 			if (charge.alive && charge.player == player.id && charge.settings->remote) {
-				explode(charge.position, *charge.settings, player.id, charge.yaw);
+				explode(charge.position, *charge.settings, player.id, &charge);
 				charge.alive = false;
+				detonated = true;
 			}
+		}
+		if (detonated && !player.weaponTemplate.empty()) {
+			std::string soundTemplate = player.weaponTemplate;
+			if (const world::ObjectTemplate* held = m_templates.find(player.weaponTemplate)) {
+				if (const auto det = held->settings().find("fire.detonatorObject"); det != held->settings().end()) {
+					soundTemplate = det->second;
+				}
+			}
+			weaponSound(WeaponSoundEvent::Fire, player, player.object, soundTemplate, player.body.position);
 		}
 		if (!player.alive) {
 			return; // its own blast: the soldier's object is gone
@@ -11753,9 +13123,10 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 		const bool camouflage = std::find(components.begin(), components.end(), "CamouflageAmmoComp") != components.end();
 		if (camouflage) {
 			const bool on = input.fire && player.weapon && !player.weapon->overheated();
+			const bool ready = player.weapon && !player.weapon->readying();
 			player.weapon->tick(seconds, on);
 			const bool was = player.cloaked;
-			player.cloaked = on && !player.weapon->overheated();
+			player.cloaked = on && ready && !player.weapon->overheated();
 			if (was != player.cloaked) {
 				// Toggled: reported to each enemy squad leader's squad
 				// (0x005d92c0, type 2).
@@ -11765,6 +13136,13 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 					}
 				}
 			}
+			if (player.weapon && player.weapon->fireSoundThisTick()) {
+				if (WeaponSoundEvent* e = weaponSound(WeaponSoundEvent::Fire, player, player.object, player.weaponTemplate,
+						player.body.position + physics::Vec3 {0, 0.6f, 0})) {
+					e->fireHeld = player.weapon->fireSoundHeld();
+				}
+			}
+			player.triggerWas = input.fire;
 			object->setHidden(player.cloaked);
 			return; // no firing anything else while it is in hand
 		}
@@ -11858,9 +13236,17 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 		&& (player.weapon->roundsInMag() != roundsBefore || player.weapon->magsLeft() != magsBefore)) {
 		// ammo.magLinkWeapon (0x005f45e0, 0x005f46f0): the linked sibling
 		// takes this magazine (the rounds, and the magazines on a reload).
-		for (Player::Carried& other : player.carried) {
-			if (other.weapon && other.weapon.get() != player.weapon.get()
+		for (size_t i = 0; i < player.carried.size(); ++i) {
+			Player::Carried& other = player.carried[i];
+			if (static_cast<int>(i) != player.inHand
 				&& sameName(other.name, player.weapon->settings().magLinkWeapon)) {
+				const world::ObjectTemplate* sibling = other.weapon ? nullptr : m_templates.find(other.name);
+				if (sibling) { // not drawn yet: retail's kit has it from the start
+					other.weapon = std::make_unique<FireArm>(withExtraAmmo(player, *sibling));
+				}
+				if (!other.weapon) {
+					continue;
+				}
 				other.weapon->shareMagazine(*player.weapon, player.weapon->magsLeft() != magsBefore);
 			}
 		}
@@ -12028,10 +13414,24 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 			}
 		} else if (world::ObjectTemplate* deployable = deployableTemplate(inHand)) {
 			// A deployable (the portable shield): set down a metre ahead,
-			// one per owner and gadget; it stands until shot to pieces.
+			// one per owner and gadget; it stands until shot to pieces. A
+			// sentry gun is one per deployer: its kit's (m_sentryKits), or
+			// without a kit one per owner too.
 			const auto key = std::make_pair(player.id, std::string(inHand->name()));
-			if (const auto old = m_deployed.find(key); old != m_deployed.end()) {
-				m_objects.remove(old->second);
+			const uint32_t sentryKit = isSentryGun(*deployable) ? player.kitObject : 0;
+			if (sentryKit) {
+				const auto old = std::find_if(m_sentryKits.begin(), m_sentryKits.end(),
+					[sentryKit](const auto& sentry) { return sentry.second == sentryKit; });
+				if (old != m_sentryKits.end()) {
+					removeDeployed(old->first);
+					m_sentryKits.erase(old);
+				}
+			} else {
+				const auto [first, last] = m_deployed.equal_range(key);
+				const auto old = std::find_if(first, last, [this](const auto& own) { return !m_sentryKits.count(own.second); });
+				if (old != last) {
+					removeDeployed(old->second);
+				}
 			}
 			const float yaw = lookYaw(player) * 3.14159265f / 180.0f;
 			physics::Vec3 at = player.body.position + physics::Vec3 {std::sin(yaw), 0, std::cos(yaw)};
@@ -12053,7 +13453,10 @@ void GameWorld::stepSoldierWeapon(Player& player, float seconds)
 											.yawPitchRoll();
 			if (world::Object* placed = m_objects.create(deployable, {at.x, at.y, at.z}, {frame.x, frame.y, frame.z})) {
 				placed->setTeam(player.team);
-				m_deployed[key] = placed->id();
+				m_deployed.emplace(key, placed->id());
+				if (sentryKit) {
+					m_sentryKits[placed->id()] = sentryKit;
+				}
 				// Set down by its origin on a Titan's floor, the shield's and
 				// the sentry gun's lowest vehicle-LOD vertices start 0.28 /
 				// 0.21 m under it and the mesh test (each vertex traced from
@@ -12093,8 +13496,10 @@ void GameWorld::followSoldier(const Player& player, const world::Object& soldier
 		held->setPosition(soldier.position());
 		held->setRotation(soldier.rotation());
 		// A thrown weapon put away until it shows again (FireArm::hidden);
-		// put away while swimming (0x005878b0: pose 3 or +0x30c).
-		held->setHidden(soldier.hidden() || (player.weapon && player.weapon->hidden()) || player.body.swimming());
+		// put away while swimming (0x005878b0: pose 3 or +0x30c, which
+		// entering a seat clears, 0x0058cf00).
+		held->setHidden(soldier.hidden() || (player.weapon && player.weapon->hidden())
+			|| (player.body.swimming() && !player.vehicle));
 		// The muzzle flash still burning follows the gun.
 		physics::Vec3 at;
 		physics::Mat3 rotation;
@@ -12244,6 +13649,13 @@ const physics::SoldierBody* GameWorld::soldierBody(int id) const
 	return player && player->alive ? &player->body : nullptr;
 }
 
+bool GameWorld::posesParts(uint32_t object) const
+{
+	return m_bonedObjects.count(object) || vehicle(object) || isTitan(object) || isDrone(object)
+		|| std::any_of(m_sentryGuns.begin(), m_sentryGuns.end(), [object](const Drone& d) { return d.object == object; })
+		|| std::any_of(m_pods.begin(), m_pods.end(), [object](const Pod& p) { return p.object == object; });
+}
+
 const FireArm* GameWorld::playerWeapon(int id) const
 {
 	const Player* player = findPlayer(id);
@@ -12286,6 +13698,31 @@ bool GameWorld::partPose(uint32_t object, const std::string& part, world::Vec3& 
 				offset = {};
 				rotation = {0, -90, 0};
 				return true;
+			}
+		}
+	}
+	// A drone's or sentry's parts: the auto controller turns its yaw bundle
+	// (fireSentry's gunYaw, a world heading, against the body's) and tilts
+	// its pitch bundle (down positive, as a seat gun's), and the rotor spins.
+	for (const std::vector<Drone>* list : {&m_drones, &m_sentryGuns}) {
+		for (const Drone& drone : *list) {
+			if (drone.object != object) {
+				continue;
+			}
+			const bool yaws = !drone.yawBundle.empty() && sameName(drone.yawBundle, part);
+			const bool pitches = !drone.pitchBundle.empty() && sameName(drone.pitchBundle, part);
+			if (yaws || pitches) {
+				offset = {};
+				rotation = {yaws ? std::remainder(drone.gunYaw * 57.29578f - drone.yaw, 360.0f) : 0.0f,
+					pitches ? drone.gunPitch : 0.0f, 0};
+				return true;
+			}
+			for (const Drone::Spin& spin : drone.spins) {
+				if (sameName(spin.bundle, part)) {
+					offset = {};
+					rotation = {spin.angle[0], spin.angle[1], spin.angle[2]};
+					return true;
+				}
 			}
 		}
 	}
@@ -12487,6 +13924,7 @@ const GameWorld::VehicleLayout& GameWorld::vehicleLayout(const world::ObjectTemp
 	// The nearest node with an Armor component on the path to the node
 	// walked, itself included (SeatLayout::yawArmour).
 	const world::ObjectTemplate* armoured = nullptr;
+	std::vector<size_t> partPath;
 	const std::function<void(const world::ObjectTemplate&, physics::Vec3, physics::Mat3, int, int)> walk =
 		[&](const world::ObjectTemplate& t, physics::Vec3 at, physics::Mat3 turn, int seat, int depth) {
 			if (depth > 12) {
@@ -12644,6 +14082,7 @@ const GameWorld::VehicleLayout& GameWorld::vehicleLayout(const world::ObjectTemp
 					SeatWeapon w;
 					w.weapon = t.name();
 					w.weaponPosition = at;
+					w.weaponPath = partPath;
 					// fire.fireInput (the fire component's template +0x50, PIFire
 					// by default) picks the group (0x005cc5e0).
 					const auto input = settings.find("fire.fireInput");
@@ -12681,9 +14120,10 @@ const GameWorld::VehicleLayout& GameWorld::vehicleLayout(const world::ObjectTemp
 							}
 							i = end + 1;
 						}
-						for (const world::ChildTemplate& child : t.children()) {
+						for (size_t i = 0; i < t.children().size(); ++i) {
+							const world::ChildTemplate& child = t.children()[i];
 							if (std::any_of(wanted.begin(), wanted.end(), [&](const std::string& n) { return sameName(n, child.name); })) {
-								w.barrels.push_back(at + turn.transform({child.position.x, child.position.y, child.position.z}));
+								w.barrels.push_back({at + turn.transform({child.position.x, child.position.y, child.position.z}), i});
 							}
 						}
 					}
@@ -12832,7 +14272,9 @@ const GameWorld::VehicleLayout& GameWorld::vehicleLayout(const world::ObjectTemp
 					carried.boneAt = childAt;
 					carried.boneTurn = childTurn;
 				}
+				partPath.push_back(static_cast<size_t>(&child - t.children().data()));
 				walk(*c, childAt, childTurn, seat, depth + 1);
+				partPath.pop_back();
 				carried = above;
 			}
 			carried = carriedBefore;
@@ -12895,6 +14337,16 @@ std::vector<GameWorld::SeatLayout> GameWorld::vehicleSeats(uint32_t object)
 		break;
 	}
 	return seats;
+}
+
+int GameWorld::firstSeatPart(uint32_t object)
+{
+	const world::Object* found = m_objects.find(object);
+	if (!found || !found->objectTemplate()) {
+		return 0;
+	}
+	const std::vector<SeatLayout>& seats = vehicleLayout(*found->objectTemplate()).seats;
+	return !seats.empty() && seats.front().name != found->objectTemplate()->name() ? 1 : 0;
 }
 
 int GameWorld::seatWeaponIndex(uint32_t vehicle, int seat, int group) const
@@ -13088,24 +14540,26 @@ int GameWorld::soldierAmmoLevel(const Player& player) const
 {
 	float level = 1;
 	bool first = true;
-	const auto weigh = [&](const std::string& name, const FireArm* weapon) {
-		const world::ObjectTemplate* t = name.empty() ? nullptr : m_templates.find(name);
-		if (!weapon || (t && integer(*t, "ammo.allowReplenish", 1) == 0)) {
+	const auto weigh = [&](const world::ObjectTemplate* t, const FireArmSettings& settings, int count) {
+		// Slot 0xb8 -1 (no magazines), or none to measure by.
+		if ((t && integer(*t, "ammo.allowReplenish", 1) == 0) || settings.nrOfMags <= 0 || settings.magSize < 0) {
 			return;
 		}
-		const FireArmSettings& settings = weapon->settings();
-		if (settings.nrOfMags <= 0 || settings.magSize < 0) {
-			return; // slot 0xb8 -1 (no magazines), or none to measure by
-		}
-		// Infantry resupply restores spare magazines. Counting the loaded
-		// magazine here can make a soldier missing one spare look full.
-		const float share = std::clamp(static_cast<float>(weapon->magsLeft()) / settings.nrOfMags, 0.0f, 1.0f);
+		const float share = static_cast<float>(count) / static_cast<float>(settings.nrOfMags);
 		level = first ? share : (share + level) * 0.5f;
 		first = false;
 	};
-	weigh(player.weaponTemplate, player.weapon.get());
-	for (const Player::Carried& carried : player.carried) {
-		weigh(carried.name, carried.weapon.get());
+	// In the kit's order, drawn or not.
+	for (size_t i = 0; i < player.carried.size(); ++i) {
+		const Player::Carried& c = player.carried[i];
+		const world::ObjectTemplate* t = m_templates.find(c.name);
+		const FireArm* weapon = c.weapon ? c.weapon.get() : static_cast<int>(i) == player.inHand ? player.weapon.get() : nullptr;
+		if (weapon) {
+			weigh(t, weapon->settings(), weapon->magazines() - (weapon->roundsInMag() == 0 ? 1 : 0));
+		} else if (t) {
+			const FireArmSettings settings = withExtraAmmo(player, *t);
+			weigh(t, settings, settings.nrOfMags);
+		}
 	}
 	return static_cast<int>(std::floor(std::clamp(level * 15.0f, 0.0f, 15.0f)));
 }
@@ -13120,9 +14574,12 @@ float GameWorld::vehicleAmmoShare(const Body& body) const
 			return 1.0f;
 		}
 		const FireArmSettings& settings = weapon->settings();
-		const bool rounds = settings.nrOfMags == 1 || settings.nrOfMags == -1;
+		if (settings.nrOfMags < 0 || !weapon->canReplenish()) {
+			return 1.0f; // 0x005c8060: without end left out, one that takes nothing full
+		}
+		const bool rounds = settings.nrOfMags == 1;
 		const int capacity = rounds ? settings.magSize : settings.nrOfMags;
-		const int count = rounds ? weapon->roundsInMag() : weapon->magsLeft();
+		const int count = rounds ? weapon->roundsInMag() : weapon->magazines();
 		return capacity > 0 ? std::clamp(static_cast<float>(count) / capacity, 0.0f, 1.0f) : 1.0f;
 	};
 	const Body::Gun& root = body.guns.front();
@@ -13588,9 +15045,8 @@ void GameWorld::applyAbility(const Ability& ability, const physics::Vec3& at, in
 			continue;
 		}
 		if (Body* vehicle = findBody(object)) {
-			if (!hurt(object)) {
-				continue;
-			}
+			// Chosen by its ammo level (hurt); the dose doesn't ask it again
+			// but goes to every gun with room (0x004cf871).
 			const float percent = std::min(100.0f, amountFor(object));
 			bool refilled = false;
 			for (size_t seat = 0; seat < vehicle->guns.size(); ++seat) {
@@ -13661,23 +15117,8 @@ void GameWorld::applyAbility(const Ability& ability, const physics::Vec3& at, in
 			continue;
 		}
 		const float percent = std::min(100.0f, amountFor(object));
-		const auto refill = [&](FireArm* weapon, int slot) {
-			if (!weapon) {
-				return false;
-			}
-			if (weapon->magsLeft() >= weapon->settings().nrOfMags || weapon->settings().magSize < 0) {
-				m_resupply[{object, slot}] = 0;
-				return false; // full: nothing builds up
-			}
-			float& owed = m_resupply[{object, slot}];
-			owed += percent / 100.0f;
-			while (owed >= 1) {
-				owed -= 1;
-				if (!weapon->addMagazine()) {
-					owed = 0;
-				}
-			}
-			return true;
+		const auto refill = [&](FireArm* weapon) {
+			return weapon && percent > 0 && weapon->resupply(percent, m_ticks);
 		};
 		// Every firearm of the soldier's kit (0x004cf7b0: the player's
 		// item containers, slot 0x64, each one's items, slot 0x74, through
@@ -13686,10 +15127,10 @@ void GameWorld::applyAbility(const Ability& ability, const physics::Vec3& at, in
 		bool refilled = false;
 		for (size_t i = 0; i < target->carried.size(); ++i) {
 			FireArm* weapon = static_cast<int>(i) == target->inHand ? target->weapon.get() : target->carried[i].weapon.get();
-			refilled = refill(weapon, target->carried[i].slot) || refilled;
+			refilled = refill(weapon) || refilled;
 		}
 		if (target->inHand < 0 || static_cast<size_t>(target->inHand) >= target->carried.size()) {
-			refilled = refill(target->weapon.get(), 0) || refilled;
+			refilled = refill(target->weapon.get()) || refilled;
 		}
 		if (refilled) {
 			draw();
@@ -13777,7 +15218,7 @@ void GameWorld::stepAbilities(float seconds)
 			for (int pass = 0; pass < 2; ++pass) {
 				if (whileFiring) {
 					const float pitch = std::clamp(player.input.aimPitch + player.aimKickPitch, -89.0f, 89.0f) * 3.14159265f / 180.0f;
-					const physics::Vec3 eye = player.body.position + physics::Vec3 {0, 0.6f, 0};
+					const physics::Vec3 eye = player.body.position + physics::Vec3 {0, player.eyeAboveBody, 0};
 					const physics::Vec3 look {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
 					const physics::Vec3 end = eye + look * ability.radius;
 					applyAbility(ability, eye, player.team, seconds, 0, &scan->second, &player, false, false, nullptr, &end);
@@ -14007,7 +15448,6 @@ void GameWorld::seatPlayer(Player& player, Body& body, int seat)
 	player.seat = seat;
 	player.seatedAt = m_time;
 	body.occupants[static_cast<size_t>(seat)] = player.id;
-	Body::Gun& gun = body.guns[static_cast<size_t>(seat)];
 	const SeatLayout& place = layout.seats[static_cast<size_t>(seat)];
 	// crewKitIndex (the enter 0x005cdd60: the seat's +0x47c when not -1,
 	// through the soldier's kit, 0x0056cf50).
@@ -14017,6 +15457,12 @@ void GameWorld::seatPlayer(Player& player, Body& body, int seat)
 			player.kitGeometry = crewKit;
 		}
 	}
+	enterSeatWeapons(body, seat, place);
+}
+
+void GameWorld::enterSeatWeapons(Body& body, int seat, const SeatLayout& place)
+{
+	Body::Gun& gun = body.guns[static_cast<size_t>(seat)];
 	if (gun.arms.empty() && !place.weapons.empty()) {
 		// Each of the seat's firearms, and each group's first as its active
 		// one (the add-weapon order, 0x005cc5e0).
@@ -14103,7 +15549,9 @@ bool GameWorld::mayEnter(const Body& body, int team) const
 
 // Entering: inside an EntryPoint's radius (entryRadius, 3 m) of a vehicle
 // with a free seat (and of a team that lets him in, mayEnter); the soldier takes the first free one (the driver's
-// first). Leaving: to the seat's setSoldierExitLocation, else the
+// first). A bot whose get-in plan names a seat (setAiEntryTarget) takes that
+// one or none, through the nearest EntryPoint within 15 m whatever its
+// entryRadius (0x005a9909..0x005a9932, 0x005a9cc7..0x005a9cee). Leaving: to the seat's setSoldierExitLocation, else the
 // vehicle's altSoldierExitPosition, else 2.5 m to the left.
 void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 {
@@ -14130,7 +15578,7 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 		if (body && leaving) {
 			const world::ObjectTemplate* seatTemplate = m_templates.find(leaving->name);
 			// 0x004bda00: only more than a second after entering (0x90dd98).
-			if (seatTemplate && number(*seatTemplate, "exitThroughPodLauncher", 0) != 0 && m_time - player.seatedAt > 1.0) {
+			if (seatTemplate && number(*seatTemplate, "exitThroughPodLauncher", 0) != 0 && podExitReady(player.id)) {
 				// The room in front of the launcher (3 m along its firing
 				// direction, the middle ray and four at +-1) is checked in launchPod.
 				if (launchPod(player.id, true, true)) {
@@ -14184,11 +15632,14 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 				exit = parseVec3(it->second);
 			}
 		}
-		physics::Vec3 at = body->body.position + body->body.rotation.transform(exit);
+		// 0x005c71a0: the exit place 0.5 m up becomes the soldier's matrix
+		// translation (0x005cea00), his physics origin, a metre over his
+		// feet: the feet land half a metre under the exit place.
+		physics::Vec3 at = body->body.position + body->body.rotation.transform(exit) + physics::Vec3 {0, 0.5f, 0};
 		if (restricted) {
-			at = restrictedAt; // 0.5 over the seat's place (0x005c71a0)
+			at = restrictedAt; // already 0.5 over the seat's place, the origin soldierFits tested
 		}
-		at.y = std::max(at.y, m_ground.height(at.x, at.z)) + 1.0f;
+		at.y = std::max(at.y, m_ground.height(at.x, at.z) + 1.0f); // port: feet not under the terrain
 		player.body.position = at;
 		player.body.velocity = exitVelocity;
 		player.body.yawDegrees = exitYaw;
@@ -14207,7 +15658,11 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 	int freeSeat = -1;
 	float best = 1e30f;
 	const auto freeAt = [](const Body& body, size_t i) { return i >= body.occupants.size() || body.occupants[i] < 0; };
+	const uint32_t aimed = player.ai ? std::exchange(player.aiEntryVehicle, 0u) : 0; // for this press only
 	for (Body& body : m_bodies) {
+		if (aimed && body.object != aimed) {
+			continue;
+		}
 		// A vehicle, or a Titan (its gun seats, Titans.cpp).
 		const Titan* titan = body.vehicle ? nullptr : titanByObject(body.object);
 		const world::Object* object = body.vehicle || (titan && !titan->wrecked) ? m_objects.find(body.object) : nullptr;
@@ -14219,7 +15674,7 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 		const VehicleLayout& layout = vehicleLayout(*object->objectTemplate());
 		int seat = -1;
 		for (size_t i = 0; i < layout.seats.size() && seat < 0; ++i) {
-			if (freeAt(body, i)) {
+			if (freeAt(body, i) && (!aimed || static_cast<int>(i) == player.aiEntrySeat)) {
 				seat = static_cast<int>(i);
 			}
 		}
@@ -14229,12 +15684,13 @@ void GameWorld::enterOrLeaveVehicle(Player& player, world::Object& soldier)
 		// Only through its EntryPoints (0x005a98e0); a silo or a seat part has none.
 		for (const VehicleLayout::Entry& entry : layout.entries) {
 			// A seat's own entry leads to that seat only; a Titan has no other.
-			if ((entry.seat >= 0 && !freeAt(body, static_cast<size_t>(entry.seat))) || (titan && entry.seat < 0)) {
+			if ((entry.seat >= 0 && (aimed ? entry.seat != seat : !freeAt(body, static_cast<size_t>(entry.seat))))
+				|| (titan && entry.seat < 0)) {
 				continue;
 			}
 			const physics::Vec3 at = body.body.position + body.body.rotation.transform(entry.position);
 			const float distance = physics::lengthSquared(at - player.body.position);
-			if (distance <= entry.radius * entry.radius && distance < best) {
+			if (distance <= (aimed ? 225.0f : entry.radius * entry.radius) && distance < best) {
 				best = distance;
 				nearest = &body;
 				freeSeat = entry.seat >= 0 ? entry.seat : seat;
@@ -14934,22 +16390,13 @@ void GameWorld::fireSeatWeapon(Player& player, Body& body, const SeatLayout& sea
 	const physics::Mat3 pitchFrame = seat.hasPitchFrame ? seat.pitchFrame : physics::Mat3 {};
 	const physics::Mat3 yawTurn = physics::Mat3::fromYawPitchRoll({gun.yaw, 0, 0});
 	physics::Vec3 direction = (pitchFrame * yawTurn * mount.turn * body.body.rotation).transform(local);
-	// With fireInCameraDof the fire frame is the seat camera's (0x005f1a20:
-	// the control object's camera, slot 0x1b4, its object's matrix): a
-	// camera riding the gun's bundles looks along the aim; one off them
-	// (the gunship's TV missile camera, as_ag_TAD_GuidedMissile_Camera, 10
-	// degrees down under the seat) along its own rest facing, turned by
-	// its look when it is the seat's mouse-look camera (as partPose turns
-	// it). The round flies off along it (the TV missile at rest, velocity
-	// 0, its engine pushing along the nose).
+	// Unlocked camera fire uses the posed camera's entire world frame
+	// (MultiFireComp 0x005d5fb0). A shared gun axis does not make the
+	// camera's pivot or its other axes the same as the gun's.
 	const SeatLayout::SeatCamera* camera = w.fireInCameraDof ? fireCamera(seat, w) : nullptr;
-	// A camera that is no child of the gun's bundles turns by bundles of its
-	// own (the Shepherd gunners' eu_at_L_gun_cameraBase chain, the TV
-	// missile camera's look): the round follows its posed frame, from its
-	// place plus projectileStartPosition in it.
 	physics::Vec3 cameraAt;
 	physics::Mat3 cameraTurn;
-	const bool cameraFrame = camera && !camera->ridesGun
+	const bool cameraFrame = camera && !w.fireInCameraDofLocked
 		&& seatCameraFrame(body, player.seat, std::max(w.startCameraId, 0), cameraAt, cameraTurn);
 	if (cameraFrame) {
 		direction = cameraTurn.rows[2] * (1 / std::sqrt(physics::lengthSquared(cameraTurn.rows[2]))); // the hull's drift
@@ -14961,19 +16408,6 @@ void GameWorld::fireSeatWeapon(Player& player, Body& body, const SeatLayout& sea
 			facing = physics::Mat3::fromYawPitchRoll({look.yaw, look.pitch, 0}) * facing;
 		}
 		direction = (facing * mount.turn * body.body.rotation).rows[2];
-	} else if (camera && !seat.camera.empty() && sameName(seat.camera, camera->name)
-		&& static_cast<size_t>(player.seat) < body.looks.size()) {
-		// A camera riding the gun's bundles that is also the seat's mouse-look
-		// camera (the cupola gunners'): its Camera object's matrix carries the
-		// look (partPose), which the round follows (0x005f1a20 -> 0x004b9db0,
-		// slot 0x78). Posed through the tree: the as_apc pod cannons' camera
-		// pitches by its own axis beside the barrel's bundle and turns with a
-		// second yaw bundle (AS_APC_barrelN_base) the gun's yaw doesn't count.
-		physics::Vec3 at;
-		physics::Mat3 turn;
-		if (seatCameraFrame(body, player.seat, std::max(w.startCameraId, 0), at, turn)) {
-			direction = turn.rows[2] * (1 / std::sqrt(physics::lengthSquared(turn.rows[2])));
-		}
 	}
 	const physics::Vec3 straight = direction;
 	// The rounds stray by the deviation (0x005f5540): (minDev + the
@@ -14984,10 +16418,6 @@ void GameWorld::fireSeatWeapon(Player& player, Body& body, const SeatLayout& sea
 	// is the PIFire group's weapon's (PlayerCamera::zoomLevel). A batch
 	// (fire.batchSize, FireComp 0x005f31d0) makes that many projectiles,
 	// each from the next barrel; the rest stray by subProjectileDev.
-	const float across = std::sqrt(straight.x * straight.x + straight.z * straight.z);
-	const physics::Vec3 right = across > 1e-4f ? physics::Vec3 {straight.z / across, 0, -straight.x / across}
-												: physics::Vec3 {1, 0, 0};
-	const physics::Vec3 up = physics::cross(straight, right);
 	const bool zoomed = player.zoomed && &arm == static_cast<Body::Arm*>(&gun);
 	const float mainDeviation =
 		w.hasDeviation ? (zoomed ? 0.0f : arm.deviation.deviation()) + (player.ai ? gun.aiDeviation : 0.0f) : 0.0f;
@@ -15010,8 +16440,24 @@ void GameWorld::fireSeatWeapon(Player& player, Body& body, const SeatLayout& sea
 	}
 	const int batch = arm.weapon->settings().batchSize;
 	for (int round = 0; round < batch; ++round) {
+		std::optional<SeatMount> launchFrame;
+		if (cameraFrame) {
+			launchFrame = SeatMount {cameraTurn, cameraAt};
+		} else if (!w.fireInCameraDof && tree) {
+			// MultiFireComp 0x005d5fb0 reads the selected barrel's world
+			// matrix, or the firearm's when it has no named barrels.
+			launchFrame = seatWeaponFrame(*vehicleObject, player.seat, {body.body.rotation, body.body.position}, w, arm.barrel, false);
+		}
 		direction = straight;
+		if (launchFrame) {
+			const auto& forward = launchFrame->turn.rows[2];
+			direction = forward * (1 / std::sqrt(physics::lengthSquared(forward)));
+		}
 		if (w.hasDeviation) {
+			const float across = std::hypot(direction.x, direction.z);
+			const physics::Vec3 right = across > 1e-4f ? physics::Vec3 {direction.z / across, 0, -direction.x / across}
+													 : physics::Vec3 {1, 0, 0};
+			const physics::Vec3 up = physics::cross(direction, right);
 			float alongUp = 0, alongRight = 0;
 			const bool strays = batchDeviation(arm.deviation, round > 0, mainDeviation, alongUp, alongRight);
 			arm.deviation.fired();
@@ -15021,11 +16467,8 @@ void GameWorld::fireSeatWeapon(Player& player, Body& body, const SeatLayout& sea
 			}
 		}
 		Projectile p;
-		p.origin =
-			body.body.position + body.body.rotation.transform(mount.place(seatGunOrigin(seat, w, gun.yaw, gun.pitch, arm.barrel)));
-		if (cameraFrame) {
-			p.origin = cameraAt + cameraTurn.transform(w.hasStartPosition ? w.startPosition : physics::Vec3 {0, 0, 1});
-		}
+		p.origin = launchFrame ? launchFrame->place(w.hasStartPosition ? w.startPosition : physics::Vec3 {0, 0, 1})
+			: body.body.position + body.body.rotation.transform(mount.place(seatGunOrigin(seat, w, gun.yaw, gun.pitch, arm.barrel)));
 		p.position = p.origin;
 		p.velocity = launchVelocity(body.reportedVelocity, direction * arm.weapon->settings().velocity); // the vehicle's (0x005f31d0)
 		p.heading = direction;
@@ -15033,6 +16476,7 @@ void GameWorld::fireSeatWeapon(Player& player, Body& body, const SeatLayout& sea
 		p.timeLeft = arm.projectile->timeToLive.sample(m_random);
 		p.shooter = body.object;
 		p.player = player.id;
+		p.autoController = player.id < 0;
 		p.team = player.team;
 		if (firearm) {
 			wireSettings(p, *firearm);
@@ -15107,11 +16551,9 @@ void GameWorld::fireSeatWeapon(Player& player, Body& body, const SeatLayout& sea
 // cleared (slot 0x118 with 0). "ads-draw-sphere" (a debug switch) draws it.
 void GameWorld::raiseShield(Body& body, const SeatWeapon& w, const FireArm& firearm)
 {
-	float radius = 0;
-	for (const physics::Vec3& point : body.points) {
-		radius = std::max(radius, std::sqrt(physics::lengthSquared(point)));
-	}
-	body.shieldRadius = std::min(w.protectionRadius, radius - 0.1f);
+	// The tree's radius (objectRadius), not the hull LOD's: the walker's
+	// hull reaches past its own LOD's radius - 0.1 and its legs farther.
+	body.shieldRadius = std::min(w.protectionRadius, body.objectRadius - 0.1f);
 	body.shieldMaterial = w.detonateMaterial;
 	body.shieldLeft = 60.0f / static_cast<float>(std::max(firearm.settings().roundsPerMinute, 1));
 }
@@ -15334,6 +16776,60 @@ const GameWorld::SeatLayout::SeatCamera* GameWorld::fireCamera(const SeatLayout&
 	return seat.cameras.empty() ? nullptr : &seat.cameras.front();
 }
 
+// Compose the same authored placement and live bone/bundle pose used by
+// the camera and by LevelRenderer::posedLocal.
+GameWorld::SeatMount GameWorld::posedSeatChild(uint32_t object, int seat, const SeatMount& parent,
+	const world::ChildTemplate& child, bool remote) const
+{
+	anim::Matrix bone;
+	if (partBone(object, child.name, bone)) {
+		const physics::Mat3 turn {{physics::Vec3 {bone[0], bone[1], bone[2]}, physics::Vec3 {bone[4], bone[5], bone[6]},
+			physics::Vec3 {bone[8], bone[9], bone[10]}}};
+		return {turn * parent.turn, parent.place({bone[12], bone[13], bone[14]})};
+	}
+	const physics::Mat3 turn = physics::Mat3::fromYawPitchRoll({child.rotation.x, child.rotation.y, child.rotation.z});
+	SeatMount frame {turn * parent.turn, parent.place({child.position.x, child.position.y, child.position.z})};
+	world::Vec3 offset, rotation;
+	if (remote ? remotePartPose(object, child.name, offset, rotation) : partPose(object, child.name, offset, rotation, seat)) {
+		frame.at = frame.place({offset.x, offset.y, offset.z});
+		frame.turn = physics::Mat3::fromYawPitchRoll({rotation.x, rotation.y, rotation.z}) * frame.turn;
+	}
+	return frame;
+}
+
+std::optional<GameWorld::SeatMount> GameWorld::seatFirearmFrame(const world::Object& vehicle, int seat, const SeatMount& hull,
+	const SeatWeapon& weapon, bool remote) const
+{
+	const world::ObjectTemplate* part = vehicle.objectTemplate();
+	SeatMount frame = hull;
+	for (size_t index : weapon.weaponPath) {
+		if (index >= part->children().size()) return std::nullopt;
+		const auto& child = part->children()[index];
+		part = m_templates.find(child.name);
+		if (!part) return std::nullopt;
+		frame = posedSeatChild(vehicle.id(), seat, frame, child, remote);
+	}
+	if (!sameName(part->name(), weapon.weapon)) return std::nullopt;
+	return frame;
+}
+
+std::optional<GameWorld::SeatMount> GameWorld::seatWeaponFrame(const world::Object& vehicle, int seat, const SeatMount& hull,
+	const SeatWeapon& weapon, int& barrel, bool remote) const
+{
+	auto frame = seatFirearmFrame(vehicle, seat, hull, weapon, remote);
+	if (!frame) return std::nullopt;
+
+	if (!weapon.barrels.empty()) {
+		const size_t chosen = barrel >= 0 && static_cast<size_t>(barrel) < weapon.barrels.size() ? static_cast<size_t>(barrel) : 0;
+		const size_t index = weapon.barrels[chosen].childIndex;
+		const auto* part = m_templates.find(weapon.weapon);
+		if (!part || index >= part->children().size()) return std::nullopt;
+		frame = posedSeatChild(vehicle.id(), seat, *frame, part->children()[index], remote);
+		barrel = static_cast<int>(chosen + 1);
+	}
+	return frame;
+}
+
 bool GameWorld::seatCameraFrame(const Body& body, int seat, int cameraId, physics::Vec3& at, physics::Mat3& turn)
 {
 	const world::Object* vehicle = m_objects.find(body.object);
@@ -15341,26 +16837,27 @@ bool GameWorld::seatCameraFrame(const Body& body, int seat, int cameraId, physic
 		return false;
 	}
 	const VehicleLayout& layout = vehicleLayout(*vehicle->objectTemplate());
+	const auto frame = seatCameraFrame(*vehicle, layout, seat, cameraId, {body.body.rotation, body.body.position}, false);
+	if (!frame) return false;
+	at = frame->at;
+	turn = frame->turn;
+	return true;
+}
+
+std::optional<GameWorld::SeatMount> GameWorld::seatCameraFrame(const world::Object& vehicle, const VehicleLayout& layout,
+	int seat, int cameraId, const SeatMount& hull, bool remote) const
+{
 	if (seat < 0 || static_cast<size_t>(seat) >= layout.seats.size()) {
-		return false;
+		return std::nullopt;
 	}
 	const auto isSeat = [&](const std::string& name) {
 		return std::any_of(layout.seats.begin(), layout.seats.end(), [&](const SeatLayout& s) { return sameName(s.name, name); });
 	};
 	const std::string& seatName = layout.seats[static_cast<size_t>(seat)].name;
-	struct Frame {
-		physics::Mat3 turn;
-		physics::Vec3 at;
-	};
-	// a then b, for row vectors (v * a * b): the child's frame in its parent's.
-	const auto then = [](const Frame& a, const Frame& b) { return Frame {a.turn * b.turn, b.turn.transform(a.at) + b.at}; };
-	const auto place = [](const world::Vec3& p, const world::Vec3& r) {
-		return Frame {physics::Mat3::fromYawPitchRoll({r.x, r.y, r.z}), {p.x, p.y, p.z}};
-	};
-	Frame found, first;
+	SeatMount found, first;
 	bool ok = false, haveFirst = false;
-	std::function<void(const world::ObjectTemplate&, const Frame&, bool, int)> walk = [&](const world::ObjectTemplate& t,
-																						 const Frame& parent, bool inSeat, int depth) {
+	std::function<void(const world::ObjectTemplate&, const SeatMount&, bool, int)> walk = [&](const world::ObjectTemplate& t,
+																						 const SeatMount& parent, bool inSeat, int depth) {
 		if (ok || depth > 10) {
 			return;
 		}
@@ -15369,17 +16866,7 @@ bool GameWorld::seatCameraFrame(const Body& body, int seat, int cameraId, physic
 			if (!c) {
 				continue;
 			}
-			Frame m = then(place(child.position, child.rotation), parent);
-			world::Vec3 offset, rotation;
-			anim::Matrix bone;
-			if (partBone(body.object, child.name, bone)) {
-				const Frame boned {{physics::Vec3 {bone[0], bone[1], bone[2]}, physics::Vec3 {bone[4], bone[5], bone[6]},
-									   physics::Vec3 {bone[8], bone[9], bone[10]}},
-					{bone[12], bone[13], bone[14]}};
-				m = then(boned, parent);
-			} else if (partPose(body.object, child.name, offset, rotation, inSeat ? seat : -1)) {
-				m = then(place(offset, rotation), m);
-			}
+			const SeatMount m = posedSeatChild(vehicle.id(), inSeat ? seat : -1, parent, child, remote);
 			const bool aSeat = isSeat(c->name());
 			if (inSeat && aSeat) {
 				continue; // another seat's cameras
@@ -15402,15 +16889,12 @@ bool GameWorld::seatCameraFrame(const Body& body, int seat, int cameraId, physic
 			}
 		}
 	};
-	const world::ObjectTemplate& root = *vehicle->objectTemplate();
-	walk(root, Frame {}, sameName(root.name(), seatName), 0);
+	const world::ObjectTemplate& root = *vehicle.objectTemplate();
+	walk(root, hull, sameName(root.name(), seatName), 0);
 	if (!ok && !haveFirst) {
-		return false;
+		return std::nullopt;
 	}
-	const Frame world = then(ok ? found : first, Frame {body.body.rotation, body.body.position});
-	at = world.at;
-	turn = world.turn;
-	return true;
+	return ok ? found : first;
 }
 
 physics::Vec3 GameWorld::seatGunOrigin(const SeatLayout& seat, const SeatWeapon& weapon, float gunYaw, float gunPitch, int& barrel)
@@ -15422,7 +16906,7 @@ physics::Vec3 GameWorld::seatGunOrigin(const SeatLayout& seat, const SeatWeapon&
 		if (barrel < 0 || static_cast<size_t>(barrel) >= weapon.barrels.size()) {
 			barrel = 0;
 		}
-		from = weapon.barrels[static_cast<size_t>(barrel)];
+		from = weapon.barrels[static_cast<size_t>(barrel)].restAt;
 		++barrel;
 	}
 	const float yaw = (seat.frameYaw + gunYaw) * 3.14159265f / 180.0f;
@@ -15458,6 +16942,9 @@ GameWorld::WeaponSoundEvent* GameWorld::weaponSound(WeaponSoundEvent::Kind kind,
 		return nullptr;
 	}
 	m_weaponSounds.push_back({kind, player.id, object, weapon, position, fireMode});
+	if (player.id < 0) {
+		m_weaponSounds.back().gun = player.seat;
+	}
 	if (m_weaponSounds.size() > 256) {
 		m_weaponSounds.erase(m_weaponSounds.begin(), m_weaponSounds.end() - 256);
 	}
@@ -15654,6 +17141,51 @@ float objectRadiusOf(const world::ObjectTemplateManager& templates, const world:
 }
 
 } // namespace
+
+float GameWorld::templateRadius(const world::ObjectTemplate& root) const
+{
+	if (const auto found = m_templateRadii.find(&root); found != m_templateRadii.end()) {
+		return found->second;
+	}
+	const auto ownMesh = [&](const world::ObjectTemplate& t) -> const physics::CollisionMeshFile* {
+		auto name = t.settings().find("collisionMesh");
+		if (name == t.settings().end()) {
+			name = t.settings().find("setCollisionMesh");
+		}
+		return name == t.settings().end() || !m_collisionTemplates || !m_files ? nullptr
+			: m_collisionTemplates->mesh(name->second, *m_files);
+	};
+	// objectRadiusOf's walk, but each child object with a collision component of
+	// its own (+0x4c) is measured by it: a Titan AA gun's control station.
+	const auto radius = [&](const auto& self, const world::ObjectTemplate& t, const physics::CollisionMeshFile* mesh,
+							int part, int depth) -> float {
+		if (const physics::CollisionMeshFile* own = ownMesh(t)) {
+			mesh = own;
+			part = 0;
+		}
+		float result = mesh && part >= 0 ? meshRadius(*mesh, static_cast<size_t>(part)) : 0.0f;
+		if (sameName(t.typeName(), "PlayerControlObject")) {
+			result += number(t, "boundingRadiusModifierWhenOccupied", 0);
+		}
+		if (depth > 8) {
+			return result;
+		}
+		for (const world::ChildTemplate& child : t.children()) {
+			const world::ObjectTemplate* ct = m_templates.find(child.name);
+			if (!ct) {
+				continue;
+			}
+			const float own = self(self, *ct, mesh, static_cast<int>(number(*ct, "collisionPart", -1)), depth + 1);
+			if (own > 0) {
+				const float offset = std::sqrt(child.position.x * child.position.x + child.position.y * child.position.y
+					+ child.position.z * child.position.z);
+				result = std::max(result, offset + own);
+			}
+		}
+		return result;
+	};
+	return m_templateRadii[&root] = radius(radius, root, nullptr, -1, 0);
+}
 
 int GameWorld::firstEngineType(const world::ObjectTemplate& root) const
 {
@@ -15852,6 +17384,14 @@ bool GameWorld::buildBody(const world::ObjectTemplate& tRef, uint32_t id, const 
 	body.vehicle = Vehicle::fromTemplate(*t, m_templates, mesh);
 	if (body.vehicle) {
 		body.vehicle->setObjectRadius(body.objectRadius); // rotationalForce's arm (0x0062ac00)
+		if (!body.vehicle->gears().empty()) {
+			// The gear's scene ray (0x00650120 -> 0x00a85220 slot 0x68): roofs and decks count.
+			body.vehicle->setObjectRay([this, self = id](const physics::Vec3& from, const physics::Vec3& to,
+											float& fraction) {
+				uint32_t hit = 0;
+				return objectRayHit(from, to, self, fraction, hit);
+			});
+		}
 	} else if (!(sameName(t->typeName(), "Parachute") && number(*t, "isPod", 0) != 0)) {
 		// The parachutes' Wing and ForceObjects on the mobile root's node
 		// (a drop pod's ForceObjects are stepPods'). Parachutes.cpp.
@@ -15883,7 +17423,10 @@ bool GameWorld::buildBody(const world::ObjectTemplate& tRef, uint32_t id, const 
 		// whose cells against the decks' and the terrain's materials have
 		// damageMod 0.
 		const auto& wheels = body.vehicle->wheels();
-		const auto mapped = [&materials](uint32_t index) { return index < materials.size() ? materials[index] : index; };
+		const auto mapped = [materials](uint32_t index) { return index < materials.size() ? materials[index] : index; };
+		body.vehicle->setTyreFriction([this, mapped](uint32_t own, uint32_t ground) {
+			return m_materials ? m_materials->friction(mapped(own), ground) : 0.8f;
+		});
 		for (size_t w = 0; w < wheels.size(); ++w) {
 			const Vehicle::Wheel& wheel = wheels[w];
 			float radius = std::fabs(wheel.radius);
@@ -15913,9 +17456,9 @@ void GameWorld::addBodies()
 	std::vector<uint32_t> supplied;
 	for (const auto& owned : m_objects.objects()) {
 		world::Object& object = *owned;
-		// A worn kit follows its soldier and has no independent collision.
-		// Do not mark it checked: when dropped it must acquire its own body.
-		if (wornKit(object.id())) {
+		// A worn kit or held weapon follows its soldier and has no independent
+		// collision. Do not mark it checked: a dropped kit must acquire its own body.
+		if (wornKit(object.id()) || heldWeapon(object.id())) {
 			continue;
 		}
 		const auto checked = std::lower_bound(m_checked.begin(), m_checked.end(), object.id());
@@ -16396,11 +17939,36 @@ std::vector<std::string> GameWorld::objectAnimation(uint32_t object) const
 	return {};
 }
 
+void GameWorld::setSeatTriggers(Body& b)
+{
+	const world::Object* object = m_objects.find(b.object);
+	if (!b.vehicle || !object || !object->objectTemplate()) {
+		return;
+	}
+	const VehicleLayout& layout = vehicleLayout(*object->objectTemplate());
+	const std::vector<std::string>& controllers = b.vehicle->controllers();
+	for (size_t c = 0; c < controllers.size(); ++c) {
+		bool fire = false, altFire = false;
+		for (size_t s = 0; s < b.occupants.size() && s < layout.seats.size(); ++s) {
+			if (b.occupants[s] < 0 || !sameName(layout.seats[s].name, controllers[c])) {
+				continue;
+			}
+			if (const Player* player = findPlayer(b.occupants[s])) {
+				fire = player->input.fire;
+				altFire = player->input.altFire;
+			}
+		}
+		b.vehicle->setTriggers(c, fire, altFire);
+	}
+}
+
 // One body's own step in stepPhysics (before the bodies meet): the sleep
 // test, its engines and wheels, the drag, the integration, a walker's
-// legs, the ground and the water. False while it sleeps.
+// legs. The ground and the water wait for groundPass, after its objects.
+// False while it sleeps.
 bool GameWorld::stepBody(Body& b, float seconds)
 {
+	b.groundPending = false;
 	physics::RigidBody& body = b.body;
 	if (b.vehicle && asleep(b)) {
 		// The engine wakes its node (0x0064e920): a throttle or the
@@ -16427,15 +17995,17 @@ bool GameWorld::stepBody(Body& b, float seconds)
 		// stops a startAutoRotateOnEnter part (and puts it back) at rest too.
 		if (b.vehicle) {
 			b.vehicle->setOccupied(!b.occupants.empty() && b.occupants[0] >= 0);
+			setSeatTriggers(b);
 			b.vehicle->tickParts(body, seconds);
 		}
 		return false;
 	}
-	const bool legs = b.vehicle && b.vehicle->legs();
+	const bool legs = walker(b); // a dead one's response is off (0x00650810's event 0x18): its hull lands
 	if (b.vehicle) {
 		// The terrain's material under the vehicle (the level's material
 		// map) against material 0; the other models' wheels against their
 		// parts' materials (the hover tanks' air cushions, 4351, multiply).
+		// A newCar2 wheel asks for its own at each contact (setTyreFriction).
 		const uint32_t ground = m_ground.material ? m_ground.material(body.position.x, body.position.z) : 0;
 		const float grip = m_materials ? m_materials->friction(0, ground) : 0.8f;
 		const auto& wheels = b.vehicle->wheels();
@@ -16447,6 +18017,7 @@ bool GameWorld::stepBody(Body& b, float seconds)
 		// The root PCO's own seat, the pilot's: the engines' thrust (0x0064df20), the ForceObjects
 		// (0x0062c920) and the input regulator ask it with 0 (0x005c87b0), not the other seats.
 		b.vehicle->setOccupied(!b.occupants.empty() && b.occupants[0] >= 0);
+		setSeatTriggers(b);
 		if (b.animation) {
 			b.vehicle->setLegsAnimation(b.animation->blocksInput(), b.animation->speedFactor());
 		}
@@ -16454,6 +18025,11 @@ bool GameWorld::stepBody(Body& b, float seconds)
 			feetOnObjects(b);
 		}
 		b.vehicle->tick(body, m_ground, seconds, grip);
+		if (b.collisionWrecked) {
+			// Only now the wheels' shapes: 1.51's ground pass had met them whole before they turned with the
+			// hull's (wreckCollision), and here the springs' own step, above, is that pass.
+			b.vehicle->setWheelCollisionState(*b.meshFile, 1);
+		}
 	}
 	if (b.canopy) {
 		// The rider's input is set by stepParachutes; occupied while he
@@ -16469,45 +18045,60 @@ bool GameWorld::stepBody(Body& b, float seconds)
 		// hull's points.
 		b.vehicle->legsRespond(body, m_ground, seconds);
 	}
-	// collisionGroups bit 0: no ground (0x006b9260's start).
-	if (!(b.collisionGroups & 1) && !legs) {
-		// Each contact (0x006b9260): the collision event while |v|^2 is
-		// over handleCollisionSpeed (compared unsquared, as the original
-		// does) and the contact effect from handleCollisionSpeed^2 on,
-		// with the point's material against the terrain's.
-		Body& self = b;
-		const auto touched = [this, &self](size_t index, const physics::Vec3& point, const physics::Vec3& velocity,
-								 const physics::Vec3& normal) {
-			const uint32_t own = index < self.pointMaterials.size() ? self.pointMaterials[index] : 0;
-			const uint32_t terrain = m_ground.material ? m_ground.material(point.x, point.z) : 0;
-			const float speed = physics::lengthSquared(velocity);
-			if (self.handleCollisionSpeed < speed) {
-				collisionEvent(self.object, 0, velocity, normal, point, own, terrain);
-			}
-			if (self.handleCollisionSpeed * self.handleCollisionSpeed <= speed) {
-				recordContactEffect(self, own, terrain, velocity, point, normal);
-			}
-		};
-		coolContactEffects(self, seconds);
-		physics::collideWithGround(body, b.response, b.points, m_ground, {}, touched);
-		// Buoyancy, after the ground's points (0x006b9260).
-		if (m_ground.waterLevel) {
-			const float level = m_ground.waterLevel(body.position.x, body.position.z);
-			bool entered = false;
-			b.submerged = physics::applyBuoyancy(body, b.boxMin, b.boxMax, b.points, level, b.floaterMod,
-				physics::tuning::kGravity, b.submerged, true, &entered);
-			// Going under (0x006b98a5): the collision event with no other,
-			// straight up, at the surface over it, the first point's material
-			// against the terrain material 1 (Water_deep, hasWaterPhysics):
-			// a parachute or pod lands on the water (0x005cf750).
-			if (entered) {
-				const uint32_t own = b.pointMaterials.empty() ? 0 : b.pointMaterials[0];
-				collisionEvent(b.object, 0, body.velocity, {0, 1, 0}, {body.position.x, level, body.position.z}, own,
-					kWaterDeepMaterial);
-			}
+	// The response's slot 0x9c (0x006b74e0) runs from the object's update,
+	// not the ground pass (0x006b9260 never calls it): walkers and
+	// collisionGroups bit 0 bodies free their contact sound slots too.
+	coolContactEffects(b, seconds);
+	// The ground pass waits for the object pass (groundPass); collisionGroups
+	// bit 0: none (0x006b9260's start).
+	b.groundPending = !(b.collisionGroups & 1) && !legs;
+	return true;
+}
+
+// A body's ground pass (slot 0x28, 0x006b9260). The dispatch (0x006dd1b0)
+// runs it after the object pass (0x006dc7b0) and before the solve: a push
+// up combines with one down by the order they come in (0x006b6b60).
+void GameWorld::groundPass(Body& b)
+{
+	const bool pending = b.groundPending;
+	b.groundPending = false;
+	if (!pending || b.fixed) {
+		return; // a round its object pass stuck keeps the place it got (0x005e81a0)
+	}
+	// Each contact (0x006b9260): the collision event while |v|^2 is
+	// over handleCollisionSpeed (compared unsquared, as the original
+	// does) and the contact effect from handleCollisionSpeed^2 on,
+	// with the point's material against the terrain's.
+	Body& self = b;
+	const auto touched = [this, &self](size_t index, const physics::Vec3& point, const physics::Vec3& velocity,
+							 const physics::Vec3& normal) {
+		const uint32_t own = index < self.pointMaterials.size() ? self.pointMaterials[index] : 0;
+		const uint32_t terrain = m_ground.material ? m_ground.material(point.x, point.z) : 0;
+		const float speed = physics::lengthSquared(velocity);
+		if (self.handleCollisionSpeed < speed) {
+			collisionEvent(self.object, 0, velocity, normal, point, own, terrain);
+		}
+		if (self.handleCollisionSpeed * self.handleCollisionSpeed <= speed) {
+			recordContactEffect(self, own, terrain, velocity, point, normal);
+		}
+	};
+	physics::collideWithGround(b.body, b.response, b.points, m_ground, {}, touched, groundMaterial(b.pointMaterials));
+	// Buoyancy, after the ground's points (0x006b9260).
+	if (m_ground.waterLevel) {
+		const float level = m_ground.waterLevel(b.body.position.x, b.body.position.z);
+		bool entered = false;
+		b.submerged = physics::applyBuoyancy(b.body, b.boxMin, b.boxMax, b.points, level, b.floaterMod,
+			physics::tuning::kGravity, b.submerged, true, &entered);
+		// Going under (0x006b98a5): the collision event with no other,
+		// straight up, at the surface over it, the first point's material
+		// against the terrain material 1 (Water_deep, hasWaterPhysics):
+		// a parachute or pod lands on the water (0x005cf750).
+		if (entered) {
+			const uint32_t own = b.pointMaterials.empty() ? 0 : b.pointMaterials[0];
+			collisionEvent(b.object, 0, b.body.velocity, {0, 1, 0}, {b.body.position.x, level, b.body.position.z}, own,
+				kWaterDeepMaterial);
 		}
 	}
-	return true;
 }
 
 void GameWorld::stepPhysics(float seconds)
@@ -16518,12 +18109,15 @@ void GameWorld::stepPhysics(float seconds)
 
 void GameWorld::stepPhysicsMove(float seconds)
 {
-	// Each body's step and ground contact, then the mobile mesh physics
-	// between the objects (MeshCollision.cpp), then each response.
+	// Each body's step, then the mobile mesh physics between the objects and
+	// each mover's ground contact (MeshCollision.cpp), then each response.
 	m_spinners.erase(std::remove_if(m_spinners.begin(), m_spinners.end(),
 						 [this](const Spinner& s) { return !m_objects.find(s.object); }),
 		m_spinners.end());
 	for (Spinner& spinner : m_spinners) {
+		if (isCommanderAsset(spinner.object) && hitPoints(spinner.object) == 0) {
+			continue;
+		}
 		spinner.vehicle->tickParts(physics::RigidBody {}, seconds);
 	}
 	for (auto it = m_bodies.begin(); it != m_bodies.end();) {
@@ -16539,7 +18133,7 @@ void GameWorld::stepPhysicsMove(float seconds)
 			++it;
 			continue;
 		}
-		if (findDrone(it->object) || isTitan(it->object) || isRemoteTitan(it->object)) {
+		if (isCommanderUav(it->object) || findDrone(it->object) || isTitan(it->object) || isRemoteTitan(it->object)) {
 			++it; // held in the air by its ForceObject (stepDrones), or a Titan moved by its sync (stepTitans, stepTitanSync)
 			continue;
 		}
@@ -16574,6 +18168,7 @@ void GameWorld::stepPhysicsMove(float seconds)
 			// the forces go nowhere.
 			if (it->vehicle) {
 				it->vehicle->setOccupied(!it->occupants.empty() && it->occupants[0] >= 0);
+				setSeatTriggers(*it);
 				it->vehicle->tick(body, m_ground, seconds, 0.8f);
 			}
 			body.velocity = body.angularVelocity = body.acceleration = body.torque = {};
@@ -16602,8 +18197,14 @@ void GameWorld::stepPhysicsCollide(float seconds)
 	stepDeployableAnimations(seconds);
 	collideBodies(seconds);
 	for (Body& b : m_bodies) {
+		if (isTitan(b.object) || isRemoteTitan(b.object)) {
+			// Moved by its sync, asleep or not: its node's +0x249 is on from
+			// the constructor (0x006c7342) and no contact here clears it.
+			b.inAir = true;
+			continue;
+		}
 		world::Object* object = m_objects.find(b.object);
-		if (!object || findDrone(b.object) || isTitan(b.object) || isRemoteTitan(b.object) || asleep(b) || b.fixed) {
+		if (!object || isCommanderUav(b.object) || findDrone(b.object) || asleep(b) || b.fixed) {
 			continue;
 		}
 		// The physics node's +0x249 (slot 0x1b8): set at its step, cleared
@@ -16627,7 +18228,7 @@ void GameWorld::stepPhysicsCollide(float seconds)
 		}
 		// The parts' after it, down its chain (0x006dd1b0, MeshCollision.cpp).
 		solveParts(b);
-		if (b.vehicle && b.vehicle->legs()) {
+		if (walker(b)) {
 			b.vehicle->legsDrive(b.body);
 		}
 		// A body thrown out of the world (a non-finite or absurd state) is
@@ -16716,10 +18317,8 @@ const world::ObjectTemplate* findInTree(const world::ObjectTemplateManager& temp
 // for the deployed eu_sentrygun, its yaw EU_Sentrygun_rotation's
 // setMaxSpeed 1500 x maxTrackingInput 1 (neverAttackDeployer and
 // onlyAttackNetworkBattlefieldObjects unset). Both have useSiren and
-// reportEnemiesToTeam; their sendFireWarning (+0, "will add flashing icon
-// to minimap when firing", the script says) has no reader: AIDLL reads the
-// template only through the bot's slot 0x288 (0x100a3970, +0x268), and no
-// such read takes +0, so it does nothing in the shipped game.
+// reportEnemiesToTeam; their sendFireWarning (+0, a flashing icon on the
+// clients' minimap, by kEvAutoControllerFire) isn't done yet.
 constexpr GameWorld::AutoControl kUavDrone {100, 8, 90, 0.13f, 0.25f, 0, 250, true, true, true, 0, true, true};
 constexpr GameWorld::AutoControl kSentryGun {63, 5, 30, 0.03f, 0.05f, 1, 1500, false, false, true, 0.25f, true, true};
 constexpr float kSquadKnowledgeTime = 3.0f;         // 0x100bea30
@@ -16754,8 +18353,11 @@ void GameWorld::launchDrone(Player& player, const world::ObjectTemplate& detonat
 	drone.velocity = physics::Vec3 {s, 0, c} * number(detonator, "velocity", 0);
 	drone.yaw = lookYaw(player);
 	drone.gunYaw = drone.yaw * 3.14159265f / 180.0f;
-	drone.hoverHeight = 1; // the soldier's physics origin over its feet (0x005f0a00)
+	if (const world::ObjectTemplate* carrier = soldier->objectTemplate()) {
+		drone.targetOffset = carrierTargetOffset(*carrier);
+	}
 	drone.control = &kUavDrone;
+	setUpDroneParts(t, drone);
 	if (const world::ObjectTemplate* force = findInTree(m_templates, t, "ForceObject")) {
 		const char* axes[3] = {"regulatePosX", "regulatePosY", "regulatePosZ"};
 		for (int axis = 0; axis < 3; ++axis) {
@@ -16862,6 +18464,7 @@ void GameWorld::soldierMovers(const physics::Vec3& origin, int team, uint32_t ve
 					continue;
 				}
 				physics::SoldierBody::Mover p = mover;
+				p.part = true;
 				p.keep = part.physics[state].soldier;
 				p.mesh = p.keep.get();
 				p.rotation = part.rotation * b.body.rotation;
@@ -16950,9 +18553,12 @@ std::vector<int> GameWorld::revealedPlayers(int byTeam) const
 //   the target, or where the drone is when it is that near already; in
 //   height, the target's position, taken again only while the target is
 //   more than minHeightAdjustDistance off across the ground (0x1a8). The
-//   target's position is the soldier's physics origin, a metre over its
-//   feet (0x005f0a00 poses the skeleton 0/-1/0 from it; our soldier's
-//   object stands at its feet).
+//   target is the carrier's first TargetObject (ParentTargetComp's init,
+//   0x005e3920): the soldiers' UAVTarget, 1.5 m over the soldier's physics
+//   origin, itself a metre over its feet (0x005f0a00 poses the skeleton
+//   0/-1/0 from it; our soldier's object stands at its feet). The child is
+//   fixed to the soldier, so the drone holds as high standing as prone
+//   (carrierTargetOffset).
 // - Farther than destroyDistance from the goal the drone is destroyed;
 //   past warningDistance the owner hears "uav_warning" (0x1e9 while on).
 // - Each axis has a regulator (0x00667710, set up by 0x0062cf60 with the
@@ -16991,7 +18597,11 @@ void GameWorld::stepDrones(float seconds)
 		physics::Vec3 goal = drone.position;
 		bool held = true;
 		if (target) {
-			const physics::Vec3 at {target->position().x, target->position().y + drone.hoverHeight, target->position().z};
+			const float turn = target->rotation().x * 3.14159265f / 180.0f;
+			const float c = std::cos(turn), s = std::sin(turn);
+			const physics::Vec3& o = drone.targetOffset;
+			const physics::Vec3 at {target->position().x + o.x * c + o.z * s, target->position().y + o.y,
+				target->position().z - o.x * s + o.z * c};
 			const float dx = at.x - drone.position.x, dz = at.z - drone.position.z;
 			const float across = std::sqrt(dx * dx + dz * dz);
 			const float tolerance = drone.force.positionToleranceXZ;
@@ -17049,6 +18659,7 @@ void GameWorld::stepDrones(float seconds)
 			body->body.velocity = drone.velocity;
 			body->body.rotation = physics::Mat3::fromYawPitchRoll({drone.yaw, 0, 0});
 		}
+		stepDroneParts(drone, seconds);
 		// Its weapon, run by its auto controller: the recon drone's
 		// (ReconDrone: simpleFirePlan) fires all the time; the sentry's
 		// (UAVDrone) at an enemy. Under EMP above level 1 the sentry's
@@ -17059,6 +18670,7 @@ void GameWorld::stepDrones(float seconds)
 			fireMessage(drone, trigger, fired);
 			if (fired) {
 				pulse(drone);
+				autoGunFired(drone);
 			}
 		} else if (drone.weapon) {
 			fireSentry(drone, seconds);
@@ -17391,7 +19003,7 @@ void GameWorld::autoControllerReport(Drone& drone, const Player& target)
 
 // The siren: the GenericFireArm on PIAltFire in the object's tree
 // (Car_horn_Alt under eu_sentrygun and unl_drone_sentry, a SingleFireComp:
-// one sound a press), its fire sound at the gun.
+// one sound a press, looping while it is held), its fire sound at the gun.
 void GameWorld::autoControllerSiren(const Drone& drone)
 {
 	const world::Object* object = m_objects.find(drone.object);
@@ -17407,14 +19019,41 @@ void GameWorld::autoControllerSiren(const Drone& drone)
 			}
 			const auto input = c->settings().find("fire.fireInput");
 			if (sameName(c->typeName(), "GenericFireArm") && input != c->settings().end() && sameName(input->second, "PIAltFire")) {
-				m_weaponSounds.push_back({WeaponSoundEvent::Fire, -1, drone.object, c->name(), drone.position});
-				if (m_weaponSounds.size() > 256) {
-					m_weaponSounds.erase(m_weaponSounds.begin(), m_weaponSounds.end() - 256);
-				}
+				autoGunSound(drone, c->name(), -1, true);
 				return;
 			}
 			open.push_back(c);
 		}
+	}
+}
+
+// A fire sound (0x005c3cb0 -> 0x005dbdc0) from a gun no player of the round's
+// holds, a drone's or a deployed sentry's.
+void GameWorld::autoGunSound(const Drone& drone, const std::string& weapon, int fireMode, bool altFire)
+{
+	WeaponSoundEvent e {WeaponSoundEvent::Fire, -1, drone.object, weapon, drone.position, fireMode};
+	e.altFire = altFire;
+	m_weaponSounds.push_back(std::move(e));
+	if (m_weaponSounds.size() > 256) {
+		m_weaponSounds.erase(m_weaponSounds.begin(), m_weaponSounds.end() - 256);
+	}
+}
+
+// Its gun's round (a recon drone's pulse too): the sound any firearm's makes,
+// whoever holds the trigger, and the fire's event 0 to the gun's children
+// (0x005f31d0), its muzzle bundles.
+void GameWorld::autoGunFired(const Drone& drone)
+{
+	const world::Object* object = m_objects.find(drone.object);
+	const world::ObjectTemplate* gun = object ? autoControlledGun(*object->objectTemplate(), nullptr) : nullptr;
+	if (!gun) {
+		return;
+	}
+	if (drone.weapon->fireSoundThisTick()) {
+		autoGunSound(drone, gun->name(), drone.weapon->fireMode());
+	}
+	if (auto& fires = m_objectWeaponFires[drone.object]; fires.size() < 8) {
+		fires.push_back({gun->name(), {}});
 	}
 }
 
@@ -17543,7 +19182,7 @@ void GameWorld::fireSentry(Drone& drone, float seconds)
 	}
 	if (autoControlled && std::ceil(drone.empLevel) > 1) {
 		drone.gunDeviation.update(false);
-		drone.weapon->tick(seconds, false);
+		drone.weapon->tick(seconds, autoTrigger(drone, false));
 		fireMessage(drone, false, false);
 		drone.altFireHeld = false;
 		return;
@@ -17569,6 +19208,15 @@ void GameWorld::fireSentry(Drone& drone, float seconds)
 		const float most = control.yawSpeed * 3.14159265f / 180.0f * seconds;
 		drone.gunYaw += std::clamp(error, -most, most);
 		onTarget = std::fabs(error) <= most + 2 * 3.14159265f / 180.0f;
+		// Its pitch bundle tilts the guns to the target within the bundle's
+		// limits at its speed x maxTrackingInput (held while it scans).
+		if (drone.pitchSpeed != 0) {
+			const float across = std::hypot(aim.x - drone.position.x, aim.z - drone.position.z);
+			const float down = std::atan2(drone.position.y - aim.y, across) * 57.29578f;
+			const float step = std::fabs(drone.pitchSpeed) * control.maxTrackingInput * seconds;
+			const float want = std::clamp(down, drone.pitchMin, drone.pitchMax);
+			drone.gunPitch += std::clamp(want - drone.gunPitch, -step, step);
+		}
 	} else if (!flipping) {
 		drone.gunYaw = std::remainder(drone.gunYaw + control.scanningSpeed * 30 * seconds, 6.2831853f);
 	}
@@ -17585,28 +19233,7 @@ void GameWorld::fireSentry(Drone& drone, float seconds)
 	if (best && control.checkLineOfFire) {
 		const world::Object* targetBody = m_objects.find(best->object);
 		const physics::Vec3 to = targetBody ? physics::Vec3 {targetBody->position().x, targetBody->position().y, targetBody->position().z} : aim;
-		const physics::Vec3 line = to - drone.position;
-		const float length = std::sqrt(physics::lengthSquared(line));
-		const physics::Vec3 along = length > 0.0001f ? line * (1 / length) : line;
-		for (const auto& mate : m_players) {
-			if (!mate->alive || mate->vehicle || mate->team != drone.team || mate.get() == best) {
-				continue;
-			}
-			const world::Object* body = m_objects.find(mate->object);
-			if (!body) {
-				continue;
-			}
-			const physics::Vec3 rel = physics::Vec3 {body->position().x, body->position().y, body->position().z} - drone.position;
-			if (mate->cloaked && physics::lengthSquared(rel) > control.discoverCloaked * control.discoverCloaked) {
-				continue;
-			}
-			const float t = physics::dot(rel, along);
-			const float radius = 0.5f + 0.02f * t;
-			if (t >= 0 && t <= length && physics::lengthSquared(rel - along * t) < radius * radius) {
-				blocked = true;
-				break;
-			}
-		}
+		blocked = teammateInLineOfFire(drone.position, to, drone.team, control.discoverCloaked, best->id);
 	}
 	const bool want = flipping || (onTarget && !blocked && m_time >= drone.fireFrom);
 	drone.gunDeviation.update(want); // the auto controller holds the trigger while on target
@@ -17645,6 +19272,7 @@ void GameWorld::fireSentry(Drone& drone, float seconds)
 	p.timeLeft = drone.projectile->timeToLive.sample(m_random);
 	p.shooter = drone.object;
 	p.player = drone.owner;
+	p.autoController = true;
 	p.team = drone.team;
 	p.yaw = yaw * 57.29578f;
 	if (!p.settings->tracerGeometry.empty() && drone.weapon->takeTracer(p.settings->tracerInterval)) {
@@ -17653,8 +19281,144 @@ void GameWorld::fireSentry(Drone& drone, float seconds)
 	}
 	p.serial = ++m_projectileSerial;
 	m_projectiles.push_back(p);
+	autoGunFired(drone);
 }
 
+bool GameWorld::autoTriggerHeld(uint32_t object, int gun, bool altFire) const
+{
+	for (const std::vector<Drone>* list : {&m_drones, &m_sentryGuns, &m_remoteAutoGuns}) {
+		for (const Drone& drone : *list) {
+			if (drone.object == object) {
+				return altFire ? drone.altFireHeld : drone.tapped;
+			}
+		}
+	}
+	return std::any_of(m_seatControllers.begin(), m_seatControllers.end(), [&](const SeatController& c) {
+		return c.vehicle == object && c.seat == gun && c.driving && c.tapped;
+	}) || std::any_of(m_remoteAutoSeats.begin(), m_remoteAutoSeats.end(), [&](const RemoteAutoSeat& s) {
+		return s.vehicle == object && s.seat == gun && s.held;
+	});
+}
+
+std::map<std::pair<uint32_t, int>, int> GameWorld::autoFires() const
+{
+	std::map<std::pair<uint32_t, int>, int> held;
+	for (const std::vector<Drone>* list : {&m_drones, &m_sentryGuns}) {
+		for (const Drone& drone : *list) {
+			// A tap counts as its round goes (the fire component's state,
+			// 0x005c1b60), not each try between the rounds.
+			const bool fire = drone.weapon && drone.tapped
+				&& (drone.weapon->fireMode() == kFireAutomatic || drone.weapon->firedThisTick());
+			if (fire || drone.altFireHeld) {
+				held[{drone.object, -1}] = (fire ? 1 : 0) | (drone.altFireHeld ? 2 : 0);
+			}
+		}
+	}
+	for (const Drone& silo : m_remoteAutoGuns) {
+		if (silo.tapped) {
+			held[{silo.object, -1}] = 1;
+		}
+	}
+	for (const SeatController& c : m_seatControllers) {
+		// The fire component's state (0x005d5b90): up from the press, over
+		// the spin-up and a whole burst, to the last round's interval. A
+		// person in the seat has their own fire state on the wire.
+		const Body* body = c.driving ? findBody(c.vehicle) : nullptr;
+		const size_t seat = static_cast<size_t>(c.seat);
+		if (body && seat < body->guns.size() && body->guns[seat].weapon && body->guns[seat].weapon->cycling()) {
+			held[{c.vehicle, c.seat}] = 1;
+		}
+	}
+	return held;
+}
+
+void GameWorld::remoteAutoFire(uint32_t object, bool fire, bool altFire, int seat)
+{
+	if (seat >= 0) {
+		auto gun = std::find_if(m_remoteAutoSeats.begin(), m_remoteAutoSeats.end(),
+			[&](const RemoteAutoSeat& s) { return s.vehicle == object && s.seat == seat; });
+		if (gun == m_remoteAutoSeats.end()) {
+			gun = m_remoteAutoSeats.insert(gun, {object, seat});
+		}
+		gun->presses += fire && !gun->held;
+		gun->held = fire;
+		return;
+	}
+	auto it = std::find_if(m_remoteAutoGuns.begin(), m_remoteAutoGuns.end(), [object](const Drone& d) { return d.object == object; });
+	const world::Object* placed = m_objects.find(object);
+	float height = 0;
+	const world::ObjectTemplate* gun = placed ? autoControlledGun(*placed->objectTemplate(), &height) : nullptr;
+	if (!gun) {
+		return;
+	}
+	if (it == m_remoteAutoGuns.end()) {
+		it = m_remoteAutoGuns.emplace(it);
+		it->object = object;
+		it->gunHeight = height;
+	}
+	it->position = {placed->position().x, placed->position().y + height, placed->position().z};
+	if (fire && !it->tapped) {
+		it->pressed = true;
+		it->weapon = std::make_unique<FireArm>(FireArmSettings::fromTemplate(*gun)); // the server's was ready
+	}
+	if (altFire && !it->altFireHeld) {
+		autoControllerSiren(*it);
+	}
+	it->tapped = fire;
+	it->altFireHeld = altFire;
+}
+
+void GameWorld::stepRemoteAutoGuns(float seconds)
+{
+	m_remoteAutoSeats.erase(std::remove_if(m_remoteAutoSeats.begin(), m_remoteAutoSeats.end(),
+		[this](const RemoteAutoSeat& s) { return !m_objects.find(s.vehicle); }), m_remoteAutoSeats.end());
+	for (auto it = m_remoteAutoGuns.begin(); it != m_remoteAutoGuns.end();) {
+		// A tap's press and release can come together: its round goes all the same.
+		const bool trigger = std::exchange(it->pressed, false) || it->tapped;
+		const world::Object* placed = m_objects.find(it->object);
+		if (!placed || (!trigger && !it->altFireHeld)) {
+			it = m_remoteAutoGuns.erase(it);
+			continue;
+		}
+		it->position = {placed->position().x, placed->position().y + it->gunHeight, placed->position().z}; // a drone flies on
+		// With a fire.fireLaunchDelay (a silo's) event 0 goes out at the press
+		// too (0x005d4d80), as the sound does, then with the round.
+		if (trigger && (it->weapon->tick(seconds, true) || it->weapon->fireSoundThisTick())) {
+			autoGunFired(*it);
+		}
+		++it;
+	}
+}
+
+// checkLineOfFire's test (0x100dad90): a teammate's soldier on foot, not
+// the target, within 0.5 + 0.02 t of the line from `from` to `to`, 0 <= t
+// <= its length; a cloaked one only within discoverCloaked of `from`.
+bool GameWorld::teammateInLineOfFire(const physics::Vec3& from, const physics::Vec3& to, int team, float discoverCloaked,
+	int targetPlayer) const
+{
+	const physics::Vec3 line = to - from;
+	const float length = std::sqrt(physics::lengthSquared(line));
+	const physics::Vec3 along = length > 0.0001f ? line * (1 / length) : line;
+	for (const auto& mate : m_players) {
+		if (!mate->alive || mate->vehicle || mate->team != team || mate->id == targetPlayer) {
+			continue;
+		}
+		const world::Object* body = m_objects.find(mate->object);
+		if (!body) {
+			continue;
+		}
+		const physics::Vec3 rel = physics::Vec3 {body->position().x, body->position().y, body->position().z} - from;
+		if (mate->cloaked && physics::lengthSquared(rel) > discoverCloaked * discoverCloaked) {
+			continue;
+		}
+		const float t = physics::dot(rel, along);
+		const float radius = 0.5f + 0.02f * t;
+		if (t >= 0 && t <= length && physics::lengthSquared(rel - along * t) < radius * radius) {
+			return true;
+		}
+	}
+	return false;
+}
 
 // The gun's DefaultAnimationComp (vtables 0x00973120 / 0x00973080, made by
 // 0x005e12e0 with the template 0x005e1260: useShiftAnimation +0x10,
@@ -17729,6 +19493,137 @@ const world::ObjectTemplate* GameWorld::autoControlledGun(const world::ObjectTem
 	return gun;
 }
 
+// Where a squad leader's drone holds, against its owner's feet. The detonator's
+// ParentTargetComp (its init, 0x005e3920) takes the first TargetObject of the
+// carrying soldier's tree (0x005c63b0) as the target the drone's ForceObject
+// follows, so the drone holds over that child (the soldiers' UAVTarget, 1.5 m
+// over the physics origin, the same standing or prone), not over the origin
+// (a metre over the feet, 0x005f0a00), which is where it holds with no such
+// child (a carrier without one).
+// shortcut: child rotations are not applied; no shipped soldier turns the
+// child, upgrade if a mod does.
+physics::Vec3 GameWorld::carrierTargetOffset(const world::ObjectTemplate& carrier) const
+{
+	const physics::Vec3 origin {0, 1.0f, 0};
+	physics::Vec3 found = origin;
+	const std::function<bool(const world::ObjectTemplate&, const physics::Vec3&, int)> walk = [&](const world::ObjectTemplate& at,
+																								   const physics::Vec3& placed, int depth) {
+		for (const world::ChildTemplate& child : at.children()) {
+			const world::ObjectTemplate* c = depth < 8 ? m_templates.find(child.name) : nullptr;
+			if (!c) {
+				continue;
+			}
+			const physics::Vec3 here = placed + physics::Vec3 {child.position.x, child.position.y, child.position.z};
+			if (sameName(c->typeName(), "TargetObject")) {
+				found = origin + here;
+				return true;
+			}
+			if (walk(*c, here, depth + 1)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	walk(carrier, {}, 0);
+	return found;
+}
+
+// The bundles of a drone's or sentry's parts that move (partPose). Above the
+// auto controller's gun: the outermost RotationalBundle whose maxSpeed has a
+// yaw (x) component is the one its yaw turns, the innermost with a pitch (y)
+// component the one its pitch tilts, as a seat's yawBundle and pitchBundle
+// are (unl_drone_sentry_cam over unl_drone_sentry_guns; eu_sentrygun's
+// EU_Sentrygun_rotation and EU_Sentrygun_gun). Anywhere in the tree, a
+// bundle with startAutoRotateOnEnter spins from the start: the auto
+// controller is what enters the object (the rotor).
+void GameWorld::setUpDroneParts(const world::ObjectTemplate& t, Drone& drone) const
+{
+	const world::ObjectTemplate* gun = autoControlledGun(t, nullptr);
+	std::vector<const world::ObjectTemplate*> bundles; // above the gun, outermost first
+	const std::function<bool(const world::ObjectTemplate&, int)> toGun = [&](const world::ObjectTemplate& at, int depth) {
+		for (const world::ChildTemplate& child : at.children()) {
+			const world::ObjectTemplate* c = depth < 8 ? m_templates.find(child.name) : nullptr;
+			if (!c) {
+				continue;
+			}
+			if (c == gun) {
+				return true;
+			}
+			const bool bundle = sameName(c->typeName(), "RotationalBundle");
+			if (bundle) {
+				bundles.push_back(c);
+			}
+			if (toGun(*c, depth + 1)) {
+				return true;
+			}
+			if (bundle) {
+				bundles.pop_back();
+			}
+		}
+		return false;
+	};
+	const auto speedOf = [](const world::ObjectTemplate& b) {
+		const auto speed = b.settings().find("maxSpeed");
+		return speed == b.settings().end() ? physics::Vec3 {} : parseVec3(speed->second);
+	};
+	if (gun && toGun(t, 0)) {
+		for (const world::ObjectTemplate* b : bundles) {
+			if (speedOf(*b).x != 0) {
+				drone.yawBundle = b->name();
+				break;
+			}
+		}
+		for (auto it = bundles.rbegin(); it != bundles.rend(); ++it) {
+			if (const float speed = speedOf(**it).y; speed != 0) {
+				const auto low = (*it)->settings().find("minRotation"), high = (*it)->settings().find("maxRotation");
+				if (low != (*it)->settings().end() && high != (*it)->settings().end()
+					&& parseVec3(low->second).y < parseVec3(high->second).y) {
+					drone.pitchMin = parseVec3(low->second).y;
+					drone.pitchMax = parseVec3(high->second).y;
+				}
+				drone.pitchBundle = (*it)->name();
+				drone.pitchSpeed = speed;
+				break;
+			}
+		}
+	}
+	const std::function<void(const world::ObjectTemplate&, int)> spins = [&](const world::ObjectTemplate& at, int depth) {
+		for (const world::ChildTemplate& child : at.children()) {
+			const world::ObjectTemplate* c = depth < 8 ? m_templates.find(child.name) : nullptr;
+			if (!c) {
+				continue;
+			}
+			if (sameName(c->typeName(), "RotationalBundle") && number(*c, "startAutoRotateOnEnter", 0) != 0) {
+				Drone::Spin spin;
+				spin.bundle = c->name();
+				const physics::Vec3 speed = speedOf(*c);
+				const auto accel = c->settings().find("acceleration");
+				const physics::Vec3 a = accel == c->settings().end() ? physics::Vec3 {} : parseVec3(accel->second);
+				const float speeds[3] = {speed.x, speed.y, speed.z}, accels[3] = {a.x, a.y, a.z};
+				for (int axis = 0; axis < 3; ++axis) {
+					spin.axes[axis].maxSpeed = speeds[axis];
+					spin.axes[axis].acceleration = accels[axis];
+				}
+				drone.spins.push_back(std::move(spin));
+			}
+			spins(*c, depth + 1);
+		}
+	};
+	spins(t, 0);
+}
+
+// The auto-rotating bundles run up to their speed at their acceleration, input 1.
+void GameWorld::stepDroneParts(Drone& drone, float seconds)
+{
+	for (Drone::Spin& spin : drone.spins) {
+		for (int axis = 0; axis < 3; ++axis) {
+			if (spin.axes[axis].maxSpeed != 0) {
+				rotationAxisStep(spin.axes[axis], 1.0f, seconds, spin.angle[axis], spin.rate[axis]);
+			}
+		}
+	}
+}
+
 // A deployed sentry gun (Unl_Deployer_Sentrygun's eu_sentrygun,
 // setAutoControllerTemplateName SentryGun): its PlayerControlObject is
 // run by the SentryGun auto controller as the sentry drone's is by
@@ -17738,11 +19633,7 @@ const world::ObjectTemplate* GameWorld::autoControlledGun(const world::ObjectTem
 void GameWorld::addSentryGun(const Player& player, const world::Object& placed)
 {
 	const world::ObjectTemplate* t = placed.objectTemplate();
-	if (!t) {
-		return;
-	}
-	const auto controller = t->settings().find("autoControllerTemplateName");
-	if (controller == t->settings().end() || !sameName(controller->second, "SentryGun")) {
+	if (!t || !isSentryGun(*t)) {
 		return;
 	}
 	float gunHeight = 0;
@@ -17760,6 +19651,7 @@ void GameWorld::addSentryGun(const Player& player, const world::Object& placed)
 	sentry.position = physics::Vec3 {placed.position().x, placed.position().y + sentry.gunHeight, placed.position().z};
 	sentry.yaw = placed.rotation().x;
 	sentry.gunYaw = sentry.yaw * 3.14159265f / 180.0f;
+	setUpDroneParts(*t, sentry);
 	const FireArmSettings settings = FireArmSettings::fromTemplate(*gun);
 	sentry.weapon = std::make_unique<FireArm>(settings);
 	sentry.gunDeviation = DeviationBuildUp::fromTemplate(*gun);
@@ -17788,6 +19680,7 @@ void GameWorld::stepSentryGuns(float seconds)
 			continue;
 		}
 		Drone& sentry = *it++;
+		stepDroneParts(sentry, seconds);
 		const world::ObjectTemplate* t = object->objectTemplate();
 		if (sentry.empLevel > 0) {
 			sentry.empLevel = std::max(0.0f, sentry.empLevel - seconds / (t ? number(*t, "armor.empLevelTime", 5) : 5));
@@ -17796,6 +19689,343 @@ void GameWorld::stepSentryGuns(float seconds)
 		if (sentry.weapon) {
 			fireSentry(sentry, seconds);
 		}
+	}
+}
+
+// The spawn's hand-over (BF2142.exe 0x004a98c0, from the spawner's
+// 0x004ab8a0): each PlayerControlObject of the vehicle's seat list (its
+// root's vt+0x64) whose template names an auto controller (template
+// +0x298 slot 0x110) goes to the manager's add (slot 8, AIDLL 0x1004dba0),
+// which takes the template by name (0x10033a80) and, the manager running,
+// activates it (0x1004d8e0): the Titans' gun hubs in Project Remaster. The
+// silos, the drones and the deployed sentry guns keep their own paths.
+// The activation enters the bot only with operatesAlone (+1, the bot's
+// active flag); else it waits for a player in another of the vehicle's
+// seats, which isn't done here.
+void GameWorld::registerSeatControllers(const world::Object& vehicle)
+{
+	const world::ObjectTemplate* t = vehicle.objectTemplate();
+	if (!t || !autoControllerTemplate || integer(*t, "isMissileSilo", 0) != 0) {
+		return;
+	}
+	const VehicleLayout& layout = vehicleLayout(*t);
+	for (size_t seat = 0; seat < layout.seats.size(); ++seat) {
+		const world::ObjectTemplate* pco = m_templates.find(layout.seats[seat].name);
+		const auto name = pco ? pco->settings().find("autoControllerTemplateName") : t->settings().end();
+		if (!pco || name == pco->settings().end() || name->second.empty()) {
+			continue;
+		}
+		const bool held = std::any_of(m_seatControllers.begin(), m_seatControllers.end(),
+			[&](const SeatController& c) { return c.vehicle == vehicle.id() && c.seat == static_cast<int>(seat); });
+		SeatController c;
+		if (held || !autoControllerTemplate(name->second, pco->name(), c.control) || !c.control.operatesAlone) {
+			continue;
+		}
+		c.vehicle = vehicle.id();
+		c.seat = static_cast<int>(seat);
+		c.player = std::make_unique<Player>();
+		c.player->id = -1; // no player of the round's: its rounds credit no one, as the silos'
+		c.player->name = "AutoController";
+		c.player->ai = true;
+		c.player->alive = true;
+		m_seatControllers.push_back(std::move(c));
+	}
+}
+
+// The target choice's limit (AIDLL 0x10075fb0 -> 0x100cf780, the
+// ControlInfo's slot 0x78 -> 0x74): the way to the target against the up and
+// the forward of the seat's camera at rest (ControlInfo +0x7c, 0x00892140:
+// the camera in its PlayerControlObject as the first one is made), within
+// the camera-relative pitches (down positive), then yaws; a pair of zeros
+// lets every way through. The choice asks it of no gun with a Mobile plug-in,
+// nor of one whose AI object is ITAir and not ITHelicopter (freeAim).
+bool GameWorld::seatAimAllowed(const AutoControl& control, const physics::Vec3& way, const physics::Mat3& rest)
+{
+	if (control.freeAim) {
+		return true;
+	}
+	const float length = std::sqrt(physics::lengthSquared(way));
+	if (length * length < 1.1920929e-7f) { // 0x004481a0 makes no unit of it
+		return false;
+	}
+	if (control.cameraMinPitch != 0 || control.cameraMaxPitch != 0) {
+		const float pitch = -std::asin(std::clamp(rest.untransform(way).y / length, -1.0f, 1.0f));
+		if (pitch < control.cameraMinPitch || pitch > control.cameraMaxPitch) {
+			return false;
+		}
+	}
+	if (control.cameraMinYaw == 0 && control.cameraMaxYaw == 0) {
+		return true;
+	}
+	// 0x008a49f0 takes the arc of the world's ground parts of two 3D unit vectors as they are, so a steep way
+	// reads wider behind the gun: 100 degrees round and 20 down is 112. Its half turn (0x009d742c) is a float,
+	// 4e-8 over acos(0): straight behind reads 180, not 0.
+	const float c = std::cos(control.dofRotationOffset), s = std::sin(control.dofRotationOffset);
+	const physics::Vec3 f = rest.transform({0, 0, 1});
+	const float ax = c * f.x + s * f.z, az = c * f.z - s * f.x;
+	const double side = (static_cast<double>(az) * way.x - static_cast<double>(ax) * way.z) / length;
+	double yaw = 1.5707964f - std::acos(std::clamp(side, -1.0, 1.0));
+	if (static_cast<double>(ax) * way.x + static_cast<double>(az) * way.z < 0) {
+		yaw = (yaw > 0 ? 3.1415927f : -3.1415927f) - yaw;
+	}
+	return yaw >= control.cameraMinYaw && yaw <= control.cameraMaxYaw;
+}
+
+// A seat's auto controller (an AIDLL bot, 0x100c8d20 with its +0x264 set)
+// drives the seat's inputs through the seat's own update (stepGunner):
+//   - sensing (0x100ed700): enemy players within viewDistance of the gun
+//     (+0x10, the agent's +0xbc), in a frustum of fov (+0xc) about its aim
+//     (0x100feea0), in line of sight; a cloaked one within
+//     discoverCloakedEnemiesDistance (+0x2c); a player in a vehicle by the
+//     vehicle;
+//   - the target (BBFire, 0x10075fb0): the weapon's strength against the
+//     target's type x max(0, 1 - d / (1.2 maxRange)), the best one,
+//     another taking over at 1.2 times the current's; one out of sight for
+//     targetLostTimeout (+0x1c) is dropped, and so, at the next choice, is
+//     one outside the gun's camera-relative limits (seatAimAllowed): the
+//     choice asks them of where a target is now (its pose, slot 0x38, on the
+//     sensed point), in sight or not, the current one's too;
+//   - the aim (0x100e5820): yaw and pitch, each input at most
+//     maxTrackingInput (+0x24) while tracking, the yaw's scanningInputScale
+//     (+0x34) while scanning (0x100f9a90 / 0x100f9cf0: the point moves on
+//     at scanningSpeed, +4, and turns at the bundle's limits);
+//   - the trigger (0x100777a0 / BAPATrigger 0x100d3110): reactionTime
+//     (+0x18) after the target is taken, held for an automatic gun and
+//     tapped otherwise; with checkLineOfFire (+0x28) not through a
+//     teammate (0x100db150).
+// A person who enters the seat takes it over (allowTakeOver, +0x22, read
+// by the seat search 0x005a98e0 through the manager's slot 0x40): the
+// manager takes the AI player out and stops the bot (slot 0x38,
+// 0x1004d470 -> 0x1004d140) and puts it back as they leave (slot 0x3c,
+// 0x1004d500). With autoControllerTemplateName the seat's input filter
+// cuts every input above EMP level 1 (0x005ca2e0, driverInputScale).
+// The lead is the AI's ballistic solver (AI/Ballistics.h, 0x100fa060 /
+// 0x100fa6f0: the round's speed, drag and gravity, the high arc for an
+// indirect weapon), as the gunner bots' turret aim (0x100d9a60) takes it:
+// the Titans' ground cannons (75 m/s, gravityModifier 0.75) drop 60 m
+// over 300 m, so a straight aim put every shell short in one spot.
+// The trigger is the fire plan's on-target condition (ai::aimOnTarget,
+// 0x100d91d0) with r 10 m for an auto controller (bot vt+0x27c), 1 m for a
+// weapon with an explosion radius (adaptor slot 0xac) at a soldier on foot
+// (flag bit 9), whose explosive bonus (bot +0x249, vt+0x264) the weapon
+// choice then gives (guidance 0 taken).
+void GameWorld::stepSeatControllers(float seconds)
+{
+	for (auto it = m_seatControllers.begin(); it != m_seatControllers.end();) {
+		const world::Object* object = m_objects.find(it->vehicle);
+		if (!object || !object->objectTemplate()) {
+			it = m_seatControllers.erase(it);
+			continue;
+		}
+		SeatController& c = *it++;
+		Body* body = findBody(c.vehicle);
+		const VehicleLayout& layout = vehicleLayout(*object->objectTemplate());
+		if (!body || static_cast<size_t>(c.seat) >= layout.seats.size()) {
+			continue;
+		}
+		const size_t index = static_cast<size_t>(c.seat);
+		const SeatLayout& place = layout.seats[index];
+		if (index < body->guns.size()) {
+			body->guns[index].autoControlled = false;
+		}
+		const world::ObjectTemplate* pco = m_templates.find(place.name);
+		const auto hp = m_hitPoints.find(c.vehicle);
+		const bool taken = index < body->occupants.size() && body->occupants[index] >= 0;
+		const bool works = pco && body->wreckTime < 0 && (hp == m_hitPoints.end() || hp->second > 0)
+			&& (!isTitan(c.vehicle) || titanGunWorks(c.vehicle, c.seat)) && driverInputScale(body->empLevel, -1, *pco) > 0;
+		if (taken || !works) {
+			c.driving = false;
+			c.target = -1;
+			continue;
+		}
+		Player& self = *c.player;
+		if (!c.driving) {
+			body->occupants.resize(std::max(body->occupants.size(), layout.seats.size()), -1);
+			body->guns.resize(std::max(body->guns.size(), layout.seats.size()));
+			body->looks.resize(std::max(body->looks.size(), layout.seats.size()));
+			enterSeatWeapons(*body, c.seat, place);
+			self.vehicle = c.vehicle;
+			self.seat = c.seat;
+			c.target = -1;
+			c.tapped = false;
+			c.driving = true;
+		}
+		self.team = object->team();
+		Body::Gun& gun = body->guns[index];
+		float gunYaw = 0, gunPitch = 0;
+		physics::Vec3 eye;
+		physics::Mat3 hull;
+		if (!gunAim(c.vehicle, c.seat, gunYaw, gunPitch) || !gunFrame(c.vehicle, c.seat, eye, hull)) {
+			continue;
+		}
+		const float aimPitch = gunPitch + place.restPitch;
+		const auto angles = [&](const physics::Vec3& at, float& yaw, float& pitch) {
+			const physics::Vec3 d = hull.untransform(at - eye);
+			yaw = std::atan2(d.x, d.z) * 57.29578f;
+			pitch = std::atan2(d.y, std::sqrt(d.x * d.x + d.z * d.z)) * 57.29578f;
+		};
+		const AutoControl& control = c.control;
+		const float half = control.fov * 0.5f;
+		// Where an enemy is now, and the object that is it.
+		const auto locate = [&](const Player& p, physics::Vec3& at, physics::Vec3& velocity, uint32_t& ignore) {
+			if (!p.present || !p.alive || p.manDown || p.spectator || p.team == self.team) {
+				return false;
+			}
+			ignore = p.object;
+			if (const Body* carrier = p.vehicle ? findBody(p.vehicle) : nullptr) {
+				at = carrier->body.worldCenterOfMass();
+				velocity = carrier->body.velocity;
+				ignore = p.vehicle;
+			} else if (const world::Object* soldier = p.vehicle ? nullptr : m_objects.find(p.object)) {
+				at = {soldier->position().x, soldier->position().y + 1.3f, soldier->position().z};
+				velocity = {};
+			} else {
+				return false;
+			}
+			return true;
+		};
+		const auto visible = [&](const Player& p, physics::Vec3& at, physics::Vec3& velocity, bool inView) {
+			uint32_t ignore = 0;
+			if (!locate(p, at, velocity, ignore)) {
+				return false;
+			}
+			const float distance2 = physics::lengthSquared(at - eye);
+			if (distance2 > control.viewDistance * control.viewDistance) {
+				return false;
+			}
+			if (inView) {
+				float yaw = 0, pitch = 0;
+				angles(at, yaw, pitch);
+				if (std::fabs(std::remainder(yaw - gunYaw, 360.0f)) > half || std::fabs(pitch - aimPitch) > half) {
+					return false;
+				}
+			}
+			if (p.cloaked && distance2 > control.discoverCloaked * control.discoverCloaked) {
+				return false;
+			}
+			return lineOfSight(eye, at, c.vehicle, ignore);
+		};
+		// The seat's camera at rest: the frame of the ControlInfo's limits (a
+		// seat without a camera has none to hold it to).
+		const SeatLayout::SeatCamera* camera = place.cameras.empty() ? nullptr : &place.cameras.front();
+		const physics::Mat3 rest = camera ? camera->turn * body->body.rotation : hull;
+		const physics::Vec3 restEye = camera ? body->body.position + body->body.rotation.transform(camera->at) : eye;
+		const auto inLimits = [&](const physics::Vec3& at) { return !camera || seatAimAllowed(control, at - restEye, rest); };
+		const SeatWeapon& primary = gun.active[0] >= 0 && static_cast<size_t>(gun.active[0]) < place.weapons.size()
+			? place.weapons[static_cast<size_t>(gun.active[0])]
+			: static_cast<const SeatWeapon&>(place);
+		if (const Player* held = c.target >= 0 ? findPlayer(c.target) : nullptr) {
+			if (visible(*held, c.seenAt, c.seenVelocity, false)) {
+				c.targetSeenAt = static_cast<float>(m_time);
+			} else if (m_time - c.targetSeenAt > control.targetLostTimeout) {
+				c.target = -1;
+			}
+		} else {
+			c.target = -1;
+		}
+		// The sensing and the choice, at the bots' planned decision interval.
+		if (autoControllerStrength && m_time - c.sensedAt >= 0.5) {
+			c.sensedAt = static_cast<float>(m_time);
+			const Player* best = nullptr;
+			float bestScore = 0, current = 0;
+			physics::Vec3 bestAt, bestVelocity;
+			uint32_t ignore = 0;
+			if (const Player* held = c.target >= 0 ? findPlayer(c.target) : nullptr;
+				held && locate(*held, bestAt, bestVelocity, ignore) && !inLimits(bestAt)) {
+				c.target = -1;
+			}
+			for (const auto& p : m_players) {
+				float range = 0;
+				const float strength = p->team != self.team ? autoControllerStrength(primary.weapon, p->id, range) : 0.0f;
+				physics::Vec3 at, velocity;
+				if (strength <= 0 || range <= 0 || !visible(*p, at, velocity, p->id != c.target) || !inLimits(at)) {
+					continue;
+				}
+				const float score = strength * std::max(0.0f, 1 - std::sqrt(physics::lengthSquared(at - eye)) / (1.2f * range));
+				if (p->id == c.target) {
+					current = score;
+				}
+				if (score > bestScore) {
+					best = p.get();
+					bestScore = score;
+					bestAt = at;
+					bestVelocity = velocity;
+				}
+			}
+			if (best && best->id != c.target && bestScore > 1.2f * current) {
+				c.target = best->id;
+				c.seenAt = bestAt;
+				c.seenVelocity = bestVelocity;
+				c.targetSeenAt = static_cast<float>(m_time);
+				c.fireFrom = static_cast<float>(m_time) + control.reactionTime;
+			}
+		}
+		SoldierInput& input = self.input;
+		input = {};
+		input.aimPitch = aimPitch;
+		const bool yawBundled = !place.yawBundle.empty() && (place.yawAxis.acceleration != 0 || place.yawAxis.continuousSpeed != 0);
+		const float yawSpeed = yawBundled ? place.yawAxis.maxSpeed : place.yawSpeed;
+		// A yaw input in the seat's units (stepGunner: 5 degrees a unit on a
+		// bundle, else degrees this tick).
+		const auto yawInput = [&](float unit) { return yawBundled ? unit * 5 : unit * yawSpeed * seconds; };
+		bool onTarget = false;
+		if (c.target >= 0) {
+			physics::Vec3 want = c.seenAt;
+			bool indirect = false;
+			float explosionRadius = 0;
+			const ai::RoundModel round = autoControllerRound ? autoControllerRound(primary.weapon, indirect, explosionRadius) : ai::RoundModel {};
+			const float yr = gunYaw * 0.017453292f, pr = aimPitch * 0.017453292f;
+			const physics::Vec3 forward = hull.transform({std::sin(yr) * std::cos(pr), std::sin(pr), std::cos(yr) * std::cos(pr)});
+			const physics::Vec3 offset = c.seenAt - eye;
+			const float reach = std::sqrt(physics::lengthSquared(offset));
+			physics::Vec3 wantDir = offset * (1 / std::max(reach, 1e-3f));
+			bool solved = round.speed <= 0; // no AI round: the straight line
+			if (round.speed > 0) {
+				const auto toAi = [](const physics::Vec3& v) { return ai::Vec3 {v.x, v.y, v.z}; };
+				c.lead.setup(toAi(offset), toAi(c.seenVelocity), toAi(body->body.velocity), toAi(forward), m_time, round);
+				ai::Vec3 direction = toAi(wantDir), impact;
+				solved = c.lead.solve(m_time, 0.5f, indirect, direction, impact);
+				if (solved) {
+					wantDir = {direction.x, direction.y, direction.z};
+					want = eye + wantDir * reach;
+				}
+			}
+			float wantYaw = 0, wantPitch = 0;
+			angles(want, wantYaw, wantPitch);
+			const float yawError = std::remainder(wantYaw - gunYaw, 360.0f);
+			const float pitchError = wantPitch - aimPitch;
+			const float limit = control.maxTrackingInput;
+			if (yawSpeed > 0 && seconds > 0) {
+				input.turn = yawInput(std::clamp(yawError / (yawSpeed * seconds), -limit, limit));
+			}
+			const float pitchStep = place.pitchAxis.maxSpeed > 0 ? limit * place.pitchAxis.maxSpeed * seconds : std::fabs(pitchError);
+			input.aimPitch = aimPitch + std::clamp(pitchError, -pitchStep, pitchStep);
+			const Player* aimed = findPlayer(c.target);
+			ai::AimGate gate;
+			gate.targetSoldier = aimed && !aimed->vehicle;
+			gate.explosiveBonus = explosionRadius != 0 && gate.targetSoldier;
+			gate.reach = gate.explosiveBonus ? 1.0f : 10.0f;
+			const auto toAi = [](const physics::Vec3& v) { return ai::Vec3 {v.x, v.y, v.z}; };
+			onTarget = solved && ai::aimOnTarget(gate, toAi(forward), toAi(wantDir), toAi(offset));
+		} else if (control.scanningSpeed > 0 && yawSpeed > 0) {
+			if (std::isfinite(place.minYaw)) {
+				if (gun.yaw >= place.maxYaw - 0.5f) {
+					c.scanTurn = -1;
+				} else if (gun.yaw <= place.minYaw + 0.5f) {
+					c.scanTurn = 1;
+				}
+			}
+			const float most = control.scanningSpeed * 30 * 57.29578f / yawSpeed; // the scan point's own speed
+			input.turn = yawInput(c.scanTurn * std::min(control.scanningInputScale, most));
+		}
+		const bool want = onTarget && m_time >= c.fireFrom
+			&& !(control.checkLineOfFire && teammateInLineOfFire(eye, c.seenAt, self.team, control.discoverCloaked, c.target));
+		const bool automatic = gun.weapon && gun.weapon->fireMode() == kFireAutomatic;
+		input.fire = want && (automatic || !c.tapped);
+		c.tapped = input.fire;
+		self.lastLookPitch = input.aimPitch;
+		gun.autoControlled = true;
+		stepGunner(self, *body, seconds, true, 1u, 1.0f);
 	}
 }
 
