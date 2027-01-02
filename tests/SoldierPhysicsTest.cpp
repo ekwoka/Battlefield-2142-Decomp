@@ -1006,6 +1006,39 @@ TEST(SoldierPhysics_SoldiersPushApart)
 	CHECK(std::fabs(d.position.x - 0.3f) < 1e-4f);
 }
 
+// A soldier's update clears the contacts its last solve didn't take
+// (0x0058dc9b: slot 0x1c, 0x006c1ad0): here a pass with no solve after it
+// (killed between the two), with the floor's contact and another's push.
+// Revived, it moves like one that met nothing.
+TEST(SoldierPhysics_ContactsDontOutliveTheTick)
+{
+	const float dt = 1 / 30.0f;
+	physics::SoldierBody downed, other;
+	downed.position = {0, 1, 0};
+	for (int i = 0; i < 3; ++i) { // walking: the mean contact velocity counts
+		downed.setDesiredVelocity({0, 0, 4});
+		downed.step(dt, slope(0));
+	}
+	physics::SoldierBody control = downed;
+	downed.position.y -= 0.1f;
+	downed.velocity = {2, -3, 0};
+	downed.pass(dt, slope(0));
+	other.position = {0.3f, 1, 0};
+	other.soldiers = {{&downed, false}};
+	other.pass(dt, slope(0));
+	downed.position = control.position;
+	downed.velocity = control.velocity;
+	for (int i = 0; i < 2; ++i) {
+		for (physics::SoldierBody* s : {&downed, &control}) {
+			s->setDesiredVelocity({0, 0, 4});
+			s->step(dt, slope(0));
+		}
+		CHECK(physics::lengthSquared(downed.position - control.position) == 0);
+		CHECK(physics::lengthSquared(downed.velocity - control.velocity) == 0);
+		CHECK(physics::lengthSquared(downed.impulse - control.impulse) == 0);
+	}
+}
+
 namespace {
 
 // A box from `low` to `high` with its faces out.

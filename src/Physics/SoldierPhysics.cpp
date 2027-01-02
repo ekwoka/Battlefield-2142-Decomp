@@ -212,8 +212,8 @@ void SoldierBody::collideWithObjects(float seconds)
 // into a crowd, whose zero-velocity contacts drag the mean contact
 // velocity the grip compares with the wanted one towards 0, was otherwise
 // thrown at 20 m/s and road-killed by the hull. The other's push waits
-// in its response for its next solve: this tick's if still to come, else
-// the next (only entering the world clears it, slot 0x1c 0x006c1ad0).
+// in its response for its solve this tick; what comes after that solve is
+// dropped by its next update (0x0058dc9b: slot 0x1c, 0x006c1ad0; moveNode).
 // `pass`: only the soldiers whose pass is still to come.
 void SoldierBody::collideWithSoldiers(float scale, bool pass)
 {
@@ -807,6 +807,12 @@ void SoldierBody::moveNode(float seconds, float gravity)
 	carry(); // 0x006ca660 reads +0x120 set by the previous tick's object pass
 	integrate(seconds);
 	acceleration.y += gravity * gravityModifier;
+	// Every soldier's reset comes before any pass: a push given in another's
+	// pass this tick is kept.
+	m_pushOut = {};
+	m_cancel = {};
+	m_contactVelocity = {};
+	m_contacts = 0;
 	m_onGround = false;
 	m_groundNormal = {0, 0.5f, 0}; // reset 0x006c1ad0, threshold set by 0x008edda0
 	groundVelocity = {};
